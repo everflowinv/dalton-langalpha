@@ -950,7 +950,7 @@ settings:
   # 8. Dalton 专属设置接口（挂载于 src.server.app.setup.app 的 Dalton 路由）
   # ===========================================================================
   - key: dalton.budget
-    stored_in: dalton_budget_config（daily_cap_usd / default_task_cap_usd / timezone）
+    stored_in: dalton_budget_config（daily_cap_usd / default_task_cap_usd）
     web_entry: 设置 → 用量与预算 → 个人每日美元预算
     cos: excluded:涉及个人每日美元花费上限与成本风控，由本人在设置页管理
     profiles: [everflow, core]
@@ -959,7 +959,6 @@ settings:
     route_fields:
       - daily_cap_usd
       - default_task_cap_usd
-      - timezone
 
   - key: dalton.budget.unattended_cash_daily_cap
     stored_in: dalton_budget_config（unattended_cash_daily_cap_usd；个人与公司主体 system:dalton-company）

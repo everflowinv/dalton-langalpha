@@ -64,7 +64,7 @@ async def probe_agenda(
     window must not ride the deployment date (codex r2 #7). Company callers
     omit ``due_tz`` and behave exactly as before.
     """
-    tz = ZoneInfo(get_dalton_settings().autonomy.timezone)
+    tz = ZoneInfo(get_dalton_settings().timezone)
     if due_tz is not None:
         tz = due_tz
     # One clock for every judgment below: an explicit `now` wins; a `today` with

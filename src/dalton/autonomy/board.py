@@ -316,7 +316,7 @@ async def build_coverage_board(
 ) -> dict[str, Any]:
     """Assemble the cross-company coverage board and candidate ranking (PK.19)."""
     settings = get_dalton_settings()
-    tz_name = settings.autonomy.timezone
+    tz_name = settings.timezone
     try:
         tz = ZoneInfo(tz_name)
     except Exception:

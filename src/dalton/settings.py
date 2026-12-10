@@ -82,7 +82,6 @@ class DaltonBudgetDefaults(BaseModel):
     reserve_chunk_usd: float = Field(default=1.00, gt=0)
     admission_floor_usd: float = Field(default=0.25, ge=0)
     lease_ttl_seconds: int = Field(default=300, ge=30)
-    timezone: str = "Asia/Shanghai"
 
 
 class DaltonKnowledgeConfig(BaseModel):
@@ -173,7 +172,6 @@ class DaltonAutonomyConfig(BaseModel):
     """Autonomous research agenda and preflight settings (PK.14-PK.20)."""
 
     enabled: bool = True
-    timezone: str = "Asia/Shanghai"
     # Probe-phase budget. A finished run then triages historical filings with a
     # fresh wait of this same length, so one preflight can take about twice
     # preflight_timeout_s.
@@ -576,8 +574,6 @@ def get_dalton_config() -> DaltonConfig:
     env_tz = os.getenv("DALTON_TIMEZONE", "").strip()
     if env_tz:
         updates["timezone"] = env_tz
-        updates["budget"] = base.budget.model_copy(update={"timezone": env_tz})
-        updates["autonomy"] = base.autonomy.model_copy(update={"timezone": env_tz})
     if updates:
         return base.model_copy(update=updates)
     return base

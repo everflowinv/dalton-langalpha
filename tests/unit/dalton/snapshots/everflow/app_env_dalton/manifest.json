@@ -45,7 +45,6 @@
       "enabled": true,
       "preflight_timeout_s": 45.0,
       "preflight_timeout_streak": 3,
-      "timezone": "Asia/Shanghai",
       "unattended_cash_fallback_enabled": false,
       "unattended_cash_fallback_models": []
     },
@@ -56,7 +55,6 @@
       "default_task_cap_usd": null,
       "lease_ttl_seconds": 300,
       "reserve_chunk_usd": 1.0,
-      "timezone": "Asia/Shanghai",
       "unattended_cash_daily_cap_usd": 2.0
     },
     "chat_uploads": {

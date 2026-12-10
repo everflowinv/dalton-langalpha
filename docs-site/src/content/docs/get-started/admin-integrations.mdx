@@ -89,7 +89,7 @@ Everflow 环境的飞书应用双键（`DALTON_FEISHU_APP_ID` 与 `DALTON_FEISHU
 ### 4. 部署品牌、团队策略与协作开关
 
 - **`BRAND_NAME`（系统显示品牌名称）**：保存后即时生效，主界面标题、登录页、侧栏品牌、多语言文案与服务端分享载荷在运行期直接从后端公开配置同步更新，无需重建前端镜像。登录前公开配置同时支持在服务器 `.env` 中设置认证模式、Cookie 域、技术支持邮箱与隐私政策链接并即时生效。
-- **`DALTON_TIMEZONE`（部署默认时区）**：填写有效 IANA 时区名（如 `Asia/Shanghai`、`UTC`）。保存后下一轮对话采用新时区；自治巡检及采用部署默认时区的预算日切立即按新时区计算，已单独保存预算配置时区的账户继续沿用其已存时区。
+- **`DALTON_TIMEZONE`（部署默认时区）**：填写有效 IANA 时区名（如 `Asia/Shanghai`、`UTC`）。保存后下一轮对话采用新时区；自治巡检和预算日切立即按新时区计算。所有账户的预算日切都跟随部署时区，修改 `DALTON_TIMEZONE` 会同时改变每个账户的日切时间。
 - **团队策略与协作开关**：支持维护 `DALTON_DISABLED_PROVIDERS`（全局熔断禁用模型供应商列表）、`DALTON_ASSIST_FALLBACK_MODEL`（辅助任务兜底模型列表）、`DALTON_BUDGET_GATE`（团队每日费用硬门禁）、`DALTON_ARTIFACT_PUBLISHING_ENABLED`（产物发布与划词评论总开关）、`DALTON_CAP_COLLEAGUE_SHARING`（同事工作区共享）与 `DALTON_COLLEAGUE_DISPATCH_ENABLED`（研究总监向同事工作区派活，需先开启同事工作区共享）{/* DALTON_DOC:core */}；独立核心安装同时支持在此维护 `DALTON_INVITE_EMAIL_DOMAIN`（本地账号默认内部邮箱域名后缀）{/* /DALTON_DOC */}。
 
 ### 5. 外部插件市场与移动推送（折叠分组）

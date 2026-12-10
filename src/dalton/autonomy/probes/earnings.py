@@ -20,7 +20,7 @@ async def probe_earnings(
 ) -> tuple[list[ProbeSignal], dict[str, Any]]:
     """Check if `next_earnings_date` is within T-3..T+1 or if a new earnings release arrived."""
     try:
-        tz = ZoneInfo(get_dalton_settings().autonomy.timezone)
+        tz = ZoneInfo(get_dalton_settings().timezone)
     except Exception:
         tz = timezone.utc
     now_date = today or datetime.now(tz).date()

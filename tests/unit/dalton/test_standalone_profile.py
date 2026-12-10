@@ -256,8 +256,6 @@ class TestCoreAndEverflowOverlayParity:
         dc = core["dalton_cfg"]
         assert dc["enabled"] is True
         assert dc["timezone"] == "UTC"
-        assert dc["budget"]["timezone"] == "UTC"
-        assert dc["autonomy"]["timezone"] == "UTC"
         assert dc["data_jobs"]["enabled"] is False
         assert dc["conversations"]["enabled"] is False
         assert dc["network"]["fake_ip_cidrs"] == []
@@ -300,8 +298,6 @@ class TestCoreAndEverflowOverlayParity:
         monkeypatch.setenv("DALTON_TIMEZONE", "America/New_York")
         cfg = get_dalton_config()
         assert cfg.timezone == "America/New_York"
-        assert cfg.budget.timezone == "America/New_York"
-        assert cfg.autonomy.timezone == "America/New_York"
 
     def test_both_everflow_entries_match_existing_behavior(
         self,

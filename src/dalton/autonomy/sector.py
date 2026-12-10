@@ -13,7 +13,7 @@ Resolution chain (task P3 §2, codex r2 #6):
    unparseable value counts as absent (never a crash at probe time).
 2. The user's timezone (``users.timezone`` via ``automation.get_user_timezone``
    — the zone a user's own automations run on), source ``"user"``.
-3. The deployment default (``autonomy.timezone``), source ``"default"``.
+3. The deployment default (top-level ``timezone``), source ``"default"``.
 
 ``parse_due_moment`` already prefers an offset-carrying moment over any
 default zone — that rule is shared with companies and unchanged here.
@@ -59,7 +59,7 @@ async def resolve_user_timezone_name(
     ``(tz_name, source)`` with source ``"user"`` or ``"default"``; a missing
     row or an unloadable zone name falls through.
     """
-    default_tz = str(get_dalton_settings().autonomy.timezone or "Asia/Shanghai")
+    default_tz = str(get_dalton_settings().timezone or "Asia/Shanghai")
     uid = str(user_id or "").strip()
     if uid:
         try:

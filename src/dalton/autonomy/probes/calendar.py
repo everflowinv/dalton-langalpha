@@ -17,7 +17,7 @@ async def probe_calendar(
 ) -> tuple[list[ProbeSignal], dict[str, Any]]:
     """Emit signal once per ISO week for `dalton-earnings-calendar`."""
     try:
-        tz = ZoneInfo(get_dalton_settings().autonomy.timezone)
+        tz = ZoneInfo(get_dalton_settings().timezone)
     except Exception:
         tz = timezone.utc
     now_date = today or datetime.now(tz).date()

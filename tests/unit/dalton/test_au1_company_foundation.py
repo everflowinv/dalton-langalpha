@@ -45,7 +45,7 @@ from src.dalton.database import company_automations as company_auto_db
 from src.dalton.notify import dispatch as notify_dispatch
 from src.dalton.services import company_automations as company_auto_svc
 from src.dalton.services import company_task_read
-from src.dalton.settings import DaltonBudgetDefaults
+from src.dalton.settings import DaltonBudgetDefaults, get_dalton_settings
 from src.server.app import automations as automations_app
 from src.server.auth import jwt_bearer, oauth_resource, pats, ws_auth
 from src.server.database import automation as auto_db
@@ -275,20 +275,18 @@ def test_company_budget_seed_reads_config_without_hardcoding() -> None:
     custom_cfg = DaltonBudgetDefaults(
         default_daily_cap_usd=37.5,
         default_task_cap_usd=4.25,
-        timezone="America/New_York",
     )
     seed, valid = resolve_company_budget_seed(custom_cfg)
     assert valid is True
     assert seed is not None
     assert seed.daily_cap_usd == Decimal("37.5")
     assert seed.default_task_cap_usd == Decimal("4.25")
-    assert seed.timezone == "America/New_York"
+    assert seed.timezone == get_dalton_settings().timezone
 
     # Unset default_daily_cap_usd leaves DB unseeded so resolve_user_budget_config fails closed.
     none_cfg = DaltonBudgetDefaults(
         default_daily_cap_usd=None,
         default_task_cap_usd=5.0,
-        timezone="Asia/Shanghai",
     )
     seed_none, valid_none = resolve_company_budget_seed(none_cfg)
     assert valid_none is True
@@ -298,7 +296,6 @@ def test_company_budget_seed_reads_config_without_hardcoding() -> None:
     class _CorruptBudget:
         default_daily_cap_usd = -10
         default_task_cap_usd = None
-        timezone = "Asia/Shanghai"
 
     seed_bad, valid_bad = resolve_company_budget_seed(_CorruptBudget())
     assert valid_bad is False
@@ -314,7 +311,6 @@ async def test_ensure_company_identity_idempotent_and_unconfigured_fail_closed(
     cfg = DaltonBudgetDefaults(
         default_daily_cap_usd=42.0,
         default_task_cap_usd=6.0,
-        timezone="Asia/Shanghai",
     )
     res1 = await ensure_company_system_identity(conn=conn, budget_settings=cfg)
     assert res1["user_id"] == COMPANY_SYSTEM_USER_ID
@@ -327,7 +323,7 @@ async def test_ensure_company_identity_idempotent_and_unconfigured_fail_closed(
         COMPANY_SYSTEM_USER_ID,
         Decimal("42.0"),
         Decimal("6.0"),
-        "Asia/Shanghai",
+        get_dalton_settings().timezone,
     )
 
     # Second call with rowcount=0 (already present) reports no overwrite.
@@ -337,7 +333,6 @@ async def test_ensure_company_identity_idempotent_and_unconfigured_fail_closed(
         budget_settings=DaltonBudgetDefaults(
             default_daily_cap_usd=999.0,
             default_task_cap_usd=50.0,
-            timezone="UTC",
         ),
     )
     assert res2["user_inserted"] is False
@@ -367,10 +362,10 @@ async def test_ensure_company_identity_idempotent_and_unconfigured_fail_closed(
     monkeypatch.setattr("src.dalton.budget.service.fetch_budget_config", mock_fetch_budget)
 
     class _FakeDaltonSettings:
+        timezone = "Asia/Shanghai"
         budget = DaltonBudgetDefaults(
             default_daily_cap_usd=None,
             default_task_cap_usd=5.0,
-            timezone="Asia/Shanghai",
         )
 
     monkeypatch.setattr(

@@ -4693,7 +4693,7 @@ async def _check_calendar_wake_signal(
     from src.dalton.settings import get_dalton_settings
 
     try:
-        tz = ZoneInfo(get_dalton_settings().autonomy.timezone)
+        tz = ZoneInfo(get_dalton_settings().timezone)
     except Exception:
         tz = timezone.utc
     week_key = _iso_week_key(datetime.now(timezone.utc), tz)

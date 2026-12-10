@@ -1908,7 +1908,7 @@ async def _preflight_check_inner(
         return PreflightResult(should_wake=True, decision="passthrough", reason="autonomy_disabled")
 
     try:
-        tz = ZoneInfo(settings.autonomy.timezone)
+        tz = ZoneInfo(settings.timezone)
     except Exception:
         tz = timezone.utc
 
