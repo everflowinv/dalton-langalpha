@@ -15,7 +15,7 @@ from src.dalton.thinking_spans import (
 )
 from src.llms.content_utils import extract_content_with_type
 from src.server.utils.text_phase import agreed_phase, block_phase
-from src.server.utils.thinking_leak import decide_opening
+from src.dalton.thinking_leak import decide_opening
 
 
 def _subtract_spans_from_blocks(

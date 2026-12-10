@@ -738,7 +738,7 @@ except ImportError:
                 # host-side discovery credential, as upstream intends.
                 ships = _sandbox_research_host_headers(server.headers)
                 # DALTON-HOOK(discord-history-token): resolve dalton_discord_history Bearer header for authorized internal/automation owners (placeholder otherwise)
-                from src.dalton.research_source_access import sandbox_discord_history_headers
+                from src.dalton.discord_history_headers import sandbox_discord_history_headers
 
                 ships.update(sandbox_discord_history_headers(server))
                 if ships:

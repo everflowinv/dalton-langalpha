@@ -266,7 +266,6 @@ PORTS_THROUGH_DATABASE: Counter[str] = Counter()
 # counts here so they can only shrink, leaving upstream's tables untouched.
 _DALTON_HARNESS_ABOVE_ALLOWLIST: Counter[tuple[str, str]] = Counter({
     ("src/harness/agent/claude_code/agent.py", "tools"): 1,
-    ("src/harness/agent/middleware/background_subagent/token_forwarder.py", "server"): 1,
     ("src/harness/agent/middleware/background_subagent/workflow/driver.py", "server"): 1,
     ("src/harness/agent/middleware/tool/empty_call_retry.py", "tools"): 1,
     ("src/harness/core/mcp_registry.py", "data_client"): 1,

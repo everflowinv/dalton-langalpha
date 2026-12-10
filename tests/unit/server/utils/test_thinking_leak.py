@@ -12,7 +12,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
 from src.server.services.history.projector import messages_to_history_events
 from src.server.services.runs.sse_producer import RunSSEProducer
-from src.server.utils.thinking_leak import (
+from src.dalton.thinking_leak import (
     OPENING_HOLD_LIMIT,
     THINKING_LEAK_MARKERS,
     CardTextFilter,

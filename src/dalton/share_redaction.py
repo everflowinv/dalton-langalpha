@@ -3754,7 +3754,7 @@ class StrictNoFilesShareRedactor:
           before phase selection.
         """
         from src.dalton.thinking_spans import scan_all_thinking_spans
-        from src.server.utils.thinking_leak import decide_opening
+        from src.dalton.thinking_leak import decide_opening
 
         # Group indices of text message_chunk entries by message id (preserving order).
         groups: dict[str, list[int]] = {}

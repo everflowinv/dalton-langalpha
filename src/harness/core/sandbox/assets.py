@@ -239,12 +239,7 @@ def _compute_tool_schema_hash(sandbox: "Sandbox") -> str:
 from harness.core.tool_generator import _sandbox_research_host_headers  # noqa: E402  DALTON-HOOK(standalone-core)
 
 
-# DALTON-HOOK(discord-history-token): imported on use, so loading the harness
-# pulls in no database pool or cache through research_source_access.
-def sandbox_discord_history_headers(*args: Any, **kwargs: Any) -> Any:
-    from src.dalton.research_source_access import sandbox_discord_history_headers as headers
-
-    return headers(*args, **kwargs)
+from src.dalton.discord_history_headers import sandbox_discord_history_headers  # noqa: E402  DALTON-HOOK(discord-history-token)
 
 
 def _compute_builtin_remote_config_hash(sandbox: "Sandbox") -> str:
