@@ -228,11 +228,6 @@ async def dispatch_background_subagent(
         # exhaustion (never on ordinary rate_limited throttling), at most once
         # per workflow child (shared with runtime quota retry in WorkflowDriver).
         if allow_quota_fallback and model_override is None and callable(graph_on):
-            # DALTON-HOOK(subagent-quota-fallback): gate automatic subagent fallback behind Dalton feature flag
-            from src.dalton.settings import is_dalton_enabled
-
-            if not is_dalton_enabled():
-                raise SpawnError(quota_msg)
             from src.dalton.llm.subagent_quota_fallback import (
                 is_quota_fallback_eligible,
                 resolve_subagent_quota_fallback,

@@ -682,11 +682,9 @@ def test_list_revisions_view_prunes_oauth_fields_when_native_oauth_sync_disabled
     assert "-oauth" not in str(rev)
 
 
-def test_catalog_revision_header_middleware_emits_only_when_dalton_enabled(
+def test_catalog_revision_header_middleware_emits_revision_header(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from src.dalton import settings as dalton_settings
-
     compiled = compile_catalog_from_payload(
         {"schema": CATALOG_SCHEMA},
         revision=15,
@@ -719,7 +717,6 @@ def test_catalog_revision_header_middleware_emits_only_when_dalton_enabled(
         start = next(m for m in captured if m["type"] == "http.response.start")
         return list(start["headers"])
 
-    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: True)
     pref_headers = dict(asyncio.run(_invoke("/api/v1/users/me/preferences")))
     chat_headers = dict(asyncio.run(_invoke("/api/v1/threads/th-1/messages")))
     stream_headers = dict(asyncio.run(_invoke("/api/v1/threads/th-1/messages/stream")))
@@ -728,12 +725,6 @@ def test_catalog_revision_header_middleware_emits_only_when_dalton_enabled(
     assert chat_headers.get(b"x-dalton-catalog-revision") == b"15"
     assert stream_headers.get(b"x-dalton-catalog-revision") == b"15"
     assert retry_headers.get(b"x-dalton-catalog-revision") == b"15"
-
-    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: False)
-    disabled_headers = dict(asyncio.run(_invoke("/api/v1/users/me/preferences")))
-    disabled_retry_headers = dict(asyncio.run(_invoke("/api/v1/threads/th-1/retry")))
-    assert b"x-dalton-catalog-revision" not in disabled_headers
-    assert b"x-dalton-catalog-revision" not in disabled_retry_headers
 
 
 def test_revision_detail_omits_historical_payload_and_secrets_while_preserving_ui_fields(
@@ -1747,7 +1738,6 @@ def test_catalog_middleware_confirms_catalog_before_write_handlers_on_stale_work
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A worker still holding an older revision sees the new team model inside chat/preference writes."""
-    from src.dalton import settings as dalton_settings
     from src.dalton.database import team_model_catalog as tmc_db
     from src.llms.llm import LLM
 
@@ -1770,7 +1760,6 @@ def test_catalog_middleware_confirms_catalog_before_write_handlers_on_stale_work
         "get_catalog_row",
         create_autospec(tmc_db.get_catalog_row, return_value={**head, "payload": new_payload}),
     )
-    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: True)
 
     seen: dict[str, bool] = {}
 
@@ -1892,12 +1881,9 @@ def test_catalog_middleware_confirms_on_thread_and_preference_writes_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Every non-GET under /api/v1/threads/ and on preferences confirms first; GET does not."""
-    from src.dalton import settings as dalton_settings
-
     compiled = compile_catalog_from_payload(compiled_mod.empty_catalog_payload(), revision=3)
     confirm_spy = create_autospec(compiled_mod.confirmed_catalog, return_value=compiled)
     monkeypatch.setattr(compiled_mod, "confirmed_catalog", confirm_spy)
-    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: True)
 
     async def _handler(scope, receive, send):
         await send({"type": "http.response.start", "status": 200, "headers": []})

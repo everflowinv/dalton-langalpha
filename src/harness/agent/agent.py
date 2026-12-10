@@ -1203,22 +1203,15 @@ class AgentBuilder:
                         _attach_check_language(spec)
             subagents.extend(additional_subagents or [])
 
-        # DALTON-HOOK(subagent-quota-fallback): wire configured fallback chain only when Dalton is enabled
-        from src.dalton.settings import is_dalton_enabled
+        # DALTON-HOOK(subagent-quota-fallback): wire the configured fallback chain
+        from harness.agent.middleware.model_resilience import build_fallback_pairs
 
-        _dalton_fallback_on = is_dalton_enabled()
-        if _dalton_fallback_on:
-            from harness.agent.middleware.model_resilience import build_fallback_pairs
-
-            _subagent_fallback_pairs = build_fallback_pairs(self.config)
-            _subagent_fallback_names = (
-                list(getattr(self.config.llm, "fallback", None) or [])
-                if getattr(self.config, "llm", None) is not None
-                else []
-            )
-        else:
-            _subagent_fallback_pairs = []
-            _subagent_fallback_names = []
+        _subagent_fallback_pairs = build_fallback_pairs(self.config)
+        _subagent_fallback_names = (
+            list(getattr(self.config.llm, "fallback", None) or [])
+            if getattr(self.config, "llm", None) is not None
+            else []
+        )
         background_middleware = BackgroundSubagentMiddleware(
             timeout=background_timeout,
             subagent_types=frozenset(spec["name"] for spec in subagents),
@@ -1734,15 +1727,7 @@ class AgentBuilder:
                     if claude_code_launcher_for is not None
                     else None
                 ),
-                compile_on=(
-                    compile_on
-                    if (
-                        self.config.task_models is not None
-                        or _subagent_fallback_pairs
-                        or _dalton_fallback_on
-                    )  # DALTON-HOOK(subagent-quota-fallback)
-                    else None
-                ),
+                compile_on=compile_on,  # DALTON-HOOK(subagent-quota-fallback)
                 claude_code_on=claude_code_subagent if claude_code_launcher is not None else None,
             )
             if not disable_subagents and not tail_turn_no_new_work
@@ -1766,7 +1751,7 @@ class AgentBuilder:
                 thread_id or "",
                 graph_on=(  # DALTON-HOOK(subagent-quota-fallback)
                     subagent_task_middleware._graph_on
-                    if (_dalton_fallback_on and subagent_task_middleware._compile_on is not None)
+                    if subagent_task_middleware._compile_on is not None
                     else None
                 ),
                 subagent_tools={  # DALTON-HOOK(dalton-tools)

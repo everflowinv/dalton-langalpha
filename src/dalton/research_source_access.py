@@ -76,7 +76,6 @@ from src.dalton.settings import (
     get_dalton_research_admin_token,
     get_dalton_research_host_base_url,
     has_explicit_research_host_url,
-    is_dalton_enabled,
 )
 from src.config.encryption import encryption_configured, get_encryption_key
 from src.server.database.pool import (
@@ -1450,7 +1449,7 @@ async def filter_builtin_mcp_servers_for_user(
     each turn member's tier).
     """
     server_list = list(servers)
-    if not server_list or not is_dalton_enabled():
+    if not server_list:
         return server_list
 
     effective_uid = caller_user_id if caller_user_id is not None else user_id
@@ -1521,7 +1520,7 @@ async def is_builtin_mcp_server_hidden_for_user(
     agent_config: Any = None,
 ) -> bool:
     """Return True when ``server_name`` must be hidden from ``user_id``."""
-    if not server_name or not is_dalton_enabled():
+    if not server_name:
         return False
     from src.dalton.sandbox_caller_identity import resolve_caller_tier
 
@@ -1542,7 +1541,7 @@ async def filter_bundled_plugins_for_user(
 ) -> list[Any]:
     """Hide bundled research plugins whose MCP servers are all unreadable by external users."""
     plugin_list = list(plugins)
-    if not plugin_list or not is_dalton_enabled():
+    if not plugin_list:
         return plugin_list
 
     from src.dalton.sandbox_caller_identity import resolve_caller_tier
@@ -1689,7 +1688,7 @@ async def filter_mcp_registry_for_caller(
     ``was_filtered=True`` so callers rebuild the turn's ``tool_summary`` instead of
     reusing the holder's cached copy.
     """
-    if mcp_registry is None or not is_dalton_enabled():
+    if mcp_registry is None:
         return mcp_registry, False
 
     from src.dalton.sandbox_caller_identity import normalize_caller_tier, resolve_caller_tier

@@ -1173,11 +1173,6 @@ async def _handle_init(
     )
     if quota_msg:
         if override is None and not ask.model:
-            # DALTON-HOOK(subagent-quota-fallback): gate automatic subagent fallback behind Dalton feature flag
-            from src.dalton.settings import is_dalton_enabled
-
-            if not is_dalton_enabled():
-                return _refusal(quota_msg, tool_call_id)
             from src.dalton.llm.subagent_quota_fallback import (
                 is_quota_fallback_eligible,
                 resolve_subagent_quota_fallback,

@@ -1903,10 +1903,6 @@ class WorkflowDriver:
         # subscription quota cooldown and pick one usable $0 subscription pool
         # model to retry with.
         try:
-            from src.dalton.settings import is_dalton_enabled
-
-            if not is_dalton_enabled():
-                return None
             from src.dalton.llm.subagent_quota_fallback import (
                 is_quota_fallback_eligible,
                 resolve_subscription_pool_fallback,

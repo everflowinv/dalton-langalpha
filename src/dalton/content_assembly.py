@@ -334,25 +334,22 @@ def _assemble_langalpha_doc_markdown(text: str, path_str: str) -> str:
         return text
 
     from src.config.features import system_flag
-    from src.dalton.settings import is_computer_cli_tokens_enabled, is_dalton_enabled
+    from src.dalton.settings import is_computer_cli_tokens_enabled
 
-    dalton_on = is_dalton_enabled()
-    trading_enabled = not dalton_on
-    cli_tokens_enabled = (not dalton_on) or is_computer_cli_tokens_enabled()
+    cli_tokens_enabled = is_computer_cli_tokens_enabled()
     drive_enabled = bool(system_flag("drive").enabled)
     scratchpad_enabled = bool(system_flag("scratchpad").enabled)
 
     out = text
     if path_str.endswith("langalpha-doc/SKILL.md"):
-        if not trading_enabled:
-            out = out.replace(
-                "MCP servers, brokerages or plugins",
-                "MCP servers or plugins",
-            )
-            out = out.replace(
-                "MCP server, brokerage connection or plugin",
-                "MCP server or plugin",
-            )
+        out = out.replace(
+            "MCP servers, brokerages or plugins",
+            "MCP servers or plugins",
+        )
+        out = out.replace(
+            "MCP server, brokerage connection or plugin",
+            "MCP server or plugin",
+        )
         if not drive_enabled:
             out = _LANGALPHA_DOC_DRIVE_BULLET_RE.sub("", out)
         return out
@@ -389,20 +386,19 @@ def _assemble_langalpha_doc_markdown(text: str, path_str: str) -> str:
         return out
 
     if path_str.endswith("langalpha-doc/references/plugins.md"):
-        if not trading_enabled:
-            out = out.replace(
-                "# MCP Servers, Brokerages, Secrets and Plugins",
-                "# MCP Servers, Secrets and Plugins",
-            )
-            out = out.replace(
-                "Packages, Brokerages, Connectors, Skills and Secrets",
-                "Packages, Connectors, Skills and Secrets",
-            )
-            out = out.replace(
-                ", tool settings or order approvals.",
-                " or tool settings.",
-            )
-            out = _LANGALPHA_DOC_BROKERAGES_SECTION_RE.sub("", out)
+        out = out.replace(
+            "# MCP Servers, Brokerages, Secrets and Plugins",
+            "# MCP Servers, Secrets and Plugins",
+        )
+        out = out.replace(
+            "Packages, Brokerages, Connectors, Skills and Secrets",
+            "Packages, Connectors, Skills and Secrets",
+        )
+        out = out.replace(
+            ", tool settings or order approvals.",
+            " or tool settings.",
+        )
+        out = _LANGALPHA_DOC_BROKERAGES_SECTION_RE.sub("", out)
         return out
 
     if path_str.endswith("langalpha-doc/references/drive.md"):
