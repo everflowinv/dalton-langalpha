@@ -297,12 +297,21 @@ async def test_unservable_inherited_model_falls_back_to_default_and_succeeds(cap
             llm=SimpleNamespace(name=model_name or "account-default"),
         )
 
-    with _send_route_stubs(
-        stored_thread_model="held-fallback-model",
-        running_executions=[_exec_row(_EXEC_1)],
-        first_turn_models={_EXEC_1: "gpt-6.1-sol-oauth"},
-        resolve_side_effect=_resolve_side_effect,
-    ) as st:
+    from src.dalton.llm import unattended_fallback as uf_mod
+
+    with (
+        patch.object(
+            uf_mod,
+            "is_subscription_whitelist_active",
+            create_autospec(uf_mod.is_subscription_whitelist_active, return_value=False),
+        ),
+        _send_route_stubs(
+            stored_thread_model="held-fallback-model",
+            running_executions=[_exec_row(_EXEC_1)],
+            first_turn_models={_EXEC_1: "gpt-6.1-sol-oauth"},
+            resolve_side_effect=_resolve_side_effect,
+        ) as st,
+    ):
         async with AsyncClient(
             transport=ASGITransport(app=st.app), base_url="http://test"
         ) as client:
@@ -1180,18 +1189,25 @@ async def test_new_automation_thread_persists_actual_model_when_null(
     async def _resolve(_cfg, _uid, _model_name, *_args, **_kwargs):
         return _make_ptc_agent_config(resolved_model)
 
+    from src.dalton.llm import unattended_fallback as uf_mod
+
     req = ChatRequest(
         workspace_id=_WS,
         messages=[ChatMessage(role="user", content="run check")],
         llm_model=automation_llm_model,
         origin=ThreadOrigin(type="automation", id=_AUTO_ID, name="Daily"),
     )
-    executed_sql = await _drive_automation_ptc_through_begin_run(
-        request=req,
-        run_metadata={"automation_execution_id": _EXEC_1, "automation_id": _AUTO_ID},
-        resolve_fn=_resolve,
-        thread_rows=thread_rows,
-    )
+    with patch.object(
+        uf_mod,
+        "is_subscription_whitelist_active",
+        create_autospec(uf_mod.is_subscription_whitelist_active, return_value=False),
+    ):
+        executed_sql = await _drive_automation_ptc_through_begin_run(
+            request=req,
+            run_metadata={"automation_execution_id": _EXEC_1, "automation_id": _AUTO_ID},
+            resolve_fn=_resolve,
+            thread_rows=thread_rows,
+        )
 
     assert thread_rows[_THREAD]["llm_model"] == resolved_model
     assert len(executed_sql) == 1
@@ -1281,7 +1297,14 @@ async def test_automation_subscription_fallback_never_writes_model(
         origin=ThreadOrigin(type="automation", id=_AUTO_ID, name="Daily"),
     )
 
+    from src.dalton.llm import unattended_fallback as uf_mod
+
     with (
+        patch.object(
+            uf_mod,
+            "is_subscription_whitelist_active",
+            create_autospec(uf_mod.is_subscription_whitelist_active, return_value=False),
+        ),
         patch.object(
             LLMFactory,
             "get_model_config",

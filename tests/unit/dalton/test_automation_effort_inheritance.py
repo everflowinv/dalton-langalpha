@@ -432,13 +432,41 @@ async def test_subscription_fallback_inherits_effort_for_multi_tier_and_clamps_a
         ),
     )
 
+    from src.dalton.llm import unattended_fallback as uf_mod
+
     orig_get_model_pref = user_models.get_model_preference
     orig_resolve_llm_config = llm_config_mod.resolve_llm_config
+    orig_get_whitelist = uf_mod.get_admin_subscription_whitelist
+    monkeypatch.setattr(
+        uf_mod,
+        "inspect_subscription_availability",
+        create_autospec(
+            uf_mod.inspect_subscription_availability,
+            side_effect=lambda _u, m, **_kw: uf_mod.SubscriptionAvailability(
+                available=True, model_name=m
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "acquire_fallback_candidate_live",
+        create_autospec(
+            uf_mod.acquire_fallback_candidate_live,
+            side_effect=lambda **kw: uf_mod.FallbackAdmissionResult(
+                admitted=True, model_name=str(kw["candidate_model"])
+            ),
+        ),
+    )
 
     for fallback_model, ladder, expected_clamped in (
         ("gpt-6.2-sol-oauth", ("low", "medium", "high"), "low"),
         ("gemini-4-neon-high-oauth", ("high",), "high"),
     ):
+        monkeypatch.setattr(
+            uf_mod,
+            "get_admin_subscription_whitelist",
+            create_autospec(orig_get_whitelist, return_value=[fallback_model]),
+        )
         monkeypatch.setattr(
             atm_mod.user_models,
             "get_model_preference",

@@ -1328,16 +1328,14 @@ async def resolve_turn_config_with_automation_inheritance(
         format_channel_quota_fallback_notice,
         format_unattended_quota_notice,
         inspect_subscription_availability,
+        is_subscription_whitelist_active,
         is_terminal_auth_http_error,
         is_unattended_turn,
         resolve_eligible_channel_quota_fallback_platform,
         resolve_unattended_fallback_chain,
         route_fingerprint_to_dict,
     )
-    from src.dalton.settings import (
-        is_unattended_cash_fallback_enabled,
-        is_unattended_quota_fallback_enabled,
-    )
+    from src.dalton.settings import is_unattended_cash_fallback_enabled
 
     eff_payer_id = payer_user_id or user_id
     is_unattended_eligible_turn = (
@@ -1349,7 +1347,7 @@ async def resolve_turn_config_with_automation_inheritance(
         )
     )
     unattended_quota_on = (
-        is_unattended_quota_fallback_enabled() and is_unattended_eligible_turn
+        is_subscription_whitelist_active() and is_unattended_eligible_turn
     )
     unattended_cash_on = (
         is_unattended_cash_fallback_enabled() and is_unattended_eligible_turn

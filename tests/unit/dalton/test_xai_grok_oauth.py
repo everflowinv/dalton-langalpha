@@ -647,39 +647,11 @@ async def test_fetch_models_and_billing_and_error_classification() -> None:
         assert classify_xai_error(err, require_xai_origin=True) == "billing"
         assert err_cls_mod.is_retryable_error(err) is False
         assert complete_mod._classify_exception(err, provider="xai-oauth") == ("failed", "billing")
-        assert (
-            assist_mod._is_safe_to_fallback(
-                complete_mod.DaltonCompleteResult(ok=False, status="failed", error_kind="billing")
-            )
-            is True
-        )
         # Mid-stream billing failure (stream already started / yielded output) is NOT safe to fallback
         mid_err = mark_xai_exception(RuntimeError(msg), stream_started=True, chunks_received=3)
         assert complete_mod._classify_exception(mid_err, provider="xai-oauth") == (
             "indeterminate",
             "stream_cut",
-        )
-        assert (
-            assist_mod._is_safe_to_fallback(
-                complete_mod.DaltonCompleteResult(
-                    ok=False,
-                    status="failed",
-                    error_kind="billing",
-                    text="partial output",
-                )
-            )
-            is False
-        )
-        assert (
-            assist_mod._is_safe_to_fallback(
-                complete_mod.DaltonCompleteResult(
-                    ok=False,
-                    status="failed",
-                    error_kind="billing",
-                    usage={"output_tokens": 12},
-                )
-            )
-            is False
         )
 
     for msg in (
@@ -1158,10 +1130,15 @@ async def test_responses_stream_failed_error_zero_chunks_billing_fallback_and_no
     # ResponsesStreamFailedError has class attribute mid_stream = True
     assert ResponsesStreamFailedError.mid_stream is True
 
-    # 1) 0 chunks + billing prose -> has_stream_started is False, classified as failed/billing,
-    #    and assist_json falls back to the fallback model.
+    # 1) 0 chunks + structured out_of_credit billing error -> has_stream_started is False,
+    #    classified as failed/billing with structured quota trigger, and assist_json falls back
+    #    to a whitelisted available $0 subscription model.
+    from src.dalton.llm import unattended_fallback as uf_mod
+
     zero_chunk_err = mark_xai_exception(
-        ResponsesStreamFailedError("response.failed: You have used all credits for this month"),
+        ResponsesStreamFailedError(
+            "response.failed: You have used all credits and run out of credits for this month"
+        ),
         stream_started=False,
         chunks_received=0,
     )
@@ -1181,7 +1158,17 @@ async def test_responses_stream_failed_error_zero_chunks_billing_fallback_and_no
         "resolve_assist_fallback_models",
         create_autospec(
             assist_mod.resolve_assist_fallback_models,
-            return_value=["grok-4.3-oauth"],
+            return_value=["gpt-6.2-sol-oauth"],
+        ),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "inspect_subscription_availability",
+        create_autospec(
+            uf_mod.inspect_subscription_availability,
+            side_effect=lambda _u, m, **_kw: uf_mod.SubscriptionAvailability(
+                available=True, model_name=m
+            ),
         ),
     )
 
@@ -1199,6 +1186,7 @@ async def test_responses_stream_failed_error_zero_chunks_billing_fallback_and_no
         reasoning_effort: str | None = None,
         disable_tracing: bool = True,
         return_token_usage: bool = True,
+        ignore_custom_models: bool = False,
     ) -> Any:
         call_models.append(str(request_model))
         if request_model == "grok-4.7-oauth":
@@ -1220,7 +1208,7 @@ async def test_responses_stream_failed_error_zero_chunks_billing_fallback_and_no
     assert comp_zero.error_kind == "billing"
     assert comp_zero.usage.get("stream_started") is False
     assert comp_zero.usage.get("chunks_received") == 0
-    assert assist_mod._is_safe_to_fallback(comp_zero) is True
+    assert uf_mod.is_complete_result_quota_or_auth_trigger(comp_zero) is True
 
     call_models.clear()
     assist_res_zero = await assist_mod.assist_json(
@@ -1238,10 +1226,10 @@ async def test_responses_stream_failed_error_zero_chunks_billing_fallback_and_no
     )
     assert assist_res_zero.ok is True
     assert assist_res_zero.data == {"verdict": "ok"}
-    assert assist_res_zero.model == "grok-4.3-oauth"
-    assert call_models == ["grok-4.7-oauth", "grok-4.3-oauth"]
+    assert assist_res_zero.model == "gpt-6.2-sol-oauth"
+    assert call_models == ["grok-4.7-oauth", "gpt-6.2-sol-oauth"]
 
-    # 2) >= 1 chunks + billing prose -> has_stream_started is True, does NOT fall back.
+    # 2) >= 1 chunks + non-refusal billing prose -> has_stream_started is True, does NOT fall back.
     partial_err = mark_xai_exception(
         ResponsesStreamFailedError("response.failed: You have used all credits for this month"),
         stream_started=True,
@@ -1266,8 +1254,7 @@ async def test_responses_stream_failed_error_zero_chunks_billing_fallback_and_no
     assert comp_partial.ok is False
     assert comp_partial.usage.get("stream_started") is True
     assert comp_partial.usage.get("chunks_received") == 2
-    assert assist_mod._has_stream_output_started(comp_partial) is True
-    assert assist_mod._is_safe_to_fallback(comp_partial) is False
+    assert uf_mod.is_complete_result_quota_or_auth_trigger(comp_partial) is False
 
     call_models.clear()
     assist_res_partial = await assist_mod.assist_json(

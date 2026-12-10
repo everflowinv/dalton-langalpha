@@ -74,7 +74,7 @@
 
 ## 4. 总开关、核心安装行为与开开关前必修项
 
-1. **总开关与开启顺序**：新增一个总开关 `DALTON_UNATTENDED_CASH_FALLBACK_ENABLED`（`src/dalton/settings.py`，默认 `false`）。上线顺序：修完下述必修项 → 开 `DALTON_FAILURE_NOTICE_ENABLED=1`（105）观察 24h → 开 `DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED=1`（104）观察 24h → 部署 `d066` 并开现金保底开关。
+1. **总开关与开启顺序**：新增一个总开关 `DALTON_UNATTENDED_CASH_FALLBACK_ENABLED`（`src/dalton/settings.py`，默认 `false`）。无人值守 `$0` 订阅额度降级（104）不再设独立开关，`$0` 订阅白名单（`internal_llm.allowed_models`）非空即启用（核心安装默认白名单为空，不启用）。上线顺序：修完下述必修项 → 开 `DALTON_FAILURE_NOTICE_ENABLED=1`（105）观察 24h → 确认 `$0` 订阅白名单非空观察 24h → 部署 `d066` 并开现金保底开关。
 2. **独立核心安装（`DALTON_PROFILE=core`）**：形态只用 `src.dalton.profile` 判断，能力只用 `src.dalton.capabilities` 判断（`docs/dalton/features/standalone-core.md:1-163`）。`src/dalton/dalton.core.yaml` 默认关闭本开关且 `unattended_cash_fallback_models: []`；若管理员手动开启，系统自动从属主有效备用链与模型目录里选取第一个已配 BYOK 或部署级密钥的可用按量模型（支持任意已配置厂商），全部候选均无可用凭据或处于冷却时在预留前直接跳过现金保底并保留原模型错误；未启用 `CapabilityId.CHANNEL_GATEWAY`（`src/dalton/capabilities.py:105`）时跳过渠道提醒外呼。
 3. **开开关前遗留项核查（仅保留真会丢通知/多扣钱的项）**：
    - **已随批次 136 合入主分支（`156cf9613`）修完**：`automation_executor.py:1579-1604` 结算前先写 `pending_settlement`、`automation_thread_model.py:1700-1709` 唤醒默认模型冷却探测、`channel_gateway.py:19419-19424` 租约世代复查、`automation_subscription_fallback.py:928-984` 摘要前缀去重、`agent-routes.ts:208-236` 启动周期清扫。
@@ -87,7 +87,7 @@
 
 - **测试重点**（真实 PostgreSQL 测试库，替身用 `create_autospec`）：① 10 并发调用同步 `LOCAL_PORT.acquire(..., is_unattended_fallback=True)` 验证总锁定额严格 `<= unattended_cash_daily_cap_usd`；② 进程中断与恢复结算验证 `reconcile_reservations_sql` 只扣一次；③ 验证同一 `(budget_day, subject_id)` 的管理员提醒 `delivery_key` 仅投递 1 次。
 - **两步实施**：
-  1. **步骤 1（开 105 / 104）**：修 `channel_gateway.py:19051` 的 2 分钟过滤与 `agent-routes.ts:1135` 小写锁，依次打开 105、104 开关（回退：环境变量拨回 `0`）。
+  1. **步骤 1（开 105，确认 104 生效）**：修 `channel_gateway.py:19051` 的 2 分钟过滤与 `agent-routes.ts:1135` 小写锁，打开 105 开关（回退：`DALTON_FAILURE_NOTICE_ENABLED` 拨回 `0`）；104 随 `$0` 订阅白名单非空自动生效，要停用时清空白名单。
   2. **步骤 2（上线现金保底）**：合入 `d066` 两列迁移、`port.py/service.py` 保底日上限核算、派发前同步 `acquire`、管理员日提醒与花费摘要、`DaltonBudgetCard.tsx` 输入框，验证后打开 `DALTON_UNATTENDED_CASH_FALLBACK_ENABLED=1`（回退：开关拨回 `0`，两列向后兼容保留）。
 - **待用户决定的问题（最多 3 项）**：
   1. **每日保底上限默认值**：推荐 **个人 `$2.00` / 日、公司 `$10.00` / 日**（备选：个人 `$1.00` / 日、公司 `$5.00` / 日）。

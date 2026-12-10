@@ -275,6 +275,7 @@ def test_settings_defaults_empty_when_dalton_yaml_missing_and_single_assist_sour
         "gpt-6.2-sol-oauth",
         "grok-4.7-oauth",
         "muse-ember-1.1-oauth",
+        "muse-spark-1.3-oauth",
     ]
     assert not hasattr(real_settings.publish, "extract_model")
     assert not hasattr(real_settings.conversations, "extractor_model")

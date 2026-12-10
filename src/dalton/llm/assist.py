@@ -417,11 +417,11 @@ async def assist_json(
             get_admin_subscription_whitelist,
             inspect_subscription_availability,
             is_complete_result_quota_or_auth_trigger,
+            is_subscription_whitelist_active,
             is_verified_system_subscription_model,
         )
-        from src.dalton.settings import is_unattended_quota_fallback_enabled
 
-        unattended_assist_fallback = is_unattended_quota_fallback_enabled()
+        unattended_assist_fallback = is_subscription_whitelist_active()
 
         def _should_fall_back(c: Any, m: str) -> bool:
             if c.ok or _past_deadline():

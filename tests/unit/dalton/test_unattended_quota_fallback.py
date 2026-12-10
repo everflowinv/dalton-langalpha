@@ -53,8 +53,7 @@ from src.dalton.services.team_model_catalog.snapshot import (
     build_effective_catalog_snapshot,
     verify_resume_route,
 )
-from src.dalton.settings import is_unattended_quota_fallback_enabled
-from src.llms.provider_errors import ProviderRefusal
+from src.llms.provider_errors import ProviderRefusal, TERMINAL_REASONS
 from harness.agent.middleware.model_resilience import (
     _RemoteQuotaExhaustedError,
     quota_redis_key,
@@ -103,15 +102,12 @@ def _make_fake_model_config(entries: dict[str, dict[str, Any]]) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# 1. Default-off switch & single Alembic head d061
+# 1. Always-on unattended fallback (switch removed) & single Alembic head d061
 # ---------------------------------------------------------------------------
 
 
-def test_unattended_switch_defaults_false_and_single_head_d061(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", raising=False)
-    assert is_unattended_quota_fallback_enabled() is False
+def test_unattended_switch_removed_and_single_head_d061() -> None:
+    assert not hasattr(dalton_settings_mod, "is_unattended_quota_fallback_enabled")
 
     d062_path = (
         REPO_ROOT / "src" / "dalton" / "migrations" / "versions" / "d062_wakeup_quota_deferrals.py"
@@ -321,7 +317,6 @@ async def test_pre_dispatch_wakeup_real_chain_selects_second_pool_model_and_writ
 ) -> None:
     """Real chain: resolve_turn_config_with_automation_inheritance -> acquire_fallback_candidate_live
     (real policy_refuses) -> lifecycle.start_run writing effective_catalog_snapshot with selected model."""
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     user_id = "user-wake-pre"
     thread_id = str(uuid4())
     run_id = str(uuid4())
@@ -550,7 +545,6 @@ async def test_pre_dispatch_policy_refuses_second_model_and_picks_third(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When policy_refuses rejects the 2nd whitelisted model, pre-dispatch skips to the 3rd."""
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     user_id = "user-policy-skip"
     pool = [
         "gemini-4-hydrogen-high-oauth",
@@ -747,7 +741,6 @@ async def test_pre_dispatch_all_cooled_down_plain_429_refresh_unavailable_and_sw
     orig_inspect = uf.inspect_subscription_availability
 
     # Case A: All pool models cooled down -> keeps existing behavior (resolves primary and fails as before)
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     all_cooled = create_autospec(
         orig_inspect,
         instance=False,
@@ -814,33 +807,14 @@ async def test_pre_dispatch_all_cooled_down_plain_429_refresh_unavailable_and_sw
     assert exc_info.value.status_code == 503
     assert exc_info.value.detail["type"] == "oauth_refresh_unavailable"
 
-    # Case D: Switch OFF -> never probes cooldown and keeps primary unchanged
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "0")
-    probe_should_not_run = create_autospec(
-        orig_inspect,
-        instance=False,
-        side_effect=AssertionError("should not probe when switch is OFF"),
-    )
-    monkeypatch.setattr(uf, "inspect_subscription_availability", probe_should_not_run)
-    monkeypatch.setattr(auto_fb_mod, "resolve_llm_config", resolve_ok)
-    cfg_off, rec_off = await auto_fb_mod.resolve_automation_turn_llm_config(
-        SimpleNamespace(), user_id, "gemini-4-hydrogen-high-oauth"
-    )
-    assert cfg_off.llm.name == "gemini-4-hydrogen-high-oauth"
-    assert rec_off is None
-
 
 # ---------------------------------------------------------------------------
-# 6. Switch-OFF contrast tests (normal retry, error classification, snapshot)
+# 6. Retry, error classification, and snapshot preservation tests
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_switch_off_preserves_retry_verify_resume_route_error_classification_and_snapshot(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "0")
-
+async def test_preserves_retry_verify_resume_route_error_classification_and_snapshot() -> None:
     # 1) classify_error keeps 429 rate/quota error recoverable as in base
     now = datetime.now(timezone.utc)
     quota_exc = _RemoteQuotaExhaustedError(
@@ -900,12 +874,12 @@ async def test_switch_off_preserves_retry_verify_resume_route_error_classificati
 
 
 # ---------------------------------------------------------------------------
-# 7. Host /internal/llm/complete (switch OFF vs ON, structured triggers & whitelist)
+# 7. Host /internal/llm/complete (structured triggers & whitelist)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_internal_llm_complete_switch_off_and_on_whitelist_structured_only(
+async def test_internal_llm_complete_whitelist_structured_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pool = [
@@ -954,33 +928,7 @@ async def test_internal_llm_complete_switch_off_and_on_whitelist_structured_only
         purpose="unit_test",
     )
 
-    # A) Switch OFF: no ignore_custom_models, no fallback even on structured plan_limit
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "0")
-    off_calls: list[dict[str, Any]] = []
-
-    async def _complete_off(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
-        off_calls.append(kwargs)
-        return complete_mod.DaltonCompleteResult(
-            ok=False,
-            status="failed",
-            model=kwargs["model"],
-            error="plan limit",
-            refusal_reason="plan_limit",
-            quota_or_auth_trigger=True,
-        )
-
-    monkeypatch.setattr(
-        internal_llm_router,
-        "dalton_complete",
-        create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_complete_off),
-    )
-    resp_off = await internal_llm_router.internal_llm_complete(req)
-    assert resp_off.ok is False
-    assert len(off_calls) == 1
-    assert "ignore_custom_models" not in off_calls[0]
-
-    # B) Switch ON + plain 429 / free-form "billing" text -> NO fallback
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
+    # A) Plain 429 / free-form "billing" text -> NO fallback
     journal_rows: dict[str, dict[str, Any]] = {}
 
     async def _fake_claim_journal(**kwargs: Any) -> tuple[str, dict[str, Any]]:
@@ -1122,7 +1070,7 @@ async def test_internal_llm_complete_switch_off_and_on_whitelist_structured_only
 
 
 @pytest.mark.asyncio
-async def test_assist_json_explicit_and_default_fallbacks_enforced_when_on_and_unchanged_when_off(
+async def test_assist_json_explicit_and_default_fallbacks_enforced(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pool = [
@@ -1172,7 +1120,6 @@ async def test_assist_json_explicit_and_default_fallbacks_enforced_when_on_and_u
 
     # A) Switch ON + explicit fallback_models containing cash & non-whitelisted OAuth:
     #    plain 429 MUST NOT fall back (Codex R3 #1)
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     monkeypatch.setattr(
         uf,
         "inspect_subscription_availability",
@@ -1278,46 +1225,6 @@ async def test_assist_json_explicit_and_default_fallbacks_enforced_when_on_and_u
     ]
     assert calls_structured[1]["ignore_custom_models"] is True
 
-    # C) Switch OFF contrast: explicit own_chain preserves base behavior (429 falls back to deepseek-flash)
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "0")
-    calls_off: list[dict[str, Any]] = []
-
-    async def _assist_off(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
-        calls_off.append(kwargs)
-        if kwargs["request_model"] == "gemini-4-hydrogen-high-oauth":
-            return complete_mod.DaltonCompleteResult(
-                ok=False,
-                status="indeterminate",
-                model=kwargs["request_model"],
-                error_kind="http_429",
-                error="429 rate limited",
-            )
-        return complete_mod.DaltonCompleteResult(
-            ok=True,
-            status="done",
-            model=kwargs["request_model"],
-            data={"verdict": "supported"},
-            text='{"verdict": "supported"}',
-        )
-
-    monkeypatch.setattr(
-        assist_mod,
-        "dalton_complete",
-        create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_assist_off),
-    )
-    res_off = await assist_mod.assist_json(
-        task="audit.judge",
-        instructions="judge",
-        payload={"x": 1},
-        schema=schema,
-        user_id="u-1",
-        model="gemini-4-hydrogen-high-oauth",
-        fallback_models=["deepseek-flash"],
-    )
-    assert res_off.ok is True
-    assert res_off.model == "deepseek-flash"
-    assert "ignore_custom_models" not in calls_off[1]
-
 
 # ---------------------------------------------------------------------------
 # 9. Round 5 fixes: candidate cooldown, effort re-verify, assist repair,
@@ -1334,7 +1241,6 @@ async def test_rate_limited_candidate_skipped_for_next_available_model(
     Plain rate_limited still does NOT trigger switching when it is the primary model,
     but DOES mark a fallback candidate unavailable during candidate selection.
     """
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     user_id = "user-r5-rl"
     pool = [
         "claude-opus-5-5-oauth",
@@ -1500,7 +1406,6 @@ async def test_reasoning_effort_rewritten_variant_reverified_against_whitelist_p
 ) -> None:
     """When reasoning_effort rewrites a candidate to another variant, the final model must be
     re-verified against whitelist + policy_refuses and recorded accurately in selected_route."""
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     user_id = "user-r5-effort"
     catalog_entries = {
         "claude-opus-5-5-oauth": {"provider": "claude-oauth", "model_id": "claude-opus-5-5"},
@@ -1693,7 +1598,6 @@ async def test_assist_json_parse_repair_preserves_fallback_model_and_ignore_cust
 ) -> None:
     """When assist_json falls back to a whitelisted subscription model and its JSON needs repair,
     the repair request keeps the selected fallback model and ignore_custom_models=True."""
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     pool = ["gemini-4-hydrogen-high-oauth", "gpt-6.2-sol-oauth"]
     monkeypatch.setattr(
         dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool)
@@ -1797,7 +1701,6 @@ async def test_transient_oauth_refresh_failure_on_401_does_not_trigger_fallback(
 ) -> None:
     """When a 401 triggers OAuth refresh and refresh hits a transient failure (503 / timeout /
     OAuthRefreshUnavailable), the re-raised 401 must NOT be classified as a switch trigger."""
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     from src.server.services.llm import clients as llm_clients
 
     class _Fake401(Exception):
@@ -1867,7 +1770,6 @@ async def test_internal_llm_complete_checks_original_journal_before_switching_mo
 ) -> None:
     """Duplicate /internal/llm/complete requests must inspect the original model's journal
     state before pre-dispatch model switching so done/in_flight calls are not duplicated."""
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     pool = ["gemini-4-hydrogen-high-oauth", "gpt-6.2-sol-oauth"]
     monkeypatch.setattr(
         dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool)
@@ -2089,7 +1991,6 @@ async def test_wakeup_non_subscription_held_model_error_keeps_account_default_fa
 ) -> None:
     """When switch is ON, an ordinary wakeup whose thread holds a custom model missing a BYOK
     key must still fall back to the account default model instead of failing."""
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     user_id = "user-r5-wakeup-byok"
     thread_id = str(uuid4())
 
@@ -2167,13 +2068,12 @@ async def test_wakeup_non_subscription_held_model_error_keeps_account_default_fa
     assert fallback_records == []
 
 
-def test_switch_off_keeps_original_401_classification(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With the unattended fallback off, a 401 whose OAuth refresh failed transiently keeps
-    its original ``http_401`` kind, so ``assist_json`` takes its existing fallback as before."""
+def test_transient_oauth_refresh_401_classified_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 401 whose OAuth refresh failed transiently is always classified as ``oauth_refresh_unavailable``."""
     from src.dalton.llm import complete as complete_mod
     from src.dalton.llm import oauth_refresh as oauth_refresh_mod
-
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "0")
 
     class _Fake401(Exception):
         def __init__(self) -> None:
@@ -2184,16 +2084,16 @@ def test_switch_off_keeps_original_401_classification(monkeypatch: pytest.Monkey
     monkeypatch.setattr(
         oauth_refresh_mod, "get_transient_oauth_refresh_error", lambda e: object() if e is exc else None
     )
-    assert complete_mod._classify_exception(exc)[1] != "oauth_refresh_unavailable"
+    assert complete_mod._classify_exception(exc) == ("failed", "oauth_refresh_unavailable")
 
 
 @pytest.mark.asyncio
-async def test_wakeup_default_fallback_checks_pre_dispatch_cooldown_on_and_off(
+async def test_wakeup_default_fallback_checks_pre_dispatch_cooldown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Item 1: When an ordinary wakeup falls back from an unservable thread model to the account
-    default, switch ON checks the default model's structured cooldown before dispatch and selects
-    a whitelisted fallback candidate; switch OFF runs the account default directly unchanged."""
+    default, it checks the default model's structured cooldown before dispatch and selects
+    a whitelisted fallback candidate."""
     user_id = "user-lane136-item1"
     thread_id = str(uuid4())
     pool = ["gemini-4-hydrogen-high-oauth", "gpt-6.2-sol-oauth"]
@@ -2283,7 +2183,6 @@ async def test_wakeup_default_fallback_checks_pre_dispatch_cooldown_on_and_off(
     orig_inspect = uf.inspect_subscription_availability
 
     # Case A: Switch ON + account default in structured plan_limit cooldown -> skips default, picks Codex
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
 
     async def _avail_default_cooled(uid: str, mk: str, **_kw: Any) -> uf.SubscriptionAvailability:
         if mk == "gemini-4-hydrogen-high-oauth":
@@ -2384,49 +2283,9 @@ async def test_wakeup_default_fallback_checks_pre_dispatch_cooldown_on_and_off(
     assert calls_plain == ["my-custom-byok", None]
     assert fb_plain == []
 
-    # Case C: Switch OFF -> never probes cooldown, falls back straight to account default
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "0")
-    monkeypatch.setattr(
-        uf,
-        "inspect_subscription_availability",
-        create_autospec(
-            orig_inspect,
-            instance=False,
-            side_effect=AssertionError("must not probe cooldown when switch is OFF"),
-        ),
-    )
-    calls_off: list[str | None] = []
-
-    async def _resolve_off(model_name: str | None) -> Any:
-        calls_off.append(model_name)
-        if model_name == "my-custom-byok":
-            raise HTTPException(
-                status_code=400,
-                detail={"type": "byok_key_required", "message": "Missing BYOK API key"},
-            )
-        return SimpleNamespace(
-            llm=SimpleNamespace(name=model_name or "gemini-4-hydrogen-high-oauth")
-        )
-
-    fb_off: list[dict[str, Any]] = []
-    cfg_off = await auto_tm_mod.resolve_turn_config_with_automation_inheritance(
-        user_id=user_id,
-        thread_id=thread_id,
-        request=wakeup_req,
-        requested_model=None,
-        held_model="my-custom-byok",
-        from_service=True,
-        payer_user_id=user_id,
-        resolve=create_autospec(_resolve_off, side_effect=_resolve_off),
-        on_fallback=fb_off.append,
-    )
-    assert cfg_off.llm.name == "gemini-4-hydrogen-high-oauth"
-    assert calls_off == ["my-custom-byok", None]
-    assert fb_off == []
-
 
 @pytest.mark.asyncio
-async def test_internal_llm_complete_dedups_across_fallback_models_and_switch_off(
+async def test_internal_llm_complete_dedups_across_fallback_models(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R2 Items 1 & 2: Primary and fallback attempts share one journal record keyed by the
@@ -2584,7 +2443,6 @@ async def test_internal_llm_complete_dedups_across_fallback_models_and_switch_of
     )
 
     orig_inspect = uf.inspect_subscription_availability
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
 
     # Case A (Concurrency race): Req A1 claims the single journal row BEFORE model selection while
     # Gemini is in cooldown; while Req A1 pauses in inspect_subscription_availability, Gemini's
@@ -2698,40 +2556,6 @@ async def test_internal_llm_complete_dedups_across_fallback_models_and_switch_of
     assert resp_jerr.error is not None and "journal_unavailable" in resp_jerr.error
     assert err_calls == []
 
-    # Case E (Switch OFF): Never calls claim_completion_journal; calls requested_model directly.
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "0")
-    monkeypatch.setattr(
-        internal_llm_router,
-        "claim_completion_journal",
-        create_autospec(
-            complete_mod.claim_completion_journal,
-            instance=False,
-            side_effect=AssertionError("must not pre-claim journal when switch is OFF"),
-        ),
-    )
-    off_calls: list[dict[str, Any]] = []
-
-    async def _complete_off(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
-        off_calls.append(kwargs)
-        return complete_mod.DaltonCompleteResult(
-            ok=True,
-            status="done",
-            model=kwargs["model"],
-            text="direct-primary",
-        )
-
-    monkeypatch.setattr(
-        internal_llm_router,
-        "dalton_complete",
-        create_autospec(complete_mod.dalton_complete, instance=False, side_effect=_complete_off),
-    )
-    resp_off = await internal_llm_router.internal_llm_complete(req_a)
-    assert resp_off.ok is True
-    assert resp_off.model == "gemini-4-hydrogen-high-oauth"
-    assert [c["model"] for c in off_calls] == ["gemini-4-hydrogen-high-oauth"]
-    assert "ignore_custom_models" not in off_calls[0]
-    assert "skip_journal" not in off_calls[0]
-
 
 @pytest.mark.asyncio
 async def test_internal_llm_complete_cancel_before_and_after_upstream_send(
@@ -2750,7 +2574,6 @@ async def test_internal_llm_complete_cancel_before_and_after_upstream_send(
     from src.llms.llm import LLM as LLMFactory
     from src.server.services.llm.service import LLMService
 
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     pool = ["gemini-4-hydrogen-high-oauth", "gpt-6.2-sol-oauth"]
     monkeypatch.setattr(
         dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool)
@@ -3049,7 +2872,6 @@ async def test_internal_llm_complete_enforces_cash_budget_and_records_per_call_d
     from harness import config as ptc_cfg_mod
     from src.server.services.llm import service as llm_svc_mod
 
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     pool = ["cash-payg-model", "gemini-4-hydrogen-high-oauth", "gpt-6.2-sol-oauth"]
     monkeypatch.setattr(
         dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool)
@@ -3274,7 +3096,6 @@ async def test_internal_llm_complete_cancel_after_provider_success_before_done_w
     from src.server.services.llm.service import LLMService
     from src.server.services.oauth_health import OAuthReauthRequired
 
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     pool = ["gemini-4-hydrogen-high-oauth", "gpt-6.2-sol-oauth"]
     monkeypatch.setattr(
         dalton_settings_mod, "get_dalton_config", lambda: _make_dalton_config_with_pool(pool)
@@ -4017,7 +3838,6 @@ async def test_capacity_cooldown_switches_subscription_pre_dispatch_and_never_tr
 
     # 5) Pre-dispatch switches from gemini-4-neon-high-oauth (skipping cooled neon-medium)
     #    to healthy subscription gemini-4-hydrogen-high-oauth with Chinese capacity notice
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
     monkeypatch.setattr(
         dalton_settings_mod,
@@ -4271,7 +4091,6 @@ async def test_primary_needs_reauth_with_only_capacity_cooled_backup_uses_backup
         ttl_seconds=600,
     )
 
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
     monkeypatch.setattr(
         dalton_settings_mod,
@@ -4703,7 +4522,6 @@ async def test_capacity_cooled_candidates_preserve_whitelist_order_across_initia
     """When whitelist [A, B] are both capacity-cooled (A at initial admission, B at variant re-check),
     both timed dispatch and continuation select A first, preserving whitelist order."""
     user_id = "user-order-cap-1"
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     monkeypatch.delenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", raising=False)
 
     sub_map = {
@@ -4834,3 +4652,554 @@ async def test_capacity_cooled_candidates_preserve_whitelist_order_across_initia
     assert cont_cfg.llm.name == "gemini-4-neon-high-oauth"
     assert len(cont_records) == 1
     assert cont_records[0]["fallback_model"] == "gemini-4-neon-high-oauth"
+
+
+def test_quota_reason_sets_derived_from_upstream_terminal_reasons() -> None:
+    """All three Dalton quota reason sets derive from upstream ``TERMINAL_REASONS``."""
+    from src.dalton.llm.subagent_quota_fallback import QUOTA_FALLBACK_REASONS
+
+    assert uf.QUOTA_OR_AUTH_REASONS == TERMINAL_REASONS - {"content_blocked"}
+    assert uf._QUOTA_NOTICE_REASONS == (uf.QUOTA_OR_AUTH_REASONS - {"invalid_key"}) | {
+        "rate_limited"
+    }
+    assert QUOTA_FALLBACK_REASONS == uf.QUOTA_OR_AUTH_REASONS - {
+        "plan_excludes",
+        "invalid_key",
+    }
+    assert uf.QUOTA_OR_AUTH_REASONS == frozenset(
+        {"plan_limit", "quota_exceeded", "out_of_credit", "plan_excludes", "invalid_key"}
+    )
+    assert uf._QUOTA_NOTICE_REASONS == frozenset(
+        {"plan_limit", "quota_exceeded", "out_of_credit", "plan_excludes", "rate_limited"}
+    )
+    assert QUOTA_FALLBACK_REASONS == frozenset(
+        {"out_of_credit", "quota_exceeded", "plan_limit"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_core_profile_empty_whitelist_naturally_skips_unattended_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Core profile (`dalton.core.yaml`) has an empty `$0` whitelist so unattended fallback stays off."""
+    from src.dalton.llm import subagent_quota_fallback as sub_fb_mod
+
+    monkeypatch.setenv("APP_ENV", "core")
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "0")
+    dalton_settings_mod.get_dalton_config.cache_clear()
+    try:
+        assert uf.get_admin_subscription_whitelist() == []
+        assert uf.resolve_unattended_fallback_chain(primary_model="gpt-6.2-sol-oauth") == []
+
+        # 1) assist_json: structured plan_limit does not fall back when whitelist is empty
+        schema = {
+            "type": "object",
+            "properties": {"verdict": {"type": "string"}},
+            "required": ["verdict"],
+        }
+        monkeypatch.setattr(
+            complete_mod,
+            "resolve_model_billing_and_provider",
+            create_autospec(
+                complete_mod.resolve_model_billing_and_provider,
+                side_effect=lambda m: (
+                    ("oauth", "antigravity-oauth") if m.endswith("-oauth") else ("cash", "deepseek")
+                ),
+            ),
+        )
+        assist_calls: list[str] = []
+
+        async def _fake_complete(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
+            assist_calls.append(str(kwargs["request_model"]))
+            return complete_mod.DaltonCompleteResult(
+                ok=False,
+                status="failed",
+                model=kwargs["request_model"],
+                error="plan limit reached",
+                refusal_reason="plan_limit",
+                quota_or_auth_trigger=True,
+            )
+
+        monkeypatch.setattr(
+            assist_mod,
+            "dalton_complete",
+            create_autospec(complete_mod.dalton_complete, side_effect=_fake_complete),
+        )
+        res = await assist_mod.assist_json(
+            task="audit.judge",
+            instructions="judge",
+            payload={"x": 1},
+            schema=schema,
+            user_id="u-core",
+            model="gemini-4-hydrogen-high-oauth",
+            fallback_models=["gpt-6.2-sol-oauth"],
+        )
+        assert res.ok is False
+        assert assist_calls == ["gemini-4-hydrogen-high-oauth"]
+
+        # 2) Pre-dispatch automation turn: cooled-down primary stays on primary with no fallback record
+        monkeypatch.setattr(
+            user_models,
+            "get_model_preference",
+            create_autospec(
+                user_models.get_model_preference,
+                return_value={"preferred_model": "gpt-6.2-sol-oauth"},
+            ),
+        )
+        monkeypatch.setattr(
+            uf,
+            "inspect_subscription_availability",
+            create_autospec(
+                uf.inspect_subscription_availability,
+                return_value=uf.SubscriptionAvailability(
+                    available=False,
+                    kind="quota_cooldown",
+                    refusal_code="plan_limit",
+                    provider="codex-oauth",
+                    model_name="gpt-6.2-sol-oauth",
+                ),
+            ),
+        )
+        resolved_models: list[str | None] = []
+
+        async def _fake_resolve_llm(
+            base_cfg: Any, uid: str, model_name: str | None, *args: Any, **kwargs: Any
+        ) -> Any:
+            resolved_models.append(model_name)
+            return SimpleNamespace(llm=SimpleNamespace(name=model_name or "gpt-6.2-sol-oauth"))
+
+        monkeypatch.setattr(
+            auto_fb_mod,
+            "resolve_llm_config",
+            create_autospec(auto_fb_mod.resolve_llm_config, side_effect=_fake_resolve_llm),
+        )
+        cfg, rec = await auto_fb_mod.resolve_automation_turn_llm_config(
+            SimpleNamespace(), "u-core", "gpt-6.2-sol-oauth"
+        )
+        assert cfg.llm.name == "gpt-6.2-sol-oauth"
+        assert rec is None
+        assert resolved_models == ["gpt-6.2-sol-oauth"]
+
+        # 3) Subagent subscription pool fallback returns no candidate when whitelist is empty
+        picked, err_msg = await sub_fb_mod.resolve_subscription_pool_fallback(
+            SimpleNamespace(fallback_models=["gpt-6.2-sol-oauth"], fallback_clients=[]),
+            "researcher",
+            failed_model_name="gemini-4-hydrogen-high-oauth",
+            quota_msg="quota exhausted",
+            user_id="u-core",
+            unattended_turn=True,
+        )
+        assert picked is None
+        assert "无其他可用模型" in err_msg
+    finally:
+        dalton_settings_mod.get_dalton_config.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_dalton_yaml_assist_fallback_model_passes_whitelist_role_and_oauth_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock-in: ``dalton.yaml`` ``models.assist_fallback_model`` passes whitelist, L20/L21, and real $0 OAuth route checks."""
+    from src.dalton.llm import model_resilience_dalton as mr_dalton
+    from src.dalton.llm import role_policy as rp_mod
+    from src.dalton.llm import subagent_quota_fallback as sub_fb_mod
+    from src.llms.llm import create_llm
+
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("DALTON_ASSIST_FALLBACK_MODEL", raising=False)
+    dalton_settings_mod.get_dalton_config.cache_clear()
+    try:
+        fb_models = dalton_settings_mod.get_assist_fallback_models()
+        assert fb_models == ["muse-spark-1.3-oauth"]
+
+        whitelist = uf.get_admin_subscription_whitelist()
+        assert uf.is_subscription_whitelist_active() is True
+        for m in fb_models:
+            assert m in whitelist
+            assert uf.is_verified_system_subscription_model(m) is True
+            assert rp_mod.is_forbidden_for_roles(m) is False
+            billing, prov = complete_mod.resolve_model_billing_and_provider(m)
+            assert billing == "oauth"
+            assert prov == "muse-oauth"
+
+        # L20 + L21 startup role policy checks pass with zero assist_fallback warnings
+        warnings = rp_mod.check_roles(assist_fallback_models=fb_models)
+        assert [w for w in warnings if w.get("role") == "assist_fallback"] == []
+        rp_mod.enforce_role_policy_on_startup()
+
+        # Real client constructor + real catalog routing (resolve_live_route_fingerprint) +
+        # real admission function (acquire_fallback_candidate_live); only external availability/policy/cooldown are stubbed.
+        target = fb_models[0]
+        real_client = create_llm(target, api_key="test-muse-oauth-token")
+        assert isinstance(real_client.metadata, dict)
+        assert real_client.metadata.get("billing_type") == "oauth"
+        assert real_client.metadata.get("manifest_model") == target
+        assert real_client.metadata.get("pricing_provider") == "muse-oauth"
+
+        mw = SimpleNamespace(
+            task_models=None,
+            fallback_models=[target],
+            fallback_clients=[(target, real_client)],
+        )
+        monkeypatch.setattr(
+            account_svc,
+            "require_policy",
+            create_autospec(account_svc.require_policy, return_value=ALLOW_ALL),
+        )
+        monkeypatch.setattr(
+            mr_dalton,
+            "check_oauth_quota_cooldown",
+            create_autospec(mr_dalton.check_oauth_quota_cooldown, return_value=None),
+        )
+        avail_spy = create_autospec(
+            uf.inspect_subscription_availability,
+            side_effect=lambda _uid, mk, **_kw: uf.SubscriptionAvailability(
+                available=True, provider="muse-oauth", model_name=mk
+            ),
+        )
+        picked, err_msg = await sub_fb_mod.resolve_subscription_pool_fallback(
+            mw,
+            "researcher",
+            failed_model_name="gemini-4-hydrogen-high-oauth",
+            quota_msg="quota exhausted",
+            user_id="u-everflow",
+            preferred_order=[target],
+            availability_fn=avail_spy,
+            unattended_turn=True,
+        )
+        assert err_msg == ""
+        assert picked is not None
+        assert picked.name == target
+        assert picked.client is real_client
+        assert picked.client.metadata["billing_type"] == "oauth"
+    finally:
+        dalton_settings_mod.get_dalton_config.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_core_profile_assist_json_uses_configured_env_fallback_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Core profile (empty $0 whitelist) + DALTON_ASSIST_FALLBACK_MODEL=deepseek-flash falls back on safe failure."""
+    monkeypatch.setenv("APP_ENV", "core")
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.setenv("DALTON_ASSIST_FALLBACK_MODEL", "deepseek-flash")
+    dalton_settings_mod.get_dalton_config.cache_clear()
+    try:
+        assert uf.is_subscription_whitelist_active() is False
+        assert dalton_settings_mod.get_assist_fallback_models() == ["deepseek-flash"]
+
+        schema = {
+            "type": "object",
+            "properties": {"verdict": {"type": "string"}},
+            "required": ["verdict"],
+        }
+        monkeypatch.setattr(
+            assist_mod,
+            "resolve_assist_model",
+            create_autospec(assist_mod.resolve_assist_model, return_value="gpt-6-luna"),
+        )
+        monkeypatch.setattr(
+            user_models,
+            "get_model_preference",
+            create_autospec(user_models.get_model_preference, return_value={}),
+        )
+
+        calls: list[dict[str, Any]] = []
+
+        async def _fake_complete(**kwargs: Any) -> complete_mod.DaltonCompleteResult:
+            calls.append(kwargs)
+            if kwargs["request_model"] == "gpt-6-luna":
+                return complete_mod.DaltonCompleteResult(
+                    ok=False,
+                    status="failed",
+                    model="gpt-6-luna",
+                    error="pre-send error",
+                    error_kind="pre_send",
+                )
+            return complete_mod.DaltonCompleteResult(
+                ok=True,
+                status="done",
+                model=kwargs["request_model"],
+                data={"verdict": "ok"},
+                text='{"verdict": "ok"}',
+            )
+
+        monkeypatch.setattr(
+            assist_mod,
+            "dalton_complete",
+            create_autospec(complete_mod.dalton_complete, side_effect=_fake_complete),
+        )
+        res = await assist_mod.assist_json(
+            task="core.assist_fallback_test",
+            instructions="return json",
+            payload={"x": 1},
+            schema=schema,
+            user_id="u-core",
+        )
+        assert res.ok is True
+        assert res.model == "deepseek-flash"
+        assert res.data == {"verdict": "ok"}
+        assert [c["request_model"] for c in calls] == ["gpt-6-luna", "deepseek-flash"]
+        assert "ignore_custom_models" not in calls[1]
+    finally:
+        dalton_settings_mod.get_dalton_config.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_core_profile_assist_json_401_with_transient_oauth_refresh_uses_configured_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Core profile (empty $0 whitelist): 401 with transient OAuth refresh keeps http_401 so assist_json falls back."""
+    from src.server.services.llm.service import LLMService
+
+    monkeypatch.setenv("APP_ENV", "core")
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.setenv("DALTON_ASSIST_FALLBACK_MODEL", "deepseek-flash")
+    dalton_settings_mod.get_dalton_config.cache_clear()
+    try:
+        assert uf.is_subscription_whitelist_active() is False
+
+        class _Fake401(Exception):
+            def __init__(self) -> None:
+                super().__init__("Error code: 401 - invalid_api_key")
+                self.status_code = 401
+
+        err_401 = _Fake401()
+        transient_err = OAuthRefreshUnavailable("codex-oauth", "refresh timeout")
+        monkeypatch.setattr(
+            oauth_refresh_mod,
+            "get_transient_oauth_refresh_error",
+            create_autospec(
+                oauth_refresh_mod.get_transient_oauth_refresh_error,
+                side_effect=lambda e: transient_err if e is err_401 else None,
+            ),
+        )
+        assert complete_mod._classify_exception(err_401, provider="codex-oauth") == (
+            "failed",
+            "http_401",
+        )
+
+        from src.dalton import credentials as dalton_creds
+
+        monkeypatch.setattr(
+            dalton_creds,
+            "get_team_credential_holder_id",
+            create_autospec(
+                dalton_creds.get_team_credential_holder_id, return_value="u-core"
+            ),
+        )
+        monkeypatch.setattr(
+            assist_mod,
+            "resolve_assist_model",
+            create_autospec(assist_mod.resolve_assist_model, return_value="gpt-6.2-sol-oauth"),
+        )
+        monkeypatch.setattr(
+            user_models,
+            "get_model_preference",
+            create_autospec(user_models.get_model_preference, return_value={}),
+        )
+
+        called_models: list[str] = []
+
+        async def _svc_complete(
+            *,
+            user_id: str,
+            system_prompt: str | None = None,
+            user_prompt: str = "",
+            response_schema: Any = None,
+            slot: str = "background",
+            request_model: str | None = None,
+            is_byok: bool = True,
+            reasoning_effort: str | None = None,
+            disable_tracing: bool = True,
+            return_token_usage: bool = True,
+            ignore_custom_models: bool = False,
+        ) -> Any:
+            _ = (
+                user_id,
+                system_prompt,
+                user_prompt,
+                response_schema,
+                slot,
+                is_byok,
+                reasoning_effort,
+                disable_tracing,
+                return_token_usage,
+                ignore_custom_models,
+            )
+            called_models.append(str(request_model))
+            if request_model == "gpt-6.2-sol-oauth":
+                raise err_401
+            return ({"verdict": "ok"}, {"input_tokens": 10, "output_tokens": 5})
+
+        fake_llm_service = create_autospec(LLMService, instance=True)
+        fake_llm_service.complete.side_effect = _svc_complete
+
+        schema = {
+            "type": "object",
+            "properties": {"verdict": {"type": "string"}},
+            "required": ["verdict"],
+        }
+        res = await assist_mod.assist_json(
+            task="core.assist_401_refresh_fallback",
+            instructions="return json",
+            payload={"x": 1},
+            schema=schema,
+            user_id="u-core",
+            llm_service=fake_llm_service,
+            skip_journal=True,
+        )
+        assert res.ok is True
+        assert res.model == "deepseek-flash"
+        assert res.data == {"verdict": "ok"}
+        assert called_models == ["gpt-6.2-sol-oauth", "deepseek-flash"]
+    finally:
+        dalton_settings_mod.get_dalton_config.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_core_profile_automation_turn_uses_user_fallback_models_on_oauth_reauth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Core profile (empty $0 whitelist): automation turn falls back to user's fallback_models on oauth_reauth_required."""
+    monkeypatch.setenv("APP_ENV", "core")
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "0")
+    dalton_settings_mod.get_dalton_config.cache_clear()
+    try:
+        assert uf.is_subscription_whitelist_active() is False
+
+        exec_id = str(uuid4())
+        auto_id = str(uuid4())
+        thread_id = str(uuid4())
+        exec_row = {
+            "automation_execution_id": exec_id,
+            "automation_id": auto_id,
+            "status": "running",
+            "conversation_thread_id": thread_id,
+            "user_id": "u-core",
+            "llm_model": "claude-opus-5-5-oauth",
+            "snapshot_taken": True,
+        }
+        prefs = {
+            "preferred_model": "claude-opus-5-5-oauth",
+            "fallback_models": ["deepseek-flash"],
+        }
+        reauth_exc = HTTPException(
+            status_code=400,
+            detail={
+                "type": "oauth_reauth_required",
+                "provider": "claude-oauth",
+                "message": "Reconnect it to use 'claude-opus-5-5-oauth'.",
+            },
+        )
+        monkeypatch.setattr(
+            auto_tm_mod,
+            "_get_execution_by_id",
+            create_autospec(auto_tm_mod._get_execution_by_id, return_value=exec_row),
+        )
+        monkeypatch.setattr(
+            user_models,
+            "get_model_preference",
+            create_autospec(user_models.get_model_preference, return_value=prefs),
+        )
+        monkeypatch.setattr(
+            auto_tm_mod,
+            "model_resolves",
+            create_autospec(auto_tm_mod.model_resolves, return_value=True),
+        )
+        monkeypatch.setattr(
+            auto_fb_mod,
+            "model_resolves",
+            create_autospec(auto_fb_mod.model_resolves, return_value=True),
+        )
+        monkeypatch.setattr(
+            auto_fb_mod,
+            "_subscription_provider_for_model",
+            create_autospec(
+                auto_fb_mod._subscription_provider_for_model,
+                side_effect=lambda _u, m, _p, **_kw: (
+                    "claude-oauth" if m == "claude-opus-5-5-oauth" else None
+                ),
+            ),
+        )
+        # Empty whitelist must NOT probe $0 subscription availability on core automation turns.
+        monkeypatch.setattr(
+            uf,
+            "inspect_subscription_availability",
+            create_autospec(
+                uf.inspect_subscription_availability,
+                side_effect=AssertionError("must not probe $0 cooldown when whitelist is empty"),
+            ),
+        )
+
+        attempted: list[str | None] = []
+
+        async def _resolve(model_name: str | None) -> Any:
+            attempted.append(model_name)
+            if model_name == "claude-opus-5-5-oauth":
+                raise reauth_exc
+            return SimpleNamespace(
+                llm=SimpleNamespace(name=str(model_name)),
+                llm_client=object(),
+            )
+
+        req = SimpleNamespace(
+            llm_model=None,
+            query_type="system",
+            platform=None,
+            origin=None,
+            hitl_response=None,
+            reasoning_effort=None,
+            fast_mode=None,
+            automation_delivery={"id": exec_id, "targets": []},
+        )
+        records: list[dict[str, Any]] = []
+        cfg = await auto_tm_mod.resolve_turn_config_with_automation_inheritance(
+            user_id="u-core",
+            thread_id=thread_id,
+            request=req,
+            requested_model=None,
+            held_model=None,
+            from_service=True,
+            resolve=create_autospec(_resolve, side_effect=_resolve),
+            on_fallback=records.append,
+        )
+        assert cfg.llm.name == "deepseek-flash"
+        assert attempted == ["claude-opus-5-5-oauth", "deepseek-flash"]
+        assert len(records) == 1
+        assert records[0]["original_model"] == "claude-opus-5-5-oauth"
+        assert records[0]["fallback_model"] == "deepseek-flash"
+
+        # First-turn executor path (resolve_automation_turn_llm_config) also uses user fallback_models
+        attempted_first: list[str | None] = []
+
+        async def _resolve_llm(
+            _base: Any, _uid: str, model_name: str | None, *_a: Any, **_kw: Any
+        ) -> Any:
+            attempted_first.append(model_name)
+            if model_name == "claude-opus-5-5-oauth":
+                raise reauth_exc
+            return SimpleNamespace(
+                llm=SimpleNamespace(name=str(model_name)),
+                llm_client=object(),
+            )
+
+        monkeypatch.setattr(
+            auto_fb_mod,
+            "resolve_llm_config",
+            create_autospec(auto_fb_mod.resolve_llm_config, side_effect=_resolve_llm),
+        )
+        cfg_first, rec_first = await auto_fb_mod.resolve_automation_turn_llm_config(
+            SimpleNamespace(),
+            "u-core",
+            "claude-opus-5-5-oauth",
+        )
+        assert cfg_first.llm.name == "deepseek-flash"
+        assert attempted_first == ["claude-opus-5-5-oauth", "deepseek-flash"]
+        assert rec_first is not None and rec_first["fallback_model"] == "deepseek-flash"
+    finally:
+        dalton_settings_mod.get_dalton_config.cache_clear()

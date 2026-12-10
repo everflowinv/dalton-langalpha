@@ -207,7 +207,7 @@ def test_glm_coding_role_policy_main_roles() -> None:
                 "gemini-4-hydrogen-medium-oauth",  # publish.audit_model
                 "grok-4.7-oauth",  # publish.audit_fallback_models
                 "gpt-6.2-sol-oauth",
-                "deepseek-flash",
+                "muse-spark-1.3-oauth",  # models.assist_fallback_model
                 model_key,
             },
         ) == []

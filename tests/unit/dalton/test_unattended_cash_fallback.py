@@ -142,7 +142,6 @@ async def test_cash_fallback_triggers_when_all_subscriptions_unavailable(
 ):
     """When switch is ON and all $0 subscriptions are cooled down, unattended turn reserves and switches to the first available cash API model."""
     monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     get_dalton_config.cache_clear()
 
     port = create_autospec(LocalBudgetPort, instance=True)
@@ -2581,7 +2580,6 @@ async def test_main_turn_entries_retry_next_candidate_and_respect_byok_policy(
     from src.server.services.policy import OWN_API_KEYS, Policy
 
     monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     get_dalton_config.cache_clear()
 
     mc = _make_autospec_model_config(
@@ -2824,7 +2822,6 @@ async def test_is_byok_none_resolves_via_own_access_and_policy_in_both_main_entr
     from src.server.services.policy import OWN_API_KEYS, Policy
 
     monkeypatch.setenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", "1")
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     get_dalton_config.cache_clear()
 
     mc = _make_autospec_model_config(

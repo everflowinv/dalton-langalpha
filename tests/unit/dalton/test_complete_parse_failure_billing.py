@@ -3224,7 +3224,6 @@ async def test_native_unknown_failure_then_fallback_unbilled_4xx_marks_indetermi
     fails with a deterministic unbilled error (HTTP 400 / HTTP 422 / xAI pre-stream billing).
     Parent `state` and `DaltonCompleteResult.status` MUST be escalated to `'indeterminate'`
     (NOT `'failed'`), blocking auto-resend (`resend_indeterminate=False`) and `assist_json` fallback."""
-    from src.dalton.llm import assist as assist_mod
     from src.dalton.llm.providers.xai_grok.client import mark_xai_exception
 
     store = _InMemoryJournalStore()
@@ -3293,8 +3292,13 @@ async def test_native_unknown_failure_then_fallback_unbilled_4xx_marks_indetermi
     assert store.attempts[(res.invocation_id, 1, 2)]["outcome"] == "failed"
     assert store.attempts[(res.invocation_id, 1, 2)]["unknown_usage_calls"] == 0
 
-    # `assist_json` MUST NOT treat this result as safe to fall back (would double-bill!)
-    assert assist_mod._is_safe_to_fallback(res) is False
+    # Non-quota 4xx on cash models is not a quota/auth fallback trigger;
+    # 402 out_of_credit on a $0 subscription model carries structured quota_or_auth_trigger=True.
+    from src.dalton.llm.unattended_fallback import is_complete_result_quota_or_auth_trigger
+
+    assert is_complete_result_quota_or_auth_trigger(res) is (
+        fallback_kind == "xai_pre_stream_billing"
+    )
 
     # Re-calling `dalton_complete` with `resend_indeterminate=False` MUST refuse auto-resend!
     res_again = await dalton_complete(
@@ -3965,9 +3969,14 @@ async def test_fallback_pre_send_client_value_or_validation_error_does_not_retry
     assert store.attempts[(res.invocation_id, 1, 1)]["outcome"] == "failed"
     assert store.attempts[(res.invocation_id, 1, 1)]["unknown_usage_calls"] == 0
     assert store.attempts[(res.invocation_id, 1, 1)]["usage_known"] is True
-    assert assist_mod._is_safe_to_fallback(res) is True
 
-    # 2. End-to-end `assist_json` switches cleanly to fallback model when primary hits pre-send error
+    # 2. Under always-on unattended quota fallback, a cash model's pre-send error does NOT
+    #    trigger `assist_json` fallback (only structured terminal quota/auth triggers on
+    #    subscription models switch within the `$0` subscription whitelist).
+    from src.dalton.llm.unattended_fallback import is_complete_result_quota_or_auth_trigger
+
+    assert is_complete_result_quota_or_auth_trigger(res) is False
+
     primary_model = _SequencedChatModel([_make_client_err()])
     u_fb = {"input_tokens": 5_000, "output_tokens": 120}
     fallback_model = _SequencedChatModel(
@@ -4017,10 +4026,9 @@ async def test_fallback_pre_send_client_value_or_validation_error_does_not_retry
     )
 
     assert primary_model.ainvoke_calls == 1
-    assert fallback_model.ainvoke_calls == 1
-    assert assist_res.ok is True
-    assert assist_res.model == "gpt-6.1-terra"
-    assert assist_res.data == {"verdict": "pass", "reason": "from fallback"}
+    assert fallback_model.ainvoke_calls == 0
+    assert assist_res.ok is False
+    assert assist_res.model == "grok-4.7"
 
 
 @pytest.mark.asyncio
@@ -4032,7 +4040,6 @@ async def test_fallback_validation_error_without_usage_stays_unknown_and_blocks_
     so it re-raises without parse retries but stays unknown usage: the journal ends `indeterminate`
     with one unknown call, and `assist_json` must not switch to a fallback model and pay again."""
     from pydantic import ValidationError
-    from src.dalton.llm import assist as assist_mod
 
     store = _InMemoryJournalStore()
     _wire_journal_and_budget(monkeypatch, store)
@@ -4065,7 +4072,9 @@ async def test_fallback_validation_error_without_usage_stays_unknown_and_blocks_
     attempt = store.attempts[(res.invocation_id, 1, 1)]
     assert attempt["unknown_usage_calls"] == 1
     assert attempt["usage_known"] is False
-    assert assist_mod._is_safe_to_fallback(res) is False
+    from src.dalton.llm.unattended_fallback import is_complete_result_quota_or_auth_trigger
+
+    assert is_complete_result_quota_or_auth_trigger(res) is False
 
 
 def test_validation_error_echoing_http_400_text_is_not_classified_unbilled() -> None:

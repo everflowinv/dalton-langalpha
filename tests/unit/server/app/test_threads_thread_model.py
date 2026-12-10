@@ -360,8 +360,17 @@ async def test_keep_named_model_keeps_only_a_named_model(named_model, remembers)
     ],
     ids=["a-wakeup", "an-automation", "a-chief-of-staff-hand-off", "a-report-back"],
 )
-async def test_a_turn_nobody_started_runs_on_the_setup_token_the_user_stored(turn):
+async def test_a_turn_nobody_started_runs_on_the_setup_token_the_user_stored(turn, monkeypatch):
+    from src.dalton.llm import unattended_fallback as uf_mod
     from src.server.services.llm.claude_code import Admitted
+
+    # Not about the unattended subscription fallback (which reads the conversation DB);
+    # keep it off instead of following the shipped whitelist.
+    monkeypatch.setattr(
+        uf_mod,
+        "is_subscription_whitelist_active",
+        create_autospec(uf_mod.is_subscription_whitelist_active, return_value=False),
+    )
 
     with (
         _send_stubs(owner_id=USER, stored_model="m-pin", turn_model="m-pin") as m,

@@ -123,10 +123,23 @@ def _refresh_unavailable_exc(provider: str = "claude-oauth") -> HTTPException:
 
 
 @contextmanager
-def _catalog_and_classify(providers_by_model: dict[str, str]):
-    catalog = _FakeModelCatalog(providers_by_model)
+def _catalog_and_classify(
+    providers_by_model: dict[str, str],
+    *,
+    whitelist: list[str] | None = None,
+):
+    from src.dalton.llm import unattended_fallback as uf_mod
 
-    async def _classify(_uid: str, model_name: str, _pref_cache=None):
+    catalog = _FakeModelCatalog(providers_by_model)
+    eff_whitelist = list(providers_by_model.keys()) if whitelist is None else list(whitelist)
+
+    async def _classify(
+        _uid: str,
+        model_name: str,
+        _pref_cache=None,
+        ignore_custom_models: bool = False,
+    ):
+        _ = ignore_custom_models
         if model_name in providers_by_model:
             return user_models.ModelSource.SYSTEM, {
                 "provider": providers_by_model[model_name]
@@ -143,6 +156,42 @@ def _catalog_and_classify(providers_by_model: dict[str, str]):
             user_models,
             "classify_model",
             create_autospec(user_models.classify_model, side_effect=_classify),
+        ),
+        patch.object(
+            uf_mod,
+            "get_admin_subscription_whitelist",
+            create_autospec(
+                uf_mod.get_admin_subscription_whitelist,
+                return_value=eff_whitelist,
+            ),
+        ),
+        patch.object(
+            uf_mod,
+            "is_verified_system_subscription_model",
+            create_autospec(
+                uf_mod.is_verified_system_subscription_model,
+                side_effect=lambda m: m in providers_by_model,
+            ),
+        ),
+        patch.object(
+            uf_mod,
+            "inspect_subscription_availability",
+            create_autospec(
+                uf_mod.inspect_subscription_availability,
+                side_effect=lambda _u, m, **_kw: uf_mod.SubscriptionAvailability(
+                    available=True, model_name=m
+                ),
+            ),
+        ),
+        patch.object(
+            uf_mod,
+            "acquire_fallback_candidate_live",
+            create_autospec(
+                uf_mod.acquire_fallback_candidate_live,
+                side_effect=lambda **kw: uf_mod.FallbackAdmissionResult(
+                    admitted=True, model_name=str(kw["candidate_model"])
+                ),
+            ),
         ),
     ):
         yield
@@ -868,7 +917,7 @@ async def test_automation_notification_turn_falls_back_on_direct_subscription_re
     async def _resolve(_cfg, _uid, model_name, *_args, **_kwargs):
         resolve_calls.append(model_name)
         if model_name == "claude-opus-4-6-oauth":
-            raise _refresh_unavailable_exc("claude-oauth")
+            raise _reauth_exc("claude-oauth", str(model_name))
         return _make_agent_config(str(model_name))
 
     with (
@@ -2704,7 +2753,8 @@ async def test_flagged_subscription_notice_names_subscription_never_uninspected_
                 "claude-opus-4-6-oauth": "claude-oauth",
                 "gemini-2.5-pro": "google",
                 "gemini-3-flash": "google",
-            }
+            },
+            whitelist=["claude-opus-4-6-oauth", "gemini-3-flash"],
         ),
         patch.object(
             atm_mod,
@@ -2786,7 +2836,8 @@ async def test_plan_downgraded_default_notice_names_actual_effective_model():
                 "off-plan-user-pref": "openai",
                 "deployment-default-oauth": "grok-oauth",
                 "gemini-3-flash": "google",
-            }
+            },
+            whitelist=["gemini-3-flash"],
         ),
         patch.object(
             atm_mod,
@@ -3102,12 +3153,18 @@ async def test_confirmed_link_preserves_first_turn_model_when_pref_fails_and_thr
 
     # Case A: pref read raises in _resolve_automation_notification_context, then succeeds in _try_subscription_fallback.
     records: list[dict] = []
+    pref_calls = 0
+
+    async def _pref_flaky(_uid: str) -> dict[str, object]:
+        nonlocal pref_calls
+        pref_calls += 1
+        if pref_calls == 1:
+            raise RuntimeError("pref read temporary error")
+        return {"fallback_models": ["gemini-3-flash"]}
+
     pref_mock_a = create_autospec(
         user_models.get_model_preference,
-        side_effect=[
-            RuntimeError("pref read temporary error"),
-            {"fallback_models": ["gemini-3-flash"]},
-        ],
+        side_effect=_pref_flaky,
     )
     with (
         _catalog_and_classify(
@@ -3163,6 +3220,8 @@ async def test_confirmed_link_preserves_first_turn_model_when_pref_fails_and_thr
     assert len(records) == 1 and records[0]["original_model"] == "claude-opus-4-6-oauth"
 
     # Case B: pref read fails in both places with held_model=None -> original oauth_reauth_required propagates, never resolve(None).
+    from src.dalton.llm import unattended_fallback as uf_mod
+
     resolved_calls.clear()
     pref_mock_b = create_autospec(
         user_models.get_model_preference,
@@ -3170,6 +3229,11 @@ async def test_confirmed_link_preserves_first_turn_model_when_pref_fails_and_thr
     )
     with (
         _catalog_and_classify({"claude-opus-4-6-oauth": "claude-oauth"}),
+        patch.object(
+            uf_mod,
+            "is_subscription_whitelist_active",
+            create_autospec(uf_mod.is_subscription_whitelist_active, return_value=False),
+        ),
         patch.object(
             atm_mod,
             "_get_execution_by_id",
@@ -3245,6 +3309,9 @@ async def test_pref_load_failure_during_fallback_reraises_original_subscription_
     assert isinstance(exec_exc.value.__cause__, RuntimeError)
 
     # Notification turn path: _try_subscription_fallback when prefs=None
+    from src.dalton.llm import unattended_fallback as uf_mod
+    from src.server.services import thread_agent as thread_agent_mod
+
     exec_row = {
         "automation_execution_id": _EXEC,
         "automation_id": _AUTO,
@@ -3258,7 +3325,24 @@ async def test_pref_load_failure_during_fallback_reraises_original_subscription_
         query_type="system",
         automation_delivery={"id": _EXEC, "targets": []},
     )
+    real_resolve = thread_agent_mod.thread_resolver(
+        _USER,
+        _THREAD,
+        TurnRoute(workspace_id=_WS, role="analyst"),
+        identity=TurnIdentity(_USER, _USER, _USER),
+        thread=None,
+        is_byok=False,
+    )
+    resolve_reauth = create_autospec(
+        real_resolve,
+        side_effect=_reauth_exc("claude-oauth", "claude-opus-4-6-oauth"),
+    )
     with (
+        patch.object(
+            uf_mod,
+            "is_subscription_whitelist_active",
+            create_autospec(uf_mod.is_subscription_whitelist_active, return_value=False),
+        ),
         patch.object(
             atm_mod,
             "_get_execution_by_id",
@@ -3300,10 +3384,10 @@ async def test_pref_load_failure_during_fallback_reraises_original_subscription_
             from_service=True,
             is_server_retry=False,
             retry_of_run_id=None,
-            resolve=lambda _m: _raise_async(_refresh_unavailable_exc("claude-oauth")),
+            resolve=resolve_reauth,
             flagged_subscription=None,
         )
-    assert notif_exc.value.detail["type"] == "oauth_refresh_unavailable"
+    assert notif_exc.value.detail["type"] == "oauth_reauth_required"
     assert isinstance(notif_exc.value.__cause__, OSError)
 
 
@@ -3405,8 +3489,15 @@ async def test_confirmed_link_with_unreadable_model_and_no_thread_model_stops_th
         resolved_calls.append(model_name)
         return _make_agent_config(str(model_name or "account-default"))
 
+    from src.dalton.llm import unattended_fallback as uf_mod
+
     with (
         _catalog_and_classify({"gemini-3-flash": "google"}),
+        patch.object(
+            uf_mod,
+            "is_subscription_whitelist_active",
+            create_autospec(uf_mod.is_subscription_whitelist_active, return_value=False),
+        ),
         patch.object(
             atm_mod,
             "_get_execution_by_id",

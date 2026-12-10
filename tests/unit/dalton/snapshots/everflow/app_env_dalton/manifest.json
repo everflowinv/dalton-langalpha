@@ -93,7 +93,8 @@
         "gemini-4-neon-medium-oauth",
         "gpt-6.2-sol-oauth",
         "grok-4.7-oauth",
-        "muse-ember-1.1-oauth"
+        "muse-ember-1.1-oauth",
+        "muse-spark-1.3-oauth"
       ]
     },
     "knowledge": {
@@ -112,7 +113,7 @@
     },
     "models": {
       "assist_fallback_model": [
-        "deepseek-flash"
+        "muse-spark-1.3-oauth"
       ],
       "assist_model": "gemini-4-hydrogen-low-oauth",
       "disabled_providers": [],

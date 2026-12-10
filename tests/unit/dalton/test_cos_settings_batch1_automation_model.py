@@ -1009,6 +1009,45 @@ async def test_subscription_fallback_candidate_screening_uses_system_catalog_onl
         create_autospec(fb_mod.resolve_llm_config, side_effect=_fake_resolve_llm),
     )
 
+    from src.dalton.llm import unattended_fallback as uf_mod
+
+    monkeypatch.setattr(
+        uf_mod,
+        "get_admin_subscription_whitelist",
+        create_autospec(
+            uf_mod.get_admin_subscription_whitelist,
+            return_value=["owner-private-only", "gpt-6.2-sol"],
+        ),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "is_verified_system_subscription_model",
+        create_autospec(
+            uf_mod.is_verified_system_subscription_model,
+            side_effect=lambda m: m in _SYSTEM_CATALOG,
+        ),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "inspect_subscription_availability",
+        create_autospec(
+            uf_mod.inspect_subscription_availability,
+            side_effect=lambda _u, m, **_kw: uf_mod.SubscriptionAvailability(
+                available=True, model_name=m
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "acquire_fallback_candidate_live",
+        create_autospec(
+            uf_mod.acquire_fallback_candidate_live,
+            side_effect=lambda **kw: uf_mod.FallbackAdmissionResult(
+                admitted=True, model_name=str(kw["candidate_model"])
+            ),
+        ),
+    )
+
     cfg, record = await fb_mod.resolve_automation_turn_llm_config(
         SimpleNamespace(),
         OWNER,
@@ -1429,6 +1468,44 @@ async def test_continuation_turn_subscription_fallback_forwards_ignore_custom_mo
         messages=[ChatMessage(role="user", content="done")],
         query_type="system",
         automation_delivery={"id": EXEC_ID, "targets": []},
+    )
+    from src.dalton.llm import unattended_fallback as uf_mod
+
+    monkeypatch.setattr(
+        uf_mod,
+        "get_admin_subscription_whitelist",
+        create_autospec(
+            uf_mod.get_admin_subscription_whitelist,
+            return_value=["owner-private-only", "gpt-6.2-sol"],
+        ),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "is_verified_system_subscription_model",
+        create_autospec(
+            uf_mod.is_verified_system_subscription_model,
+            side_effect=lambda m: m in _SYSTEM_CATALOG,
+        ),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "inspect_subscription_availability",
+        create_autospec(
+            uf_mod.inspect_subscription_availability,
+            side_effect=lambda _u, m, **_kw: uf_mod.SubscriptionAvailability(
+                available=True, model_name=m
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "acquire_fallback_candidate_live",
+        create_autospec(
+            uf_mod.acquire_fallback_candidate_live,
+            side_effect=lambda **kw: uf_mod.FallbackAdmissionResult(
+                admitted=True, model_name=str(kw["candidate_model"])
+            ),
+        ),
     )
     cfg = await atm_mod.resolve_turn_config_with_automation_inheritance(
         user_id=OWNER,
@@ -6277,6 +6354,44 @@ async def test_r9_confirmed_execution_pref_timeout_keeps_snapshot_and_removed_mo
         get_model_config=lambda m: _SYSTEM_CATALOG.get(m),
     )
     monkeypatch.setattr("src.llms.llm.LLM.get_model_config", lambda: fake_mc)
+    from src.dalton.llm import unattended_fallback as uf_mod
+
+    monkeypatch.setattr(
+        uf_mod,
+        "get_admin_subscription_whitelist",
+        create_autospec(
+            uf_mod.get_admin_subscription_whitelist,
+            return_value=["gpt-6.2-sol"],
+        ),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "is_verified_system_subscription_model",
+        create_autospec(
+            uf_mod.is_verified_system_subscription_model,
+            side_effect=lambda m: m in _SYSTEM_CATALOG,
+        ),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "inspect_subscription_availability",
+        create_autospec(
+            uf_mod.inspect_subscription_availability,
+            side_effect=lambda _u, m, **_kw: uf_mod.SubscriptionAvailability(
+                available=True, model_name=m
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "acquire_fallback_candidate_live",
+        create_autospec(
+            uf_mod.acquire_fallback_candidate_live,
+            side_effect=lambda **kw: uf_mod.FallbackAdmissionResult(
+                admitted=True, model_name=str(kw["candidate_model"])
+            ),
+        ),
+    )
     fb_records: list[dict[str, Any]] = []
     cfg_c = await atm_mod.resolve_turn_config_with_automation_inheritance(
         user_id=OWNER,

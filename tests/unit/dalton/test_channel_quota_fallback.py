@@ -252,7 +252,6 @@ def test_trusted_channel_chat_turn_requires_service_token_verified_and_rejects_c
 ) -> None:
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.delenv("DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED", raising=False)
-    monkeypatch.delenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", raising=False)
 
     req = SimpleNamespace(platform=platform, query_type="normal", origin=None)
 
@@ -627,7 +626,6 @@ async def test_pre_dispatch_no_switch_on_web_spoof_unkeyed_oss_or_switch_off(
 ) -> None:
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED", switch_val)
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "0")
 
     inspect_spy = create_autospec(uf.inspect_subscription_availability)
     monkeypatch.setattr(uf, "inspect_subscription_availability", inspect_spy)
@@ -1312,7 +1310,6 @@ async def test_resolve_ptc_turn_llm_config_honors_service_token_verified_for_cha
 ) -> None:
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_CHANNEL_QUOTA_FALLBACK_ENABLED", "1")
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "0")
 
     called_channel_platforms: list[str | None] = []
 
