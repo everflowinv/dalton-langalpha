@@ -12,6 +12,7 @@ import { BrowserViewer } from '../viewers/BrowserViewer';
 import { StoreTab } from './StoreTab';
 import { PACK_TAB_BODIES } from './tabKinds';
 import { FileViewer, type FileViewerProps } from './FileViewer';
+import { ReportFileRadarSlot } from '@/components/dalton/ReportFileRadarSlot'; // DALTON-HOOK(watchlist)
 import { EmptyTab } from './EmptyTab';
 import { useTranscriptRead, type TranscriptReader } from './useTranscript';
 import { withCopy } from '@/i18n';
@@ -112,13 +113,16 @@ export function ActiveTabBody({
     case 'file': {
       const path = activeTab.path;
       return (
-        <FileViewer
-          {...file}
-          path={path}
-          workspaceId={workspaceId}
-          onPageCount={(pages) => onPageCount(path, pages)}
-          servePrefix={apiAdapter?.servePrefix}
-        />
+        // DALTON-HOOK(watchlist): "Add to Radar (N)" over an open Markdown / HTML file
+        <ReportFileRadarSlot tabId={activeTab.id} path={path} file={file}>
+          <FileViewer
+            {...file}
+            path={path}
+            workspaceId={workspaceId}
+            onPageCount={(pages) => onPageCount(path, pages)}
+            servePrefix={apiAdapter?.servePrefix}
+          />
+        </ReportFileRadarSlot>
       );
     }
     case 'empty':
