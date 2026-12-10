@@ -473,70 +473,61 @@ const loop = await runReviewLoop({
     `第 ${r} 轮复审结果未覆盖 1–9 项检查或未完整声明检查文件，按复审失败处理`,
 })
 if (loop.earlyReturn !== null) return loop.earlyReturn
-const { review, lang2Done } = loop
+const { review } = loop
 let { fix, rounds, finalReview, currentSha: currentDraftSha, lang2Sha, reviewPassed } = loop
 
-// 第 2 轮语言审查：若首审直接通过（尚未润色），在此执行一次；
-// 改了稿且未达 3 轮上限时补一次终稿审稿（若 revise 则进入正常修订分支）。
-const preLang2Sha = currentDraftSha
-const lang2 = !draftOk || !reviewPassed || lang2Done ? null : await runLang2(currentDraftSha)
-if (!lang2Done) lang2Sha = lang2 === null ? null : shaOf(lang2)
-if (draftOk && reviewPassed && lang2Sha === null) {
-  incomplete.push('语言审查第 2 轮失败（结果或其 sha256 缺失/非法），未做终稿语言修改')
-  reviewPassed = false
-} else if (draftOk && reviewPassed) {
-  currentDraftSha = lang2Sha
-  if (!isLegacyDraft) {
+const closing = await runClosingReview({
+  ok: draftOk,
+  loop,
+  state: { currentSha: currentDraftSha, lang2Sha, reviewPassed, finalReview, rounds, fix },
+  runLang2,
+  beforeFinalReview: async () => {
+    if (isLegacyDraft) return null
     const finalDraftVersion =
       fix !== null ? fix.underwriting_version : draft !== null ? draft.underwriting_version : null
     const uwFinal = await verifyUnderwriting('赔率摘要复核', '审稿', [draftPath])
     if (uwFinal.reason === 'probe_failed') {
       incomplete.push(`赔率摘要复核子任务失败（无法确认 ${R}/underwriting-summary.md 版本号）`)
-      reviewPassed = false
-    } else if (!uwFinal.ok || uwFinal.version !== finalDraftVersion) {
+      return { reviewPassed: false }
+    }
+    if (!uwFinal.ok || uwFinal.version !== finalDraftVersion) {
       const mismatchReason = !uwFinal.ok
         ? `赔率摘要状态异常（${uwFinal.reason}）`
         : `最终稿记录的 underwriting_version（版本 ${finalDraftVersion}）与 ${R}/underwriting-summary.md 首行版本号（版本 ${uwFinal.version}）不一致`
       const syncInstruction = `终稿审稿前赔率版本核对未通过（${mismatchReason}）：请主智能体确认 ${R}/underwriting-summary.md 第一行固定写 \`已保存 thesis 版本 N\`（\`no_view\` 时保留后缀 \`；暂不表态，不计算赔率\`，只核对版本号、不补赔率；与数据库 \`thesis\` 最新有效版本一致，首行之后只贴正式保存后的赔率摘要，不要贴试写的返回），然后**由主智能体自己**按摘要里的最新赔率改好 ${draftPath}（及 ${R}/questions.md）中的赔率数字——续跑只会重跑声明的文件有变化的子任务，摘要和正文都没变时，续跑会原样复用旧结果、再次停在这里——改完后再用启动时的同一组参数 + \`resume=<.progress.json 里的 run_id>\` 续跑，修订子任务会因正文变化而重跑并记录新的 \`underwriting_version\``
       return {
-        ok: false,
-        blocked: `待同步正文与赔率摘要版本：${syncInstruction}`,
-        draft: draftPath,
-        knowledge_proposal: `${R}/knowledge-proposal.json`,
-        underwriting_summary: `${R}/underwriting-summary.md`,
-        missing,
-        incomplete: [syncInstruction],
-        resume_hint: syncInstruction,
+        earlyReturn: {
+          ok: false,
+          blocked: `待同步正文与赔率摘要版本：${syncInstruction}`,
+          draft: draftPath,
+          knowledge_proposal: `${R}/knowledge-proposal.json`,
+          underwriting_summary: `${R}/underwriting-summary.md`,
+          missing,
+          incomplete: [syncInstruction],
+          resume_hint: syncInstruction,
+        },
       }
     }
-  }
-  if (reviewPassed && !lang2Done && lang2Sha !== preLang2Sha && !reviewTracker.capReached()) {
-    const finalRes = await loop.runFinalReviewCheck({
-      runFinalReview: () =>
-        agent(
-          isLegacyDraft
-            ? `终稿审稿（语言修改后）：审阅 ${draftPath}（被审草稿 sha256：${lang2Sha}；支线材料在 ${R}/，只读不改文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 \`must_fix\` 仍全部解决（在途旧结构草稿豁免独立 questions.md、新章节结构与赔率摘要一致性要求）。按 dalton-reviewer 规范输出 JSON（\`files\` 固定返回 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。`
-            : `终稿审稿（语言修改后）：审阅 ${draftPath}（被审草稿 sha256：${lang2Sha}；内部 12 问底稿 ${R}/questions.md、赔率摘要 ${R}/underwriting-summary.md 与支线材料在 ${R}/，只读不改文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 \`must_fix\` 仍全部解决，摘要与估值章节赔率数字与 ${R}/underwriting-summary.md 完全一致（\`no_view\` 分支不适用赔率数字核对，改为检查摘要是否交代暂不表态与关键缺口、「研究议程与跟踪」是否写明重启条件与复核日期，不因缺赔率退回）。按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。`,
-          {
-            agentType: 'dalton-reviewer',
-            label: '终稿审稿',
-            phase: '审稿',
-            schema: VERDICT,
-            reviewDraft: draftPath,
-          }
-        ),
-      currentSha: lang2Sha,
-      incompleteMsg: '终稿审稿结果未覆盖 1–9 项检查或未完整声明检查文件，按审稿失败处理',
-    })
-    if (finalRes.earlyReturn !== null) return finalRes.earlyReturn
-    finalReview = finalRes.finalReview
-    fix = finalRes.fix
-    rounds = finalRes.rounds
-    currentDraftSha = finalRes.currentSha
-    if ('lang2Sha' in finalRes) lang2Sha = finalRes.lang2Sha
-    reviewPassed = finalRes.reviewPassed
-  }
-}
+    return null
+  },
+  runFinalReview: (lang2Sha) =>
+    agent(
+      isLegacyDraft
+        ? `终稿审稿（语言修改后）：审阅 ${draftPath}（被审草稿 sha256：${lang2Sha}；支线材料在 ${R}/，只读不改文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 \`must_fix\` 仍全部解决（在途旧结构草稿豁免独立 questions.md、新章节结构与赔率摘要一致性要求）。按 dalton-reviewer 规范输出 JSON（\`files\` 固定返回 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。`
+        : `终稿审稿（语言修改后）：审阅 ${draftPath}（被审草稿 sha256：${lang2Sha}；内部 12 问底稿 ${R}/questions.md、赔率摘要 ${R}/underwriting-summary.md 与支线材料在 ${R}/，只读不改文件）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 \`must_fix\` 仍全部解决，摘要与估值章节赔率数字与 ${R}/underwriting-summary.md 完全一致（\`no_view\` 分支不适用赔率数字核对，改为检查摘要是否交代暂不表态与关键缺口、「研究议程与跟踪」是否写明重启条件与复核日期，不因缺赔率退回）。按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${reviewFilesHint}\`；\`verdict\` 为 \`"pass"\` / \`"revise"\` / \`"block"\`；\`items\` 逐项覆盖 1–9 项检查）。`,
+      {
+        agentType: 'dalton-reviewer',
+        label: '终稿审稿',
+        phase: '审稿',
+        schema: VERDICT,
+        reviewDraft: draftPath,
+      }
+    ),
+  reviewTracker,
+  incomplete,
+})
+if (closing.earlyReturn !== null) return closing.earlyReturn
+;({ currentSha: currentDraftSha, lang2Sha, reviewPassed, finalReview, rounds, fix } = closing)
 
 // 笔记两轮：放在最后一次可能改写 questions.md 的修订与复审之后、产物核验之前——
 // 第 1 轮审完按清单改，第 2 轮复核（改动过的文件再补一次 round=2 确认，绑定终态哈希）。
@@ -553,7 +544,7 @@ const notesReview =
     ? null
     : await runNotesLangReview(noteFiles, draftPath, '审稿', OUT, {
         skipChecked: true,
-        excludeNote: `${R}/underwriting-summary.md、json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 附属文件跳过不审`,
+        excludeNote: `${R}/underwriting-summary.md、json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 附属文件均跳过`,
       })
 if (draftOk && reviewPassed && notesReview === null) {
   incomplete.push('笔记语言审查失败（支线/背景笔记未完成两轮语言审查）')
