@@ -51,6 +51,7 @@ from src.dalton.publish.numbers import (
     _extract_line_periods,
     _is_separator_row,
     _resolve_period_for_number_span,
+    _mask_excluded_spans,
     _split_md_table_row,
     compute_paragraph_blocks,
     count_unparsed_citations_when_table_missing,
@@ -101,7 +102,7 @@ _VALUATION_SECTION_RE = re.compile(r"(?:估值|目标价|情景|赔率|定价|dc
 CONTRADICTED_REASONS = frozenset({"source_conflict"})
 
 AUDIT_PROMPT_VERSION = "audit_v9"
-AUDIT_ALGO_VERSION = "audit_v20"
+AUDIT_ALGO_VERSION = "audit_v21"
 _PARA_CACHE_VERSION = 5
 
 _AUDIT_CACHE_TAG_RE = re.compile(r"<!--\s*dalton:audit-cache\b")
@@ -765,6 +766,21 @@ def _is_md_table_row_str(stripped: str) -> bool:
     return stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2
 
 
+def _in_pipeless_md_table(raw_lines: list[str], li: int) -> bool:
+    """True when line ``li`` belongs to a Markdown table written without leading/trailing pipes."""
+    top = li
+    while top > 0 and "|" in raw_lines[top - 1]:
+        top -= 1
+    bottom = li
+    while bottom + 1 < len(raw_lines) and "|" in raw_lines[bottom + 1]:
+        bottom += 1
+    for k in range(top, bottom + 1):
+        cells = _split_md_table_row(raw_lines[k]) if "|" in raw_lines[k] else []
+        if _is_separator_row(cells):
+            return True
+    return False
+
+
 def _locate_md_table_cell(
     orig_raw: str, norm_src: str, span: tuple[int, int]
 ) -> tuple[bool, _MdTableCell | None]:
@@ -818,6 +834,9 @@ def _locate_md_table_cell(
         return (_is_md_table_row_str(s_ln), None)
 
     if not _is_md_table_row_str(s_ln):
+        # Pipeless table rows cannot be column-aligned here: table context, no cell
+        if "|" in s_ln and _in_pipeless_md_table(raw_lines, li):
+            return True, None
         return False, None
 
     # Exact pipe-delimited column alignment on this row
@@ -1495,6 +1514,14 @@ def _check_cited_model_conflict(
 _ISO_FULL_DATE_RE = re.compile(r"(?<![\d])((?:19|20)\d{2})[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])(?![\d])")
 _CN_FULL_DATE_RE = re.compile(r"((?:19|20)\d{2})\s*年\s*(0?[1-9]|1[0-2])\s*月\s*(0?[1-9]|[12]\d|3[01])\s*[日号]")
 _TRAILING_PAREN_RE = re.compile(r"^\s*[（(]([^）)]{1,40})[）)]")
+_AS_OF_CUE_RE = re.compile(r"截至|截止|\bas\s+(?:of|at)\b", re.IGNORECASE)
+_AS_OF_CUE_BEFORE_RE = re.compile(r"(?:截至|截止|\bas\s+(?:of|at))\s*[:：]?\s*$", re.IGNORECASE)
+# A bracket right after a number binds as its basis only when it is a bare basis label (`（GAAP）`, `（Non-GAAP）`)
+_BARE_BASIS_LABEL_RE = re.compile(
+    r"^\s*(?:non[-\s–—]*gaap|非\s*gaap|gaap|non[-\s–—]*ifrs|非\s*ifrs|ifrs|非通用会计准则|通用会计准则)"
+    r"(?:\s*(?:口径|基础|准则|basis|measure))?\s*$",
+    re.IGNORECASE,
+)
 
 _NON_GAAP_RE = re.compile(r"(?:(?<![a-z])non[-\s–—]*gaap(?![a-z])|非\s*gaap(?![a-z])|非\s*通用会计准则)", re.IGNORECASE)
 _GAAP_ONLY_RE = re.compile(r"(?:(?<![a-z])gaap(?![a-z])|通用会计准则)", re.IGNORECASE)
@@ -1504,7 +1531,7 @@ _SEMANTIC_CONFLICT_EXPLANATION_RE = re.compile(
     r"(?:期间|跨期|归属|错配|口径|会计|主体|分部|指引|一致预期|预期|预测|实际|同业|竞争|集团|指标|项目|行头|列头|对调|混用|"
     r"非\s*gaap|non[-\s]?gaap|非\s*ifrs|non[-\s]?ifrs|gaap|ifrs|"
     r"\b(?:period|misattrib|caliber|basis|entity|segment|guidance|consensus|forecast|actual|peer|competitor|"
-    r"group|metric|scope|company|swap|wrong\s+date|wrong\s+period|semantic)\b)",
+    r"group|metric|scope|company|swap|wrong\s+date|wrong\s+period|semantic)\b|估计|估算|\bestimat)",
     re.IGNORECASE,
 )
 _MODEL_COL_HDR_RE = re.compile(r"列头\s*[:：]\s*([^|]+)")
@@ -1516,6 +1543,7 @@ _CROSS_PERIOD_FORMULA_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 _YOY_FORMULA_CUE_RE = re.compile(r"(?:同比|较去年同期|较上年同期|\b(?:yoy|year[- ]over[- ]year)\b)", re.IGNORECASE)
+_QOQ_FORMULA_CUE_RE = re.compile(r"(?:环比|较上季|\b(?:qoq|quarter[- ]over[- ]quarter)\b)", re.IGNORECASE)
 
 
 def _extract_canonical_date(raw_text: str) -> str:
@@ -1648,6 +1676,10 @@ def _resolve_source_accounting_basis(
 
     # 3. Raw untrimmed source around `src_span` (defeats model dropping GAAP/Non-GAAP from `quote`)
     if norm_src and src_span is not None and not table_ctx:
+        # A parenthetical right after the number (`77.8%（GAAP）`) binds tighter than the clause or sentence
+        if m_par := _TRAILING_PAREN_RE.match(norm_src[src_span[1] : src_span[1] + 48]):
+            if _BARE_BASIS_LABEL_RE.match(m_par.group(1)) and (b := _detect_accounting_basis(m_par.group(1))):
+                return b
         src_clause = _extract_local_clause(norm_src, _normalize_ws(quote_num_raw), char_start=src_span[0], char_end=src_span[1])
         if b := _detect_accounting_basis(src_clause):
             return b
@@ -1704,6 +1736,51 @@ def _is_yoy_period_pair(p_cur: str, p_base: str) -> bool:
     return _shift_canonical_period_years(p_cur, -1) == p_base
 
 
+_QUARTER_END_MONTH_DAY = {"03-31": 1, "06-30": 2, "09-30": 3, "12-31": 4}
+
+
+def _quarter_marks(period: str, as_of_date: str) -> tuple[int | None, int | None]:
+    """Running quarter numbers from a quarter label (``3Q26``) and from a quarter-end date (``2026-09-30``)."""
+    lbl = dte = None
+    if m := re.fullmatch(r"([1-4])Q(\d{2})", period or ""):
+        lbl = (2000 + int(m.group(2))) * 4 + int(m.group(1))
+    if m := re.fullmatch(r"(\d{4})-(\d{2}-\d{2})", as_of_date or ""):
+        if q := _QUARTER_END_MONTH_DAY.get(m.group(2)):
+            dte = int(m.group(1)) * 4 + q
+    return lbl, dte
+
+
+def _is_qoq_period_pair(cur: _VerifiedDerivedOperand, base: _VerifiedDerivedOperand) -> bool | None:
+    """True when ``base`` is the quarter right before ``cur``.
+
+    Both operands labelled (``3Q26``): labels decide and dates are ignored. Neither labelled: quarter-end
+    dates decide. Otherwise None (no check), e.g. one label against one date in a non-calendar fiscal year.
+    """
+    c_lbl, c_dte = _quarter_marks(cur.period, cur.as_of_date)
+    b_lbl, b_dte = _quarter_marks(base.period, base.as_of_date)
+    if c_lbl is not None and b_lbl is not None:
+        return b_lbl == c_lbl - 1
+    if c_lbl is None and b_lbl is None and c_dte is not None and b_dte is not None:
+        return b_dte == c_dte - 1
+    return None
+
+
+# An English `.` ends a sentence unless the next word starts lowercase (`U.S. inventory`, `Inc. reported`)
+_DRAFT_SENTENCE_END_RE = re.compile(r"[。！？!?；;]|\.(?=\s+[^a-z\s]|\s*$)")
+
+
+def _draft_sentence_bounds(text: str, start: int, end: int) -> tuple[int, int]:
+    """Sentence span around ``[start, end)`` used to bind draft dates to a number."""
+    lo, hi = 0, len(text)
+    for bm in _DRAFT_SENTENCE_END_RE.finditer(text):
+        if bm.end() <= start:
+            lo = bm.end()
+        elif bm.start() >= end:
+            hi = bm.start()
+            break
+    return lo, hi
+
+
 def _resolve_draft_period_and_date(
     fig: ExtractedFigure, verdict_data: dict[str, Any] | None = None
 ) -> tuple[str, str]:
@@ -1712,18 +1789,23 @@ def _resolve_draft_period_and_date(
     loc = fig.location or {}
     sent = str(loc.get("sentence") or "")
     cs, ce = loc.get("char_start"), loc.get("char_end")
+    if loc.get("table") and isinstance(loc.get("cell_text"), str):
+        # Table offsets are relative to the figure's own cell (recorded at extraction), not the whole row
+        sent = loc["cell_text"]
     if sent and not (isinstance(cs, int) and isinstance(ce, int)):
         pos = sent.find(fig.raw) if fig.raw else -1
         if pos >= 0:
             cs, ce = pos, pos + len(fig.raw)
 
-    # 1. Immediate trailing parenthetical qualifier directly after the figure (highest specificity)
+    # 1. Immediate trailing parenthetical qualifier directly after the figure (highest specificity);
+    #    a date in it is the as-of date only with an as-of cue (`（截至 2025-12-31）`, not `（2025-02-20 公告）`)
     trail_fp, trail_dt = "", ""
     if sent and isinstance(ce, int) and 0 <= ce < len(sent):
         if m_par := _TRAILING_PAREN_RE.match(sent[ce : min(len(sent), ce + 48)]):
             par_txt = m_par.group(1)
             trail_fp = _extract_canonical_period(par_txt)
-            trail_dt = _extract_canonical_date(par_txt)
+            if _AS_OF_CUE_RE.search(par_txt):
+                trail_dt = _extract_canonical_date(par_txt)
 
     tbl_fp, tbl_dt = "", ""
     if loc.get("table"):
@@ -1733,17 +1815,33 @@ def _resolve_draft_period_and_date(
         tbl_dt = _extract_canonical_date(col_h) or _extract_canonical_date(row_h)
 
     fp = trail_fp or tbl_fp or _extract_canonical_period(fig.period) or _extract_canonical_period(v_period)
-    dt = trail_dt or tbl_dt or _extract_canonical_date(fig.period) or _extract_canonical_date(v_period)
+    dt = trail_dt or tbl_dt or _extract_canonical_date(fig.period)
+    sent_dt = ""
 
     if not dt and sent and isinstance(cs, int) and isinstance(ce, int):
         s_dates = _extract_line_dates(sent)
         if s_dates:
-            res_d, _ = _resolve_period_for_number_span(
-                sent, s_dates, num_start=cs, num_end=ce, sent_start=0, sent_end=len(sent)
-            )
-            if res_d:
-                dt = res_d
-    return fp, dt
+            # The as-of date is a cued one (`截至 2024-12-31 …在 2025-02-20 公告中…`) in the number's own
+            # sentence, not merely the nearest date; any other sentence date only backs up the model's `period`.
+            cued_pairs = [(pos, d) for pos, d in s_dates if _AS_OF_CUE_BEFORE_RE.search(sent[max(0, pos - 12) : pos])]
+            if cued_pairs:
+                s_lo, s_hi = _draft_sentence_bounds(sent, cs, ce)
+                # A comma does not unbind a trailing cued date (`USD 100 million, as of 2025-12-31`) unless another
+                # number follows in the sentence (`100 亿元，截至 2025-06-30 现金为 50 亿元`); a sentence end always does
+                before = [d for pos, d in cued_pairs if s_lo <= pos <= cs]
+                rest = _CN_FULL_DATE_RE.sub(" ", _ISO_FULL_DATE_RE.sub(" ", _mask_excluded_spans(sent[ce:s_hi])))
+                after = [] if re.search(r"\d", rest) else [d for pos, d in cued_pairs if ce <= pos < s_hi]
+                if before or after:
+                    dt = before[-1] if before else after[0]
+            if not dt:
+                f_lo, f_hi = _draft_sentence_bounds(sent, cs, ce)
+                sent_dt = _resolve_period_for_number_span(
+                    sent, [(pos, d) for pos, d in s_dates if f_lo <= pos < f_hi],
+                    num_start=cs, num_end=ce, sent_start=f_lo, sent_end=f_hi, fallback_explicit=True,
+                )[0]
+    # Only a date the draft marks as as-of (`截至 2025-12-31`) beats the model's `period`; any other
+    # sentence date (an announcement date) stays behind it.
+    return fp, dt or _extract_canonical_date(v_period) or sent_dt
 
 
 def _resolve_source_period_and_date(
@@ -2108,6 +2206,8 @@ def _check_derived_operands_semantics(
         if _YOY_FORMULA_CUE_RE.search(draft_cue_txt) and op_a.period and op_b.period:
             if not _is_yoy_period_pair(op_a.period, op_b.period):
                 return False, f"同比推算要求操作数为相邻一年同期（实际为 {op_a.period} vs {op_b.period}）"
+        if _QOQ_FORMULA_CUE_RE.search(draft_cue_txt) and _is_qoq_period_pair(op_a, op_b) is False:
+            return False, f"环比推算要求操作数为相邻季度（实际为 {op_a.period or op_a.as_of_date} vs {op_b.period or op_b.as_of_date}）"
         # Target operand (op_a) must align with draft's period / as-of date
         p_conf_a, d_lbl, a_lbl = _periods_conflict(d_fp, d_dt, op_a.period, op_a.as_of_date)
         if p_conf_a:
@@ -2867,7 +2967,10 @@ async def _judge_single_batch_call(
         return {idx: ("uncertain", {"reason": "uncertain", "hint": f"无法判断（{res.error or 'assist_failed'}）— 交由 PM 决定", "incomplete_reason": inc}) for idx, _, _ in batch_items}, is_single_to
 
     t_ver_0 = time.monotonic()
-    verified = await asyncio.to_thread(_verify_judge_items, batch_items, res.data, local_map, _raw_verdicts_out)
+    # The verify thread fills a call-local dict; it is merged into the shared one only once this
+    # attempt's result is adopted, so a cancelled batch or a discarded replay never lands there.
+    call_raw_verdicts: dict[int, list[dict[str, Any]]] = {}
+    verified = await asyncio.to_thread(_verify_judge_items, batch_items, res.data, local_map, call_raw_verdicts)
     if _timing_out is not None:
         _timing_out["verify_ms"] = _timing_out.get("verify_ms", 0.0) + (time.monotonic() - t_ver_0) * 1000.0
     bad_reasons = sorted({str(det.get("incomplete_reason") or "") for _b, det in verified.values() if det.get("incomplete_reason")})
@@ -2883,6 +2986,9 @@ async def _judge_single_batch_call(
                 batch_timeout_s=max(0.0, batch_deadline - time.monotonic()), _allow_replay_retry=False,
                 _timing_out=_timing_out, _raw_verdicts_out=_raw_verdicts_out,
             )
+    if _raw_verdicts_out is not None:
+        for r_idx, r_list in call_raw_verdicts.items():
+            _raw_verdicts_out.setdefault(r_idx, []).extend(r_list)
     return verified, False
 
 

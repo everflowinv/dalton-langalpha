@@ -181,8 +181,13 @@ async def _load_referenced_model_cells(
     draft_text: str,
     facts_text: str | None = None,
     models_doc: dict[str, Any] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Read `.xlsx` cells explicitly referenced by `model:<path>#<Sheet>!<Cell>` in the draft or facts ledger."""
+    """Read `.xlsx` cells explicitly referenced by `model:<path>#<Sheet>!<Cell>` in the draft or facts ledger.
+
+    ``deadline`` (``time.monotonic()``): no new workbook download starts after it, and a
+    download in flight is bounded by the time left; such workbooks read as failed.
+    """
     specs = _extract_referenced_model_specs(draft_text, facts_text)
     if backend is None:
         return {}
@@ -202,6 +207,15 @@ async def _load_referenced_model_cells(
     xlsx_cache: dict[str, bytes | None] = {}
     cells_out: dict[str, dict[str, Any]] = {}
 
+    async def _read_bytes_before(path: str) -> bytes | None:
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            return None
+        try:
+            return await asyncio.wait_for(_read_optional_bytes(backend, path), timeout=remaining)
+        except TimeoutError:
+            return None
+
     for m_spec in specs:
         xlsx_path, sheet_name, cell_coord = parse_model_spec(m_spec)
         if not xlsx_path or (not sheet_name and not cell_coord):
@@ -212,7 +226,7 @@ async def _load_referenced_model_cells(
             f"{sheet_name}!{norm_coord}" if (sheet_name and norm_coord) else (norm_coord or sheet_name)
         )
         if xlsx_path not in xlsx_cache:
-            xlsx_cache[xlsx_path] = await _read_optional_bytes(backend, xlsx_path)
+            xlsx_cache[xlsx_path] = await _read_bytes_before(xlsx_path)
         xlsx_bytes = xlsx_cache[xlsx_path]
         recalc, _sha256_meta = version_meta.get(xlsx_path, (True, ""))
         if not xlsx_bytes:
@@ -381,7 +395,7 @@ async def _load_referenced_model_cells(
     # so fallback/uncited recall can reach unreferenced peer/financial rows (e.g. Comparable Companies).
     for vpath, (v_recalc, _v_sha) in version_meta.items():
         if v_recalc and vpath.lower().endswith(".xlsx") and vpath not in xlsx_cache:
-            xlsx_cache[vpath] = await _read_optional_bytes(backend, vpath)
+            xlsx_cache[vpath] = await _read_bytes_before(vpath)
     for xlsx_path, xlsx_bytes in xlsx_cache.items():
         if not xlsx_bytes:
             continue
@@ -1186,7 +1200,7 @@ async def run_check_draft(
         )
     if model_cells is None:
         model_cells = await _load_referenced_model_cells(
-            backend, draft_text, facts_text, models_doc
+            backend, draft_text, facts_text, models_doc, deadline=audit_deadline
         )
     if evidence_ref_bodies is None:
         evidence_ref_bodies = await _load_evidence_ref_bodies(
@@ -1943,7 +1957,7 @@ async def _run_publish_state_machine(
             read_errors=source_read_errors,
         )
         model_cells = await _load_referenced_model_cells(
-            backend, draft_text, facts_text, models_doc
+            backend, draft_text, facts_text, models_doc, deadline=audit_deadline
         )
         evidence_ref_bodies = await _load_evidence_ref_bodies(
             backend, thesis_doc, draft_path=draft_path, read_errors=source_read_errors
@@ -2073,7 +2087,7 @@ async def _run_publish_state_machine(
             )
         if model_cells is None:
             model_cells = await _load_referenced_model_cells(
-                backend, draft_text, facts_text, models_doc
+                backend, draft_text, facts_text, models_doc, deadline=audit_deadline
             )
         if evidence_ref_bodies is None:
             evidence_ref_bodies = await _load_evidence_ref_bodies(
