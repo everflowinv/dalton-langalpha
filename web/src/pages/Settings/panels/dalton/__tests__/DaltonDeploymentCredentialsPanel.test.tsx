@@ -2897,6 +2897,9 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
 
     // Channel toggles live in Card F, not in the Batch 1 connector switches card
     expect(screen.getByTestId('switch-row-DALTON_CAP_CHANNEL_GATEWAY')).toBeInTheDocument();
+    // Adapter, progress-feedback and delivery tuning sit in the folded "Advanced" group
+    expect(screen.queryByTestId('switch-row-DALTON_FEISHU_ENABLED')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('channels-advanced-toggle'));
     expect(screen.getByTestId('switch-row-DALTON_FEISHU_ENABLED')).toBeInTheDocument();
     expect(screen.getByTestId('switch-row-DALTON_STATUS_FEEDBACK_ENABLED')).toBeInTheDocument();
     expect(screen.getByTestId('input-FEISHU_SEND_CARD_TIMEOUT_S')).toBeInTheDocument();
@@ -3473,6 +3476,8 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         expected_revision: 60,
         values: {
           DALTON_CAP_CHANNEL_DISCORD: 'true',
+          // The channel switched on here turns its gateway adapter on as well
+          DALTON_DISCORD_ENABLED: 'true',
           DALTON_DISCORD_BOT_TOKEN: 'disc-atomic-token-0001',
         },
       });
@@ -3564,7 +3569,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     expect(screen.queryByTestId('switch-row-DALTON_CAP_CHANNEL_FEISHU')).not.toBeInTheDocument();
     expect(mocks.updateMock).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId('cancel-channel-caps-btn'));
-    expect(screen.getByTestId('channels-backend-runtime-section')).toBeInTheDocument();
+    expect(screen.getByTestId('channels-gateway-runtime-section')).toBeInTheDocument();
 
     // 4. Item 3 + Item 6 + Item 7: re-enabling Discord in draft with blank token input
     //    - Probe carries capabilityDrafts={DALTON_CAP_CHANNEL_DISCORD: true}
@@ -3640,6 +3645,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         expected_revision: 70,
         values: {
           DALTON_CAP_CHANNEL_DISCORD: 'true',
+          DALTON_DISCORD_ENABLED: 'true',
         },
       });
     });
@@ -4093,6 +4099,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         [
           'channel text save',
           () => {
+            click('channels-advanced-toggle');
             type('input-FEISHU_SEND_CARD_TIMEOUT_S', '20');
             click('save-FEISHU_SEND_CARD_TIMEOUT_S-btn');
           },
@@ -4100,7 +4107,10 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         ],
         [
           'channel text clear',
-          () => click('clear-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS-btn'),
+          () => {
+            click('channels-advanced-toggle');
+            click('clear-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS-btn');
+          },
           { DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS: null },
         ],
         [
@@ -4206,6 +4216,99 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
       expect(results).toEqual(cases.map(([name, , values]) => [name, body(values)]));
     }, 120_000);
 
+    it('keeps an edited advanced field in the save after its fold is closed', async () => {
+      useEverflow();
+      const request = await sent(() => {
+        click('embedding-advanced-toggle');
+        type('input-DALTON_EMBED_MAX_CONCURRENCY', '4');
+        click('embedding-advanced-toggle');
+        click('save-embedding-btn');
+      });
+      expect(request).toEqual(body({ DALTON_EMBED_MAX_CONCURRENCY: '4' }));
+    });
+
+    it('turns on the gateway adapter together with a channel switched on', async () => {
+      useEverflow();
+      const resp = everflowResponse();
+      resp.fields = resp.fields.map((f) =>
+        f.name === 'DALTON_CAP_CHANNEL_WEIXIN' ? { ...f, effective_value: false } : f,
+      );
+      mocks.fetchMock.mockResolvedValue(resp);
+      mocks.updateMock.mockResolvedValue({
+        revision: 41,
+        changed: [],
+        pending_apply: true,
+        warnings: [],
+      });
+      renderPanel();
+      await screen.findByTestId('channels-card');
+      flip('switch-row-DALTON_CAP_CHANNEL_WEIXIN');
+      click('save-channel-caps-btn');
+      await waitFor(() => expect(mocks.updateMock).toHaveBeenCalledTimes(1));
+      expect(mocks.updateMock.mock.calls[0][0]).toEqual({
+        expected_revision: 40,
+        values: { DALTON_CAP_CHANNEL_WEIXIN: 'true', DALTON_WEIXIN_ENABLED: 'true' },
+      });
+    });
+
+    it.each([
+      ['absent', (fields: DeploymentSettingField[]) =>
+        fields.filter((f) => f.name !== 'DALTON_WEIXIN_ENABLED')],
+      ['locked by the environment', (fields: DeploymentSettingField[]) =>
+        fields.map((f) =>
+          f.name === 'DALTON_WEIXIN_ENABLED'
+            ? { ...f, source: 'env' as const, readonly: true, effective_value: false }
+            : f,
+        )],
+    ])('sends only the channel switch when its adapter field is %s', async (_label, shape) => {
+      useEverflow();
+      const resp = everflowResponse();
+      resp.fields = shape(
+        resp.fields.map((f) =>
+          f.name === 'DALTON_CAP_CHANNEL_WEIXIN' ? { ...f, effective_value: false } : f,
+        ),
+      );
+      mocks.fetchMock.mockResolvedValue(resp);
+      mocks.updateMock.mockResolvedValue({
+        revision: 41,
+        changed: [],
+        pending_apply: true,
+        warnings: [],
+      });
+      renderPanel();
+      await screen.findByTestId('channels-card');
+      flip('switch-row-DALTON_CAP_CHANNEL_WEIXIN');
+      click('save-channel-caps-btn');
+      await waitFor(() => expect(mocks.updateMock).toHaveBeenCalledTimes(1));
+      expect(mocks.updateMock.mock.calls[0][0]).toEqual({
+        expected_revision: 40,
+        values: { DALTON_CAP_CHANNEL_WEIXIN: 'true' },
+      });
+    });
+
+    it.each([
+      ['off', false],
+      ['on', true],
+    ])('notes a channel whose gateway adapter is %s', async (_label, adapterOn) => {
+      useEverflow();
+      const resp = everflowResponse();
+      resp.fields = resp.fields.map((f) =>
+        f.name === 'DALTON_WEIXIN_ENABLED' ? { ...f, effective_value: adapterOn } : f,
+      );
+      mocks.fetchMock.mockResolvedValue(resp);
+      renderPanel();
+      await screen.findByTestId('channels-card');
+      const note = 'channel-adapter-off-hint-DALTON_CAP_CHANNEL_WEIXIN';
+      if (adapterOn) {
+        expect(screen.queryByTestId(note)).not.toBeInTheDocument();
+        return;
+      }
+      expect(screen.getByTestId(note)).toBeInTheDocument();
+      expect(screen.queryByTestId('switch-row-DALTON_WEIXIN_ENABLED')).not.toBeInTheDocument();
+      click('channel-adapter-open-DALTON_CAP_CHANNEL_WEIXIN');
+      expect(screen.getByTestId('switch-row-DALTON_WEIXIN_ENABLED')).toBeInTheDocument();
+    });
+
     function visibleControls(container: HTMLElement): string[] {
       return Array.from(container.querySelectorAll('[data-testid]'))
         .map((el) => el.getAttribute('data-testid') ?? '')
@@ -4217,6 +4320,12 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
       mocks.fetchMock.mockResolvedValue(everflowResponse());
       const { container } = renderPanel();
       await screen.findByTestId('channels-card');
+      expect(visibleControls(container)).toEqual(
+        EVERFLOW_CONTROLS.filter((id) => !ADVANCED_CONTROLS.has(id)),
+      );
+      click('channels-advanced-toggle');
+      click('embedding-advanced-toggle');
+      click('whisper-advanced-toggle');
       expect(visibleControls(container)).toEqual(EVERFLOW_CONTROLS);
     });
 
@@ -4225,12 +4334,39 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
       const { container } = renderPanel();
       await screen.findByTestId('llm-embedding-asr-card');
       expect(screen.queryByTestId('channels-card')).not.toBeInTheDocument();
+      expect(visibleControls(container)).toEqual(
+        CORE_CONTROLS.filter((id) => !ADVANCED_CONTROLS.has(id)),
+      );
+      click('embedding-advanced-toggle');
+      click('whisper-advanced-toggle');
       expect(visibleControls(container)).toEqual(CORE_CONTROLS);
     });
   });
 });
 
-// Every input, switch row and save / clear / test button, in page order.
+// Rows inside the folded "Advanced" groups, shown once each group is opened.
+const ADVANCED_CONTROLS: ReadonlySet<string> = new Set([
+  'switch-row-DALTON_FEISHU_ENABLED',
+  'switch-row-DALTON_DISCORD_ENABLED',
+  'switch-row-DALTON_WEIXIN_ENABLED',
+  'switch-row-DALTON_STATUS_FEEDBACK_ENABLED',
+  'switch-row-DALTON_FEISHU_STATUS_FEEDBACK_ENABLED',
+  'switch-row-DALTON_DISCORD_STATUS_FEEDBACK_ENABLED',
+  'switch-row-DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED',
+  'input-FEISHU_SEND_CARD_TIMEOUT_S',
+  'save-FEISHU_SEND_CARD_TIMEOUT_S-btn',
+  'clear-FEISHU_SEND_CARD_TIMEOUT_S-btn',
+  'input-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS',
+  'save-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS-btn',
+  'clear-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS-btn',
+  'input-DALTON_EMBED_MAX_CONCURRENCY',
+  'input-DALTON_EMBEDDING_TASK_TYPE_DOC',
+  'input-DALTON_EMBEDDING_TASK_TYPE_QUERY',
+  'input-DALTON_WHISPER_RESPONSE_FORMAT',
+  'switch-row-DALTON_WHISPER_ALLOW_NO_AUTH',
+]);
+
+// Every input, switch row and save / clear / test button, in page order, with every fold open.
 const EVERFLOW_CONTROLS: string[] = [
   'input-google-client-id',
   'input-google-client-secret',
@@ -4311,12 +4447,6 @@ const EVERFLOW_CONTROLS: string[] = [
   'switch-row-DALTON_CAP_CHANNEL_FEISHU',
   'switch-row-DALTON_CAP_CHANNEL_DISCORD',
   'switch-row-DALTON_CAP_CHANNEL_WEIXIN',
-  'input-FEISHU_SEND_CARD_TIMEOUT_S',
-  'save-FEISHU_SEND_CARD_TIMEOUT_S-btn',
-  'clear-FEISHU_SEND_CARD_TIMEOUT_S-btn',
-  'input-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS',
-  'save-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS-btn',
-  'clear-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS-btn',
   'input-DALTON_DISCORD_BOT_TOKEN',
   'input-DALTON_DISCORD_APPLICATION_ID',
   'save-discord-bot-btn',
@@ -4332,6 +4462,12 @@ const EVERFLOW_CONTROLS: string[] = [
   'switch-row-DALTON_FEISHU_STATUS_FEEDBACK_ENABLED',
   'switch-row-DALTON_DISCORD_STATUS_FEEDBACK_ENABLED',
   'switch-row-DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED',
+  'input-FEISHU_SEND_CARD_TIMEOUT_S',
+  'save-FEISHU_SEND_CARD_TIMEOUT_S-btn',
+  'clear-FEISHU_SEND_CARD_TIMEOUT_S-btn',
+  'input-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS',
+  'save-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS-btn',
+  'clear-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS-btn',
   'input-OPENAI_API_KEY',
   'save-OPENAI_API_KEY-btn',
   'test-OPENAI_API_KEY-btn',

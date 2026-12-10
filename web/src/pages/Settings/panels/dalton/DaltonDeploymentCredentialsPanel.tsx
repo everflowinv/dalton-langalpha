@@ -28,6 +28,7 @@ import { Select } from '@/components/ui/select';
 import { ToggleSwitch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import {
+  DaltonAdvancedFold,
   DaltonInlineNotice,
   DaltonLoadingRow,
   DaltonRefreshButton,
@@ -175,6 +176,13 @@ const CHANNEL_GATEWAY_ADAPTER_TOGGLE_KEYS: readonly string[] = [
   DALTON_FEISHU_ENABLED_KEY,
   DALTON_DISCORD_ENABLED_KEY,
   DALTON_WEIXIN_ENABLED_KEY,
+];
+
+/** Each channel's capability switch and the gateway adapter switch it turns on. */
+const CHANNEL_CAP_ADAPTER_PAIRS: readonly (readonly [string, string])[] = [
+  [DALTON_CAP_CHANNEL_FEISHU_KEY, DALTON_FEISHU_ENABLED_KEY],
+  [DALTON_CAP_CHANNEL_DISCORD_KEY, DALTON_DISCORD_ENABLED_KEY],
+  [DALTON_CAP_CHANNEL_WEIXIN_KEY, DALTON_WEIXIN_ENABLED_KEY],
 ];
 
 const CHANNEL_STATUS_FEEDBACK_TOGGLE_KEYS: readonly string[] = [
@@ -1170,7 +1178,7 @@ function CopyableUrlRow({
       <div className="flex items-center gap-2">
         <code
           data-testid={testId}
-          className="flex-1 truncate rounded-md border border-[var(--color-border-muted)] bg-[var(--color-bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--color-text-primary)] select-all"
+          className="min-w-0 flex-1 break-all rounded-md border border-[var(--color-border-muted)] bg-[var(--color-bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--color-text-primary)] select-all"
         >
           {url || t('settings:dalton.deploymentCredentials.callbackUrlUnset')}
         </code>
@@ -1308,6 +1316,7 @@ export default function DaltonDeploymentCredentialsPanel() {
   // Draft capability switch overrides keyed by DALTON_CAP_* env name for instant expand/collapse
   // and atomic single-PUT enable-and-fill (§2.1, §5.4.2).
   const [capDrafts, setCapDrafts] = useState<Record<string, boolean>>({});
+  const [channelsAdvancedOpen, setChannelsAdvancedOpen] = useState(false);
   // Each edited group records the revision active when editing began so concurrent saves never bypass 409.
   const [draftBaseRevisions, setDraftBaseRevisions] = useState<
     Partial<Record<EditableGroup, number>>
@@ -2370,6 +2379,21 @@ export default function DaltonDeploymentCredentialsPanel() {
   };
 
   // ── Card F: Discord Bot credential group ──────────────────────────────────
+  /** A channel switched on here also turns on its gateway adapter when the server lists that
+   *  adapter as writable and it is off, so one visible switch is enough to bring the channel up. */
+  const withChannelAdapters = <T extends Record<string, string | null>>(values: T): T => {
+    const next: Record<string, string | null> = { ...values };
+    for (const [capKey, adapterKey] of CHANNEL_CAP_ADAPTER_PAIRS) {
+      if (next[capKey] !== 'true' || adapterKey in next) continue;
+      // Only an adapter the server lists as writable is staged: an adapter set in the
+      // process environment is locked there, and writing it would fail the whole save.
+      const adapter = findField(fields, adapterKey);
+      if (!adapter || adapter.readonly || adapter.effective_value === true) continue;
+      next[adapterKey] = adapter.input_kind === 'boolean_one' ? '1' : 'true';
+    }
+    return next as T;
+  };
+
   const handleSaveDiscordBot = () => {
     const caps: Record<string, string> = {};
     if (channelGatewayCapDraftDirty && channelGatewayReady) {
@@ -2380,7 +2404,7 @@ export default function DaltonDeploymentCredentialsPanel() {
     }
     saveValues(
       'discord_bot',
-      { ...caps, ...draftValues(GROUP_FIELDS.discord_bot) },
+      { ...withChannelAdapters(caps), ...draftValues(GROUP_FIELDS.discord_bot) },
       { skipEmpty: true },
     );
   };
@@ -2464,7 +2488,7 @@ export default function DaltonDeploymentCredentialsPanel() {
           : 'false';
       }
     }
-    saveValues(null, values, { skipEmpty: true });
+    saveValues(null, withChannelAdapters(values), { skipEmpty: true });
   };
 
   const handleCancelChannelCapDrafts = () => {
@@ -2529,7 +2553,7 @@ export default function DaltonDeploymentCredentialsPanel() {
     ) {
       extra[DALTON_CAP_CHANNEL_WEIXIN_KEY] = 'true';
     }
-    return extra;
+    return withChannelAdapters(extra);
   };
 
   // ── Boolean toggle handlers ───────────────────────────────────────────────
@@ -2593,7 +2617,7 @@ export default function DaltonDeploymentCredentialsPanel() {
               type="button"
               variant="outline"
               size="sm"
-              className="h-7 text-xs"
+              className="tap-target h-7 text-xs"
               data-testid={`${group}-discard-draft-btn`}
               onClick={() => discardGroupDraft(group)}
             >
@@ -2603,7 +2627,7 @@ export default function DaltonDeploymentCredentialsPanel() {
               type="button"
               variant="outline"
               size="sm"
-              className="h-7 text-xs"
+              className="tap-target h-7 text-xs"
               data-testid={`${group}-rebase-draft-btn`}
               onClick={() => rebaselineGroupDraft(group)}
             >
@@ -2950,7 +2974,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-7 text-xs"
+                  className="tap-target h-7 text-xs"
                   onClick={() => setShowGatewayRestartHint(false)}
                   data-testid="dismiss-gateway-restart-banner-btn"
                 >
@@ -2986,7 +3010,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-7 text-xs"
+                  className="tap-target h-7 text-xs"
                   onClick={() => setShowTranscriptionRestartHint(false)}
                   data-testid="dismiss-transcription-restart-banner-btn"
                 >
@@ -3033,7 +3057,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="h-7 text-xs"
+                    className="tap-target h-7 text-xs"
                     onClick={() => {
                       setStatusNotice(null);
                       invalidateAllProbes();
@@ -3615,7 +3639,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-7 gap-1.5 text-xs shrink-0"
+                  className="tap-target h-7 gap-1.5 text-xs shrink-0"
                   data-testid="open-computers-panel-btn"
                   onClick={() => openComputersPanel({ view: 'list' })}
                 >
@@ -4305,7 +4329,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                                   : t('settings:dalton.deploymentCredentials.showSecret')
                               }
                               data-testid="toggle-apns-private-key-visibility"
-                              className="h-6 gap-1 px-1.5 text-xs text-[var(--color-text-tertiary)]"
+                              className="tap-target h-6 gap-1 px-1.5 text-xs text-[var(--color-text-tertiary)]"
                             >
                               {apnsPrivateKeyRevealed ? (
                                 <EyeOff className="h-3.5 w-3.5" />
@@ -4456,6 +4480,9 @@ export default function DaltonDeploymentCredentialsPanel() {
                     !checked &&
                     (!channelGatewayReady || !feishuAppCredentialsReady);
                   const prereqBlocked = feishuPrereqBlocked;
+                  const adapterKey = CHANNEL_CAP_ADAPTER_PAIRS.find(([cap]) => cap === key)?.[1];
+                  const adapterOn =
+                    adapterKey !== undefined && resolveChannelSubordinateSavedState(adapterKey, false);
                   const disabled = field.readonly || prereqBlocked || saveMutation.isPending;
 
                   return (
@@ -4492,6 +4519,38 @@ export default function DaltonDeploymentCredentialsPanel() {
                             data-testid="channel-feishu-prereq-hint"
                           >
                             {t('settings:dalton.deploymentCredentials.channelFeishuPrereqHint')}
+                          </p>
+                        )}
+                        {adapterKey && checked && !adapterOn && (
+                          <p
+                            className="settings-row-desc flex flex-wrap items-center gap-x-2"
+                            data-testid={`channel-adapter-off-hint-${key}`}
+                          >
+                            <span>
+                              {t('settings:dalton.deploymentCredentials.channelAdapterOffHint')}
+                            </span>
+                            <Button
+                              type="button"
+                              variant="link"
+                              size="sm"
+                              className="tap-target h-auto p-0 text-xs"
+                              onClick={() => {
+                                const scrollToAdapter = () =>
+                                  document
+                                    .getElementById(`${baseId}-row-${adapterKey}`)
+                                    ?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+                                if (channelsAdvancedOpen) {
+                                  window.requestAnimationFrame(scrollToAdapter);
+                                } else {
+                                  // Scroll once the fold has finished opening.
+                                  setChannelsAdvancedOpen(true);
+                                  window.setTimeout(scrollToAdapter, 500);
+                                }
+                              }}
+                              data-testid={`channel-adapter-open-${key}`}
+                            >
+                              {t('settings:dalton.deploymentCredentials.channelAdapterOpenBtn')}
+                            </Button>
                           </p>
                         )}
                       </div>
@@ -4556,28 +4615,8 @@ export default function DaltonDeploymentCredentialsPanel() {
               )}
             </div>
 
-            {channelGatewayReady && (
-              <>
-                <hr className="border-[var(--color-border-muted)]" />
-
-                {/* Sub-section 2: Pure backend immediate channel settings (2 fields) */}
-                <div className="space-y-4" data-testid="channels-backend-runtime-section">
-                  <div>
-                    <div className="text-xs font-medium text-[var(--color-text-primary)]">
-                      {t('settings:dalton.deploymentCredentials.channelsBackendRuntimeTitle')}
-                    </div>
-                    <p className="text-xs text-[var(--color-text-tertiary)]">
-                      {t('settings:dalton.deploymentCredentials.channelsBackendRuntimeDesc')}
-                    </p>
-                  </div>
-
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    {CHANNEL_BACKEND_ROWS.map(renderFieldRow)}
-                  </div>
-                </div>
-
-                {showDiscordBotSection && <hr className="border-[var(--color-border-muted)]" />}
-              </>
+            {channelGatewayReady && showDiscordBotSection && (
+              <hr className="border-[var(--color-border-muted)]" />
             )}
 
             {/* Sub-section 3: Discord Bot credential group (`discord_bot`, 2 fields) */}
@@ -4750,7 +4789,7 @@ export default function DaltonDeploymentCredentialsPanel() {
               <>
                 <hr className="border-[var(--color-border-muted)]" />
 
-                {/* Sub-section 4: Gateway runtime settings & status feedback toggles (8 fields, gateway_hint) */}
+                {/* Sub-section 4: Gateway runtime settings; adapter, status feedback and backend tuning sit in the folded "Advanced" group */}
                 <div className="space-y-4" data-testid="channels-gateway-runtime-section">
                   <div>
                     <div className="text-xs font-medium text-[var(--color-text-primary)]">
@@ -4763,34 +4802,137 @@ export default function DaltonDeploymentCredentialsPanel() {
 
                   {CHANNEL_GATEWAY_ROWS.map(renderFieldRow)}
 
-                  {(channelFeishuEffectiveEnabled ||
-                    channelDiscordEffectiveEnabled ||
-                    channelWeixinEffectiveEnabled) && (
+                  <DaltonAdvancedFold
+                    testId="channels-advanced"
+                    open={channelsAdvancedOpen}
+                    onOpenChange={setChannelsAdvancedOpen}
+                    label={t('settings:dalton.deploymentCredentials.channelsAdvancedLabel')}
+                  >
+                    <p className="text-xs text-[var(--color-text-tertiary)]">
+                      {t('settings:dalton.deploymentCredentials.channelsAdvancedHint')}
+                    </p>
+
+                    {(channelFeishuEffectiveEnabled ||
+                      channelDiscordEffectiveEnabled ||
+                      channelWeixinEffectiveEnabled) && (
+                      <div className="space-y-2">
+                        <div className="text-xs font-medium text-[var(--color-text-secondary)]">
+                          {t('settings:dalton.deploymentCredentials.channelsGatewaySwitchesTitle')}
+                        </div>
+                        <div className="divide-y divide-[var(--color-border-muted)]">
+                          {CHANNEL_GATEWAY_ADAPTER_TOGGLE_KEYS.map((key) => {
+                            const enabledByDraft =
+                              (key === DALTON_FEISHU_ENABLED_KEY && channelFeishuEffectiveEnabled) ||
+                              (key === DALTON_DISCORD_ENABLED_KEY &&
+                                channelDiscordEffectiveEnabled) ||
+                              (key === DALTON_WEIXIN_ENABLED_KEY && channelWeixinEffectiveEnabled);
+                            if (!enabledByDraft) return null;
+                            const adapterFallback: Record<string, [string, string]> = {
+                              [DALTON_FEISHU_ENABLED_KEY]: ['飞书渠道适配器', 'Feishu Channel Adapter'],
+                              [DALTON_DISCORD_ENABLED_KEY]: [
+                                'Discord 渠道适配器',
+                                'Discord Channel Adapter',
+                              ],
+                              [DALTON_WEIXIN_ENABLED_KEY]: ['微信渠道适配器', 'Weixin Channel Adapter'],
+                            };
+                            const field = resolveSubordinateField(
+                              key,
+                              'channels',
+                              adapterFallback[key]?.[0] ?? key,
+                              adapterFallback[key]?.[1] ?? key,
+                              'boolean',
+                              'gateway_hint',
+                            );
+                            const label = isZh ? field.label_zh : field.label_en;
+                            const checked = Boolean(field.effective_value);
+                            return (
+                              <div
+                                key={key}
+                                id={`${baseId}-row-${key}`}
+                                className="settings-row is-inline py-3 first:pt-0 last:pb-0"
+                                data-testid={`switch-row-${key}`}
+                              >
+                                <div className="settings-row-text">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="settings-row-label">{label}</span>
+                                    <DaltonStatusBadge
+                                      tone={SOURCE_TONE[field.source]}
+                                      label={sourceBadgeLabel(field.source, t)}
+                                      testId={`source-badge-${key}`}
+                                    />
+                                  </div>
+                                  {field.source === 'env' && (
+                                    <p className="settings-row-desc">
+                                      {t('settings:dalton.deploymentCredentials.envLockedHint')}
+                                    </p>
+                                  )}
+                                </div>
+                                <div className="settings-row-control flex items-center gap-2">
+                                  {field.source === 'saved' && (
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="sm"
+                                      disabled={saveMutation.isPending}
+                                      onClick={() => handleResetBoolean(field)}
+                                      data-testid={`reset-switch-${key}`}
+                                    >
+                                      {t('settings:dalton.deploymentCredentials.restoreDefault')}
+                                    </Button>
+                                  )}
+                                  <ToggleSwitch
+                                    id={`${baseId}-sw-${key}`}
+                                    checked={checked}
+                                    disabled={field.readonly || saveMutation.isPending}
+                                    ariaLabel={label}
+                                    onChange={() => handleToggleBoolean(field, !checked)}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     <div className="space-y-2">
                       <div className="text-xs font-medium text-[var(--color-text-secondary)]">
-                        {t('settings:dalton.deploymentCredentials.channelsGatewaySwitchesTitle')}
+                        {t('settings:dalton.deploymentCredentials.channelsStatusFeedbackTitle')}
                       </div>
                       <div className="divide-y divide-[var(--color-border-muted)]">
-                        {CHANNEL_GATEWAY_ADAPTER_TOGGLE_KEYS.map((key) => {
+                        {CHANNEL_STATUS_FEEDBACK_TOGGLE_KEYS.map((key) => {
                           const enabledByDraft =
-                            (key === DALTON_FEISHU_ENABLED_KEY && channelFeishuEffectiveEnabled) ||
-                            (key === DALTON_DISCORD_ENABLED_KEY &&
+                            key === DALTON_STATUS_FEEDBACK_ENABLED_KEY ||
+                            (key === DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY &&
+                              channelFeishuEffectiveEnabled) ||
+                            (key === DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY &&
                               channelDiscordEffectiveEnabled) ||
-                            (key === DALTON_WEIXIN_ENABLED_KEY && channelWeixinEffectiveEnabled);
+                            (key === DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY &&
+                              channelWeixinEffectiveEnabled);
                           if (!enabledByDraft) return null;
-                          const adapterFallback: Record<string, [string, string]> = {
-                            [DALTON_FEISHU_ENABLED_KEY]: ['飞书渠道适配器', 'Feishu Channel Adapter'],
-                            [DALTON_DISCORD_ENABLED_KEY]: [
-                              'Discord 渠道适配器',
-                              'Discord Channel Adapter',
+                          const fbFallback: Record<string, [string, string]> = {
+                            [DALTON_STATUS_FEEDBACK_ENABLED_KEY]: [
+                              '任务状态反馈总开关',
+                              'Status Feedback Master Switch',
                             ],
-                            [DALTON_WEIXIN_ENABLED_KEY]: ['微信渠道适配器', 'Weixin Channel Adapter'],
+                            [DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY]: [
+                              '飞书任务状态反馈',
+                              'Feishu Status Feedback',
+                            ],
+                            [DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY]: [
+                              'Discord 任务状态反馈',
+                              'Discord Status Feedback',
+                            ],
+                            [DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY]: [
+                              '微信任务状态反馈',
+                              'Weixin Status Feedback',
+                            ],
                           };
                           const field = resolveSubordinateField(
                             key,
                             'channels',
-                            adapterFallback[key]?.[0] ?? key,
-                            adapterFallback[key]?.[1] ?? key,
+                            fbFallback[key]?.[0] ?? key,
+                            fbFallback[key]?.[1] ?? key,
                             'boolean',
                             'gateway_hint',
                           );
@@ -4843,98 +4985,22 @@ export default function DaltonDeploymentCredentialsPanel() {
                         })}
                       </div>
                     </div>
-                  )}
 
-                  <div className="space-y-2">
-                    <div className="text-xs font-medium text-[var(--color-text-secondary)]">
-                      {t('settings:dalton.deploymentCredentials.channelsStatusFeedbackTitle')}
+                    <div className="space-y-4" data-testid="channels-backend-runtime-section">
+                      <div>
+                        <div className="text-xs font-medium text-[var(--color-text-primary)]">
+                          {t('settings:dalton.deploymentCredentials.channelsBackendRuntimeTitle')}
+                        </div>
+                        <p className="text-xs text-[var(--color-text-tertiary)]">
+                          {t('settings:dalton.deploymentCredentials.channelsBackendRuntimeDesc')}
+                        </p>
+                      </div>
+
+                      <div className="grid gap-4 sm:grid-cols-2">
+                        {CHANNEL_BACKEND_ROWS.map(renderFieldRow)}
+                      </div>
                     </div>
-                    <div className="divide-y divide-[var(--color-border-muted)]">
-                      {CHANNEL_STATUS_FEEDBACK_TOGGLE_KEYS.map((key) => {
-                        const enabledByDraft =
-                          key === DALTON_STATUS_FEEDBACK_ENABLED_KEY ||
-                          (key === DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY &&
-                            channelFeishuEffectiveEnabled) ||
-                          (key === DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY &&
-                            channelDiscordEffectiveEnabled) ||
-                          (key === DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY &&
-                            channelWeixinEffectiveEnabled);
-                        if (!enabledByDraft) return null;
-                        const fbFallback: Record<string, [string, string]> = {
-                          [DALTON_STATUS_FEEDBACK_ENABLED_KEY]: [
-                            '任务状态反馈总开关',
-                            'Status Feedback Master Switch',
-                          ],
-                          [DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY]: [
-                            '飞书任务状态反馈',
-                            'Feishu Status Feedback',
-                          ],
-                          [DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY]: [
-                            'Discord 任务状态反馈',
-                            'Discord Status Feedback',
-                          ],
-                          [DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY]: [
-                            '微信任务状态反馈',
-                            'Weixin Status Feedback',
-                          ],
-                        };
-                        const field = resolveSubordinateField(
-                          key,
-                          'channels',
-                          fbFallback[key]?.[0] ?? key,
-                          fbFallback[key]?.[1] ?? key,
-                          'boolean',
-                          'gateway_hint',
-                        );
-                        const label = isZh ? field.label_zh : field.label_en;
-                        const checked = Boolean(field.effective_value);
-                        return (
-                          <div
-                            key={key}
-                            className="settings-row is-inline py-3 first:pt-0 last:pb-0"
-                            data-testid={`switch-row-${key}`}
-                          >
-                            <div className="settings-row-text">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="settings-row-label">{label}</span>
-                                <DaltonStatusBadge
-                                  tone={SOURCE_TONE[field.source]}
-                                  label={sourceBadgeLabel(field.source, t)}
-                                  testId={`source-badge-${key}`}
-                                />
-                              </div>
-                              {field.source === 'env' && (
-                                <p className="settings-row-desc">
-                                  {t('settings:dalton.deploymentCredentials.envLockedHint')}
-                                </p>
-                              )}
-                            </div>
-                            <div className="settings-row-control flex items-center gap-2">
-                              {field.source === 'saved' && (
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="sm"
-                                  disabled={saveMutation.isPending}
-                                  onClick={() => handleResetBoolean(field)}
-                                  data-testid={`reset-switch-${key}`}
-                                >
-                                  {t('settings:dalton.deploymentCredentials.restoreDefault')}
-                                </Button>
-                              )}
-                              <ToggleSwitch
-                                id={`${baseId}-sw-${key}`}
-                                checked={checked}
-                                disabled={field.readonly || saveMutation.isPending}
-                                ariaLabel={label}
-                                onChange={() => handleToggleBoolean(field, !checked)}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
+                  </DaltonAdvancedFold>
                 </div>
               </>
             )}
@@ -5116,7 +5182,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                             <Button
                               type="button"
                               size="sm"
-                              className="h-7 text-xs"
+                              className="tap-target h-7 text-xs"
                               disabled={saveMutation.isPending}
                               onClick={() =>
                                 handleSaveCapDraft(DALTON_CAP_CONVERSATION_ARCHIVE_KEY)
@@ -5129,7 +5195,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                               type="button"
                               variant="outline"
                               size="sm"
-                              className="h-7 text-xs"
+                              className="tap-target h-7 text-xs"
                               disabled={saveMutation.isPending}
                               onClick={() =>
                                 handleCancelCapDraft(DALTON_CAP_CONVERSATION_ARCHIVE_KEY)
@@ -5351,127 +5417,134 @@ export default function DaltonDeploymentCredentialsPanel() {
                               data-testid="input-DALTON_EMBEDDING_API_KEY"
                             />
                           </div>
-
-                          <div className="space-y-1">
-                            <div className="flex flex-wrap items-center justify-between gap-1.5">
-                              <label
-                                htmlFor={`${baseId}-emb-concurrency`}
-                                className="text-xs font-medium text-[var(--color-text-secondary)]"
-                              >
-                                {isZh
-                                  ? (embeddingConcurrencyField?.label_zh ??
-                                    '向量嵌入单进程最大并发数（1–16）')
-                                  : (embeddingConcurrencyField?.label_en ??
-                                    'Embedding Max Concurrency (1–16)')}
-                              </label>
-                              <FieldStatusBadge
-                                field={embeddingConcurrencyField}
-                                testId={`field-status-${DALTON_EMBED_MAX_CONCURRENCY_KEY}`}
-                              />
-                            </div>
-                            <Input
-                              id={`${baseId}-emb-concurrency`}
-                              type="text"
-                              value={getTextOrCurrentValue(
-                                DALTON_EMBED_MAX_CONCURRENCY_KEY,
-                                embeddingConcurrencyField,
-                              )}
-                              disabled={
-                                embeddingReadonly ||
-                                probingTarget === 'embedding' ||
-                                saveMutation.isPending
-                              }
-                              onChange={(e) =>
-                                setDraft(DALTON_EMBED_MAX_CONCURRENCY_KEY, e.target.value)
-                              }
-                              placeholder={t(
-                                'settings:dalton.deploymentCredentials.embeddingConcurrencyPlaceholder',
-                              )}
-                              autoComplete="off"
-                              data-testid="input-DALTON_EMBED_MAX_CONCURRENCY"
-                            />
-                          </div>
-
-                          <div className="space-y-1">
-                            <div className="flex flex-wrap items-center justify-between gap-1.5">
-                              <label
-                                htmlFor={`${baseId}-emb-task-doc`}
-                                className="text-xs font-medium text-[var(--color-text-secondary)]"
-                              >
-                                {isZh
-                                  ? (embeddingTaskDocField?.label_zh ??
-                                    '文档入库向量 task_type 参数')
-                                  : (embeddingTaskDocField?.label_en ??
-                                    'Embedding Document Task Type')}
-                              </label>
-                              <FieldStatusBadge
-                                field={embeddingTaskDocField}
-                                testId={`field-status-${DALTON_EMBEDDING_TASK_TYPE_DOC_KEY}`}
-                              />
-                            </div>
-                            <Input
-                              id={`${baseId}-emb-task-doc`}
-                              type="text"
-                              value={getTextOrCurrentValue(
-                                DALTON_EMBEDDING_TASK_TYPE_DOC_KEY,
-                                embeddingTaskDocField,
-                              )}
-                              disabled={
-                                embeddingReadonly ||
-                                probingTarget === 'embedding' ||
-                                saveMutation.isPending
-                              }
-                              onChange={(e) =>
-                                setDraft(DALTON_EMBEDDING_TASK_TYPE_DOC_KEY, e.target.value)
-                              }
-                              placeholder={t(
-                                'settings:dalton.deploymentCredentials.embeddingTaskTypeDocPlaceholder',
-                              )}
-                              autoComplete="off"
-                              data-testid="input-DALTON_EMBEDDING_TASK_TYPE_DOC"
-                            />
-                          </div>
-
-                          <div className="space-y-1">
-                            <div className="flex flex-wrap items-center justify-between gap-1.5">
-                              <label
-                                htmlFor={`${baseId}-emb-task-query`}
-                                className="text-xs font-medium text-[var(--color-text-secondary)]"
-                              >
-                                {isZh
-                                  ? (embeddingTaskQueryField?.label_zh ??
-                                    '检索查询向量 task_type 参数')
-                                  : (embeddingTaskQueryField?.label_en ??
-                                    'Embedding Query Task Type')}
-                              </label>
-                              <FieldStatusBadge
-                                field={embeddingTaskQueryField}
-                                testId={`field-status-${DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY}`}
-                              />
-                            </div>
-                            <Input
-                              id={`${baseId}-emb-task-query`}
-                              type="text"
-                              value={getTextOrCurrentValue(
-                                DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY,
-                                embeddingTaskQueryField,
-                              )}
-                              disabled={
-                                embeddingReadonly ||
-                                probingTarget === 'embedding' ||
-                                saveMutation.isPending
-                              }
-                              onChange={(e) =>
-                                setDraft(DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY, e.target.value)
-                              }
-                              placeholder={t(
-                                'settings:dalton.deploymentCredentials.embeddingTaskTypeQueryPlaceholder',
-                              )}
-                              autoComplete="off"
-                              data-testid="input-DALTON_EMBEDDING_TASK_TYPE_QUERY"
-                            />
-                          </div>
                         </div>
+
+                        <DaltonAdvancedFold testId="embedding-advanced">
+                          <p className="text-xs text-[var(--color-text-tertiary)]">
+                            {t('settings:dalton.deploymentCredentials.advancedFoldHint')}
+                          </p>
+                          <div className="grid gap-3 sm:grid-cols-2">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <label
+                                  htmlFor={`${baseId}-emb-concurrency`}
+                                  className="text-xs font-medium text-[var(--color-text-secondary)]"
+                                >
+                                  {isZh
+                                    ? (embeddingConcurrencyField?.label_zh ??
+                                      '向量嵌入单进程最大并发数（1–16）')
+                                    : (embeddingConcurrencyField?.label_en ??
+                                      'Embedding Max Concurrency (1–16)')}
+                                </label>
+                                <FieldStatusBadge
+                                  field={embeddingConcurrencyField}
+                                  testId={`field-status-${DALTON_EMBED_MAX_CONCURRENCY_KEY}`}
+                                />
+                              </div>
+                              <Input
+                                id={`${baseId}-emb-concurrency`}
+                                type="text"
+                                value={getTextOrCurrentValue(
+                                  DALTON_EMBED_MAX_CONCURRENCY_KEY,
+                                  embeddingConcurrencyField,
+                                )}
+                                disabled={
+                                  embeddingReadonly ||
+                                  probingTarget === 'embedding' ||
+                                  saveMutation.isPending
+                                }
+                                onChange={(e) =>
+                                  setDraft(DALTON_EMBED_MAX_CONCURRENCY_KEY, e.target.value)
+                                }
+                                placeholder={t(
+                                  'settings:dalton.deploymentCredentials.embeddingConcurrencyPlaceholder',
+                                )}
+                                autoComplete="off"
+                                data-testid="input-DALTON_EMBED_MAX_CONCURRENCY"
+                              />
+                            </div>
+
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <label
+                                  htmlFor={`${baseId}-emb-task-doc`}
+                                  className="text-xs font-medium text-[var(--color-text-secondary)]"
+                                >
+                                  {isZh
+                                    ? (embeddingTaskDocField?.label_zh ??
+                                      '文档入库向量 task_type 参数')
+                                    : (embeddingTaskDocField?.label_en ??
+                                      'Embedding Document Task Type')}
+                                </label>
+                                <FieldStatusBadge
+                                  field={embeddingTaskDocField}
+                                  testId={`field-status-${DALTON_EMBEDDING_TASK_TYPE_DOC_KEY}`}
+                                />
+                              </div>
+                              <Input
+                                id={`${baseId}-emb-task-doc`}
+                                type="text"
+                                value={getTextOrCurrentValue(
+                                  DALTON_EMBEDDING_TASK_TYPE_DOC_KEY,
+                                  embeddingTaskDocField,
+                                )}
+                                disabled={
+                                  embeddingReadonly ||
+                                  probingTarget === 'embedding' ||
+                                  saveMutation.isPending
+                                }
+                                onChange={(e) =>
+                                  setDraft(DALTON_EMBEDDING_TASK_TYPE_DOC_KEY, e.target.value)
+                                }
+                                placeholder={t(
+                                  'settings:dalton.deploymentCredentials.embeddingTaskTypeDocPlaceholder',
+                                )}
+                                autoComplete="off"
+                                data-testid="input-DALTON_EMBEDDING_TASK_TYPE_DOC"
+                              />
+                            </div>
+
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <label
+                                  htmlFor={`${baseId}-emb-task-query`}
+                                  className="text-xs font-medium text-[var(--color-text-secondary)]"
+                                >
+                                  {isZh
+                                    ? (embeddingTaskQueryField?.label_zh ??
+                                      '检索查询向量 task_type 参数')
+                                    : (embeddingTaskQueryField?.label_en ??
+                                      'Embedding Query Task Type')}
+                                </label>
+                                <FieldStatusBadge
+                                  field={embeddingTaskQueryField}
+                                  testId={`field-status-${DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY}`}
+                                />
+                              </div>
+                              <Input
+                                id={`${baseId}-emb-task-query`}
+                                type="text"
+                                value={getTextOrCurrentValue(
+                                  DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY,
+                                  embeddingTaskQueryField,
+                                )}
+                                disabled={
+                                  embeddingReadonly ||
+                                  probingTarget === 'embedding' ||
+                                  saveMutation.isPending
+                                }
+                                onChange={(e) =>
+                                  setDraft(DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY, e.target.value)
+                                }
+                                placeholder={t(
+                                  'settings:dalton.deploymentCredentials.embeddingTaskTypeQueryPlaceholder',
+                                )}
+                                autoComplete="off"
+                                data-testid="input-DALTON_EMBEDDING_TASK_TYPE_QUERY"
+                              />
+                            </div>
+                          </div>
+                        </DaltonAdvancedFold>
 
                         <div className="flex flex-wrap items-center gap-2">
                           <Button
@@ -5674,7 +5747,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                             <Button
                               type="button"
                               size="sm"
-                              className="h-7 text-xs"
+                              className="tap-target h-7 text-xs"
                               disabled={saveMutation.isPending}
                               onClick={() => handleSaveCapDraft(DALTON_CAP_TRANSCRIPTION_KEY)}
                               data-testid={`save-switch-draft-${DALTON_CAP_TRANSCRIPTION_KEY}`}
@@ -5685,7 +5758,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                               type="button"
                               variant="outline"
                               size="sm"
-                              className="h-7 text-xs"
+                              className="tap-target h-7 text-xs"
                               disabled={saveMutation.isPending}
                               onClick={() => handleCancelCapDraft(DALTON_CAP_TRANSCRIPTION_KEY)}
                               data-testid={`cancel-switch-draft-${DALTON_CAP_TRANSCRIPTION_KEY}`}
@@ -5794,85 +5867,92 @@ export default function DaltonDeploymentCredentialsPanel() {
                               data-testid="input-DALTON_WHISPER_MODEL"
                             />
                           </div>
+                        </div>
 
-                          <div className="space-y-1">
-                            <div className="flex flex-wrap items-center justify-between gap-1.5">
-                              <label
-                                htmlFor={`${baseId}-whisper-format`}
-                                className="text-xs font-medium text-[var(--color-text-secondary)]"
-                              >
-                                {isZh
-                                  ? (whisperResponseFormatField?.label_zh ?? 'Whisper 接口返回格式')
-                                  : (whisperResponseFormatField?.label_en ??
-                                    'Whisper Response Format')}
-                              </label>
-                              <FieldStatusBadge
-                                field={whisperResponseFormatField}
-                                testId={`field-status-${DALTON_WHISPER_RESPONSE_FORMAT_KEY}`}
-                              />
-                            </div>
-                            <Input
-                              id={`${baseId}-whisper-format`}
-                              type="text"
-                              value={getTextOrCurrentValue(
-                                DALTON_WHISPER_RESPONSE_FORMAT_KEY,
-                                whisperResponseFormatField,
-                              )}
-                              disabled={
-                                whisperReadonly ||
-                                probingTarget === 'whisper_asr' ||
-                                saveMutation.isPending
-                              }
-                              onChange={(e) =>
-                                setDraft(DALTON_WHISPER_RESPONSE_FORMAT_KEY, e.target.value)
-                              }
-                              placeholder={t(
-                                'settings:dalton.deploymentCredentials.whisperResponseFormatPlaceholder',
-                              )}
-                              autoComplete="off"
-                              data-testid="input-DALTON_WHISPER_RESPONSE_FORMAT"
-                            />
-                          </div>
-
-                          <div
-                            className="settings-row is-inline items-center rounded-md border border-[var(--color-border-muted)] px-3 py-2"
-                            data-testid={`switch-row-${DALTON_WHISPER_ALLOW_NO_AUTH_KEY}`}
-                          >
-                            <div className="settings-row-text">
-                              <span className="settings-row-label text-xs">
-                                {isZh
-                                  ? (whisperAllowNoAuthField?.label_zh ??
-                                    '允许授信自建免鉴权 Whisper 端点')
-                                  : (whisperAllowNoAuthField?.label_en ??
-                                    'Allow Unauthenticated Self-Hosted Whisper Endpoint')}
-                              </span>
-                            </div>
-                            <div className="settings-row-control">
-                              <ToggleSwitch
-                                id={`${baseId}-sw-${DALTON_WHISPER_ALLOW_NO_AUTH_KEY}`}
-                                checked={effectiveWhisperAllowNoAuth}
+                        <DaltonAdvancedFold testId="whisper-advanced">
+                          <p className="text-xs text-[var(--color-text-tertiary)]">
+                            {t('settings:dalton.deploymentCredentials.advancedFoldHint')}
+                          </p>
+                          <div className="grid gap-3 sm:grid-cols-2">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <label
+                                  htmlFor={`${baseId}-whisper-format`}
+                                  className="text-xs font-medium text-[var(--color-text-secondary)]"
+                                >
+                                  {isZh
+                                    ? (whisperResponseFormatField?.label_zh ?? 'Whisper 接口返回格式')
+                                    : (whisperResponseFormatField?.label_en ??
+                                      'Whisper Response Format')}
+                                </label>
+                                <FieldStatusBadge
+                                  field={whisperResponseFormatField}
+                                  testId={`field-status-${DALTON_WHISPER_RESPONSE_FORMAT_KEY}`}
+                                />
+                              </div>
+                              <Input
+                                id={`${baseId}-whisper-format`}
+                                type="text"
+                                value={getTextOrCurrentValue(
+                                  DALTON_WHISPER_RESPONSE_FORMAT_KEY,
+                                  whisperResponseFormatField,
+                                )}
                                 disabled={
                                   whisperReadonly ||
                                   probingTarget === 'whisper_asr' ||
                                   saveMutation.isPending
                                 }
-                                ariaLabel={
-                                  isZh
+                                onChange={(e) =>
+                                  setDraft(DALTON_WHISPER_RESPONSE_FORMAT_KEY, e.target.value)
+                                }
+                                placeholder={t(
+                                  'settings:dalton.deploymentCredentials.whisperResponseFormatPlaceholder',
+                                )}
+                                autoComplete="off"
+                                data-testid="input-DALTON_WHISPER_RESPONSE_FORMAT"
+                              />
+                            </div>
+
+                            <div
+                              className="settings-row is-inline items-center rounded-md border border-[var(--color-border-muted)] px-3 py-2"
+                              data-testid={`switch-row-${DALTON_WHISPER_ALLOW_NO_AUTH_KEY}`}
+                            >
+                              <div className="settings-row-text">
+                                <span className="settings-row-label text-xs">
+                                  {isZh
                                     ? (whisperAllowNoAuthField?.label_zh ??
                                       '允许授信自建免鉴权 Whisper 端点')
                                     : (whisperAllowNoAuthField?.label_en ??
-                                      'Allow Unauthenticated Self-Hosted Whisper Endpoint')
-                                }
-                                onChange={() =>
-                                  setDraft(
-                                    DALTON_WHISPER_ALLOW_NO_AUTH_KEY,
-                                    effectiveWhisperAllowNoAuth ? 'false' : 'true',
-                                  )
-                                }
-                              />
+                                      'Allow Unauthenticated Self-Hosted Whisper Endpoint')}
+                                </span>
+                              </div>
+                              <div className="settings-row-control">
+                                <ToggleSwitch
+                                  id={`${baseId}-sw-${DALTON_WHISPER_ALLOW_NO_AUTH_KEY}`}
+                                  checked={effectiveWhisperAllowNoAuth}
+                                  disabled={
+                                    whisperReadonly ||
+                                    probingTarget === 'whisper_asr' ||
+                                    saveMutation.isPending
+                                  }
+                                  ariaLabel={
+                                    isZh
+                                      ? (whisperAllowNoAuthField?.label_zh ??
+                                        '允许授信自建免鉴权 Whisper 端点')
+                                      : (whisperAllowNoAuthField?.label_en ??
+                                        'Allow Unauthenticated Self-Hosted Whisper Endpoint')
+                                  }
+                                  onChange={() =>
+                                    setDraft(
+                                      DALTON_WHISPER_ALLOW_NO_AUTH_KEY,
+                                      effectiveWhisperAllowNoAuth ? 'false' : 'true',
+                                    )
+                                  }
+                                />
+                              </div>
                             </div>
                           </div>
-                        </div>
+                        </DaltonAdvancedFold>
 
                         <div className="flex flex-wrap items-center gap-2">
                           <Button
@@ -5970,7 +6050,7 @@ export default function DaltonDeploymentCredentialsPanel() {
           if (!open) setPendingCloudRotation(null);
         }}
       >
-        <DialogContent variant="centered" data-testid="cloud-key-rotation-dialog">
+        <DialogContent data-testid="cloud-key-rotation-dialog">
           <DialogHeader>
             <DialogTitle>
               {t('settings:dalton.deploymentCredentials.cloudRotationDialogTitle')}
@@ -6014,7 +6094,7 @@ export default function DaltonDeploymentCredentialsPanel() {
           if (!open) setPendingMarketplaceRebind(null);
         }}
       >
-        <DialogContent variant="centered" data-testid="marketplace-rebind-dialog">
+        <DialogContent data-testid="marketplace-rebind-dialog">
           <DialogHeader>
             <DialogTitle>
               {t('settings:dalton.deploymentCredentials.marketplaceRebindDialogTitle')}
@@ -6069,7 +6149,7 @@ export default function DaltonDeploymentCredentialsPanel() {
           if (!open) setPendingFeishuAppIdChange(null);
         }}
       >
-        <DialogContent variant="centered" data-testid="feishu-app-id-change-dialog">
+        <DialogContent data-testid="feishu-app-id-change-dialog">
           <DialogHeader>
             <DialogTitle>
               {t('settings:dalton.deploymentCredentials.feishuAppIdChangeDialogTitle')}
