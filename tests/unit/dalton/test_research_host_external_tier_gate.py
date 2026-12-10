@@ -1256,7 +1256,6 @@ async def test_external_sandbox_tools_plugins_and_data_map_hide_unreadable_sourc
     from src.dalton import research_source_access as rsa
 
     monkeypatch.setenv("DALTON_ENABLED", "true")
-    monkeypatch.setattr(rsa, "is_dalton_enabled", create_autospec(rsa.is_dalton_enabled, return_value=True))
     cache = rsa.get_backend_external_access_cache()
     cache.update_overrides({})
 
@@ -1737,7 +1736,6 @@ async def test_federated_and_connector_manifests_healthz_builtin_mcp_and_empty_s
     from src.server.models.mcp_server import EnabledInput
 
     monkeypatch.setenv("DALTON_ENABLED", "true")
-    monkeypatch.setattr(rsa, "is_dalton_enabled", create_autospec(rsa.is_dalton_enabled, return_value=True))
     cache = rsa.get_backend_external_access_cache()
     cache.update_overrides({})
 
@@ -1860,7 +1858,6 @@ async def test_shared_workspace_filters_tools_by_turn_member_tier_not_holder(
     from src.server.database import shared_workspaces
 
     monkeypatch.setenv("DALTON_ENABLED", "true")
-    monkeypatch.setattr(rsa, "is_dalton_enabled", create_autospec(rsa.is_dalton_enabled, return_value=True))
     cache = rsa.get_backend_external_access_cache()
     cache.update_overrides({})
 
@@ -2516,7 +2513,6 @@ async def test_legacy_bridge_tools_list_catalog_accepted_routes_and_registry_hid
                     return item
             return None
 
-    monkeypatch.setattr(rsa, "is_dalton_enabled", create_autospec(rsa.is_dalton_enabled, return_value=True))
     monkeypatch.setattr(
         rsa, "_load_backend_external_policy", create_autospec(rsa._load_backend_external_policy, return_value=({}, False))
     )
@@ -2846,7 +2842,6 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
     monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", "")
     monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
     monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", HOST_ADMIN_TOKEN)
-    monkeypatch.setattr(rsa, "is_dalton_enabled", create_autospec(rsa.is_dalton_enabled, return_value=True))
     monkeypatch.setattr(
         access_tiers,
         "get_user_tier",
@@ -3602,7 +3597,6 @@ async def test_research_source_undeclared_host_connector_rejected_on_toggle_and_
     fake_agent_cfg = SimpleNamespace(mcp=SimpleNamespace(servers=[undeclared_srv, sec_srv]))
 
     monkeypatch.setattr(server_runtime, "agent_config", fake_agent_cfg)
-    monkeypatch.setattr(rsa, "is_dalton_enabled", lambda: True)
     monkeypatch.setattr(rsa, "get_dalton_research_host_base_url", lambda: "http://127.0.0.1:8787")
 
     async def _fake_policy() -> tuple[dict[str, bool], bool]:

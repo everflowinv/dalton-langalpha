@@ -99,7 +99,7 @@ async def build_agent_graph(
     # DALTON-HOOK(team-memory-toggle): resolve per-turn Team Memory switch from Postgres; data map follows deployment/tier availability only
     from src.dalton.access_tiers import is_internal_tier
     from src.dalton.data_map import warm_turn_data_map
-    from src.dalton.settings import get_dalton_settings, is_dalton_enabled  # DALTON-HOOK(research-writing)
+    from src.dalton.settings import get_dalton_settings
     from src.dalton.sharing import resolve_turn_team_memory_enabled
 
     caller_tier: str | None = None
@@ -163,11 +163,7 @@ async def build_agent_graph(
             if team_memory_enabled
             else {}
         ),  # DALTON-HOOK(team-memory-toggle)
-        **(
-            {"research_writing_enabled": True}
-            if is_dalton_enabled()
-            else {}
-        ),  # DALTON-HOOK(research-writing)
+        research_writing_enabled=True,  # DALTON-HOOK(research-writing)
     )
 
     logger.debug(

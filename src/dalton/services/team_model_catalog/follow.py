@@ -209,12 +209,6 @@ class CatalogRevisionHeaderMiddleware:
             await self.app(scope, receive, send)
             return
 
-        from src.dalton.settings import is_dalton_enabled
-
-        if not is_dalton_enabled():
-            await self.app(scope, receive, send)
-            return
-
         from src.dalton.services.team_model_catalog.compiled import (
             confirmed_catalog,
             current_catalog,

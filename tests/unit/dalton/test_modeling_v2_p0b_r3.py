@@ -23,8 +23,8 @@ Covers all round-2 Codex (4 High + 5 Med) and Opus (5 Med) findings:
    pooling mixed `%` precisions (`0.0%` + `0.00%`).
 7. `vs Consensus` recalc writeback refreshes only charts referencing modified cells and
    leaves charts referencing other sheets (e.g. `Model - JD`) byte-for-byte identical.
-8. Quota fallback excludes `plan_excludes` and gates automatic fallback behind
-   `is_dalton_enabled()` across Everflow, standalone core, and Dalton-disabled configs.
+8. Quota fallback excludes `plan_excludes`; automatic fallback runs in Everflow and
+   standalone core.
 """
 
 from __future__ import annotations
@@ -1202,7 +1202,7 @@ def test_consensus_recalc_preserves_unrelated_chart_xml_byte_for_byte(
 
 
 # ---------------------------------------------------------------------------
-# 8. Quota fallback excludes plan_excludes and respects is_dalton_enabled()
+# 8. Quota fallback excludes plan_excludes and runs in both profiles
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -1212,8 +1212,7 @@ async def test_quota_fallback_excludes_plan_excludes_and_respects_dalton_gate(
     """Codex Med #4 (subagent_quota_fallback.py:29, agent.py:1054):
     - `plan_excludes` does NOT trigger automatic fallback; only explicit quota/balance
       exhaustion (`out_of_credit`, `quota_exceeded`, `plan_limit`) does.
-    - Automatic fallback is enabled in Everflow and Standalone Core (`DALTON_ENABLED=1`),
-      and disabled when Dalton is disabled (`DALTON_ENABLED=0`)."""
+    - Automatic fallback is enabled in Everflow and Standalone Core."""
     from langchain_core.messages import ToolMessage
     from harness.agent.middleware.background_subagent import dispatch, task_actions
     from harness.agent.middleware.background_subagent.middleware import (
@@ -1227,7 +1226,7 @@ async def test_quota_fallback_excludes_plan_excludes_and_respects_dalton_gate(
         is_quota_fallback_eligible,
         resolve_subagent_quota_fallback,
     )
-    from src.dalton.settings import get_dalton_config, is_dalton_enabled
+    from src.dalton.settings import get_dalton_config
 
     # 1) Eligibility predicate
     assert "plan_excludes" not in QUOTA_FALLBACK_REASONS
@@ -1255,19 +1254,17 @@ async def test_quota_fallback_excludes_plan_excludes_and_respects_dalton_gate(
     )
     assert picked is None and err == "模型不在当前订阅内"
 
-    # 3) Profile / Dalton-enabled gate across Everflow, Standalone Core, and Dalton Disabled
-    for env_overrides, expected_enabled in (
-        ({"DALTON_PROFILE": "everflow", "DALTON_ENABLED": "1"}, True),
-        ({"DALTON_PROFILE": "core", "DALTON_ENABLED": "1"}, True),
-        ({"DALTON_PROFILE": "core", "DALTON_ENABLED": "0"}, False),
+    # 3) Fallback runs in both Everflow and Standalone Core
+    for env_overrides in (
+        {"DALTON_PROFILE": "everflow"},
+        {"DALTON_PROFILE": "core"},
     ):
         with monkeypatch.context() as mp:
             for k, v in env_overrides.items():
                 mp.setenv(k, v)
             get_dalton_config.cache_clear()
-            assert is_dalton_enabled() is expected_enabled
 
-            # Verify dispatch path honors is_dalton_enabled()
+            # Verify dispatch path falls back
             mw_real = BackgroundSubagentMiddleware(
                 timeout=10.0,
                 subagent_types=frozenset({"general-purpose"}),
@@ -1329,14 +1326,10 @@ async def test_quota_fallback_excludes_plan_excludes_and_respects_dalton_gate(
                     run_id="r1",
                     graph_on=_graph_on,
                 )
-            if expected_enabled:
-                assert graph_on_called == ["fallback-m"]
-                assert "stop_after_fallback" in str(exc_info.value)
-            else:
-                assert graph_on_called == []
-                assert "账户余额已用完" in str(exc_info.value)
+            assert graph_on_called == ["fallback-m"]
+            assert "stop_after_fallback" in str(exc_info.value)
 
-            # Verify task_actions path honors is_dalton_enabled()
+            # Verify task_actions path falls back
             req = SimpleNamespace(
                 runtime=SimpleNamespace(config={"configurable": {"user_id": "u1"}}),
                 tool_call={"id": "tc-1"},
@@ -1362,10 +1355,7 @@ async def test_quota_fallback_excludes_plan_excludes_and_respects_dalton_gate(
                 current_run_id="r1",
                 ask=TaskAsk(),
             )
-            if expected_enabled:
-                assert "reached_admit_after_fallback" in str(msg.content) or "ok" in str(msg.content)
-            else:
-                assert "账户余额已用完" in str(msg.content)
+            assert "reached_admit_after_fallback" in str(msg.content) or "ok" in str(msg.content)
     get_dalton_config.cache_clear()
     assert callable(check_oauth_quota_cooldown)
     assert inspect.iscoroutinefunction(check_oauth_quota_cooldown)

@@ -1345,7 +1345,6 @@ async def test_p1_followup_3a_workflow_quota_cooldown_retries_once_on_subscripti
             return SubscriptionAvailability(available=True, cooldown_key="cd:gemini")
 
         with (
-            patch("src.dalton.settings.is_dalton_enabled", autospec=True, return_value=True),
             patch(
                 "src.dalton.llm.unattended_fallback.resolve_unattended_fallback_chain",
                 autospec=True,
@@ -2482,8 +2481,7 @@ async def test_p1_r2_item7_paid_model_skipped_and_single_switch_shared_between_p
     driver = WorkflowDriver(spec)
     driver._sem = asyncio.Semaphore(2)
     driver._started_at = 0.0
-    with patch("src.dalton.settings.is_dalton_enabled", autospec=True, return_value=True):
-        res_none = await driver.agent("step 1", {"label": "建模准备"})
+    res_none = await driver.agent("step 1", {"label": "建模准备"})
     assert res_none is None
     assert len(calls) == 1  # Strictly NO second model switch!
 
