@@ -807,6 +807,39 @@ def capabilities_fingerprint(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
+def active_feature_skill(feature: str, allowed: set[str] | None = None) -> str | None:
+    """The built-in skill offered for *feature* (a skill's declared ``feature``), or
+    None. A deployment switch (``system_gate``) decides which skills are on; with
+    *allowed* (the turn's skill names, after the user's own disables and opt-ins)
+    only those count. An upstream skill that is on wins over a Dalton skill
+    declaring the same feature."""
+    from harness.agent.middleware.skills.dalton_registry import DALTON_SKILL_DEFINITIONS
+    from harness.agent.middleware.skills.registry import builtin_skills
+
+    candidates = [
+        name
+        for name, skill in builtin_skills().items()
+        if skill.feature == feature
+        and (skill.system_gate is None or skill.system_gate())
+        and (allowed is None or name in allowed)
+    ]
+    candidates.sort(key=lambda name: name in DALTON_SKILL_DEFINITIONS)
+    return candidates[0] if candidates else None
+
+
+def substitute_feature_skill(name: str, allowed: set[str] | None = None) -> str:
+    """For a built-in skill that declares a ``feature``, the skill this turn uses for
+    that feature (``active_feature_skill``), whichever of them the client named: a
+    client that sends the generic or a stale name still gets the right one. *name*
+    is kept when nothing is usable, and the turn's registry then drops it."""
+    from harness.agent.middleware.skills.registry import builtin_skills
+
+    skill = builtin_skills().get(name)
+    if skill is None or not skill.feature:
+        return name
+    return active_feature_skill(skill.feature, allowed) or name
+
+
 def get_capabilities_payload() -> dict[str, Any]:
     """Build the read-only ``GET /api/v1/dalton/capabilities`` response payload."""
     from src.config.env import LANGALPHA_DATA_ENABLED
@@ -835,6 +868,8 @@ def get_capabilities_payload() -> dict[str, Any]:
         "artifact_comments": bool(is_artifact_publishing_enabled()),
         # Completed-run delivery-failure dismiss is backed by Dalton's execution delivery hook.
         "delivery_dismiss_supported": bool(is_dalton_enabled()),
+        # The skill the chat's market-watch toggle sends, from the skills' declared feature.
+        "market_watch_skill": active_feature_skill("market_watch"),
     }
 
 

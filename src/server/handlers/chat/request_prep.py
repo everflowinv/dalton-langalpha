@@ -989,8 +989,12 @@ def prepare_skill_contexts(
             f"[AGENT_CHAT] Skills requested: {[s.name for s in skill_contexts]}"
         )
 
+    # DALTON-HOOK(skills-registry): a skill declaring a feature becomes the one this turn uses for it
+    from src.dalton.capabilities import substitute_feature_skill
+
     return [
-        {"name": s.name, "instruction": s.instruction} for s in skill_contexts
+        {"name": substitute_feature_skill(s.name, allowed_skills), "instruction": s.instruction}
+        for s in skill_contexts
     ]
 
 

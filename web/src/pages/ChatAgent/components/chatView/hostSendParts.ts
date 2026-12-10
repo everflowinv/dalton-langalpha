@@ -15,7 +15,7 @@ const MARKET_WATCH_SKILL = {
  * snapshot paints the same view.
  */
 // DALTON-HOOK(skills-registry): deduplicate strictly against the active watchSkillName
-// so a stale hidden `market-watch` entry in `present` never suppresses `dalton-market-watch`.
+// so a stale entry for another watch skill in `present` never suppresses the active one.
 export function hostSendParts(
   watching: boolean,
   present: readonly Record<string, unknown>[],
