@@ -46,12 +46,6 @@ from src.dalton.capabilities import (
     has_capability,
     is_channel_target_enabled,
 )
-from src.dalton.data_jobs.notification_payloads import (
-    DataTaskNotificationError,
-    extract_feishu_cards_body_fingerprint,
-    is_feishu_card_within_envelope,
-    split_feishu_card_to_chunks,
-)
 from src.dalton.channel_targets import parse_channel_target
 from src.dalton.company_identity import is_company_system_user
 from src.dalton.channels.card_sender import (
@@ -923,13 +917,12 @@ def prepare_card_batch(
         copied = deepcopy(dict(item))
         if _validate_card(copied, sender):
             return None, "invalid_card"
-        if is_feishu_card_within_envelope(copied):
+        if sender.fits_one_message(copied):
             stored.append(copied)
         else:
-            try:
-                chunks = split_feishu_card_to_chunks(copied)
-            except DataTaskNotificationError as exc:
-                return None, exc.code or "card_limit_exceeded"
+            chunks, split_err = sender.split_card(copied)
+            if split_err:
+                return None, split_err
             for chunk in chunks:
                 if _validate_card(chunk, sender):
                     return None, "invalid_card"
@@ -1821,11 +1814,14 @@ def _can_upgrade_oversized_legacy_card_batch(
     """Allow replacing an unconfirmed oversized single-card batch with its split chunks."""
     if not rows or prepared.get("content_kind") != "cards":
         return False
+    sender = report_card_sender()
+    if sender is None:
+        return False
     new_cards = prepared.get("cards")
     if (
         not isinstance(new_cards, list)
         or not new_cards
-        or not all(isinstance(c, Mapping) and is_feishu_card_within_envelope(c) for c in new_cards)
+        or not all(isinstance(c, Mapping) and sender.fits_one_message(c) for c in new_cards)
     ):
         return False
     first_payload = _payload_dict(rows[0].get("payload_json"))
@@ -1836,7 +1832,7 @@ def _can_upgrade_oversized_legacy_card_batch(
         or not isinstance(old_cards, list)
         or len(old_cards) != 1
         or not isinstance(old_cards[0], Mapping)
-        or is_feishu_card_within_envelope(old_cards[0])
+        or sender.fits_one_message(old_cards[0])
     ):
         return False
     for row in rows:
@@ -1848,14 +1844,13 @@ def _can_upgrade_oversized_legacy_card_batch(
         status = str(row.get("status") or "").strip().lower()
         if status not in {"failed", "pending"}:
             return False
-    new_fp = extract_feishu_cards_body_fingerprint(new_cards)
-    if extract_feishu_cards_body_fingerprint(old_cards) == new_fp:
+    new_fp = sender.body_fingerprint(new_cards)
+    if sender.body_fingerprint(old_cards) == new_fp:
         return True
-    try:
-        resplit = split_feishu_card_to_chunks(old_cards[0])
-    except DataTaskNotificationError:
+    resplit, split_err = sender.split_card(old_cards[0])
+    if split_err:
         return False
-    return extract_feishu_cards_body_fingerprint(resplit) == new_fp
+    return sender.body_fingerprint(resplit) == new_fp
 
 
 def _snapshot_of(rows: Sequence[Mapping[str, Any]]) -> list[str]:

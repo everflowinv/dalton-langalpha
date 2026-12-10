@@ -54,6 +54,7 @@ class ChannelCardSender(Protocol):
     capability: CapabilityId
     card_item_kind: str
     group_label: str  # how a group of this channel is named in labels
+    card_target_formats: tuple[str, ...]  # card target forms, named in error messages
     unbound_status: str  # listing status when the member has no account here
 
     def supports_cards(self, target: ChannelTarget) -> bool: ...
@@ -62,6 +63,21 @@ class ChannelCardSender(Protocol):
 
     def is_card(self, card: Mapping[str, Any]) -> bool:
         """Minimal shape every stored card must have (full checks are in ``prepare_cards``)."""
+        ...
+
+    def fits_one_message(self, card: Mapping[str, Any]) -> bool:
+        """Whether ``card`` is within the channel's size limits for one message."""
+        ...
+
+    def split_card(self, card: Mapping[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
+        """Split an oversized card into cards that each fit one message.
+
+        Returns ``(cards, None)``, or ``([], code)`` when it cannot be split.
+        """
+        ...
+
+    def body_fingerprint(self, cards: Sequence[Mapping[str, Any]]) -> str:
+        """Digest of the cards' body that ignores how it was split across cards."""
         ...
 
     def preview_lines(self, card: Mapping[str, Any]) -> list[str]:
@@ -114,6 +130,11 @@ def card_senders(*, enabled_only: bool = True) -> list[ChannelCardSender]:
     ]
 
 
+def card_item_kinds() -> frozenset[str]:
+    """Gateway item types of all registered card senders (saved batches are read whatever the switch)."""
+    return frozenset(sender.card_item_kind for sender in card_senders(enabled_only=False))
+
+
 def card_sender_for(
     target: str | ChannelTarget,
     *,
@@ -134,6 +155,7 @@ __all__ = [
     "GroupSenderDenial",
     "PreparedCards",
     "TargetOption",
+    "card_item_kinds",
     "card_sender_for",
     "card_senders",
 ]

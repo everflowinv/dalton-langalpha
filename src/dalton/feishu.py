@@ -52,7 +52,7 @@ def is_uncertain_bridge_error(error_code: str | None, outcome: str | None = None
     return code in _UNCERTAIN_BRIDGE_ERRORS or code.startswith(("feishu_http_5", "http_5"))
 
 
-_CHANNEL_FEISHU_ROUTES: frozenset[str] = frozenset({"bot-info", "chats"})
+_CHANNEL_FEISHU_ROUTES: frozenset[str] = frozenset({"bot-info", "chats", "chat-member"})
 
 FEISHU_ROUTES = frozenset(
     {
@@ -67,6 +67,8 @@ FEISHU_ROUTES = frozenset(
         # for the settings page and route validation.
         "bot-info",
         "chats",
+        # report targets: whether a member is in a Feishu group.
+        "chat-member",
     }
 )
 

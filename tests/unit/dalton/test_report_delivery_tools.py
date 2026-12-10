@@ -863,43 +863,18 @@ async def test_get_diagnostics_profile_inference_and_feishu_member_check(
     assert res_mismatch["ok"] is False
     assert res_mismatch["error"] == "profile_skill_mismatch"
 
-    # Real verify_feishu_chat_member paginated HTTP check using create_autospec
-    import httpx
-
-    fake_creds = create_autospec(
-        feishu_membership._resolve_feishu_app_credentials_dict,
-        return_value={"DALTON_FEISHU_APP_ID": "cli_1", "DALTON_FEISHU_APP_SECRET": "sec_1"},
+    # The membership check itself asks the channel gateway (no Feishu credentials here).
+    bridge = create_autospec(
+        feishu_membership.post_bridge_feishu, return_value={"ok": True, "is_member": True}
     )
-    client_mock = create_autospec(httpx.AsyncClient, instance=True)
-    client_mock.__aenter__.return_value = client_mock
-    client_mock.__aexit__.return_value = False
-
-    tok_resp = create_autospec(httpx.Response, instance=True)
-    tok_resp.status_code = 200
-    tok_resp.json.return_value = {"code": 0, "tenant_access_token": "t-tok"}
-
-    p1 = create_autospec(httpx.Response, instance=True)
-    p1.status_code = 200
-    p1.json.return_value = {
-        "code": 0,
-        "data": {"has_more": True, "page_token": "tok2", "items": [{"member_id": "ou_other"}]},
-    }
-    p2 = create_autospec(httpx.Response, instance=True)
-    p2.status_code = 200
-    p2.json.return_value = {
-        "code": 0,
-        "data": {"has_more": False, "items": [{"member_id": "ou_chao_open_1"}]},
-    }
-    client_mock.post.return_value = tok_resp
-    client_mock.get.side_effect = [p1, p2]
-
-    ok, err = await feishu_membership.verify_feishu_chat_member(
-        "oc_group_auth_1",
-        "ou_chao_open_1",
-        get_credentials_fn=fake_creds,
-        http_client_factory=lambda **kw: client_mock,
+    monkeypatch.setattr(feishu_membership, "post_bridge_feishu", bridge)
+    ok, status, err = await feishu_membership._verify_feishu_chat_member_detailed(
+        "oc_group_auth_1", "ou_chao_open_1"
     )
-    assert ok is True and err is None
+    assert (ok, status, err) == (True, "member", None)
+    bridge.assert_awaited_once_with(
+        "chat-member", {"chat_id": "oc_group_auth_1", "open_id": "ou_chao_open_1"}
+    )
 
 
 @pytest.mark.asyncio
@@ -1576,50 +1551,28 @@ async def test_admin_notify_throttles_within_10_minutes_sends_per_target_and_dis
 
 
 @pytest.mark.asyncio
-async def test_feishu_token_cache_timeout_distinction_and_admin_external_owner_guard(
+async def test_feishu_gateway_membership_timeout_distinction_and_admin_external_owner_guard(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     import asyncio
-    import httpx
 
-    feishu_membership.clear_feishu_tenant_token_cache()
-    fake_creds = create_autospec(
-        feishu_membership._resolve_feishu_app_credentials_dict,
-        return_value={"DALTON_FEISHU_APP_ID": "cli_cache", "DALTON_FEISHU_APP_SECRET": "sec_cache"},
+    from src.dalton.feishu import FeishuBridgeError
+
+    # Gateway answers map to member / not_member / check_unavailable.
+    bridge = create_autospec(feishu_membership.post_bridge_feishu)
+    monkeypatch.setattr(feishu_membership, "post_bridge_feishu", bridge)
+    bridge.return_value = {"ok": True, "is_member": False}
+    assert (await feishu_membership._verify_feishu_chat_member_detailed("oc_group_auth_1", "ou_chao_open_1"))[1] == "not_member"
+    bridge.side_effect = FeishuBridgeError("bridge_unreachable")
+    ok_down, status_down, msg_down = await feishu_membership._verify_feishu_chat_member_detailed(
+        "oc_group_auth_1", "ou_chao_open_1"
     )
-    client_mock = create_autospec(httpx.AsyncClient, instance=True)
-    client_mock.__aenter__.return_value = client_mock
-    client_mock.__aexit__.return_value = False
-
-    tok_resp = create_autospec(httpx.Response, instance=True)
-    tok_resp.status_code = 200
-    tok_resp.json.return_value = {"code": 0, "tenant_access_token": "t-cached", "expire": 7200}
-
-    mem_resp = create_autospec(httpx.Response, instance=True)
-    mem_resp.status_code = 200
-    mem_resp.json.return_value = {"code": 0, "data": {"has_more": False, "items": [{"member_id": "ou_chao_open_1"}]}}
-    client_mock.post.return_value = tok_resp
-    client_mock.get.return_value = mem_resp
-
-    # Two calls with token cache enabled -> only 1 token POST!
-    ok1, _ = await feishu_membership.verify_feishu_chat_member(
-        "oc_group_auth_1",
-        "ou_chao_open_1",
-        get_credentials_fn=fake_creds,
-        http_client_factory=lambda **kw: client_mock,
-        use_token_cache=True,
-    )
-    ok2, _ = await feishu_membership.verify_feishu_chat_member(
-        "oc_group_auth_2",
-        "ou_chao_open_1",
-        get_credentials_fn=fake_creds,
-        http_client_factory=lambda **kw: client_mock,
-        use_token_cache=True,
-    )
-    assert ok1 is True and ok2 is True
-    assert client_mock.post.await_count == 1
-    feishu_membership.clear_feishu_tenant_token_cache()
+    assert (ok_down, status_down) == (False, "check_unavailable")
+    assert "无法连接渠道网关" in (msg_down or "")
+    bridge.side_effect = None
+    bridge.return_value = {"ok": False, "error": "feishu_not_configured"}
+    assert (await feishu_membership._verify_feishu_chat_member_detailed("oc_group_auth_1", "ou_chao_open_1"))[1] == "check_unavailable"
 
     # get(automation_id=None) skips Feishu membership calls; total timeout marks check_timeout
     mocks = _patch_common_set_deps(monkeypatch, tmp_path=tmp_path, tier="internal")
@@ -6175,3 +6128,59 @@ async def test_general_card_report_profile_inference_skill_bypass_group_confirm_
     assert "collapsible_panel" not in guide_text
     assert "按常规方式失败退出" not in guide_text
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["everflow", "core"])
+async def test_get_config_checks_one_group_once_for_both_binding_forms(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    profile: str,
+) -> None:
+    """``feishu:oc_x`` and ``feishu:chat:oc_x`` bindings share one check and one answer.
+
+    A three-part binding is checked like any other. With the Feishu channel off
+    (core form) no membership check runs and nothing reaches the gateway.
+    """
+    monkeypatch.setenv("DALTON_PROFILE", profile)
+    mocks = _patch_common_set_deps(monkeypatch, tmp_path=tmp_path, tier="internal")
+    for name in ("resolve_dalton_notify_overrides", "resolve_dalton_notify_routes"):
+        monkeypatch.setattr(rd_svc, name, create_autospec(getattr(rd_svc, name), return_value={}))
+    two_part = {
+        "platform": "feishu",
+        "chat_address": "feishu:oc_group_auth_1",
+        "chat_name": "Research Group 1",
+        "workspace_id": None,
+        "bound_by_user_id": _ADMIN,
+        "target": _FEISHU_CHAT_AUTH,
+    }
+    three_part = dict(two_part, chat_address=_FEISHU_CHAT_AUTH)
+    other_three_part = dict(
+        two_part,
+        chat_address="feishu:chat:oc_group_auth_2",
+        chat_name="Research Group 2",
+        target="feishu:chat:oc_group_auth_2",
+    )
+    # Already replaced by ``_patch_common_set_deps``.
+    rd_svc.list_authorized_group_bindings.return_value = [two_part, three_part, other_three_part]
+    bridge = create_autospec(feishu_membership.post_bridge_feishu)
+    monkeypatch.setattr(feishu_membership, "post_bridge_feishu", bridge)
+
+    res = await rd_svc.get_report_delivery_config(caller_user_id=_OWNER, automation_id=_AUTO_UUID)
+
+    groups = res["available_group_targets"]
+    assert [g["target"] for g in groups] == [
+        _FEISHU_CHAT_AUTH,
+        _FEISHU_CHAT_AUTH,
+        "feishu:chat:oc_group_auth_2",
+    ]
+    bridge.assert_not_awaited()
+    if profile == "core":
+        assert {(g["selectable"], g["membership_status"]) for g in groups} == {
+            (False, "admin_only_channel")
+        }
+        mocks["verify_member"].assert_not_awaited()
+        return
+    assert all(g["selectable"] is True and g["membership_status"] == "member" for g in groups)
+    checked_chats = sorted(call.args[0] for call in mocks["verify_member"].await_args_list)
+    assert checked_chats == ["oc_group_auth_1", "oc_group_auth_2"]
