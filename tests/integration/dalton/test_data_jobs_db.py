@@ -42,6 +42,7 @@ from src.dalton.data_jobs.scheduler import (
     start_claimed_container_run,
     try_scheduler_lock,
 )
+from tests.fakes.notify_sender import post_notify_spec
 
 pytestmark = pytest.mark.integration
 
@@ -901,7 +902,6 @@ async def test_pending_dispatch_run_notification_writes_deliveries_and_terminal_
     import src.dalton.notify.dispatch as dispatch_mod
     from src.dalton.data_jobs.scheduler import dispatch_pending_data_task_notifications
     from src.dalton.notify.dispatch import (
-        post_bridge_notify,
         retry_failed_notify_deliveries,
     )
     from src.server.database.user import upsert_user_preferences
@@ -1070,7 +1070,7 @@ async def test_pending_dispatch_run_notification_writes_deliveries_and_terminal_
                 "results": [{"target": t, "ok": True}],
             }
 
-        post_double = create_autospec(post_bridge_notify, side_effect=_fake_post_bridge)
+        post_double = create_autospec(post_notify_spec, side_effect=_fake_post_bridge)
 
         outcomes = await dispatch_pending_data_task_notifications(
             admin_conn,
@@ -1119,8 +1119,10 @@ async def test_pending_dispatch_run_notification_writes_deliveries_and_terminal_
         )
 
         # Now run retry_failed_notify_deliveries against real Postgres (LEFT JOIN automations is NULL)
-        retry_post_double = create_autospec(
-            post_bridge_notify,
+        from src.dalton.notify.channel_transport import post_data_task_gateway_notify
+
+        retry_gateway_double = create_autospec(
+            post_data_task_gateway_notify,
             return_value={
                 "ok": True,
                 "status_code": 200,
@@ -1128,7 +1130,7 @@ async def test_pending_dispatch_run_notification_writes_deliveries_and_terminal_
             },
         )
         retried_sent = await retry_failed_notify_deliveries(
-            post_notify_fn=retry_post_double,
+            data_task_notify_fn=retry_gateway_double,
         )
         assert retried_sent >= 1
 
@@ -1147,7 +1149,7 @@ async def test_pending_dispatch_run_notification_writes_deliveries_and_terminal_
         assert retried_row["attempt_count"] == 2
 
         # Next scheduler tick aggregates the now-all-sent delivery rows to 'dispatched' without re-sending
-        followup_post_double = create_autospec(post_bridge_notify)
+        followup_post_double = create_autospec(post_notify_spec)
         followup_outcomes = await dispatch_pending_data_task_notifications(
             admin_conn,
             lock_conn=lock_conn,
@@ -1199,7 +1201,7 @@ async def test_pr04_failover_aggregates_existing_sent_deliveries_without_reclaim
     import src.dalton.llm.model_prefs as model_prefs_mod
     import src.dalton.notify.dispatch as dispatch_mod
     from src.dalton.data_jobs.scheduler import dispatch_pending_data_task_notifications
-    from src.dalton.notify.dispatch import claim_target_delivery, post_bridge_notify
+    from src.dalton.notify.dispatch import claim_target_delivery
     from src.server.database.user import upsert_user_preferences
 
     dsn = migrated_data_jobs_dsn
@@ -1352,7 +1354,7 @@ async def test_pr04_failover_aggregates_existing_sent_deliveries_without_reclaim
             claim_target_delivery,
             side_effect=claim_target_delivery,
         )
-        post_double = create_autospec(post_bridge_notify)
+        post_double = create_autospec(post_notify_spec)
 
         outcomes = await dispatch_pending_data_task_notifications(
             admin_conn,
@@ -1436,7 +1438,6 @@ async def test_manual_run_while_disabled_claims_succeeds_with_preview_only_and_z
         enqueue_manual_task_run,
         execute_claimed_container_run,
     )
-    from src.dalton.notify.dispatch import post_bridge_notify
 
     dsn = migrated_data_jobs_dsn
     admin_conn = await psycopg.AsyncConnection.connect(dsn, autocommit=True)
@@ -1528,7 +1529,7 @@ async def test_manual_run_while_disabled_claims_succeeds_with_preview_only_and_z
         assert committed is True
         assert cf is None
 
-        post_double = create_autospec(post_bridge_notify)
+        post_double = create_autospec(post_notify_spec)
         dispatched = await dispatch_pending_data_task_notifications(
             admin_conn,
             lock_conn=lock_conn,

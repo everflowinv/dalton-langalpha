@@ -850,7 +850,6 @@ async def test_real_settlement_tool_only_placeholder_excerpt_skips_notify_empty_
     post_fn = AsyncMock(return_value={"ok": True})
     claim_fn = AsyncMock(return_value=True)
     mark_fn = AsyncMock()
-    monkeypatch.setattr(notify_dispatch, "post_bridge_notify", post_fn)
     monkeypatch.setattr(notify_dispatch, "claim_target_delivery", claim_fn)
     monkeypatch.setattr(notify_dispatch, "mark_target_delivery", mark_fn)
     monkeypatch.setattr(

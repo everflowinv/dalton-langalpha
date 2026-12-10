@@ -83,6 +83,7 @@ from src.server.services.runs import restart_drain as restart_drain_mod
 from src.server.utils.api import get_current_user_id
 from src.tools.messaging import tools as messaging_tools_mod
 from src.utils.cache import redis_cache as redis_cache_mod
+from tests.fakes.notify_sender import post_notify_spec
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DALTON_TOOLS_DIR = REPO_ROOT / "src" / "dalton" / "tools"
@@ -1778,11 +1779,7 @@ class TestBackendCapabilityPruning:
         )
         assert resp_consume.status_code == 404
 
-        # 3) post_bridge_notify and channel_transport refuse feishu target without HTTP call
-        res_bridge = await dispatch_mod.post_bridge_notify(["feishu:user:ou_1"], "hello")
-        assert res_bridge["ok"] is False
-        assert res_bridge["error_code"] == "capability_disabled"
-
+        # 3) channel_transport refuses feishu target without HTTP call
         res_gw = await transport_mod.post_automation_gateway_notify(
             "00000000-0000-0000-0000-000000000001",
             target="feishu:user:ou_1",
@@ -1837,7 +1834,7 @@ class TestBackendCapabilityPruning:
             is_admin_fn=create_autospec(dispatch_mod._default_notify_admin, return_value=False),
             claim_target_fn=create_autospec(dispatch_mod.claim_target_delivery, side_effect=_fake_claim),
             mark_target_fn=create_autospec(dispatch_mod.mark_target_delivery, side_effect=_fake_mark),
-            post_notify_fn=create_autospec(dispatch_mod.post_bridge_notify, side_effect=_fake_post),
+            post_notify_fn=create_autospec(post_notify_spec, side_effect=_fake_post),
             get_verdict_fn=create_autospec(dispatch_mod.get_verdict_for_execution, return_value=None),
         )
         assert sent_only_feishu is False
@@ -1864,7 +1861,7 @@ class TestBackendCapabilityPruning:
             is_admin_fn=create_autospec(dispatch_mod._default_notify_admin, return_value=False),
             claim_target_fn=create_autospec(dispatch_mod.claim_target_delivery, side_effect=_fake_claim),
             mark_target_fn=create_autospec(dispatch_mod.mark_target_delivery, side_effect=_fake_mark),
-            post_notify_fn=create_autospec(dispatch_mod.post_bridge_notify, side_effect=_fake_post),
+            post_notify_fn=create_autospec(post_notify_spec, side_effect=_fake_post),
             get_verdict_fn=create_autospec(dispatch_mod.get_verdict_for_execution, return_value=None),
         )
         assert sent_mixed is True
@@ -2188,10 +2185,6 @@ class TestBackendCapabilityPruning:
         _clean_cap_env(monkeypatch, app_env="core")
         http_guard = _install_no_outbound_http_guard(monkeypatch)
 
-        res_bridge = await dispatch_mod.post_bridge_notify(["feishu:user:ou_1"], "hello")
-        assert res_bridge["ok"] is False
-        assert res_bridge["error_code"] == "capability_disabled"
-
         res_dt = await transport_mod.dispatch_data_task_target_via_gateway(
             run_id="run-1",
             target="feishu:user:ou_1",
@@ -2411,13 +2404,27 @@ class TestBackendCapabilityPruning:
             create_autospec(dispatch_mod.get_db_connection, side_effect=_conn_ctx),
         )
 
-        dummy_post = create_autospec(dispatch_mod.post_bridge_notify, return_value={"ok": True, "results": []})
+        async def _no_reconcile(**kwargs: Any) -> int:
+            return 0
+
+        from src.dalton.database import automation_notifications as auto_notify_db
+
+        monkeypatch.setattr(
+            auto_notify_db,
+            "reconcile_uncertain_automation_notify_deliveries",
+            create_autospec(
+                auto_notify_db.reconcile_uncertain_automation_notify_deliveries,
+                return_value=0,
+            ),
+        )
 
         # 1) Everflow (all channels enabled): no channel exclusion clause added (exact original SQL)
         _clean_cap_env(monkeypatch, app_env="dalton")
         assert disabled_channel_names() == []
         executed_queries.clear()
-        await dispatch_mod.retry_failed_notify_deliveries(post_notify_fn=dummy_post, limit=5)
+        await dispatch_mod.retry_failed_notify_deliveries(
+            reconcile_data_tasks_fn=_no_reconcile, limit=5
+        )
         assert len(executed_queries) >= 1
         ef_sql, ef_params = executed_queries[0]
         assert "LOWER(COALESCE(d.channel, '')) <> ALL" not in ef_sql
@@ -2427,7 +2434,9 @@ class TestBackendCapabilityPruning:
         monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "false")
         assert disabled_channel_names() == ["feishu"]
         executed_queries.clear()
-        await dispatch_mod.retry_failed_notify_deliveries(post_notify_fn=dummy_post, limit=5)
+        await dispatch_mod.retry_failed_notify_deliveries(
+            reconcile_data_tasks_fn=_no_reconcile, limit=5
+        )
         assert len(executed_queries) >= 1
         filtered_sql, filtered_params = executed_queries[0]
         excl_idx = filtered_sql.index("LOWER(COALESCE(d.channel, '')) <> ALL(%s)")
@@ -2574,57 +2583,6 @@ class TestBackendCapabilityPruning:
         assert "weixin" not in body["identities"]
         assert "weixin_account" not in body
         assert "feishu" in body["bindings"]
-
-    @pytest.mark.asyncio
-    async def test_post_bridge_notify_checks_per_target_without_dual_master_gate(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Round 3 Item 7 (grok rem 2): post_bridge_notify filters targets per channel instead of requiring both master switches upfront."""
-        # 1) Bridge ON + Feishu OFF + Discord ON -> sends ONLY Discord target
-        _clean_cap_env(monkeypatch, app_env="dalton")
-        monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "false")
-        posted_bodies: list[dict[str, Any]] = []
-
-        async def _fake_post(self: Any, url: str, *, json: Any = None, **kwargs: Any) -> httpx.Response:
-            posted_bodies.append(dict(json or {}))
-            return httpx.Response(
-                200,
-                json={"ok": True, "results": [{"target": t, "ok": True} for t in (json or {}).get("targets", [])]},
-            )
-
-        monkeypatch.setattr(
-            httpx.AsyncClient,
-            "post",
-            create_autospec(httpx.AsyncClient.post, side_effect=_fake_post),
-        )
-        res_partial = await dispatch_mod.post_bridge_notify(
-            ["feishu:user:ou_1", "discord:user:999"],
-            "hello",
-        )
-        assert res_partial["ok"] is True
-        assert len(posted_bodies) == 1
-        assert posted_bodies[0]["targets"] == ["discord:user:999"]
-
-        # 2) Bridge ON + Channel gateway OFF -> per-target results report capability_disabled, 0 HTTP calls
-        _clean_cap_env(monkeypatch, app_env="dalton")
-        monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "false")
-        http_guard = _install_no_outbound_http_guard(monkeypatch)
-        res_gw_off = await dispatch_mod.post_bridge_notify(["feishu:user:ou_1"], "hello")
-        assert res_gw_off["ok"] is False
-        assert res_gw_off["error_code"] == "capability_disabled"
-        assert res_gw_off["results"] == [
-            {"target": "feishu:user:ou_1", "ok": False, "error": "capability_disabled"}
-        ]
-        assert http_guard.call_count == 0
-
-        # 3) Bridge OFF + Channel gateway ON -> capability_disabled, 0 HTTP calls
-        _clean_cap_env(monkeypatch, app_env="dalton")
-        monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "false")
-        res_br_off = await dispatch_mod.post_bridge_notify(["discord:user:999"], "hello")
-        assert res_br_off["ok"] is False
-        assert res_br_off["error_code"] == "capability_disabled"
-        assert http_guard.call_count == 0
 
 
 # ---------------------------------------------------------------------------

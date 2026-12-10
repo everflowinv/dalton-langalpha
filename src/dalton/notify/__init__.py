@@ -16,7 +16,6 @@ from src.dalton.notify.dispatch import (
     mark_target_delivery,
     on_automation_settled,
     populate_automation_notify_state,
-    post_bridge_notify,
     resolve_automation_notify_state,
     retry_failed_notify_deliveries,
 )
@@ -37,7 +36,6 @@ __all__ = [
     "mark_target_delivery",
     "on_automation_settled",
     "populate_automation_notify_state",
-    "post_bridge_notify",
     "resolve_automation_notify_state",
     "retry_failed_notify_deliveries",
 ]

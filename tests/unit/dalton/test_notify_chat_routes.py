@@ -67,7 +67,6 @@ from src.dalton.notify.dispatch import (  # noqa: E402
     evaluate_user_notify_eligibility,
     mark_target_delivery,
     on_automation_settled,
-    post_bridge_notify,
     resolve_dalton_notify_enabled,
     resolve_dalton_notify_overrides,
     resolve_dalton_notify_targets,
@@ -77,6 +76,7 @@ from src.dalton.notify.dispatch import (  # noqa: E402
 from src.dalton.settings import get_dalton_frontend_url  # noqa: E402
 from src.llms.preferences import TuningError  # noqa: E402
 import src.server.database.pool as pool_mod  # noqa: E402
+from tests.fakes.notify_sender import post_notify_spec
 
 _REAL_CLAIM_WITH_ATTEMPT = dispatch_mod.claim_target_delivery_with_attempt
 _REAL_GATEWAY_NOTIFY = dispatch_mod.post_automation_gateway_notify
@@ -586,7 +586,7 @@ async def test_on_automation_settled_delivers_route_personal_plus_group() -> Non
         posted.append(list(send_targets))
         return {"ok": True, "results": [{"target": t, "ok": True} for t in send_targets]}
 
-    post_fn = create_autospec(post_bridge_notify, side_effect=_fake_post)
+    post_fn = create_autospec(post_notify_spec, side_effect=_fake_post)
 
     pushed = await on_automation_settled(
         automation={"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-pm"},
@@ -680,7 +680,24 @@ async def test_retry_path_applies_the_same_route_rule(
         return True
 
     mark_fn = create_autospec(mark_target_delivery, side_effect=_fake_mark)
-    post_fn = create_autospec(post_bridge_notify, return_value={"ok": True})
+    from src.dalton.database import automation_notifications as auto_notify_db
+    from src.dalton.notify import channel_transport as transport_mod
+
+    monkeypatch.setattr(
+        auto_notify_db,
+        "reconcile_uncertain_automation_notify_deliveries",
+        create_autospec(
+            auto_notify_db.reconcile_uncertain_automation_notify_deliveries,
+            return_value=0,
+        ),
+    )
+    post_fn = create_autospec(
+        transport_mod.post_automation_gateway_notify, return_value={"ok": True}
+    )
+    monkeypatch.setattr(dispatch_mod, "post_automation_gateway_notify", post_fn)
+
+    async def _no_reconcile(**_kwargs: Any) -> int:
+        return 0
 
     fns = _route_test_fns(
         targets=["feishu:user:ou_a_id"],
@@ -688,7 +705,7 @@ async def test_retry_path_applies_the_same_route_rule(
     )
     member_fn = create_autospec(resolve_dalton_notify_enabled, return_value=False)
     sent = await retry_failed_notify_deliveries(
-        post_notify_fn=post_fn,
+        reconcile_data_tasks_fn=_no_reconcile,
         mark_delivery_fn=mark_fn,
         resolve_enabled_fn=fns[0],
         resolve_overrides_fn=fns[1],
@@ -2449,7 +2466,7 @@ async def test_dalton_notify_settings_test_sends_only_to_routed_targets(
 
     _route_notify_test_via_gateway(
         monkeypatch,
-        create_autospec(post_bridge_notify, side_effect=_fake_bridge_post),
+        create_autospec(post_notify_spec, side_effect=_fake_bridge_post),
     )
 
     tool = create_notify_tools()[0]
@@ -2520,7 +2537,7 @@ async def test_hitl_confirm_payload_shape_and_decision_approve_reject_for_all_th
     _route_notify_test_via_gateway(
         monkeypatch,
         create_autospec(
-            post_bridge_notify,
+            post_notify_spec,
             return_value={
                 "ok": True,
                 "results": [
@@ -2658,7 +2675,7 @@ async def test_custom_automation_with_group_route_pushes_on_settled_and_unrouted
         posted_batches.append((list(send_targets), text, card))
         return {"ok": True, "results": [{"target": t, "ok": True} for t in send_targets]}
 
-    post_fn = create_autospec(post_bridge_notify, side_effect=_fake_post)
+    post_fn = create_autospec(post_notify_spec, side_effect=_fake_post)
 
     # 1. Unrouted custom automation -> does not push even when user has personal targets
     fns_unrouted = _route_test_fns(targets=personal, routes={})
@@ -2770,12 +2787,9 @@ async def test_set_route_rejects_excluded_automations_and_test_requires_explicit
         side_effect=AssertionError("hitl_confirm must not be called"),
     )
     monkeypatch.setattr(notify_tools_mod, "hitl_confirm", confirm_spy)
-    post_spy = create_autospec(
-        post_bridge_notify,
-        side_effect=AssertionError("post_bridge_notify must not be called"),
-    )
-    monkeypatch.setattr(dispatch_mod, "post_bridge_notify", post_spy)
 
+    gateway_test_spy = create_autospec(dispatch_mod.send_dalton_notify_test)
+    monkeypatch.setattr(notify_tools_mod, "send_dalton_notify_test", gateway_test_spy)
     tool = create_notify_tools()[0]
     cfg = {"configurable": {"user_id": "u-internal"}}
 
@@ -2811,7 +2825,7 @@ async def test_set_route_rejects_excluded_automations_and_test_requires_explicit
         == "该任务尚未单独设置推送目标（或当前已设为不推送），请先设置定时任务推送（action='set_route'）后再发送测试推送"
     )
     confirm_spy.assert_not_called()
-    post_spy.assert_not_called()
+    gateway_test_spy.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -3179,7 +3193,7 @@ async def test_custom_automation_routes_and_switches_keyed_by_id_same_name_and_c
         posted_targets.append(list(send_targets))
         return {"ok": True, "results": [{"target": t, "ok": True} for t in send_targets]}
 
-    post_fn = create_autospec(post_bridge_notify, side_effect=_fake_post)
+    post_fn = create_autospec(post_notify_spec, side_effect=_fake_post)
 
     routes_now = dict(stored_prefs["model_preference"]["dalton_notify_routes"])
     overrides_now = dict(stored_prefs["model_preference"]["dalton_notify_overrides"])
@@ -3364,21 +3378,8 @@ async def test_hitl_confirm_token_rejects_label_change_route_change_task_recreat
     )
     monkeypatch.setattr(groups_mod, "discover_feishu_notify_groups", discover_mock)
     monkeypatch.setattr(notify_tools_mod, "discover_feishu_notify_groups", discover_mock)
-
-    sent_targets: list[str] = []
-
-    async def _fake_bridge_post(
-        targets: list[str], text: str, card: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
-        _ = (text, card)
-        sent_targets.extend(targets)
-        return {"ok": True, "results": [{"target": t, "ok": True} for t in targets]}
-
-    monkeypatch.setattr(
-        dispatch_mod,
-        "post_bridge_notify",
-        create_autospec(post_bridge_notify, side_effect=_fake_bridge_post),
-    )
+    gateway_test_spy = create_autospec(dispatch_mod.send_dalton_notify_test)
+    monkeypatch.setattr(notify_tools_mod, "send_dalton_notify_test", gateway_test_spy)
 
     tool = create_notify_tools()[0]
     cfg = {"configurable": {"user_id": "u-internal"}}
@@ -3474,7 +3475,7 @@ async def test_hitl_confirm_token_rejects_label_change_route_change_task_recreat
     assert "原任务" not in res_test_changed["error"]
     assert res_test_changed["current_targets"] == ["feishu:chat:oc_g2_id"]
     assert "old_targets" not in res_test_changed
-    assert sent_targets == []
+    gateway_test_spy.assert_not_called()
 
     # 3. Waiting for set_route confirmation, task is renamed and a new task with the same name is created -> approve refuses write
     def _confirm_with_task_rename_and_recreate(
@@ -3568,7 +3569,7 @@ async def test_hitl_confirm_token_rejects_label_change_route_change_task_recreat
                 in res_missing_tok["error"]
             )
     assert upserted == []
-    assert sent_targets == []
+    gateway_test_spy.assert_not_called()
 
     # 5. Unchanged content with matching confirm_token -> normal execution succeeds
     monkeypatch.setattr(
@@ -3686,23 +3687,10 @@ async def test_hitl_confirm_rerun_from_top_with_stale_token_reports_only_current
         groups_mod.discover_feishu_notify_groups,
         return_value=discovered_groups,
     )
+    gateway_test_spy = create_autospec(dispatch_mod.send_dalton_notify_test)
+    monkeypatch.setattr(notify_tools_mod, "send_dalton_notify_test", gateway_test_spy)
     monkeypatch.setattr(groups_mod, "discover_feishu_notify_groups", discover_mock)
     monkeypatch.setattr(notify_tools_mod, "discover_feishu_notify_groups", discover_mock)
-
-    sent_targets: list[str] = []
-
-    async def _fake_bridge_post(
-        targets: list[str], text: str, card: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
-        _ = (text, card)
-        sent_targets.extend(targets)
-        return {"ok": True, "results": [{"target": t, "ok": True} for t in targets]}
-
-    monkeypatch.setattr(
-        dispatch_mod,
-        "post_bridge_notify",
-        create_autospec(post_bridge_notify, side_effect=_fake_bridge_post),
-    )
 
     tool = create_notify_tools()[0]
     cfg = {"configurable": {"user_id": "u-internal"}}
@@ -3755,7 +3743,7 @@ async def test_hitl_confirm_rerun_from_top_with_stale_token_reports_only_current
     )
     res_resume_test = json.loads(cmd_resume_test.update["messages"][0].content)
     assert res_resume_test["success"] is False
-    assert sent_targets == []
+    gateway_test_spy.assert_not_called()
     assert (
         res_resume_test["error"]
         == "确认期间任务或推送目标发生变化（或确认校验未通过），已取消本次操作。当前状态：任务 Morning Macro Digest（任务 ID：a-rerun-1）→ 目标：feishu:chat:oc_g2_id。如需继续请重新发起。"

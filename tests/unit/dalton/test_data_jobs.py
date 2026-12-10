@@ -85,6 +85,7 @@ from src.dalton.settings import (
     get_data_task_min_free_mem_mb,
     is_data_jobs_enabled,
 )
+from tests.fakes.notify_sender import post_notify_spec
 
 # Everflow manifest job keys used throughout these tests.
 T1_JOB_KEY = "bbg-data-pull-asia"
@@ -4631,7 +4632,6 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
         claim_target_delivery,
         evaluate_user_notify_eligibility,
         mark_target_delivery,
-        post_bridge_notify,
     )
 
     from src.dalton import access_tiers as access_tiers_mod
@@ -4717,7 +4717,7 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
         return_value=(True, None, ["feishu:ou_pm", "feishu:chat:oc_alert"]),
     )
     post_mock_1 = create_autospec(
-        post_bridge_notify,
+        post_notify_spec,
         side_effect=lambda targets, text, card=None: {
             "ok": True,
             "status_code": 200,
@@ -4800,7 +4800,7 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
             "results": [{"target": t, "ok": False, "status": "skipped", "reason": "target_removed"}],
         }
 
-    post_mock_2 = create_autospec(post_bridge_notify, side_effect=_post_mixed)
+    post_mock_2 = create_autospec(post_notify_spec, side_effect=_post_mixed)
     lock_conn_2, _ = _make_autospec_db([{"fetchone": (1,)} for _ in range(12)])
     conn_2, state_2 = _make_autospec_db([{"rowcount": 1}])
 
@@ -4837,7 +4837,7 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
         evaluate_user_notify_eligibility,
         return_value=(False, "toggle_off", ["feishu:ou_muted"]),
     )
-    post_mock_3 = create_autospec(post_bridge_notify)
+    post_mock_3 = create_autospec(post_notify_spec)
     lock_conn_3, _ = _make_autospec_db([{"fetchone": (1,)} for _ in range(8)])
     conn_3, state_3 = _make_autospec_db([{"rowcount": 1}])
 
@@ -4861,14 +4861,14 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
     ]
     assert state_3["executed"][-1][1]["notify_status"] == "skipped"
 
-    # Case 4: Losing scheduler lock before post_bridge_notify aborts before external HTTP call
+    # Case 4: Losing scheduler lock before the notify send aborts before external HTTP call
     run_id_4 = "44444444-4444-4444-4444-444444444444"
-    post_mock_4 = create_autospec(post_bridge_notify)
+    post_mock_4 = create_autospec(post_notify_spec)
     lock_conn_4, _ = _make_autospec_db(
         [
             {"fetchone": (1,)},  # before evaluate_user_notify_eligibility
             {"fetchone": (1,)},  # before claim_target_delivery
-            {"fetchone": None},  # lock lost before post_bridge_notify!
+            {"fetchone": None},  # lock lost before the notify send!
         ]
     )
     conn_4, _ = _make_autospec_db([])
@@ -4890,7 +4890,7 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
     # Case 5 (Item 2): Task disabled (enabled=False or notify_enabled=False) -> marked 'skipped', not sent
     run_id_disabled = "55555555-5555-5555-5555-555555555555"
     run_id_notify_off = "55555555-5555-5555-5555-555555555556"
-    post_mock_disabled = create_autospec(post_bridge_notify)
+    post_mock_disabled = create_autospec(post_notify_spec)
     claim_mock_disabled = create_autospec(claim_target_delivery)
     lock_conn_5, _ = _make_autospec_db([{"fetchone": (1,)} for _ in range(6)])
     conn_5, state_5 = _make_autospec_db(
@@ -4938,7 +4938,7 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
 
     # Case 6 (Item 7): Non-T27/T32 task missing outbox does NOT fall back to log_tail; marks 'skipped' (outbox_missing)
     run_id_no_outbox = "66666666-6666-6666-6666-666666666666"
-    post_mock_6 = create_autospec(post_bridge_notify)
+    post_mock_6 = create_autospec(post_notify_spec)
     claim_mock_6 = create_autospec(claim_target_delivery)
     lock_conn_6, _ = _make_autospec_db([{"fetchone": (1,)} for _ in range(4)])
     conn_6, state_6 = _make_autospec_db([{"rowcount": 1}])
@@ -4978,7 +4978,7 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
 
     fetch_mock_7 = create_autospec(fetch_execution_deliveries, side_effect=_fetch_deliv_7)
     claim_unclaimed = create_autospec(claim_target_delivery, return_value=False)
-    post_mock_7 = create_autospec(post_bridge_notify)
+    post_mock_7 = create_autospec(post_notify_spec)
     lock_conn_7a, _ = _make_autospec_db([{"fetchone": (1,)} for _ in range(8)])
     conn_7a, state_7a = _make_autospec_db([{"rowcount": 1}])
 
@@ -5039,7 +5039,7 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
     claim_mock_7b = create_autospec(claim_target_delivery, side_effect=_claim_and_update_7b)
     mark_mock_7b = create_autospec(mark_target_delivery, side_effect=_mark_and_update_7b)
     post_mock_7b = create_autospec(
-        post_bridge_notify,
+        post_notify_spec,
         side_effect=lambda targets, text, card=None: {
             "ok": True,
             "status_code": 200,
@@ -5075,7 +5075,7 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
     persisted_rows_7["feishu", "feishu:ou_pm"] = "sent"
     persisted_rows_7["feishu", "feishu:chat:oc_alert"] = "skipped"
     claim_mock_7c = create_autospec(claim_target_delivery)
-    post_mock_7c = create_autospec(post_bridge_notify)
+    post_mock_7c = create_autospec(post_notify_spec)
     lock_conn_7c, _ = _make_autospec_db([{"fetchone": (1,)} for _ in range(6)])
     conn_7c, state_7c = _make_autospec_db([{"rowcount": 1}])
     status_7c = await dispatch_data_task_run_notification(
@@ -5100,7 +5100,7 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
     persisted_rows_7["feishu", "feishu:ou_pm"] = "skipped"
     persisted_rows_7["feishu", "feishu:chat:oc_alert"] = "skipped"
     claim_mock_7d = create_autospec(claim_target_delivery)
-    post_mock_7d = create_autospec(post_bridge_notify)
+    post_mock_7d = create_autospec(post_notify_spec)
     lock_conn_7d, _ = _make_autospec_db([{"fetchone": (1,)} for _ in range(6)])
     conn_7d, state_7d = _make_autospec_db([{"rowcount": 1}])
     status_7d = await dispatch_data_task_run_notification(
@@ -5125,7 +5125,7 @@ async def test_pr04_scheduler_notify_dispatch_target_transitions_and_terminal_st
     persisted_rows_7["feishu", "feishu:ou_pm"] = "sent"
     persisted_rows_7["feishu", "feishu:chat:oc_alert"] = "failed"
     claim_mock_7e = create_autospec(claim_target_delivery, return_value=False)
-    post_mock_7e = create_autospec(post_bridge_notify)
+    post_mock_7e = create_autospec(post_notify_spec)
     lock_conn_7e, _ = _make_autospec_db([{"fetchone": (1,)} for _ in range(6)])
     conn_7e, state_7e = _make_autospec_db([{"rowcount": 1}])
     status_7e = await dispatch_data_task_run_notification(
@@ -5153,7 +5153,6 @@ async def test_pr04_retry_failed_notify_deliveries_reconstructs_data_task_on_nul
     from src.dalton.notify.dispatch import (
         _reconstruct_automation_from_delivery_row,
         mark_target_delivery,
-        post_bridge_notify,
         resolve_dalton_notify_enabled,
         resolve_dalton_notify_overrides,
         resolve_dalton_notify_routes,
@@ -5238,8 +5237,32 @@ async def test_pr04_retry_failed_notify_deliveries_reconstructs_data_task_on_nul
         create_autospec(real_get_db_connection, side_effect=_fake_get_db_conn),
     )
 
+    from src.dalton.database import automation_notifications as auto_notify_db
+    from src.dalton.database import data_task_notifications as data_notify_db
+    from src.dalton.notify.channel_transport import post_data_task_gateway_notify
+
+    monkeypatch.setattr(
+        auto_notify_db,
+        "reconcile_uncertain_automation_notify_deliveries",
+        create_autospec(
+            auto_notify_db.reconcile_uncertain_automation_notify_deliveries,
+            return_value=0,
+        ),
+    )
+    monkeypatch.setattr(
+        data_notify_db,
+        "reconcile_single_data_task_delivery_row",
+        create_autospec(
+            data_notify_db.reconcile_single_data_task_delivery_row,
+            return_value=False,
+        ),
+    )
+
+    async def _no_reconcile(**_kwargs: Any) -> int:
+        return 0
+
     post_fn = create_autospec(
-        post_bridge_notify,
+        post_data_task_gateway_notify,
         return_value={
             "ok": True,
             "status_code": 200,
@@ -5263,7 +5286,8 @@ async def test_pr04_retry_failed_notify_deliveries_reconstructs_data_task_on_nul
     is_admin_fn = create_autospec(_is_admin, return_value=True)
 
     sent = await retry_failed_notify_deliveries(
-        post_notify_fn=post_fn,
+        data_task_notify_fn=post_fn,
+        reconcile_data_tasks_fn=_no_reconcile,
         mark_delivery_fn=mark_fn,
         resolve_enabled_fn=enabled_fn,
         resolve_overrides_fn=overrides_fn,
@@ -5272,11 +5296,9 @@ async def test_pr04_retry_failed_notify_deliveries_reconstructs_data_task_on_nul
         is_admin_fn=is_admin_fn,
     )
     assert sent == 1
-    post_fn.assert_awaited_once_with(
-        ["feishu:chat:oc_market_alert"],
-        "SoftBank NAV Alert",
-        card={"schema": "2.0", "header": {"title": {"content": "NAV"}}},
-    )
+    post_fn.assert_awaited_once()
+    assert post_fn.await_args.args == (["feishu:chat:oc_market_alert"],)
+    assert post_fn.await_args.kwargs["run_id"] == "run-data-retry-1"
     mark_fn.assert_awaited_once_with(
         "run-data-retry-1",
         "feishu",
@@ -5327,11 +5349,12 @@ async def test_pr04_retry_failed_notify_deliveries_reconstructs_data_task_on_nul
             real_get_db_connection, side_effect=_fake_get_disabled_db_conn
         ),
     )
-    post_fn_disabled = create_autospec(post_bridge_notify)
+    post_fn_disabled = create_autospec(post_data_task_gateway_notify)
     mark_fn_disabled = create_autospec(mark_target_delivery, return_value=True)
 
     sent_disabled = await retry_failed_notify_deliveries(
-        post_notify_fn=post_fn_disabled,
+        data_task_notify_fn=post_fn_disabled,
+        reconcile_data_tasks_fn=_no_reconcile,
         mark_delivery_fn=mark_fn_disabled,
         resolve_enabled_fn=enabled_fn,
         resolve_overrides_fn=overrides_fn,
@@ -6946,7 +6969,7 @@ def test_pr12_feishu_send_card_overlay_no_direct_send_and_dry_run_parity(
 
 
 @pytest.mark.asyncio
-async def test_pr12_dispatch_and_retry_feishu_cards_raw_order_and_fallback(
+async def test_pr12_dispatch_feishu_cards_raw_order_and_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6959,12 +6982,6 @@ async def test_pr12_dispatch_and_retry_feishu_cards_raw_order_and_fallback(
         claim_target_delivery,
         evaluate_user_notify_eligibility,
         mark_target_delivery,
-        post_bridge_notify,
-        resolve_dalton_notify_enabled,
-        resolve_dalton_notify_overrides,
-        resolve_dalton_notify_routes,
-        resolve_dalton_notify_targets,
-        retry_failed_notify_deliveries,
     )
 
     import src.dalton.access_tiers as access_tiers_mod
@@ -7081,7 +7098,7 @@ async def test_pr12_dispatch_and_retry_feishu_cards_raw_order_and_fallback(
             "results": [{"target": t, "ok": True} for t in targets],
         }
 
-    post_mock = create_autospec(post_bridge_notify, side_effect=_record_post_notify)
+    post_mock = create_autospec(post_notify_spec, side_effect=_record_post_notify)
     mark_mock = create_autospec(mark_target_delivery, return_value=True)
     lock_conn, _ = _make_autospec_db([{"fetchone": (1,)} for _ in range(10)])
     conn, _ = _make_autospec_db([{"rowcount": 1}])
@@ -7174,7 +7191,7 @@ async def test_pr12_dispatch_and_retry_feishu_cards_raw_order_and_fallback(
 
     partial_claim_mock = create_autospec(claim_target_delivery, return_value=True)
     partial_post_mock = create_autospec(
-        post_bridge_notify, side_effect=_record_partial_post
+        post_notify_spec, side_effect=_record_partial_post
     )
     partial_mark_mock = create_autospec(mark_target_delivery, return_value=True)
     persisted_progress: list[tuple[str, str, str, int]] = []
@@ -7217,137 +7234,6 @@ async def test_pr12_dispatch_and_retry_feishu_cards_raw_order_and_fallback(
     assert persisted_progress == [
         (partial_run_id, "feishu", "feishu:chat:oc_routed_target", 1)
     ]
-
-    # Retry (`retry_failed_notify_deliveries`) resumes at cards_sent=1 and sends ONLY card 2
-    retry_post_calls: list[dict[str, Any]] = []
-
-    async def _record_retry_post(
-        targets: list[str],
-        message: str,
-        *,
-        card: dict[str, Any] | None = None,
-        images: list[dict[str, str]] | None = None,
-        run_id: str | None = None,
-    ) -> dict[str, Any]:
-        retry_post_calls.append(
-            {
-                "targets": list(targets),
-                "message": message,
-                "card": json.loads(json.dumps(card)) if card is not None else None,
-                "images": list(images) if images is not None else None,
-                "run_id": run_id,
-            }
-        )
-        return {
-            "ok": True,
-            "status_code": 200,
-            "results": [{"target": t, "ok": True} for t in targets],
-        }
-
-    retry_post_mock = create_autospec(
-        post_bridge_notify, side_effect=_record_retry_post
-    )
-    retry_mark_mock = create_autospec(mark_target_delivery, return_value=True)
-    candidate_rows = [
-        {
-            "execution_id": partial_run_id,
-            "automation_id": "data:softbank-nav-monitor",
-            "user_id": "pm-user-1",
-            "channel": "feishu",
-            "target": "feishu:chat:oc_routed_target",
-            "status": "failed",
-            "attempt_count": 1,
-            "payload_json": partial_claimed_payload,
-            "automation_name": None,
-            "automation_metadata": None,
-            "data_task_enabled": True,
-            "data_task_notify_enabled": True,
-        }
-    ]
-    retry_db_conn, _ = _make_autospec_db(
-        [
-            {"fetchall": candidate_rows},
-            # Retry re-reads dalton_data_task_defs.deleted_at before the claim.
-            {"fetchone": {"deleted_at": None}},
-            {"fetchone": {"attempt_count": 2}},
-            {"fetchall": []},
-            {"fetchall": candidate_rows},
-            {"fetchone": {"deleted_at": None}},
-            {"fetchone": {"attempt_count": 3}},
-            {"fetchall": []},
-        ]
-    )
-
-    @asynccontextmanager
-    async def _fake_get_db_conn(conn: Any = None):
-        yield retry_db_conn
-
-    monkeypatch.setattr(
-        dispatch_mod,
-        "get_db_connection",
-        create_autospec(dispatch_mod.get_db_connection, side_effect=_fake_get_db_conn),
-    )
-
-    async def _is_admin(_uid: str | None) -> bool:
-        return True
-
-    sent_count = await retry_failed_notify_deliveries(
-        post_notify_fn=retry_post_mock,
-        mark_delivery_fn=retry_mark_mock,
-        resolve_enabled_fn=create_autospec(
-            resolve_dalton_notify_enabled, return_value=True
-        ),
-        resolve_overrides_fn=create_autospec(
-            resolve_dalton_notify_overrides, return_value={}
-        ),
-        resolve_targets_fn=create_autospec(
-            resolve_dalton_notify_targets, return_value=[]
-        ),
-        resolve_routes_fn=create_autospec(
-            resolve_dalton_notify_routes,
-            return_value={
-                "data:softbank-nav-monitor": ["feishu:chat:oc_routed_target"]
-            },
-        ),
-        is_admin_fn=create_autospec(_is_admin, return_value=True),
-    )
-    assert sent_count == 1
-    assert len(retry_post_calls) == 1
-    assert retry_post_calls[0]["card"] == card_2
-    assert retry_post_calls[0]["images"] is None
-    assert retry_post_calls[0]["run_id"] == partial_run_id
-    assert partial_claimed_payload["cards_sent"] == 2
-    assert persisted_progress[-1] == (
-        partial_run_id,
-        "feishu",
-        "feishu:chat:oc_routed_target",
-        2,
-    )
-
-    # Calling retry again once cards_sent == 2 sends zero cards
-    retry_post_calls.clear()
-    sent_count_again = await retry_failed_notify_deliveries(
-        post_notify_fn=retry_post_mock,
-        mark_delivery_fn=retry_mark_mock,
-        resolve_enabled_fn=create_autospec(
-            resolve_dalton_notify_enabled, return_value=True
-        ),
-        resolve_overrides_fn=create_autospec(
-            resolve_dalton_notify_overrides, return_value={}
-        ),
-        resolve_targets_fn=create_autospec(
-            resolve_dalton_notify_targets, return_value=[]
-        ),
-        resolve_routes_fn=create_autospec(
-            resolve_dalton_notify_routes,
-            return_value={
-                "data:softbank-nav-monitor": ["feishu:chat:oc_routed_target"]
-            },
-        ),
-        is_admin_fn=create_autospec(_is_admin, return_value=True),
-    )
-    assert sent_count_again == 1
-    assert len(retry_post_calls) == 0
 
 
 @pytest.mark.asyncio

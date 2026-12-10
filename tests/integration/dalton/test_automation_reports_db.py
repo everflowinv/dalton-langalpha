@@ -50,6 +50,7 @@ _DSN_ENV_VARS = (
 
 
 from tests.integration.dalton._db_guard import extract_effective_test_db_name
+from tests.fakes.notify_sender import post_notify_spec
 
 
 def _get_test_dsn() -> str:
@@ -1956,7 +1957,7 @@ async def test_report_profile_settlement_does_not_send_generic_text(
     saved = await _submit(world, cards=[_card("First"), _card("Second")])
     assert saved["delivery_confirmed"] is False
     post = create_autospec(
-        notify_dispatch.post_bridge_notify,
+        post_notify_spec,
         side_effect=AssertionError("generic notification"),
     )
     automation = {
@@ -2612,9 +2613,7 @@ async def test_failure_alert_skips_recovered_cards_and_catchup_sends_once(
         }
 
     sender = create_autospec(post_data_task_gateway_notify, side_effect=_send)
-    bridge = create_autospec(notify_dispatch.post_bridge_notify)
     await notify_dispatch.retry_failed_notify_deliveries(
-        post_notify_fn=bridge,
         data_task_notify_fn=sender,
         reconcile_data_tasks_fn=_skip_reconcile,
         max_attempts=3,
@@ -2628,7 +2627,6 @@ async def test_failure_alert_skips_recovered_cards_and_catchup_sends_once(
     assert caught[0]["attempt_count"] == 0
     calls.clear()
     await notify_dispatch.retry_failed_notify_deliveries(
-        post_notify_fn=bridge,
         data_task_notify_fn=sender,
         reconcile_data_tasks_fn=_skip_reconcile,
         max_attempts=3,
