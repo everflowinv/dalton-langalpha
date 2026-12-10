@@ -509,3 +509,60 @@ def test_named_evaluator_that_is_not_registered_fails_the_run(monkeypatch: pytes
         evaluators_mod.TaskEvaluationContext(job_key="jp-leverage-daily", exit_code=0, stdout="")
     )
     assert plain.ok is True
+
+
+def test_discord_copy_follows_the_manifest_declaration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Core finds a task's Discord copy only through ``discord_mirror``, whatever the writeback kind."""
+    import json
+    import uuid
+
+    from src.dalton.data_jobs import manifest as manifest_mod
+    from src.dalton.database.data_task_notifications import (
+        _requested_target_is_snapshotted_discord_mirror,
+        discord_mirror_plan_target,
+    )
+
+    base = load_data_task_manifest().tasks[0]
+    declared = base.model_copy(update={"job_key": "copy-task", "discord_mirror": "writeback/copy.json"})
+    plain = base.model_copy(update={"job_key": "plain-task", "discord_mirror": None})
+    fake = manifest_mod.DataTaskManifest(tasks=[declared, plain])
+    monkeypatch.setattr(manifest_mod, "load_data_task_manifest", lambda path=None: fake)
+
+    from src.dalton.data_jobs.container_runner import build_path_map
+
+    path_map = build_path_map(host_var_dir=tmp_path / "h", backend_var_dir=tmp_path / "b")
+    run_id = str(uuid.uuid4())
+    run_dir = path_map.backend_run_artifacts_dir(run_id)
+    (run_dir / "writeback").mkdir(parents=True)
+    (run_dir / "writeback" / "copy.json").write_text(
+        json.dumps({"skipped": False, "messages": ["副本正文"], "targets": ["discord:user:7"], "images": []}),
+        encoding="utf-8",
+    )
+    outbox = {
+        "text": "主消息",
+        "delivery_writeback": {"kind": "any_plugin_copy", "mirror_skipped": False, "targets": ["discord:user:7"]},
+    }
+
+    def plan(job_key: str):
+        return build_data_task_delivery_plan(
+            run_id=run_id,
+            job_key=job_key,
+            raw_outbox=outbox,
+            run_artifacts_dir=run_dir,
+            delivery_platform="discord",
+            delivery_target="discord:user:7",
+        )
+
+    assert [item.text for item in plan("copy-task").items] == ["副本正文"]
+    assert "副本正文" not in [item.text for item in plan("plain-task").items]
+    assert discord_mirror_plan_target("copy-task", outbox, run_dir) == "discord:user:7"
+    assert discord_mirror_plan_target("plain-task", outbox, run_dir) is None
+    row = {"outbox_payload": json.dumps(outbox)}
+
+    def authorised(job_key: str) -> bool:
+        return _requested_target_is_snapshotted_discord_mirror(
+            row, run_id, job_key, "discord", "discord:user:7", path_map
+        )
+
+    assert authorised("copy-task") is True
+    assert authorised("plain-task") is False

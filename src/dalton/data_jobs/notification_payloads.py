@@ -16,7 +16,7 @@ import re
 from typing import Any
 from uuid import UUID
 
-from src.dalton.data_jobs.manifest import discord_mirror_enabled, find_manifest_entry
+from src.dalton.data_jobs.manifest import discord_mirror_snapshot, find_manifest_entry
 from src.dalton.data_jobs.runner_wrapper import DEFAULT_WORKSPACE_DIR, SecretRedactor
 from src.dalton.data_jobs.safe_fs import (
     SafeFsError,
@@ -2195,102 +2195,121 @@ def _validate_and_register_run_artifact(
     return descriptor, internal_ref
 
 
-def _etf_mirror_route(
+def _discord_mirror_route(
     raw_outbox: Mapping[str, Any],
     run_artifacts_dir: Path,
+    snapshot_rel: str,
 ) -> tuple[bool, list[str]]:
-    """Return whether the ETF Discord mirror is usable, and its targets.
+    """Return whether the task's Discord copy is usable, and its targets.
 
-    A snapshot with ``skipped`` true is not usable. File targets replace the
-    spec targets when the file lists any. A missing or unreadable snapshot
-    leaves the spec targets in place so a real mirror target still fails closed
-    inside the mirror plan.
+    ``snapshot_rel`` is the snapshot the task's manifest ``discord_mirror`` declares.
+    When that snapshot exists, its targets are the only targets (an empty or
+    unreadable list means none), and ``skipped`` true makes it unusable. Only
+    when there is no snapshot at all do the writeback spec targets stand, so a
+    real mirror target still fails closed inside the mirror plan.
     """
     spec = raw_outbox.get("delivery_writeback")
-    skipped = False
-    targets: list[str] = []
-    if isinstance(spec, Mapping) and spec.get("kind") == "etf_discord_mirror":
-        skipped = spec.get("mirror_skipped") is True
-        raw_targets = spec.get("targets")
-        if isinstance(raw_targets, list):
-            targets = [str(item).strip() for item in raw_targets if str(item or "").strip()]
+    skipped = isinstance(spec, Mapping) and spec.get("mirror_skipped") is True
+    snapshot_path = run_artifacts_dir / snapshot_rel
+    if not (snapshot_path.exists() or snapshot_path.is_symlink()):
+        raw_targets = spec.get("targets") if isinstance(spec, Mapping) else None
+        targets = (
+            [str(item).strip() for item in raw_targets if str(item or "").strip()]
+            if isinstance(raw_targets, list)
+            else []
+        )
+        return (not skipped) and bool(targets), targets
     try:
-        data = _safe_read_contained_regular_file(run_artifacts_dir, "writeback/etf_mirror.json")
+        data = _safe_read_contained_regular_file(run_artifacts_dir, snapshot_rel)
         raw = json.loads(data.decode("utf-8"))
     except (OSError, DataTaskNotificationError, ValueError):
         raw = None
+    targets: list[str] = []
     if isinstance(raw, dict):
         if raw.get("skipped") is True:
             skipped = True
         file_targets = raw.get("targets")
         if isinstance(file_targets, list):
-            cleaned = [str(item).strip() for item in file_targets if str(item or "").strip()]
-            if cleaned:
-                targets = cleaned
+            targets = [str(item).strip() for item in file_targets if str(item or "").strip()]
     return (not skipped) and bool(targets), targets
 
 
-def etf_discord_mirror_plan_target(
+def discord_mirror_targets(
+    job_key: str,
+    raw_outbox: Mapping[str, Any] | None,
+    run_artifacts_dir: Path,
+) -> list[str]:
+    """Targets of the Discord copy ``job_key`` declares; empty when there is no usable copy."""
+    snapshot_rel = discord_mirror_snapshot(job_key)
+    if not snapshot_rel:
+        return []
+    outbox = raw_outbox if isinstance(raw_outbox, Mapping) else {}
+    usable, targets = _discord_mirror_route(outbox, run_artifacts_dir, snapshot_rel)
+    return targets if usable else []
+
+
+def discord_mirror_plan_target(
+    job_key: str,
     raw_outbox: Mapping[str, Any] | None,
     run_artifacts_dir: Path,
 ) -> str | None:
-    """First snapshotted Discord target, or ``None`` when the mirror was skipped."""
+    """First snapshotted Discord target, or ``None`` when there is no usable copy."""
     if not isinstance(raw_outbox, Mapping):
         return None
-    usable, targets = _etf_mirror_route(raw_outbox, run_artifacts_dir)
-    if not usable:
-        return None
-    return targets[0]
+    targets = discord_mirror_targets(job_key, raw_outbox, run_artifacts_dir)
+    return targets[0] if targets else None
 
 
-def _etf_discord_mirror_applies(
+def _discord_mirror_applies(
     raw_outbox: Mapping[str, Any],
     run_artifacts_dir: Path,
+    snapshot_rel: str,
     delivery_target: str | None,
 ) -> bool:
     """True only when this delivery target is one recorded by the mirror snapshot."""
     target = str(delivery_target or "").strip()
     if not target:
         return False
-    usable, targets = _etf_mirror_route(raw_outbox, run_artifacts_dir)
+    usable, targets = _discord_mirror_route(raw_outbox, run_artifacts_dir, snapshot_rel)
     return usable and target in targets
 
 
-def _build_etf_discord_mirror_plan(
+def _build_discord_mirror_plan(
     *,
     run_id: str,
     job_key: str,
     run_artifacts_dir: Path,
+    snapshot_rel: str,
 ) -> ResolvedDataTaskPlan:
-    """Discord copy of an ETF card, using only the snapshotted messages."""
-    data = _safe_read_contained_regular_file(run_artifacts_dir, "writeback/etf_mirror.json")
+    """Discord copy of the main message, using only the snapshotted messages."""
+    data = _safe_read_contained_regular_file(run_artifacts_dir, snapshot_rel)
     try:
         raw = json.loads(data.decode("utf-8"))
     except ValueError as exc:
-        raise DataTaskNotificationError("ETF Discord mirror snapshot is not JSON") from exc
+        raise DataTaskNotificationError("Discord mirror snapshot is not JSON") from exc
     if not isinstance(raw, dict):
-        raise DataTaskNotificationError("ETF Discord mirror snapshot is not an object")
+        raise DataTaskNotificationError("Discord mirror snapshot is not an object")
     if raw.get("skipped") is True:
         raise DataTaskNotificationError(
-            "ETF Discord mirror was skipped for this run",
+            "Discord mirror was skipped for this run",
             code="mirror_skipped",
         )
     messages = raw.get("messages")
     if not isinstance(messages, list) or not messages:
-        raise DataTaskNotificationError("ETF Discord mirror has no snapshotted messages")
+        raise DataTaskNotificationError("Discord mirror has no snapshotted messages")
     artifacts_by_id: dict[str, InternalArtifactRef] = {}
     plan_items: list[DataTaskDeliveryItem] = []
     for index, text in enumerate(messages):
         if not isinstance(text, str) or not text:
-            raise DataTaskNotificationError(f"ETF Discord mirror message {index} is empty")
+            raise DataTaskNotificationError(f"Discord mirror message {index} is empty")
         plan_items.append(DataTaskDeliveryItem(item_index=index, kind="text", text=text))
     images = raw.get("images") or []
     if not isinstance(images, list):
-        raise DataTaskNotificationError("ETF Discord mirror images must be a list")
+        raise DataTaskNotificationError("Discord mirror images must be a list")
     next_index = len(plan_items)
     for image in images:
         if not isinstance(image, Mapping):
-            raise DataTaskNotificationError("ETF Discord mirror image entry is invalid")
+            raise DataTaskNotificationError("Discord mirror image entry is invalid")
         artifact_id = f"item{next_index}-media0"
         desc, iref = _validate_and_register_run_artifact(
             artifact_id=artifact_id,
@@ -2335,15 +2354,19 @@ def build_data_task_delivery_plan(
     if not isinstance(raw_outbox, Mapping) or not raw_outbox:
         raise DataTaskNotificationError("Run has no persisted notification outbox payload", code="empty_payload")
 
-    if (
-        str(delivery_platform or "").strip().lower() == "discord"
-        and discord_mirror_enabled(cleaned_job_key)
-        and _etf_discord_mirror_applies(raw_outbox, run_artifacts_dir, delivery_target)
+    mirror_snapshot = (
+        discord_mirror_snapshot(cleaned_job_key)
+        if str(delivery_platform or "").strip().lower() == "discord"
+        else None
+    )
+    if mirror_snapshot and _discord_mirror_applies(
+        raw_outbox, run_artifacts_dir, mirror_snapshot, delivery_target
     ):
-        return _build_etf_discord_mirror_plan(
+        return _build_discord_mirror_plan(
             run_id=norm_run_id,
             job_key=cleaned_job_key,
             run_artifacts_dir=run_artifacts_dir,
+            snapshot_rel=mirror_snapshot,
         )
 
     if cleaned_job_key == T27_JOB_KEY and not is_t27_outbox_prepared(raw_outbox):

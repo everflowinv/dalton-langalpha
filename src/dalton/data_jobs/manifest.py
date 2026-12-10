@@ -129,9 +129,10 @@ class DataTaskManifestEntry(BaseModel):
     # (``src/dalton/data_jobs/batch3_messages.py`` plus the deployment's ``builders.py``).
     message_builder: str | None = None
     message_target: MessageTargetDecl | None = None
-    # The run's ``writeback/etf_mirror.json`` snapshot also goes to Discord after the
-    # main send (``etf_discord_mirror`` writeback); the gateway may fetch its files.
-    discord_mirror: bool = False
+    # Run-relative path of the Discord copy snapshot the plugin's writeback records
+    # (e.g. ``writeback/<name>.json``). When set, that copy also goes to Discord after
+    # the main send, to the targets the snapshot lists; the gateway may fetch its files.
+    discord_mirror: str | None = None
     enabled: bool = False
 
     @model_validator(mode="before")
@@ -224,6 +225,12 @@ def discord_mirror_enabled(job_key: str) -> bool:
     """Return True when ``job_key`` is a manifest task that declares ``discord_mirror``."""
     entry = load_data_task_manifest().by_job_key().get(str(job_key or "").strip())
     return bool(entry is not None and entry.discord_mirror)
+
+
+def discord_mirror_snapshot(job_key: str) -> str | None:
+    """Return the run-relative Discord copy snapshot ``job_key`` declares, or ``None``."""
+    entry = load_data_task_manifest().by_job_key().get(str(job_key or "").strip())
+    return (entry.discord_mirror or None) if entry is not None else None
 
 
 def manifest_required_env_specs() -> tuple[tuple[str, ...], ...]:

@@ -35,7 +35,8 @@ from src.dalton.data_jobs.notification_payloads import (
     ResolvedDataTaskPlan,
     ValidatedArtifactBytes,
     build_data_task_delivery_plan,
-    etf_discord_mirror_plan_target,
+    discord_mirror_plan_target,
+    discord_mirror_targets,
     normalize_run_uuid,
     read_validated_run_artifact,
 )
@@ -185,23 +186,33 @@ async def verify_discord_channel_is_guild_text(channel_id: str) -> tuple[bool, s
     return ok, err
 
 
-def _requested_target_is_snapshotted_etf_mirror(run_row: Mapping[str, Any], cleaned_target: str) -> bool:
-    """True when ``cleaned_target`` is this run's snapshotted ETF Discord copy."""
-    outbox = run_row.get("outbox_payload")
-    if isinstance(outbox, str) and outbox.strip():
-        try:
-            outbox = json.loads(outbox)
-        except ValueError:
-            return False
-    if not isinstance(outbox, Mapping):
+def _requested_target_is_snapshotted_discord_mirror(
+    run_row: Mapping[str, Any],
+    run_id: str,
+    job_key: str,
+    platform: str,
+    cleaned_target: str,
+    path_map: DataTaskPathMap,
+) -> bool:
+    """True when ``cleaned_target`` is a Discord target of this run's declared Discord copy.
+
+    Reads the same outbox and snapshot as the delivery plan (manifest ``discord_mirror``).
+    """
+    if platform != "discord" or not discord_mirror_enabled(job_key):
         return False
-    spec = outbox.get("delivery_writeback")
-    if not isinstance(spec, Mapping) or spec.get("kind") != "etf_discord_mirror":
-        return False
-    if spec.get("mirror_skipped") is True:
-        return False
-    targets = spec.get("targets")
-    return isinstance(targets, list) and cleaned_target in targets
+    try:
+        raw_outbox = _load_persisted_run_raw_outbox(
+            run_id,
+            job_key,
+            db_outbox_payload=run_row.get("outbox_payload"),
+            log_tail=run_row.get("log_tail"),
+            path_map=path_map,
+        )
+    except DataTaskArtifactError:
+        raw_outbox = None
+    return cleaned_target in discord_mirror_targets(
+        job_key, raw_outbox, path_map.backend_run_artifacts_dir(run_id)
+    )
 
 
 def _parse_requested_notify_target(raw_target: str) -> tuple[str, str, str] | None:
@@ -680,7 +691,14 @@ async def _authorize_run_and_target_in_tx(
         target_kind=target_kind,
         raw_ident=raw_ident,
         effective_targets=list(effective_targets or []),
-    ) and not _requested_target_is_snapshotted_etf_mirror(run_row, cleaned_target):
+    ) and not _requested_target_is_snapshotted_discord_mirror(
+        run_row,
+        norm_run_id,
+        job_key,
+        platform,
+        cleaned_target,
+        path_map or build_path_map(),
+    ):
         return AuthorizedDataTaskTarget(
             allowed=False,
             deny_status="skipped",
@@ -1983,9 +2001,7 @@ async def load_authorized_data_task_artifact(
             run_artifacts_dir=run_art_dir,
         )
     except DataTaskArtifactNotFoundError:
-        if not discord_mirror_enabled(job_key):
-            raise
-        mirror_target = etf_discord_mirror_plan_target(raw_outbox, run_art_dir)
+        mirror_target = discord_mirror_plan_target(job_key, raw_outbox, run_art_dir)
         if mirror_target is None:
             raise
         mirror_plan = build_data_task_delivery_plan(
