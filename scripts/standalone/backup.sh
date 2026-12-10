@@ -1535,8 +1535,11 @@ stop_consistent_backup_children() {
   local pid=""
   for pid in "${CONSISTENT_BACKEND_PID:-}" "${BUNDLE_TAR_PID:-}"; do
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      # Signal children first: the bundle reader is a { tar; cat; } subshell.
+      pkill -TERM -P "$pid" 2>/dev/null || true
       kill -TERM "$pid" 2>/dev/null || true
       sleep 0.2
+      pkill -KILL -P "$pid" 2>/dev/null || true
       kill -KILL "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
     fi
@@ -1665,7 +1668,14 @@ read_ctl_err_line() {
 }
 
 # Extract streamed tar bundle (minio-objects.tar.gz + optional asr-jobs.tar.gz) directly into STAGE_DIR.
-tar -xf "$BUNDLE_OUT_FIFO" -C "${STAGE_DIR}" &
+# bsdtar stops at the end-of-archive marker; Python's tarfile then writes record
+# padding. Drain the FIFO after tar so that write cannot hit EPIPE, keeping tar's rc.
+{
+  bundle_rc=0
+  tar -xf - -C "${STAGE_DIR}" || bundle_rc=$?
+  cat >/dev/null
+  exit "$bundle_rc"
+} <"$BUNDLE_OUT_FIFO" &
 BUNDLE_TAR_PID=$!
 
 CONSISTENT_BACKEND_ARGS=(
