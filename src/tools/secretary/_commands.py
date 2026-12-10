@@ -109,6 +109,8 @@ _CARDS: dict[str, frozenset[str] | None] = {
     ),
     # DALTON-HOOK(cos-workspace-switches): auto-filing and team memory switches pause on hitl_confirm
     "dalton_workspace_settings": frozenset({"set_auto_ingest", "set_team_memory"}),
+    # DALTON-HOOK(account-defaults): switch_thread_model set_account_default pauses on hitl_confirm
+    "switch_thread_model": frozenset({"set_account_default"}),
 }
 
 

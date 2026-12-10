@@ -224,14 +224,16 @@ settings:
   - key: user_preferences.model_preference.preferred_model
     stored_in: user_preferences.model_preference.preferred_model
     web_entry: 设置 → 模型 → 默认模型
-    cos: missing
+    cos: tool:switch_thread_model
     profiles: [everflow, core]
+    note: switch_thread_model(action="set_account_default") 经确认卡片（列出改前 → 改后）确认后，调用与网页端相同的 PUT /users/me/preferences 接口校验并写入
 
   - key: user_preferences.model_preference.preferred_background_model
     stored_in: user_preferences.model_preference.preferred_background_model
     web_entry: 设置 → 模型 → 后台模型
-    cos: missing
+    cos: tool:switch_thread_model
     profiles: [everflow, core]
+    note: switch_thread_model(action="set_account_default") 经确认卡片（列出改前 → 改后）确认后，调用与网页端相同的 PUT /users/me/preferences 接口校验并写入
 
   - key: user_preferences.model_preference.default_model_scope
     stored_in: user_preferences.model_preference.default_model_scope
@@ -248,8 +250,9 @@ settings:
   - key: user_preferences.model_preference.reasoning_effort
     stored_in: user_preferences.model_preference.reasoning_effort
     web_entry: 设置 → 模型 → 高级模型设置 → 账户默认值 → 思考强度
-    cos: missing
+    cos: tool:switch_thread_model
     profiles: [everflow, core]
+    note: switch_thread_model(action="set_account_default") 经确认卡片（列出改前 → 改后）确认后，调用与网页端相同的 PUT /users/me/preferences 接口校验并写入
 
   - key: user_preferences.model_preference.prompt_guidance
     stored_in: user_preferences.model_preference.prompt_guidance
@@ -424,8 +427,9 @@ settings:
   - key: user_preferences.other_preference.search_provider
     stored_in: user_preferences.other_preference.search_provider
     web_entry: 设置 → 对话与助手 → 网络搜索引擎
-    cos: missing
+    cos: tool:switch_thread_model
     profiles: [everflow, core]
+    note: switch_thread_model(action="set_account_default") 经确认卡片（列出改前 → 改后）确认后，调用与网页端相同的 PUT /users/me/preferences 接口校验并写入
 
   - key: user_preferences.other_preference.search_depth
     stored_in: user_preferences.other_preference.search_depth

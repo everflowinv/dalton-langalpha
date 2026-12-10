@@ -249,6 +249,7 @@ const WEB_ONLY_ACTION_LABELS: Record<string, string> = {
   dalton_notify_update: "修改推送开关或个人推送目标",
   dalton_company_task_write: "管理公司公共任务",
   dalton_workspace_setting: "修改自动入库或团队记忆开关",
+  dalton_account_defaults: "修改账户默认模型、后台模型、思考强度或搜索引擎",
   // Order governance & brokerage trading tools (`order_governance.py`, `brokerage_capabilities.py`)
   order_approval: "订单操作",
   place_order: "下单",
