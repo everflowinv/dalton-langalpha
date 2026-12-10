@@ -51,7 +51,7 @@ class DaltonWebSearchConfig(BaseModel):
     """Default models for direct x_search and Gemini grounding tools (read from ``dalton.yaml``)."""
 
     x_search_model: str = "grok-4.3"
-    gemini_grounding_model: str = "gemini-2.5-flash"
+    gemini_grounding_model: str = "gemini-3.5-flash-lite"
 
     @field_validator("x_search_model", mode="before")
     @classmethod

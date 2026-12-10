@@ -679,21 +679,32 @@ async def default_call_research_host_connector(
 
 
 async def default_web_search_probe(*, timeout_s: float = DEFAULT_ITEM_TIMEOUT_S) -> dict[str, Any]:
-    """Minimal real probe for `web_search` using ``gemini_grounding``."""
+    """Minimal real probe for `web_search` using the deployment engine (``serper`` or ``gemini_grounding``)."""
     from src.config.tool_settings import get_search_api
     from src.dalton.web_search.formatting import (
         OpenClawSearchEmptyResultError,
         map_broker_response,
     )
-    from src.dalton.web_search.gemini_grounding import GeminiGroundingClient
 
     search_api = str(get_search_api() or "").strip().lower()
+    query = "NVDA stock"
+    if search_api == "serper":
+        from src.dalton.web_search.serper_dated import DaltonSerperAPI
+
+        results, _metadata = await asyncio.wait_for(
+            DaltonSerperAPI().web_search(query=query, search_type="news", num=5),
+            timeout=clamp_timeout_s(timeout_s),
+        )
+        if not results:
+            raise OpenClawSearchEmptyResultError("空结果")
+        return {"latest_date": extract_latest_date(results), "count": len(results)}
     if search_api != "gemini_grounding":
         raise ValueError(
             f"Unsupported search_api for Dalton web_search probe: {search_api or '<unset>'}"
         )
 
-    query = "NVDA stock"
+    from src.dalton.web_search.gemini_grounding import GeminiGroundingClient
+
     client = GeminiGroundingClient(timeout_seconds=clamp_timeout_s(timeout_s))
     raw = await client.raw_results(query=query, max_results=1)
     try:

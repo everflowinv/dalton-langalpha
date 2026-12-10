@@ -94,7 +94,7 @@ models:
 
 web_search:
   x_search_model: "grok-4.3"
-  gemini_grounding_model: "gemini-2.5-flash"
+  gemini_grounding_model: "gemini-3.5-flash-lite"
 
 budget:
   # Default daily cap USD when user has not saved a DB row yet (null = fail-closed,

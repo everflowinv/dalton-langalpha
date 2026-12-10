@@ -439,7 +439,7 @@ def ocr_image(image_path, config):
         return ""
     try:
         client = get_genai_client()
-        vision_model = config.get("vision", {}).get("model", "gemini-2.5-flash")
+        vision_model = config.get("vision", {}).get("model", "gemini-4-hydrogen")
 
         suffix = image_path.suffix.lower()
         mime_map = {

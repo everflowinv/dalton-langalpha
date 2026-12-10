@@ -64,11 +64,20 @@ def _build_gemini_grounding_spec() -> WebProviderSpec:
     )
 
 
+def _gemini_grounding_offered() -> bool:
+    """Gemini Grounding is offered when ``search_api`` selects it; outside the core profile
+    also when ``GEMINI_API_KEY`` is set, so members can still pick it when another engine
+    is the deployment default."""
+    if _current_search_api() == "gemini_grounding":
+        return True
+    return not is_core_profile() and bool(os.environ.get("GEMINI_API_KEY", "").strip())
+
+
 def register_gemini_grounding_web_provider(
     providers: Mapping[str, WebProviderSpec],
 ) -> Mapping[str, WebProviderSpec]:
-    """Return ``providers`` with ``gemini_grounding`` when ``search_api`` selects it."""
-    if _current_search_api() != "gemini_grounding" or "gemini_grounding" in providers:
+    """Return ``providers`` with ``gemini_grounding`` when it is offered."""
+    if not _gemini_grounding_offered() or "gemini_grounding" in providers:
         return providers
     extended = dict(providers)
     extended["gemini_grounding"] = _build_gemini_grounding_spec()
@@ -81,15 +90,24 @@ def _gemini_grounding_builder(**kwargs: Any) -> Any:
     return build_web_search_tool(**kwargs)
 
 
+def _serper_builder(**kwargs: Any) -> Any:
+    from src.dalton.web_search.serper_dated import build_web_search_tool
+
+    return build_web_search_tool(**kwargs)
+
+
 class _GeminiGroundingBuilderRegistry(Mapping[str, Callable[..., Any]]):
-    """Expose ``gemini_grounding`` iff ``search_api == "gemini_grounding"``."""
+    """Expose ``gemini_grounding`` while it is offered (see ``_gemini_grounding_offered``)
+    and route ``serper`` to the Dalton tool that accepts ``start_date``/``end_date``/``topic``."""
 
     def __init__(self, base: Mapping[str, Callable[..., Any]]) -> None:
         self._base = base
 
     def _active(self) -> dict[str, Callable[..., Any]]:
         active = dict(self._base)
-        if _current_search_api() == "gemini_grounding":
+        if "serper" in active:
+            active["serper"] = _serper_builder
+        if _gemini_grounding_offered():
             active["gemini_grounding"] = _gemini_grounding_builder
         return active
 
@@ -109,7 +127,8 @@ class _GeminiGroundingBuilderRegistry(Mapping[str, Callable[..., Any]]):
 def register_gemini_grounding_search_builder(
     builders: Mapping[str, Callable[..., Any]],
 ) -> Mapping[str, Callable[..., Any]]:
-    """Wrap builders so ``gemini_grounding`` is registered iff ``search_api`` selects it."""
+    """Wrap builders so ``gemini_grounding`` is registered while it is offered and
+    ``serper`` builds the Dalton date-window tool."""
     return _GeminiGroundingBuilderRegistry(builders)
 
 

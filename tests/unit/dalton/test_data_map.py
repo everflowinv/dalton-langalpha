@@ -19,6 +19,7 @@ from src.dalton.database import data_map as db_data_map
 from src.dalton.tools import build_dalton_tools
 from src.dalton.web_search import formatting as web_formatting
 from src.dalton.web_search import gemini_grounding as grounding_mod
+from src.dalton.web_search import serper_dated as serper_dated_mod
 from harness.agent.prompts.loader import PromptLoader
 import src.tools.market_data.implementations as market_impl
 
@@ -594,7 +595,7 @@ async def test_bridge_inner_proxy_error_and_web_search_empty_result(
 async def test_web_search_probe_follows_the_configured_provider(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``gemini_grounding`` uses the Gemini client; ``openclaw`` is rejected."""
+    """``gemini_grounding`` and ``serper`` probe their own clients; others are rejected."""
     from src.config.tool_settings import get_search_api
 
     payload = {
@@ -623,6 +624,22 @@ async def test_web_search_probe_follows_the_configured_provider(
     assert gemini_probe["latest_date"] == "2026-10-20"
     assert gemini_probe["count"] == 1
     gemini_cls.assert_called_once()
+
+    serper_instance = create_autospec(serper_dated_mod.DaltonSerperAPI, instance=True)
+    serper_instance.web_search.return_value = (
+        [{"type": "news", "title": "NVDA", "url": "https://example.com/n", "date": "2026-10-21"}],
+        {"search_engine": "serper"},
+    )
+    serper_cls = create_autospec(serper_dated_mod.DaltonSerperAPI, return_value=serper_instance)
+    monkeypatch.setattr(serper_dated_mod, "DaltonSerperAPI", serper_cls)
+    monkeypatch.setattr("src.config.tool_settings.get_search_api", lambda: "serper")
+    serper_probe = await health_mod.default_web_search_probe(timeout_s=5.0)
+    assert serper_probe == {"latest_date": "2026-10-21", "count": 1}
+    serper_cls.assert_called_once()
+
+    serper_instance.web_search.return_value = ([], {"search_engine": "serper"})
+    with pytest.raises(web_formatting.OpenClawSearchEmptyResultError, match="空结果"):
+        await health_mod.default_web_search_probe(timeout_s=5.0)
 
     monkeypatch.setattr("src.config.tool_settings.get_search_api", lambda: "tavily")
     with pytest.raises(ValueError, match="Unsupported search_api"):
