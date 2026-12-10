@@ -35,7 +35,11 @@ from src.dalton.confirm_tokens import (
 from src.dalton.database import company_data_tasks as company_data_db
 from src.dalton.services import company_agent_writes as writes
 from src.dalton.services.report_delivery import check_verifiable_web_login_session
-from src.dalton.settings import get_dalton_auth_mode, get_dalton_settings
+from src.dalton.settings import (
+    get_dalton_auth_mode,
+    get_dalton_settings,
+    get_deployment_timezone,
+)
 from src.dalton.watchlist.task_owner import (
     automation_uses_owner_watchlist,
     extract_watchlist_owner_user_id,
@@ -278,7 +282,7 @@ def _parse_stored_once_utc(value: Any, tz_name: str) -> datetime | None:
 
 def _format_current_schedule(row: Mapping[str, Any]) -> str:
     trigger_type = str(row.get("trigger_type") or "cron").strip().lower()
-    tz = str(row.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
+    tz = str(row.get("timezone") or "").strip() or get_deployment_timezone()
     if trigger_type == "cron":
         cron_expr = str(row.get("cron_expression") or "").strip() or "未设置"
         return f"Cron: {cron_expr}（{tz}）"
@@ -616,7 +620,7 @@ async def _build_update_snapshot(
     stored_name = str(current.get("name") or clean_id)
     expected_cv = int(current.get("config_version") or 1)
     stored_trigger = str(current.get("trigger_type") or "cron").strip().lower()
-    stored_tz = str(current.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
+    stored_tz = str(current.get("timezone") or "").strip() or get_deployment_timezone()
     stored_cron = str(current.get("cron_expression") or "").strip() or None
     stored_meta = (
         current.get("metadata") if isinstance(current.get("metadata"), Mapping) else {}

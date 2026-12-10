@@ -1156,7 +1156,7 @@ async def sync_user_coverage_to_home(
 
 
 async def ensure_user_earnings_calendar_automation(user_id: str) -> dict[str, Any]:
-    """Idempotently create `dalton-earnings-calendar` in `user_id`'s Home (Sat 09:00 Asia/Shanghai).
+    """Idempotently create `dalton-earnings-calendar` in `user_id`'s Home (Sat 09:00, deployment timezone).
 
     If `dalton-earnings-calendar` already exists for `user_id`, does not recreate or overwrite it.
     """
@@ -1190,7 +1190,10 @@ async def ensure_user_earnings_calendar_automation(user_id: str) -> dict[str, An
                 "name": "dalton-earnings-calendar",
             }
 
-        specs = build_global_director_specs(timezone_name="Asia/Shanghai")
+        from src.dalton.settings import get_deployment_timezone
+
+        deploy_tz = get_deployment_timezone()
+        specs = build_global_director_specs(timezone_name=deploy_tz)
         cal_spec = next(
             (s for s in specs if s.get("name") == "dalton-earnings-calendar"),
             None,
@@ -1201,7 +1204,7 @@ async def ensure_user_earnings_calendar_automation(user_id: str) -> dict[str, An
                 "description": "Dalton 覆盖池财报日历周度刷新并排期 T-3 / T+0 / T+1",
                 "trigger_type": "cron",
                 "cron_expression": "0 9 * * 6",
-                "timezone": "Asia/Shanghai",
+                "timezone": deploy_tz,
                 "workspace_id": "home",
                 "thread_strategy": "new",
                 "instruction": (
@@ -1217,7 +1220,7 @@ async def ensure_user_earnings_calendar_automation(user_id: str) -> dict[str, An
                 },
             }
         else:
-            cal_spec = {**cal_spec, "timezone": "Asia/Shanghai", "workspace_id": "home"}
+            cal_spec = {**cal_spec, "timezone": deploy_tz, "workspace_id": "home"}
 
         return await schedule_dalton_automation_helper(
             "dalton-earnings-calendar",

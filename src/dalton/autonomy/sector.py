@@ -25,7 +25,7 @@ import logging
 from typing import Any, Mapping, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from src.dalton.settings import get_dalton_settings
+from src.dalton.settings import get_deployment_timezone
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,7 @@ async def resolve_user_timezone_name(
     ``(tz_name, source)`` with source ``"user"`` or ``"default"``; a missing
     row or an unloadable zone name falls through.
     """
-    default_tz = str(get_dalton_settings().timezone or "Asia/Shanghai")
+    default_tz = get_deployment_timezone()
     uid = str(user_id or "").strip()
     if uid:
         try:
@@ -72,7 +72,7 @@ async def resolve_user_timezone_name(
             logger.debug(
                 "[DALTON_SECTOR] user timezone lookup failed for %s: %s", uid, exc
             )
-    return _valid_tz_name(default_tz) or "Asia/Shanghai", SECTOR_TZ_SOURCE_DEFAULT
+    return default_tz, SECTOR_TZ_SOURCE_DEFAULT
 
 
 async def check_sector_automation_binding(
@@ -161,7 +161,7 @@ def sector_due_timezone(
     valid_user = _valid_tz_name(user_tz_name)
     if valid_user:
         return valid_user, user_tz_source
-    return "Asia/Shanghai", SECTOR_TZ_SOURCE_DEFAULT
+    return get_deployment_timezone(), SECTOR_TZ_SOURCE_DEFAULT
 
 
 async def resolve_sector_due_timezone(

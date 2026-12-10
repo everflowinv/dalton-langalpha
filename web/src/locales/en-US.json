@@ -4604,7 +4604,7 @@
       "enabledShort": "Auto-tracking: On",
       "disabledShort": "Auto-tracking: Off",
       "incompleteShort": "Auto-tracking: Needs attention",
-      "enabledDetail": "Price watch every 30m · internal scan at 11:00 CST (Core daily, Watch weekly) · ±4% move trigger",
+      "enabledDetail": "Price watch every 30m · internal scan at 11:00 (deployment time zone; Core daily, Watch weekly) · ±4% move trigger",
       "disabledDetail": "Auto-tracking is paused. Turn it back on to resume price watches and post-close reviews.",
       "switchAriaLabel": "Toggle auto-tracking",
       "expandAriaLabel": "Show tracking tasks and next run times",

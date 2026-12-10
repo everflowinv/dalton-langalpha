@@ -4578,7 +4578,7 @@
       "enabledShort": "自动跟踪：已开启",
       "disabledShort": "自动跟踪：已关闭",
       "incompleteShort": "自动跟踪：需处理",
-      "enabledDetail": "盯盘每 30 分钟 · 内部资料北京时间 11:00 扫描，核心覆盖每交易日、关注覆盖每周 · 涨跌 ±4% 触发",
+      "enabledDetail": "盯盘每 30 分钟 · 内部资料 11:00（部署时区）扫描，核心覆盖每交易日、关注覆盖每周 · 涨跌 ±4% 触发",
       "disabledDetail": "自动跟踪已暂停，开启后可恢复盯盘巡检与盘后逻辑复盘。",
       "switchAriaLabel": "自动跟踪开关",
       "expandAriaLabel": "查看各自动任务下次运行时间",

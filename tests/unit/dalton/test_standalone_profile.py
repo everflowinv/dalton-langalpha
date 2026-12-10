@@ -34,6 +34,7 @@ from src.dalton.sec_identity import (
 )
 from src.dalton.settings import (
     get_dalton_config,
+    get_deployment_timezone,
     get_fake_ip_real_resolvers,
     get_sec_user_agent,
     log_dalton_startup_warnings,
@@ -298,6 +299,17 @@ class TestCoreAndEverflowOverlayParity:
         monkeypatch.setenv("DALTON_TIMEZONE", "America/New_York")
         cfg = get_dalton_config()
         assert cfg.timezone == "America/New_York"
+
+    def test_deployment_timezone_follows_profile_and_falls_back_to_utc(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _set_profile_env(monkeypatch, app_env="", dalton_profile="core")
+        assert get_deployment_timezone() == "UTC"
+        _set_profile_env(monkeypatch, app_env="dalton", dalton_profile=None)
+        assert get_deployment_timezone() == "Asia/Shanghai"
+        monkeypatch.setenv("DALTON_TIMEZONE", "Not/AZone")
+        assert get_deployment_timezone() == "UTC"
 
     def test_both_everflow_entries_match_existing_behavior(
         self,

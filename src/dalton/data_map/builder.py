@@ -33,11 +33,11 @@ from src.dalton.capabilities import (
     is_research_source_enabled,
 )
 from src.dalton.database import data_map as db_data_map
+from src.dalton.settings import get_deployment_timezone
 
 logger = logging.getLogger(__name__)
 
 SOURCES_YAML_PATH: Path = Path(__file__).resolve().parent / "sources.yaml"
-SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 MAX_DATA_MAP_TOKENS = 1500
 CACHE_READ_TIMEOUT_S = 2.0
 
@@ -50,8 +50,8 @@ _TURN_DATA_MAP_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 
 
 def today_cache_date() -> date:
-    """Return today's calendar date in `Asia/Shanghai` for daily data map caching."""
-    return datetime.now(SHANGHAI_TZ).date()
+    """Return today's calendar date in the deployment timezone for daily data map caching."""
+    return datetime.now(ZoneInfo(get_deployment_timezone())).date()
 
 
 def load_sources_spec(path: Path | None = None) -> dict[str, Any]:

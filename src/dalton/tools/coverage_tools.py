@@ -127,7 +127,7 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
             action: 可选 `"list"`、`"add"`、`"remove"`、`"set_tier"`、`"preview_group"`、`"add_group"`、`"remove_group"`、`"update_tags"`、`"get_tier_policy"`、`"set_tier_policy"` 或 `"reset_tier_policy"`。
             tickers: 股票代码列表或逗号分隔字符串（如 `["NVDA", "TSM"]` 或 `"0700.HK, 9988.HK"`），用于 `add`、`remove`、`set_tier`、`update_tags`。
             tier: 目标分档，可选 `"core"`（核心）、`"watch"`（跟踪，默认）或 `"radar"`（雷达，观察清单，默认关闭财报日历与后台监控）；用于 `add`、`set_tier`、`set_tier_policy`、`reset_tier_policy`。
-            policy: 分档监控策略配置字典（仅用于 `set_tier_policy`，支持部分字段更新）：`watch_enabled`（盘中盯盘开关）、`watch_cron`（盘中盯盘 5 段 Cron 定时时间表达式，相邻间隔须 ≥ 30 分钟）、`delta_enabled`（论点增量开关）、`delta_cron`（论点增量 5 段 Cron，每日最多 1 次且相邻间隔 ≥ 23 小时）、`delta_timezone`（论点增量时区，默认 `Asia/Shanghai`）、`move_enabled`（涨跌异动快评开关）、`move_threshold_pct`（异动阈值 1.0–30.0）、`earnings_calendar`（加入财报日历开关，Core / Watch 默认开启，Radar 默认关闭）、`earnings_stages`（财报自动写稿阶段列表，如 `["tm3", "t0", "tp1"]` 或 `[]`）。
+            policy: 分档监控策略配置字典（仅用于 `set_tier_policy`，支持部分字段更新）：`watch_enabled`（盘中盯盘开关）、`watch_cron`（盘中盯盘 5 段 Cron 定时时间表达式，相邻间隔须 ≥ 30 分钟）、`delta_enabled`（论点增量开关）、`delta_cron`（论点增量 5 段 Cron，每日最多 1 次且相邻间隔 ≥ 23 小时）、`delta_timezone`（论点增量时区，默认为部署时区）、`move_enabled`（涨跌异动快评开关）、`move_threshold_pct`（异动阈值 1.0–30.0）、`earnings_calendar`（加入财报日历开关，Core / Watch 默认开启，Radar 默认关闭）、`earnings_stages`（财报自动写稿阶段列表，如 `["tm3", "t0", "tp1"]` 或 `[]`）。
             label: 规则组名称（用于 `preview_group`、`add_group`，也可用于 `remove_group` 按名称匹配）。
             criteria: 规则组筛选条件字典，支持 `country`、`exchange`、`sector`、`industry`、`market_cap_min`、`market_cap_max`、`limit`、`include`、`exclude`。
             default_tier: 规则组新纳入股票的默认分档（`"core"` / `"watch"` / `"radar"`，默认 `"watch"`）。

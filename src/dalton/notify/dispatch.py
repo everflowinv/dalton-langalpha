@@ -52,6 +52,7 @@ from src.dalton.settings import (
     get_dalton_bridge_base_url,
     get_dalton_bridge_admin_token,
     get_dalton_frontend_url,
+    get_deployment_timezone,
     get_notify_http_timeout_s,
 )
 from src.server.database.pool import get_db_connection
@@ -2452,7 +2453,7 @@ def build_feishu_notify_card(
     cleaned_word = verdict_label_zh(verdict_word)
     ts_label = (timestamp_str or "").strip()
     if not ts_label:
-        ts_label = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M")
+        ts_label = datetime.now(ZoneInfo(get_deployment_timezone())).strftime("%Y-%m-%d %H:%M")
 
     subtitle_text = (
         f"{ts_label} · 结论：{cleaned_word}" if cleaned_word else ts_label

@@ -32,7 +32,7 @@ from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
 
-LABEL_ENABLED_ZH = "自动跟踪：开启（盯盘每 30 分钟 · 内部资料北京时间 11:00 扫描，Core 每交易日、Watch 每周 · 涨跌 ±4% 触发）"
+LABEL_ENABLED_ZH = "自动跟踪：开启（盯盘每 30 分钟 · 内部资料 11:00（部署时区）扫描，Core 每交易日、Watch 每周 · 涨跌 ±4% 触发）"
 LABEL_DISABLED_ZH = "自动跟踪：关闭"
 LABEL_INCOMPLETE_ZH = "自动跟踪：不完整"
 

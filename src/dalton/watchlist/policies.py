@@ -20,6 +20,7 @@ from src.dalton.coverage.models import (
     normalize_task_overrides,
     normalize_tier,
 )
+from src.dalton.settings import get_deployment_timezone
 from src.server.database.pool import get_db_connection
 
 # Default schedules aligned with src/dalton/autonomy/schedule.py and calendar_state.py (§5.1)
@@ -27,7 +28,9 @@ WATCH_CRON_CORE_DEFAULT = "*/30 6-20 * * 1-5"
 WATCH_CRON_WATCH_DEFAULT = "30 7 * * 1-5"
 WATCH_CRON_RADAR_TEMPLATE = "30 7 * * 1-5"
 
-DELTA_TIMEZONE_DEFAULT = "Asia/Shanghai"
+# The thesis-delta ("论点增量") run is a research-day cadence of the deployment, not a
+# market property: default to the deployment timezone (read once at import).
+DELTA_TIMEZONE_DEFAULT = get_deployment_timezone()
 DELTA_CRON_CORE_DEFAULT = "0 11 * * 2-6"
 DELTA_CRON_WATCH_DEFAULT = "0 11 * * 6"
 DELTA_CRON_RADAR_TEMPLATE = "0 11 * * 6"

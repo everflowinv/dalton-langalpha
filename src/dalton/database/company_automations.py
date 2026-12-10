@@ -20,6 +20,7 @@ from src.dalton.autonomy.classification import (
     sql_trim_scope_text,
 )
 from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
+from src.dalton.settings import get_deployment_timezone
 from src.server.database.home_workspace import get_home_workspace_id
 from src.server.database.pool import get_db_connection
 
@@ -1112,7 +1113,7 @@ async def insert_company_agent_automation_in_tx(
     workspace_id: str,
     description: str | None = None,
     cron_expression: str | None = None,
-    timezone: str = "Asia/Shanghai",
+    timezone: str | None = None,
     next_run_at: datetime | None = None,
     llm_model: str | None = None,
     reasoning_effort: str | None = None,
@@ -1191,6 +1192,7 @@ async def insert_company_agent_automation_in_tx(
         if once_iso is not None:
             effective_metadata["once_schedule_at"] = once_iso
 
+    effective_timezone = timezone or get_deployment_timezone()
     now_iso = datetime.now(UTC).isoformat()
     hist_cols = await build_create_history_columns(
         {
@@ -1203,7 +1205,7 @@ async def insert_company_agent_automation_in_tx(
             "cron_expression": cron_expression,
             "next_run_at": next_run_at,
             "trigger_config": {},
-            "timezone": timezone,
+            "timezone": effective_timezone,
             "instruction": instruction,
             "workspace_id": clean_ws_id,
             "llm_model": llm_model,
@@ -1269,7 +1271,7 @@ async def insert_company_agent_automation_in_tx(
                         description,
                         trigger_type,
                         cron_expression,
-                        timezone,
+                        effective_timezone,
                         Json({}),
                         next_run_at,
                         instruction,

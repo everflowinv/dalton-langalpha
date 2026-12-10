@@ -76,6 +76,7 @@ from src.dalton.services.user_integrations_oauth import (
     PersonalIntegrationError,
     ensure_fresh_access_token,
 )
+from src.dalton.settings import get_deployment_timezone
 from src.server.database.shared_workspaces import is_holder
 from src.tools.secretary._commands import InjectedToolCallId
 
@@ -101,7 +102,6 @@ _MAIL_ACTIONS: frozenset[str] = frozenset(
 )
 _SETTINGS_INTEGRATIONS_PATH = "/settings?tab=integrations#dalton-personal-integrations"
 
-_DEFAULT_TIMEZONE = "Asia/Shanghai"
 _DEFAULT_LIMIT = 10
 _MIN_LIMIT = 1
 _MAX_LIMIT = 25
@@ -318,11 +318,12 @@ def _api_error_command(
 
 
 def _resolve_zoneinfo(tz_name: str | None) -> tuple[str, ZoneInfo]:
-    cleaned = str(tz_name or "").strip() or _DEFAULT_TIMEZONE
+    default_tz = get_deployment_timezone()
+    cleaned = str(tz_name or "").strip() or default_tz
     try:
         return cleaned, ZoneInfo(cleaned)
     except (ZoneInfoNotFoundError, ValueError, KeyError):
-        return _DEFAULT_TIMEZONE, ZoneInfo(_DEFAULT_TIMEZONE)
+        return default_tz, ZoneInfo(default_tz)
 
 
 def _parse_time_bound_ms(
