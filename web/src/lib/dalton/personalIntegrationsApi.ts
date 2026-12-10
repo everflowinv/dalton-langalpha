@@ -176,6 +176,30 @@ export async function updatePersonalIntegrationPreferences(
   return data;
 }
 
+export interface PersonalGoogleCalendar {
+  calendar_id: string;
+  summary: string;
+  primary: boolean;
+}
+
+/** Calendars (id and name) of the caller's own connected Google account, read-only. */
+export async function fetchPersonalGoogleCalendars(): Promise<PersonalGoogleCalendar[]> {
+  const { data } = await api.get<{ calendars: PersonalGoogleCalendar[] }>(
+    '/api/v1/dalton/integrations/google/calendar/calendars',
+  );
+  return data.calendars ?? [];
+}
+
+export function usePersonalGoogleCalendarsQuery(enabled: boolean) {
+  return useQuery<PersonalGoogleCalendar[]>({
+    queryKey: queryKeys.dalton.personalGoogleCalendars(),
+    queryFn: fetchPersonalGoogleCalendars,
+    enabled,
+    retry: false,
+    staleTime: 5 * 60_000,
+  });
+}
+
 export async function disconnectPersonalIntegrationService(
   provider: PersonalIntegrationProvider,
   service: PersonalIntegrationService,

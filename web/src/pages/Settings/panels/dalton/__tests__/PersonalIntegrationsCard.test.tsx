@@ -254,7 +254,7 @@ describe('PersonalIntegrationsCard', () => {
     expect(screen.getByText(/new@gmail.com/)).toBeInTheDocument();
     expect(window.location.hash).not.toContain('ctok-99');
 
-    fireEvent.click(screen.getByRole('button', { name: '确认换账号' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Switch account' }));
     await waitFor(() =>
       expect(h.apiPost).toHaveBeenLastCalledWith('/api/v1/dalton/integrations/confirm', {
         confirmation_token: 'ctok-99',
@@ -292,7 +292,7 @@ describe('PersonalIntegrationsCard', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '断开连接' }));
     expect(await screen.findByTestId('disconnect-integration-dialog')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /断开并在 Google 撤销授权/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Disconnect and revoke access at Google/ }));
     await waitFor(() =>
       expect(h.apiDelete).toHaveBeenCalledWith(
         '/api/v1/dalton/integrations/google/calendar?mode=remote_if_sole',
@@ -334,8 +334,8 @@ describe('PersonalIntegrationsCard', () => {
     const switchBtns = screen.getAllByRole('button', { name: '换账号' });
     fireEvent.click(switchBtns[0]);
     expect(await screen.findByTestId('pre-account-switch-dialog')).toBeInTheDocument();
-    expect(screen.getByText(/换账号会清除旧账号在对话中留下的个人数据/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '继续选择新账号' }));
+    expect(screen.getByText(/Switching clears the personal data the old account left/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Choose new account' }));
     await waitFor(() =>
       expect(h.apiPost).toHaveBeenCalledWith('/api/v1/dalton/integrations/google/calendar/authorize', {
         switch_account: true,
@@ -394,7 +394,7 @@ describe('PersonalIntegrationsCard', () => {
     expect(await screen.findByText('飞书日历')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '断开连接' }));
     expect(await screen.findByTestId('disconnect-integration-dialog')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '确认断开' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Disconnect' }));
 
     const banner = await screen.findByTestId('personal-integrations-banner');
     expect(banner).toHaveTextContent('正在后台清理相关对话个人数据');
@@ -472,7 +472,7 @@ describe('PersonalIntegrationsCard', () => {
     const disconnectBtns = screen.getAllByRole('button', { name: '断开连接' });
     fireEvent.click(disconnectBtns[0]);
     expect(await screen.findByTestId('disconnect-integration-dialog')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /断开全部 Google 服务并在 Google 撤销授权/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Disconnect all Google services and revoke access at Google/ }));
 
     await waitFor(() =>
       expect(h.apiDelete).toHaveBeenCalledWith(
@@ -622,7 +622,7 @@ describe('PersonalIntegrationsCard', () => {
     const disconnectBtns = screen.getAllByRole('button', { name: '断开连接' });
     fireEvent.click(disconnectBtns[0]);
     expect(await screen.findByTestId('disconnect-integration-dialog')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /断开全部 Google 服务并在 Google 撤销授权/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Disconnect all Google services and revoke access at Google/ }));
 
     await waitFor(() =>
       expect(screen.getByTestId('personal-integrations-banner')).toHaveTextContent(
@@ -722,7 +722,7 @@ describe('PersonalIntegrationsCard', () => {
     expect(await screen.findByText('Google 日历')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '断开连接' }));
     expect(await screen.findByTestId('disconnect-integration-dialog')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /断开并在 Google 撤销授权/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Disconnect and revoke access at Google/ }));
 
     await waitFor(() =>
       expect(screen.getByTestId('personal-integrations-banner')).toHaveTextContent(
@@ -814,7 +814,7 @@ describe('PersonalIntegrationsCard', () => {
     expect(await screen.findByText('Google 日历')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '断开连接' }));
     expect(await screen.findByTestId('disconnect-integration-dialog')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /断开并在 Google 撤销授权/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Disconnect and revoke access at Google/ }));
 
     await waitFor(() =>
       expect(screen.getByTestId('personal-integrations-banner')).toHaveTextContent(
@@ -899,7 +899,7 @@ describe('PersonalIntegrationsCard', () => {
     const disconnectBtns = screen.getAllByRole('button', { name: '断开连接' });
     fireEvent.click(disconnectBtns[0]);
     expect(await screen.findByTestId('disconnect-integration-dialog')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /断开全部 Google 服务并在 Google 撤销授权/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Disconnect all Google services and revoke access at Google/ }));
 
     await waitFor(() =>
       expect(screen.getByTestId('personal-integrations-banner')).toHaveTextContent(
@@ -1420,9 +1420,9 @@ describe('PersonalIntegrationsCard', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '断开连接' }));
     expect(await screen.findByTestId('disconnect-integration-dialog')).toHaveTextContent(
-      '断开 飞书邮箱',
+      'Disconnect 飞书邮箱',
     );
-    fireEvent.click(screen.getByRole('button', { name: '确认断开' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Disconnect' }));
 
     await waitFor(() =>
       expect(h.apiDelete).toHaveBeenCalledWith(
@@ -1436,7 +1436,7 @@ describe('PersonalIntegrationsCard', () => {
     );
   });
 
-  it('shows tracker calendar write option for owner (unconnected checkbox & connected incremental grant) and hides for non-owner or core', async () => {
+  it('shows tracker calendar write option for owner (unconnected checkbox & connected incremental grant) and hides for non-owner or without fund_automations', async () => {
     h.profile = 'everflow';
     h.capabilities = new Set<CapabilityId>(['google_calendar', 'fund_automations']);
     h.apiGet.mockResolvedValue({
@@ -1578,10 +1578,10 @@ describe('PersonalIntegrationsCard', () => {
     expect(screen.queryByTestId('tracker-calendar-id-binding')).not.toBeInTheDocument();
     fourth.unmount();
 
-    // Core profile hides tracker write & sub-calendar binding even when fund_automations is forced on
+    // The tracker settings follow the fund_automations capability only: off hides them in any profile
     vi.clearAllMocks();
     h.profile = 'core';
-    h.capabilities = new Set<CapabilityId>(['google_calendar', 'fund_automations']);
+    h.capabilities = new Set<CapabilityId>(['google_calendar']);
     h.apiGet.mockResolvedValue({
       data: {
         connectors: [
@@ -1608,28 +1608,43 @@ describe('PersonalIntegrationsCard', () => {
     fifth.unmount();
   });
 
-  it('allows owner to save tracker_calendar_id binding and trusts server has_tracker_write_scope=false even with historical write scope', async () => {
+  it('allows owner to pick tracker_calendar_id from the connected calendars and trusts server has_tracker_write_scope=false even with historical write scope', async () => {
     h.profile = 'everflow';
     h.capabilities = new Set<CapabilityId>(['google_calendar', 'fund_automations']);
-    h.apiGet.mockResolvedValue({
-      data: {
-        connectors: [
-          makeConnector('google', 'calendar', { tracker_calendar_write_eligible: true }),
-        ],
-        connections: [
-          makeConnection('google', 'calendar', {
-            granted_scopes: [
-              'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
-              'https://www.googleapis.com/auth/calendar.events',
-            ],
-            has_tracker_write_scope: false,
-            preferences: { tracker_calendar_id: 'old-cal@group.calendar.google.com' },
-          }),
-        ],
-        active_purges: [],
-        has_personal_integrations: true,
-      },
-    });
+    const integrations = {
+      connectors: [
+        makeConnector('google', 'calendar', { tracker_calendar_write_eligible: true }),
+      ],
+      connections: [
+        makeConnection('google', 'calendar', {
+          granted_scopes: [
+            'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+            'https://www.googleapis.com/auth/calendar.events',
+          ],
+          has_tracker_write_scope: false,
+          preferences: { tracker_calendar_id: 'old-cal@group.calendar.google.com' },
+        }),
+      ],
+      active_purges: [],
+      has_personal_integrations: true,
+    };
+    h.apiGet.mockImplementation((url: string) =>
+      Promise.resolve({
+        data:
+          url === '/api/v1/dalton/integrations/google/calendar/calendars'
+            ? {
+                calendars: [
+                  { calendar_id: 'alice@gmail.com', summary: 'Alice', primary: true },
+                  {
+                    calendar_id: 'new-cal@group.calendar.google.com',
+                    summary: 'Earnings',
+                    primary: false,
+                  },
+                ],
+              }
+            : integrations,
+      }),
+    );
     h.apiPatch.mockResolvedValue({
       data: {
         connection: makeConnection('google', 'calendar', {
@@ -1644,9 +1659,15 @@ describe('PersonalIntegrationsCard', () => {
     expect(await screen.findByRole('button', { name: '额外授予财报日历写入权限' })).toBeInTheDocument();
     expect(screen.queryByText('已授财报写入权限')).not.toBeInTheDocument();
 
-    const input = screen.getByTestId('tracker-calendar-id-input') as HTMLInputElement;
-    expect(input.value).toBe('old-cal@group.calendar.google.com');
-    fireEvent.change(input, { target: { value: 'new-cal@group.calendar.google.com' } });
+    expect(await screen.findByRole('option', { name: 'Earnings' })).toBeInTheDocument();
+    const select = screen.getByTestId('tracker-calendar-id-select') as HTMLSelectElement;
+    // A saved id missing from the list still shows as the current value
+    expect(select.value).toBe('old-cal@group.calendar.google.com');
+    expect(
+      screen.getByRole('option', { name: 'old-cal@group.calendar.google.com (current)' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Alice (primary)' })).toBeInTheDocument();
+    fireEvent.change(select, { target: { value: 'new-cal@group.calendar.google.com' } });
     fireEvent.click(screen.getByTestId('tracker-calendar-id-save'));
 
     await waitFor(() =>

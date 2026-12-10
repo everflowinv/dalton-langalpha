@@ -36,7 +36,6 @@ from src.dalton.integrations.tracker_calendar import (
     execute_tracker_calendar_official_mcp,
     is_valid_tracker_automation_id,
 )
-from src.dalton.profile import is_core_profile
 from src.dalton.sandbox_caller_identity import verify_caller_token
 from src.dalton.settings import (
     get_dalton_bridge_admin_token,
@@ -177,14 +176,6 @@ async def tracker_calendar_mcp_endpoint(
     """Server-side gate for Richard earnings tracker calendar calls (§5.3)."""
     if not is_dalton_enabled():
         raise HTTPException(status_code=404, detail="Dalton mode disabled")
-    if is_core_profile():
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "tracker_calendar_write_not_allowed",
-                "message": "Standalone core profile does not enable tracker calendar automation routing.",
-            },
-        )
     require_capability(CapabilityId.FUND_AUTOMATIONS)
 
     _verify_bridge_token(request)

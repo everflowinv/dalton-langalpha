@@ -1,10 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { ExternalLink, RefreshCw, ShieldCheck } from 'lucide-react';
 import { ApiError } from '@/api/client';
 import { getPrivacyUrl } from '@/config/supportLinks';
 import { Button } from '@/components/ui/button';
+import { ModalShell } from '@/components/ui/ModalShell';
+import { OverlayPortal } from '@/components/ui/overlay-portal';
+import { Select } from '@/components/ui/select';
 import {
   DaltonInlineNotice,
   DaltonItemRow,
@@ -31,6 +34,7 @@ import {
   disconnectPersonalIntegrationService,
   retryPersonalIntegrationRevoke,
   updatePersonalIntegrationPreferences,
+  usePersonalGoogleCalendarsQuery,
   usePersonalIntegrationsQuery,
   type AuthorizePersonalIntegrationRequest,
   type PersonalIntegrationConnection,
@@ -329,6 +333,9 @@ export function PersonalIntegrationsCard() {
   const [grantTrackerWrite, setGrantTrackerWrite] = useState(false);
   const [trackerCalendarInput, setTrackerCalendarInput] = useState<string | null>(null);
   const [isRedirecting, setIsRedirecting] = useState(false);
+  const preSwitchTitleId = useId();
+  const confirmSwitchTitleId = useId();
+  const disconnectTitleId = useId();
   const callbackHandledRef = useRef(false);
   const authorizeSeqRef = useRef(0);
   const redirectCleanupRef = useRef<(() => void) | null>(null);
@@ -855,6 +862,16 @@ export function PersonalIntegrationsCard() {
       .filter((item): item is NonNullable<typeof item> => item !== null);
   }, [connectorMap, connectionMap, hasCapability]);
 
+  // The sub-calendar picker lists the connected Google account's calendars.
+  const googleCalendarRow = visibleRows.find((row) => row.key === 'google:calendar');
+  const trackerBindingVisible = Boolean(
+    googleCalendarRow?.capOn &&
+      hasCapability('fund_automations') &&
+      googleCalendarRow.connector?.tracker_calendar_write_eligible &&
+      googleCalendarRow.connection?.status === 'connected',
+  );
+  const googleCalendarsQuery = usePersonalGoogleCalendarsQuery(trackerBindingVisible);
+
   const retryablePurges: PersonalIntegrationPurgeLedger[] = useMemo(
     () =>
       (data?.active_purges ?? []).filter(
@@ -1057,8 +1074,7 @@ export function PersonalIntegrationsCard() {
                   isGmailPartialGrant(conn)),
             );
             const trackerWriteEligible = Boolean(
-              profile !== 'core' &&
-                row.provider === 'google' &&
+              row.provider === 'google' &&
                 row.service === 'calendar' &&
                 row.capOn &&
                 hasCapability('fund_automations') &&
@@ -1241,31 +1257,67 @@ export function PersonalIntegrationsCard() {
                           className="mt-2 flex flex-wrap items-center gap-2"
                           data-testid="tracker-calendar-id-binding"
                         >
-                          <label className="text-xs text-(--color-text-secondary)">
-                            专用财报子日历 ID：
+                          <label
+                            htmlFor="tracker-calendar-id-select"
+                            className="text-xs text-(--color-text-secondary)"
+                          >
+                            {t('settings:dalton.personalIntegrations.trackerCalendar.label')}
                           </label>
-                          <input
-                            type="text"
+                          <Select
+                            id="tracker-calendar-id-select"
+                            className="min-w-[240px] flex-1"
                             value={currentTrackerCalId}
                             onChange={(e) => setTrackerCalendarInput(e.target.value)}
-                            placeholder="例如 xxx@group.calendar.google.com"
-                            className="h-7 min-w-[240px] flex-1 rounded border border-(--color-border-muted) bg-transparent px-2 text-xs text-(--color-text-primary)"
-                            data-testid="tracker-calendar-id-input"
-                            disabled={saveTrackerCalendarMutation.isPending}
-                          />
+                            data-testid="tracker-calendar-id-select"
+                            disabled={
+                              saveTrackerCalendarMutation.isPending ||
+                              googleCalendarsQuery.isLoading
+                            }
+                          >
+                            <option value="">
+                              {googleCalendarsQuery.isLoading
+                                ? t('settings:dalton.personalIntegrations.trackerCalendar.loading')
+                                : t('settings:dalton.personalIntegrations.trackerCalendar.placeholder')}
+                            </option>
+                            {currentTrackerCalId &&
+                              !(googleCalendarsQuery.data ?? []).some(
+                                (c) => c.calendar_id === currentTrackerCalId,
+                              ) && (
+                                <option value={currentTrackerCalId}>
+                                  {t('settings:dalton.personalIntegrations.trackerCalendar.currentNotListed', {
+                                    id: currentTrackerCalId,
+                                  })}
+                                </option>
+                              )}
+                            {(googleCalendarsQuery.data ?? []).map((c) => (
+                              <option key={c.calendar_id} value={c.calendar_id}>
+                                {(c.summary || c.calendar_id) +
+                                  (c.primary
+                                    ? t('settings:dalton.personalIntegrations.trackerCalendar.primarySuffix')
+                                    : '')}
+                              </option>
+                            ))}
+                          </Select>
                           <Button
                             type="button"
                             size="sm"
                             variant="outline"
-                            className="h-7 px-2 text-xs"
+                            className="h-9 px-2 text-xs"
                             disabled={saveTrackerCalendarMutation.isPending}
                             onClick={() =>
                               saveTrackerCalendarMutation.mutate(currentTrackerCalId)
                             }
                             data-testid="tracker-calendar-id-save"
                           >
-                            {saveTrackerCalendarMutation.isPending ? '保存中...' : '保存子日历'}
+                            {saveTrackerCalendarMutation.isPending
+                              ? t('settings:dalton.personalIntegrations.trackerCalendar.saving')
+                              : t('settings:dalton.personalIntegrations.trackerCalendar.save')}
                           </Button>
+                          {googleCalendarsQuery.isError && (
+                            <span className="block w-full text-(--color-warning)">
+                              {t('settings:dalton.personalIntegrations.trackerCalendar.loadError')}
+                            </span>
+                          )}
                         </div>
                       )}
                       {showLangsmithNote && (
@@ -1472,252 +1524,239 @@ export function PersonalIntegrationsCard() {
 
       {/* Pre-redirect Google account switch confirmation modal */}
       {preSwitchTarget && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="确认更换 Google 账号"
-          data-testid="pre-account-switch-dialog"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-        >
-          <div className="w-full max-w-md rounded-xl border border-(--color-border-muted) bg-(--color-bg-card) p-5 shadow-lg space-y-4">
-            <h3 className="text-sm font-medium text-(--color-text-primary)">
-              确认更换 Google 账号
-            </h3>
-            <p className="text-xs text-(--color-text-secondary)">
-              换账号会清除旧账号在对话中留下的个人数据，随后跳转到 Google 选择并授权新账号。
-            </p>
-            <div className="flex justify-end gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-8 px-2 text-xs"
-                onClick={() => setPreSwitchTarget(null)}
-              >
-                取消
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                className="h-8 px-2 text-xs"
-                disabled={authorizeMutation.isPending || isRedirecting}
-                onClick={() =>
-                  authorizeMutation.mutate({
-                    provider: preSwitchTarget.provider,
-                    service: preSwitchTarget.service,
-                    switchAccount: true,
-                  })
-                }
-              >
-                继续选择新账号
-              </Button>
-            </div>
+        <OverlayPortal>
+          <div data-testid="pre-account-switch-dialog" style={{ display: 'contents' }}>
+            <ModalShell
+              labelId={preSwitchTitleId}
+              title={t('settings:dalton.personalIntegrations.preSwitch.title')}
+              width="narrow"
+              onClose={() => setPreSwitchTarget(null)}
+              footer={
+                <div className="flex justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setPreSwitchTarget(null)}
+                  >
+                    {t('settings:dalton.personalIntegrations.cancel')}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={authorizeMutation.isPending || isRedirecting}
+                    onClick={() =>
+                      authorizeMutation.mutate({
+                        provider: preSwitchTarget.provider,
+                        service: preSwitchTarget.service,
+                        switchAccount: true,
+                      })
+                    }
+                  >
+                    {t('settings:dalton.personalIntegrations.preSwitch.continue')}
+                  </Button>
+                </div>
+              }
+            >
+              <p className="text-sm text-(--color-text-secondary)">
+                {t('settings:dalton.personalIntegrations.preSwitch.body')}
+              </p>
+            </ModalShell>
           </div>
-        </div>
+        </OverlayPortal>
       )}
 
       {/* Post-callback account switch confirmation modal (Step 2 409 state) */}
       {pendingSwitch && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="确认切换账号"
-          data-testid="confirm-account-switch-dialog"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-        >
-          <div className="w-full max-w-md rounded-xl border border-(--color-border-muted) bg-(--color-bg-card) p-5 shadow-lg space-y-4">
-            <h3 className="text-sm font-medium text-(--color-text-primary)">
-              确认切换为新的 Google 账号
-            </h3>
-            <div className="rounded-lg border border-(--color-border-muted) p-3 text-xs space-y-1 text-(--color-text-secondary)">
-              {pendingSwitch.previousEmail && (
-                <div>原账号：{pendingSwitch.previousEmail}</div>
-              )}
-              {pendingSwitch.newEmail && <div>新账号：{pendingSwitch.newEmail}</div>}
-            </div>
-            <p className="text-xs text-(--color-text-secondary)">
-              确认后将断开原账号、清除原账号在对话中留下的个人数据，并立即启用新账号连接。
-            </p>
-            <div className="flex justify-end gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-8 px-2 text-xs"
-                disabled={confirmSwitchMutation.isPending}
-                onClick={() =>
-                  confirmSwitchMutation.mutate({
-                    token: pendingSwitch.confirmationToken,
-                    confirmAccountSwitch: false,
-                    cancel: true,
-                  })
-                }
-              >
-                取消
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                className="h-8 px-2 text-xs"
-                disabled={confirmSwitchMutation.isPending}
-                onClick={() =>
-                  confirmSwitchMutation.mutate({
-                    token: pendingSwitch.confirmationToken,
-                    confirmAccountSwitch: true,
-                    cancel: false,
-                  })
-                }
-              >
-                确认换账号
-              </Button>
-            </div>
+        <OverlayPortal>
+          <div data-testid="confirm-account-switch-dialog" style={{ display: 'contents' }}>
+            <ModalShell
+              labelId={confirmSwitchTitleId}
+              title={t('settings:dalton.personalIntegrations.confirmSwitch.title')}
+              width="narrow"
+              dismissable={false}
+              onClose={() => undefined}
+              footer={
+                <div className="flex justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={confirmSwitchMutation.isPending}
+                    onClick={() =>
+                      confirmSwitchMutation.mutate({
+                        token: pendingSwitch.confirmationToken,
+                        confirmAccountSwitch: false,
+                        cancel: true,
+                      })
+                    }
+                  >
+                    {t('settings:dalton.personalIntegrations.cancel')}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={confirmSwitchMutation.isPending}
+                    onClick={() =>
+                      confirmSwitchMutation.mutate({
+                        token: pendingSwitch.confirmationToken,
+                        confirmAccountSwitch: true,
+                        cancel: false,
+                      })
+                    }
+                  >
+                    {t('settings:dalton.personalIntegrations.confirmSwitch.confirm')}
+                  </Button>
+                </div>
+              }
+            >
+              <div className="rounded-lg border border-(--color-border-muted) p-3 text-sm space-y-1 text-(--color-text-secondary)">
+                {pendingSwitch.previousEmail && (
+                  <div>{t('settings:dalton.personalIntegrations.confirmSwitch.previous', { email: pendingSwitch.previousEmail })}</div>
+                )}
+                {pendingSwitch.newEmail && (
+                  <div>{t('settings:dalton.personalIntegrations.confirmSwitch.next', { email: pendingSwitch.newEmail })}</div>
+                )}
+              </div>
+              <p className="text-sm text-(--color-text-secondary)">
+                {t('settings:dalton.personalIntegrations.confirmSwitch.body')}
+              </p>
+            </ModalShell>
           </div>
-        </div>
+        </OverlayPortal>
       )}
 
       {/* Disconnect modal (Google sole vs sibling vs Feishu) */}
       {disconnectDialog && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="断开个人连接"
-          data-testid="disconnect-integration-dialog"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-        >
-          <div className="w-full max-w-md rounded-xl border border-(--color-border-muted) bg-(--color-bg-card) p-5 shadow-lg space-y-4">
-            <h3 className="text-sm font-medium text-(--color-text-primary)">
-              断开{' '}
-              {
-                SERVICE_META[
-                  serviceKey(
-                    disconnectDialog.connection.provider,
-                    disconnectDialog.connection.service,
-                  )
-                ].title
-              }
-            </h3>
-            <p className="text-xs text-(--color-text-secondary)">
-              断开后会立即清除该连接在私密对话中留下的个人数据，清理完成后原对话可继续使用。
-            </p>
-
-            {disconnectDialog.connection.provider === 'google' &&
-              disconnectDialog.hasGoogleSibling && (
-                <div className="space-y-2 text-xs text-(--color-text-secondary)">
-                  <p>
-                    同一 Google 账号同时连接了另一项服务。仅断开当前服务时，保留服务的刷新令牌仍带原并集权限（服务端会按当前连接行隔离工具访问），也可对保留服务重新发起单服务授权以收窄权限。
-                  </p>
-                  <div className="flex flex-col gap-2 pt-1">
-                    <Button
-                      type="button"
-                      size="sm"
-                      className="h-8 px-2 text-xs"
-                      disabled={disconnectServiceMutation.isPending}
-                      onClick={() =>
-                        disconnectServiceMutation.mutate({
-                          connection: disconnectDialog.connection,
-                          mode: 'local_only',
-                        })
-                      }
-                    >
-                      仅断开此项服务（保留另一服务可用）
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="h-8 px-2 text-xs"
-                      disabled={disconnectAllGoogleMutation.isPending}
-                      onClick={() => disconnectAllGoogleMutation.mutate()}
-                    >
-                      断开全部 Google 服务并在 Google 撤销授权
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-            {disconnectDialog.connection.provider === 'google' &&
-              !disconnectDialog.hasGoogleSibling && (
-                <div className="space-y-2">
-                  <div className="flex flex-col gap-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      className="h-8 px-2 text-xs"
-                      disabled={disconnectServiceMutation.isPending}
-                      onClick={() =>
-                        disconnectServiceMutation.mutate({
-                          connection: disconnectDialog.connection,
-                          mode: 'remote_if_sole',
-                        })
-                      }
-                    >
-                      断开并在 Google 撤销授权（推荐）
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="h-8 px-2 text-xs"
-                      disabled={disconnectServiceMutation.isPending}
-                      onClick={() =>
-                        disconnectServiceMutation.mutate({
-                          connection: disconnectDialog.connection,
-                          mode: 'local_only',
-                        })
-                      }
-                    >
-                      仅在本地断开
-                    </Button>
-                  </div>
-                  <a
-                    href="https://myaccount.google.com/permissions"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-xs underline text-(--color-text-tertiary)"
-                  >
-                    前往 Google 账号权限页管理授权
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
-                </div>
-              )}
-
-            {disconnectDialog.connection.provider === 'feishu' && (
-              <div className="space-y-3">
-                <p className="text-xs text-(--color-text-tertiary)">
-                  确认后将立即销毁本地令牌并清理关联对话内容；已签发的短期访问令牌最长在 7,200 秒内自然失效，可按需在飞书客户端移除应用授权。
-                </p>
-                <div className="flex justify-end gap-2">
+        <OverlayPortal>
+          <div data-testid="disconnect-integration-dialog" style={{ display: 'contents' }}>
+            <ModalShell
+              labelId={disconnectTitleId}
+              title={t('settings:dalton.personalIntegrations.disconnect.title', {
+                service:
+                  SERVICE_META[
+                    serviceKey(
+                      disconnectDialog.connection.provider,
+                      disconnectDialog.connection.service,
+                    )
+                  ].title,
+              })}
+              subtitle={t('settings:dalton.personalIntegrations.disconnect.body')}
+              width="narrow"
+              onClose={() => setDisconnectDialog(null)}
+              footer={
+                <div className="flex justify-end">
                   <Button
                     type="button"
+                    variant="ghost"
                     size="sm"
-                    className="h-8 px-2 text-xs"
-                    disabled={disconnectServiceMutation.isPending}
-                    onClick={() =>
-                      disconnectServiceMutation.mutate({
-                        connection: disconnectDialog.connection,
-                        mode: 'local_only',
-                      })
-                    }
+                    onClick={() => setDisconnectDialog(null)}
                   >
-                    确认断开
+                    {t('settings:dalton.personalIntegrations.cancel')}
                   </Button>
                 </div>
-              </div>
-            )}
+              }
+            >
+              {disconnectDialog.connection.provider === 'google' &&
+                disconnectDialog.hasGoogleSibling && (
+                  <div className="space-y-2 text-sm text-(--color-text-secondary)">
+                    <p>{t('settings:dalton.personalIntegrations.disconnect.googleSiblingNote')}</p>
+                    <div className="flex flex-col gap-2 pt-1">
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={disconnectServiceMutation.isPending}
+                        onClick={() =>
+                          disconnectServiceMutation.mutate({
+                            connection: disconnectDialog.connection,
+                            mode: 'local_only',
+                          })
+                        }
+                      >
+                        {t('settings:dalton.personalIntegrations.disconnect.serviceOnly')}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={disconnectAllGoogleMutation.isPending}
+                        onClick={() => disconnectAllGoogleMutation.mutate()}
+                      >
+                        {t('settings:dalton.personalIntegrations.disconnect.allGoogle')}
+                      </Button>
+                    </div>
+                  </div>
+                )}
 
-            <div className="flex justify-end">
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-8 px-2 text-xs"
-                onClick={() => setDisconnectDialog(null)}
-              >
-                取消
-              </Button>
-            </div>
+              {disconnectDialog.connection.provider === 'google' &&
+                !disconnectDialog.hasGoogleSibling && (
+                  <div className="space-y-2">
+                    <div className="flex flex-col gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={disconnectServiceMutation.isPending}
+                        onClick={() =>
+                          disconnectServiceMutation.mutate({
+                            connection: disconnectDialog.connection,
+                            mode: 'remote_if_sole',
+                          })
+                        }
+                      >
+                        {t('settings:dalton.personalIntegrations.disconnect.remoteRevoke')}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={disconnectServiceMutation.isPending}
+                        onClick={() =>
+                          disconnectServiceMutation.mutate({
+                            connection: disconnectDialog.connection,
+                            mode: 'local_only',
+                          })
+                        }
+                      >
+                        {t('settings:dalton.personalIntegrations.disconnect.localOnly')}
+                      </Button>
+                    </div>
+                    <a
+                      href="https://myaccount.google.com/permissions"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs underline text-(--color-text-tertiary)"
+                    >
+                      {t('settings:dalton.personalIntegrations.disconnect.googlePermissions')}
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                )}
+
+              {disconnectDialog.connection.provider === 'feishu' && (
+                <div className="space-y-3">
+                  <p className="text-xs text-(--color-text-tertiary)">
+                    {t('settings:dalton.personalIntegrations.disconnect.feishuNote')}
+                  </p>
+                  <div className="flex justify-end">
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={disconnectServiceMutation.isPending}
+                      onClick={() =>
+                        disconnectServiceMutation.mutate({
+                          connection: disconnectDialog.connection,
+                          mode: 'local_only',
+                        })
+                      }
+                    >
+                      {t('settings:dalton.personalIntegrations.disconnect.confirm')}
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </ModalShell>
           </div>
-        </div>
+        </OverlayPortal>
       )}
     </DaltonSettingsCard>
   );

@@ -246,23 +246,28 @@ def _reset_creds_and_snapshots():
 
 
 # ---------------------------------------------------------------------------
-# 1. Item 7: Core profile explicit refusal even when FUND_AUTOMATIONS forced on
+# 1. Item 7: the tracker calendar follows FUND_AUTOMATIONS only (no profile check)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_core_profile_refuses_tracker_write_even_when_fund_automations_forced_on(
+async def test_core_profile_refuses_tracker_write_without_fund_automations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _install_google_creds(monkeypatch)
-    # Force core profile WITH FUND_AUTOMATIONS and GOOGLE_CALENDAR explicitly forced ON!
+    # Core profile: GOOGLE_CALENDAR on, FUND_AUTOMATIONS left at its core default (off).
     monkeypatch.setenv("DALTON_PROFILE", "core")
     monkeypatch.setenv("APP_ENV", "core")
     monkeypatch.setenv("DALTON_CAP_GOOGLE_CALENDAR", "1")
-    monkeypatch.setenv("DALTON_CAP_FUND_AUTOMATIONS", "1")
+    monkeypatch.delenv("DALTON_CAP_FUND_AUTOMATIONS", raising=False)
     monkeypatch.setenv("DALTON_TRACKER_CALENDAR_OWNER_ID", OWNER_ID)
 
-    # 1) Ownership helper explicitly refuses core profile
+    # A core install that turns the capability on gets the tracker calendar too.
+    monkeypatch.setenv("DALTON_CAP_FUND_AUTOMATIONS", "1")
+    assert oauth_svc.is_tracker_calendar_owner(OWNER_ID) is True
+    monkeypatch.delenv("DALTON_CAP_FUND_AUTOMATIONS", raising=False)
+
+    # 1) Ownership helper refuses while the capability is off
     assert oauth_svc.is_tracker_calendar_owner(OWNER_ID) is False
 
     # 2) start_oauth_authorization refuses with 403 tracker_calendar_write_not_allowed
