@@ -24,8 +24,10 @@ import importlib.util
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, create_autospec
@@ -690,7 +692,9 @@ def test_r4_verify_restored_refs_uses_backup_expired_by_rule_not_restore_day(
 # ---------------------------------------------------------------------------
 
 
-def _setup_standalone_backup_harness(tmp_path: Path) -> tuple[Path, Path]:
+def _setup_standalone_backup_harness(
+    tmp_path: Path, *, split_bundle_padding: bool = False
+) -> tuple[Path, Path]:
     work_dir = tmp_path / "work"
     (work_dir / "scripts" / "standalone").mkdir(parents=True)
     for rel in (
@@ -736,8 +740,9 @@ def _setup_standalone_backup_harness(tmp_path: Path) -> tuple[Path, Path]:
     fake_docker = fake_bin / "docker"
     fake_docker.write_text(
         f"""#!{sys.executable}
-import io, json, sys, tarfile
+import io, json, os, sys, tarfile, time
 
+SPLIT_BUNDLE_PADDING = {split_bundle_padding!r}
 argv = sys.argv[1:]
 joined = " ".join(argv)
 if "compose" in argv and "version" in argv:
@@ -776,10 +781,30 @@ if "compose-backup" in argv:
         ti.size = len(raw)
         tf.addfile(ti, io.BytesIO(raw))
     mbytes = mbuf.getvalue()
-    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as btf:
+    bundle = io.BytesIO()
+    with tarfile.open(fileobj=bundle, mode="w|") as btf:
         bti = tarfile.TarInfo(name="minio-objects.tar.gz")
         bti.size = len(mbytes)
         btf.addfile(bti, io.BytesIO(mbytes))
+    raw_bundle = bundle.getvalue()
+    hang_marker = os.environ.get("R4_FAKE_WRITER_HANG_MARKER")
+    if hang_marker:
+        # A writer that never closes the bundle FIFO.
+        sys.stdout.buffer.write(raw_bundle[:512])
+        sys.stdout.buffer.flush()
+        open(hang_marker, "w").close()
+        while True:
+            time.sleep(60)
+    if SPLIT_BUNDLE_PADDING:
+        # Members + the two zero blocks of the end marker, then (after the reader's
+        # tar has stopped at the marker) the record padding tarfile appends.
+        body_len = 512 + ((len(mbytes) + 511) // 512) * 512 + 1024
+        sys.stdout.buffer.write(raw_bundle[:body_len])
+        sys.stdout.buffer.flush()
+        time.sleep(1.0)
+        sys.stdout.buffer.write(raw_bundle[body_len:])
+    else:
+        sys.stdout.buffer.write(raw_bundle)
     sys.stdout.buffer.flush()
     sys.stderr.write(
         "@@DALTON_CTL@@ BACKUP_SUMMARY "
@@ -890,6 +915,87 @@ def test_r4_standalone_backup_alert_write_failure_logs_error_and_publishes_backu
     assert len(published_b) == 1
     assert (published_b[0] / "manifest.json").is_file()
     assert (published_b[0] / "SHA256SUMS").is_file()
+
+
+def test_r4_standalone_backup_drains_bundle_padding_after_reader_tar_exits(
+    tmp_path: Path,
+) -> None:
+    """The bundle writer's padding, written after tar stopped at the end marker, must not EPIPE."""
+    work_dir, fake_bin = _setup_standalone_backup_harness(tmp_path, split_bundle_padding=True)
+    out_dir = tmp_path / "backups"
+    out_dir.mkdir()
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+    env["DALTON_BACKUP_ALERTS_FILE"] = str(tmp_path / "alerts.log")
+    proc = subprocess.run(
+        [
+            "bash",
+            str(work_dir / "scripts/standalone/backup.sh"),
+            "--work-dir",
+            str(work_dir),
+            "--output-dir",
+            str(out_dir),
+            "--compose-files",
+            "docker-compose.yml",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "BrokenPipeError" not in proc.stderr
+    published = [d for d in out_dir.iterdir() if d.is_dir() and d.name.startswith("dalton-backup-")]
+    assert len(published) == 1
+    assert (published[0] / "minio-objects.tar.gz").is_file()
+
+
+def test_r4_standalone_backup_sigterm_stops_bundle_reader_children(tmp_path: Path) -> None:
+    """On SIGTERM, cleanup must reach the tar/cat inside the bundle reader, not only its subshell."""
+    work_dir, fake_bin = _setup_standalone_backup_harness(tmp_path)
+    out_dir = tmp_path / "backups"
+    out_dir.mkdir()
+    marker = tmp_path / "writer-hanging"
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+    env["DALTON_BACKUP_ALERTS_FILE"] = str(tmp_path / "alerts.log")
+    env["R4_FAKE_WRITER_HANG_MARKER"] = str(marker)
+    proc = subprocess.Popen(
+        [
+            "bash",
+            str(work_dir / "scripts/standalone/backup.sh"),
+            "--work-dir",
+            str(work_dir),
+            "--output-dir",
+            str(out_dir),
+            "--compose-files",
+            "docker-compose.yml",
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not marker.exists():
+            assert proc.poll() is None, proc.communicate()
+            assert time.monotonic() < deadline, "fake writer never started"
+            time.sleep(0.1)
+        proc.send_signal(signal.SIGTERM)
+        # communicate() returns only once stdout and stderr reach EOF, i.e. no
+        # orphaned reader (tar/cat) or writer still holds them open.
+        _out, err = proc.communicate(timeout=15)
+        assert proc.returncode != 0, err
+    finally:
+        # Reap anything left in the session so a failure does not leak processes.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
 
 
 # ---------------------------------------------------------------------------
