@@ -786,7 +786,7 @@ async def create_automation(
 
     # DALTON-HOOK(team-model-catalog): always open a transaction when conn is None so
     # acquire_catalog_shared_lock never runs on None (personal, non-managed, and standalone core).
-    async def _do_create(write_conn: Any, *, skip_lock: bool = False) -> Dict[str, Any]:
+    async def _do_create(write_conn: Any) -> Dict[str, Any]:
         # DALTON-HOOK(team-model-catalog): outermost catalog shared advisory lock BEFORE coverage-unit
         # lock and automation creation, plus in-lock validation that llm_model is active and not retired.
         from src.dalton.database.team_model_catalog import acquire_catalog_shared_lock
@@ -794,17 +794,16 @@ async def create_automation(
             assert_model_not_retired_under_lock,
         )
 
-        if not skip_lock:
-            await acquire_catalog_shared_lock(write_conn)
-            if data.llm_model:
-                await assert_model_not_retired_under_lock(
-                    write_conn,
-                    data.llm_model,
-                    field="llm_model",
-                    user_id=user_id,
-                    model_pref=model_pref,
-                    allow_custom=True,
-                )
+        await acquire_catalog_shared_lock(write_conn)
+        if data.llm_model:
+            await assert_model_not_retired_under_lock(
+                write_conn,
+                data.llm_model,
+                field="llm_model",
+                user_id=user_id,
+                model_pref=model_pref,
+                allow_custom=True,
+            )
         if is_coverage_units_enabled():
             try:
                 await lock_and_assert_managed_unit_write_allowed(
@@ -856,20 +855,10 @@ async def create_automation(
         )
 
     # DALTON-HOOK(team-model-catalog): run create inside an explicit transaction holding the
-    # shared catalog lock (with unit-test fallback when the pool is closed and create_automation is mocked/autospecced).
+    # shared catalog lock.
     if conn is None:
-        try:
-            async with get_db_connection() as tx_conn, tx_conn.transaction():
-                automation = await _do_create(tx_conn)
-        except RuntimeError as exc:
-            from unittest.mock import NonCallableMock
-
-            is_mocked = isinstance(auto_db.create_automation, NonCallableMock) or hasattr(
-                auto_db.create_automation, "assert_awaited"
-            )
-            if "pool is not open" not in str(exc).lower() or not is_mocked:
-                raise
-            automation = await _do_create(None, skip_lock=True)
+        async with get_db_connection() as tx_conn, tx_conn.transaction():
+            automation = await _do_create(tx_conn)
     else:
         automation = await _do_create(conn)
 
@@ -1744,23 +1733,12 @@ async def update_automation(
             )
 
     # DALTON-HOOK(team-model-catalog): run update inside an explicit transaction holding the
-    # shared catalog lock only when setting a model or locking managed units (with unit-test
-    # fallback when the pool is closed and update_automation is mocked/autospecced).
+    # shared catalog lock only when setting a model or locking managed units.
     if conn is None and not needs_outer_tx:
         result = await _run_update(None, skip_lock=True)
     elif conn is None:
-        try:
-            async with get_db_connection() as tx_conn, tx_conn.transaction():
-                result = await _run_update(tx_conn)
-        except RuntimeError as exc:
-            from unittest.mock import NonCallableMock
-
-            is_mocked = isinstance(auto_db.update_automation, NonCallableMock) or hasattr(
-                auto_db.update_automation, "assert_awaited"
-            )
-            if "pool is not open" not in str(exc).lower() or not is_mocked:
-                raise
-            result = await _run_update(None, skip_lock=True)
+        async with get_db_connection() as tx_conn, tx_conn.transaction():
+            result = await _run_update(tx_conn)
     else:
         result = await _run_update(conn)
     if result:

@@ -9,9 +9,11 @@ Postgres; these pin the shape a refactor could quietly lose."""
 from __future__ import annotations
 
 import re
+from unittest.mock import create_autospec  # DALTON-HOOK(backend-drain)
 
 import pytest
 
+from src.server.database import backend_drain  # DALTON-HOOK(backend-drain)
 from src.server.database.runs import outbox
 from src.server.database.runs import notification_parking
 from src.server.database.runs import outbox_alerts
@@ -30,6 +32,17 @@ def _statements(mock_cursor) -> list[str]:
 
 
 _HELD = {"hook_outbox_id": _JOB, "hook_type": "market_target", "status": "pending"}
+
+
+# DALTON-HOOK(backend-drain): the claim first checks the deploy drain on its
+# connection; no drain here, so the cursor sees only the claim's own statements.
+@pytest.fixture
+def no_drain(monkeypatch):
+    monkeypatch.setattr(
+        backend_drain,
+        "is_draining_in_txn",
+        create_autospec(backend_drain.is_draining_in_txn, return_value=False),
+    )
 
 
 @pytest.mark.asyncio
@@ -88,7 +101,7 @@ async def test_the_executors_hold_is_fenced_to_its_lease(
 
 @pytest.mark.asyncio
 async def test_the_claim_leaves_an_alert_of_a_pack_that_does_not_run_as_it_is(
-    without_finance, mock_db_connection, mock_cursor
+    without_finance, no_drain, mock_db_connection, mock_cursor  # DALTON-HOOK(backend-drain)
 ):
     await outbox.claim_outbox_jobs(limit=3, excluded_hook_types=["steer"])
 
@@ -99,7 +112,7 @@ async def test_the_claim_leaves_an_alert_of_a_pack_that_does_not_run_as_it_is(
 @pytest.mark.pack("finance")
 @pytest.mark.asyncio
 async def test_where_every_pack_runs_the_claim_excludes_only_what_it_is_asked_to(
-    mock_db_connection, mock_cursor
+    no_drain, mock_db_connection, mock_cursor  # DALTON-HOOK(backend-drain)
 ):
     await outbox.claim_outbox_jobs(limit=3)
 

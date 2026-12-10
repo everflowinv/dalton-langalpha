@@ -146,7 +146,7 @@ async def test_is_draining_in_txn_uses_advisory_lock_lease_and_heartbeat_predica
         ]
     )
 
-    result = await drain_db.is_draining_in_txn(conn, force_check=True)
+    result = await drain_db.is_draining_in_txn(conn)
     assert result is True
 
     lock_calls = [(sql, params) for sql, params in executed if "pg_advisory_xact_lock_shared" in sql]
@@ -171,7 +171,7 @@ async def test_is_draining_in_txn_uses_advisory_lock_lease_and_heartbeat_predica
             {},
         ]
     )
-    assert await drain_db.is_draining_in_txn(conn_missing, force_check=True) is False
+    assert await drain_db.is_draining_in_txn(conn_missing) is False
     assert any("ROLLBACK TO SAVEPOINT dalton_backend_drain_chk" in s for s, _ in executed_missing)
 
 
@@ -220,7 +220,7 @@ def test_wait_deadline_and_lease_expiry_are_separate_during_restart_handoff() ->
 async def test_dalton_price_move_zero_writes_while_draining_and_triggers_once_after() -> None:
     drain_flag = {"active": True}
 
-    async def _fake_draining_txn(conn: Any, *, target: str | None = None, force_check: bool = False) -> bool:
+    async def _fake_draining_txn(conn: Any, *, target: str | None = None) -> bool:
         return drain_flag["active"]
 
     async def _fake_draining_svc(

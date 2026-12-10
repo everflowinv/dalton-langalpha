@@ -1176,8 +1176,8 @@ async def test_company_automation_snapshot_propagates_db_errors_and_neutral_copy
         INTERNAL_ID: {"user_id": INTERNAL_ID, "tier": "internal", "granted_by": "env_import"},
     }
 
-    # Wrap FakeDB cursor in a plain non-Mock connection object because
-    # resolve_owner_tier_for_snapshot treats raw NonCallableMock conn as stubbed unit-test conn.
+    # Hand resolve_owner_tier_for_snapshot a plain connection that exposes only cursor(),
+    # the one method it uses, backed by the FakeDB.
     fake_get_db = db.make_get_db_connection()
 
     class _PlainConnProxy:

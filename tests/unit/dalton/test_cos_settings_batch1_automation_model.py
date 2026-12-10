@@ -39,6 +39,7 @@ from src.server.services.llm import config as llm_config_mod
 from src.server.services.llm import user_models
 from src.server.services.shared_workspaces.turn import TurnIdentity
 from src.server.services.turn_runtime import TurnRoute
+from tests.fakes.db_conn import install_fake_pool_connection
 
 OWNER = "11111111-1111-4111-8111-111111111101"
 PM = "11111111-1111-4111-8111-111111111102"
@@ -1637,6 +1638,7 @@ async def test_generic_patch_maintains_system_only_marker_and_effort_validation(
     """Decision 2: generic PATCH clears llm_model_system_only on llm_model=None or custom model,
     rejects client metadata writes to llm_model_system_only, and validates effort-only edits
     against the system catalog when llm_model_system_only is True."""
+    install_fake_pool_connection(monkeypatch)
     from src.server.models.automation import AutomationCreate
 
     owner_pref = {
@@ -3356,6 +3358,7 @@ async def test_http_patch_automation_route_maintains_system_only_marker_to_final
 ) -> None:
     """Decision 5 (codex medium 5): HTTP PATCH /api/v1/automations/{id} routes through FastAPI,
     lifecycle.update_automation, and locked_row_reconciler all the way to auto_db.update_automation."""
+    install_fake_pool_connection(monkeypatch)
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
 

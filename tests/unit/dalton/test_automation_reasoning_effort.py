@@ -28,6 +28,7 @@ from src.server.models.automation import AutomationCreate, AutomationUpdate
 from src.server.services.automations import file as auto_file
 from src.server.services.automations import lifecycle
 from src.server.services.llm.user_models import ModelSource
+from tests.fakes.db_conn import install_fake_pool_connection
 from tests.unit.server.services.automations._fake_db import FakeAutomationsDb
 
 USER = "user-effort-1"
@@ -159,6 +160,7 @@ def _install_model_stubs(
 
 @pytest.mark.asyncio
 async def test_rest_create_and_patch_save_and_clear_reasoning_effort(monkeypatch) -> None:
+    install_fake_pool_connection(monkeypatch)
     _install_model_stubs(monkeypatch)
     created_kwargs: dict[str, Any] = {}
     updated_kwargs: list[dict[str, Any]] = []
@@ -272,6 +274,7 @@ async def test_rest_create_and_patch_save_and_clear_reasoning_effort(monkeypatch
 
 @pytest.mark.asyncio
 async def test_rest_antigravity_keeps_null_clears_stale_and_refuses_conflict_422(monkeypatch) -> None:
+    install_fake_pool_connection(monkeypatch)
     _install_model_stubs(
         monkeypatch,
         extra_models={
