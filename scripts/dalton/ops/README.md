@@ -65,7 +65,7 @@ chmod 600 ~/.config/dalton/backup.key
 替换模板占位符 `__REPO_ROOT__`、`__HOME__`、`__PYTHON_BIN__` 后安装到 `~/Library/LaunchAgents/`：
 - `com.dalton.config-git-backup.plist`：每 6 小时（00:15 / 06:15 / 12:15 / 18:15）执行 `dalton_config_git_backup.sh`（**配置备份只管小而常变的配置与轻量状态**；`DALTON_CONFIG_VAR_EXCLUDES` 默认排除 `venv`/`.venv`、`__pycache__`、`.dalton-freeze`、`openclaw-data/skills/*/{data,output,temp,state,events}`、`asr_jobs`、`reextract` 等大目录与产物，大数据由每周数据包负责）
 - `com.dalton.db-offsite.plist`：每周日 17:30 执行 `dalton_db_offsite.sh`（排在周日 13:00 全量备份与 14:00 数据备份之后，全量备份耗时增长时仍能读到当周已核验的备份集）（将最新完整 `dalton-pg-*.dump` 流式加密上传至 `<remote>:DaltonBackup/db/<日期>/`，先上传 `.partial-<随机>` 并带 `--size`，核对远端大小与 MD5 后原子 `moveto` 为正式 `.enc`，失败自动清理临时对象；保留 `DALTON_DB_RETAIN_COUNT` 默认 7 份；上传前检查 `rclone about` 剩余空间不少于 2 倍）
-- `com.dalton.data-backup.plist`：每周日 05:00 执行 `dalton_data_backup.sh`（MinIO 卷、沙箱 `/home/workspace`、Redis 快照以及宿主机 `DALTON_PROD_VAR_DIR` 即 `var/dalton` 经管道流式加密与 `rclone rcat` 上传 `.partial-<随机>`，核对远端大小与 MD5 后 `moveto` 为正式 `.enc`，保留 4 周，不再重复包含 Postgres；其中 `var-dalton-<日期>.tar.gz.enc` 由 `DALTON_DATA_VAR_EXCLUDES` 排除可重建的 `venv`/`.venv`/`__pycache__`/`node_modules`/临时文件与 `run-secrets`，保留 `.dalton-freeze`、技能 `data/state/output/events`、`asr_jobs`、`reextract` 等大数据）。
+- `com.dalton.data-backup.plist`：每周日 14:00 执行 `dalton_data_backup.sh`（MinIO 卷、沙箱 `/home/workspace`、Redis 快照以及宿主机 `DALTON_PROD_VAR_DIR` 即 `var/dalton` 经管道流式加密与 `rclone rcat` 上传 `.partial-<随机>`，核对远端大小与 MD5 后 `moveto` 为正式 `.enc`，保留 4 周，不再重复包含 Postgres；其中 `var-dalton-<日期>.tar.gz.enc` 由 `DALTON_DATA_VAR_EXCLUDES` 排除可重建的 `venv`/`.venv`/`__pycache__`/`node_modules`/临时文件与 `run-secrets`，保留 `.dalton-freeze`、技能 `data/state/output/events`、`asr_jobs`、`reextract` 等大数据）。
   - `var-dalton` 打包前按文件头 `SQLite format 3\0`（不限扩展名）识别未排除的 SQLite 库，通过 `sqlite3` 在线备份 API 在外置盘临时 staging 目录生成一致副本，归档时排除原库及 `-wal`/`-shm`/`-journal` 并把副本按相同相对路径合入同一归档，用完即删；若 `tar` 因打包期间文件消失失败，会清理 `.partial` 后整项重试一次（重新快照并打包上传），第二次仍失败才告警。
   - 清单生成后、`tar` 读到之前才新建的 SQLite 库不会做一致副本，会按原样打包，下周备份会正常纳入快照处理。
   - 只读打开带残留 `-wal` 的库时，SQLite 需要能创建或写入 `-shm`；库所在目录不可写、`-shm` 无法创建或写入时，快照会失败并每周告警。处理办法：确认没有进程使用后，用 `sqlite3 <库> "PRAGMA wal_checkpoint(TRUNCATE);"` 打开一次。
@@ -85,21 +85,23 @@ bash scripts/dalton/ops/dalton_data_backup.sh
 
 ## 6. 生产部署与宿主机运维脚本（`prod/`）
 
-`scripts/dalton/ops/prod/` 集中管理生产宿主机部署、空闲等待、每日数据库备份、看门狗与 Colima 启动脚本，所有路径均从脚本所在仓库根目录自动推导，支持通过环境变量覆盖默认值（完整部署流程与参数说明见 [OPERATIONS.md](../../../docs/dalton/OPERATIONS.md#14-生产部署)）：
+`scripts/dalton/ops/prod/` 集中管理生产宿主机部署、空闲等待、数据库备份、看门狗与 Colima 启动脚本，所有路径均从脚本所在仓库根目录自动推导，支持通过环境变量覆盖默认值（完整部署流程与参数说明见 [OPERATIONS.md](../../../docs/dalton/OPERATIONS.md#14-生产部署)）：
 
 | 文件 | 用途 | 关键环境变量（默认值） |
 |---|---|---|
-| `prod/deploy_main.sh` | 生产发布主脚本：空闲检查、触发备份、快进 `origin/dalton/main`、构建前端、重启/重建 `backend`/`crawler`、按变更重建 `edge`、健康与公开入口检查 | `DALTON_REPO_ROOT`（脚本推导）、`DALTON_PG_BACKUP_LOG`（`~/Library/Logs/dalton-pg-backup.log`）、`DALTON_EDGE_PORT`（`8088`） |
+| `prod/deploy_main.sh` | 生产发布主脚本：部署前增量物理备份、快进 `origin/dalton/main`、构建前端、后端有界排空后重启/重建 `backend`/`crawler`、按变更重建 `edge`、健康与公开入口检查 | `DALTON_REPO_ROOT`（脚本推导）、`DALTON_PG_BASEBACKUP_LOG`（`~/Library/Logs/dalton-pg-basebackup.log`）、`DALTON_EDGE_PORT`（`8088`） |
 | `prod/wait_backend_idle.sh` | 轮询 Postgres `conversation_threads` 与 `subagent_runs`，连续两次间隔 60 秒均无进行中任务后返回 `0` | — |
-| `prod/backup.sh` | 每日全量 `pg_dump -Fc` 并调用 `prune_backups.py --apply` 按策略修剪旧备份 | `DALTON_REPO_ROOT`（脚本推导）、`DALTON_BACKUP_DIR`（`~/Backups/dalton`）、`DALTON_PRUNE_SCRIPT`（`${DALTON_BACKUP_DIR}/prune_backups.py`） |
+| `prod/backup.sh` | 每周一致性备份集：按同一数据库快照执行 `pg_dump -Fc`，同时记录对象存储版本清单与转写任务目录，核对 `storage_refs` 后原子落盘并分层保留 | `DALTON_REPO_ROOT`（脚本推导）、`DALTON_BACKUP_ROOT`（外置盘 `Dalton/backups`）、`DALTON_BACKUP_DIR`（`${DALTON_BACKUP_ROOT}/pg`） |
 | `prod/watchdog.sh` | 每分钟探测 `127.0.0.1:8000/health`，连续失败 3 次重启后端容器，中断满 5 分钟及恢复时通过 Gateway `/internal/ops-alerts` 发送告警（网关不可用时改发 macOS 通知）。已加载渠道凭据的网关在后端不可用导致租约到期时，会先停止全部渠道适配器并保留仅承接 `/internal/ops-alerts` 的告警保活服务（用内存凭据外发告警），定期探测后端健康恢复后正常退出交由 launchd 重启恢复 | `DALTON_REPO_ROOT`、`DALTON_BACKUP_DIR`、`DALTON_OPS_STATE_DIR`（`~/.dalton-ops`）、`DALTON_CHANNEL_GATEWAY_ENV_FILE`（`~/.config/dalton/channel-gateway.env`） |
 | `prod/colima_launch.sh` | 等待外置盘 Colima 目录就绪后在前台启动 `colima start -f`，供 `launchd` 托管 | `DALTON_COLIMA_WAIT_DIR`（`/Volumes/EveSSD/Dalton/colima/_lima`） |
 | `prod/refresh_etf_features.py` | 离线补全美股 ETF 特点缓存（`config/etf_characteristics.json`）：每月 1–2 日在后端容器内运行一次（`docker exec <backend> .venv/bin/python scripts/dalton/ops/prod/refresh_etf_features.py`），生成的特点在 3 日 T76 月报里自动使用 | `--dry-run`、`--limit N`（默认 50） |
 
-`scripts/dalton/ops/prod/launchd/` 提供对应的三份 `LaunchAgent` 模板（安装到 `~/Library/LaunchAgents/` 时替换 `__REPO__`、`__HOME__`、`__LOG_DIR__` 占位符）：
+`scripts/dalton/ops/prod/launchd/` 提供对应的 `LaunchAgent` 模板（安装到 `~/Library/LaunchAgents/` 时替换 `__REPO__`、`__HOME__`、`__LOG_DIR__` 占位符）：
 - `com.dalton.backend-watchdog.plist.template`：每 60 秒执行 `prod/watchdog.sh`。
 - `com.dalton.colima.plist.template`：登录后前台保活运行 `prod/colima_launch.sh`。
-- `com.dalton.pg-backup.plist.template`：每天 03:00 执行 `prod/backup.sh`。
+- `com.dalton.pg-backup.plist.template`：每周日 13:00 执行 `prod/backup.sh`。
+- `com.dalton.pg-basebackup.plist.template`：每天 12:45 执行增量物理备份（见 [PG_INCREMENTAL_BACKUP_RUNBOOK.md](./prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md)）。
+- `com.dalton.wechat-mp-sync.plist.template`、`com.dalton.wechat-mp-backfill.plist.template`：公众号文章库每日同步与补库。
 - `com.dalton.portwatch.plist.template`：每 300 秒执行 `prod/portwatch.sh`，记录临时端口（49152–65535）占用和占用最多的进程，写入 `~/Library/Logs/dalton-portwatch/portwatch.jsonl`；占用超过 60% 时另存一份完整快照，便于事后找出泄漏连接的进程（起因是 2026-09-07 端口耗尽事故）。
 
 ## 7. 关闭主桶前必跑引用核验（`storage_refs`）

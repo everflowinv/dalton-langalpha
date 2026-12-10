@@ -1,6 +1,6 @@
 # Dalton 系统架构
 
-Dalton 叠在上游 LangAlpha 之上运行，同一套代码通过部署形态（`src/dalton/profile.py`）与能力注册表（`src/dalton/capabilities.py`）同时支持 **Everflow 生产部署** 与 **独立核心安装（Standalone Core）**。代码主体由自有应用包 `src/dalton/*`（运行期业务子包、顶层模块与独立迁移目录 `migrations/`）、独立 Alembic 迁移链（`d001`–`d074`，无 `d034`）、开源及商业研究连接器插件、渠道网关与宿主机 `launchd` 服务组成。
+Dalton 叠在上游 LangAlpha 之上运行，同一套代码通过部署形态（`src/dalton/profile.py`）与能力注册表（`src/dalton/capabilities.py`）同时支持 **Everflow 生产部署** 与 **独立核心安装（Standalone Core）**。代码主体由自有应用包 `src/dalton/*`（运行期业务子包、顶层模块与独立迁移目录 `migrations/`）、独立 Alembic 迁移链（`d001`–`d079`，无 `d034`）、开源及商业研究连接器插件、渠道网关与宿主机 `launchd` 服务组成。
 
 Dalton 用配置覆盖（overlay）和 `DALTON-HOOK` 挂在上游前后端之上，核心研究编排复用 LangAlpha 的沙箱智能体引擎。团队认证与成员档位、部署级加密凭据、预算控制、知识治理、关注列表、财务建模、监控面板、自动化报告、远程 MCP 网关和外部数据源全部收在独立目录和独立 Alembic 迁移链里。
 
@@ -8,7 +8,7 @@ Dalton 用配置覆盖（overlay）和 `DALTON-HOOK` 挂在上游前后端之上
 
 Dalton 靠**双形态配置叠加 + 能力注册表 + 目录隔离 + Hook 标记守卫**四层边界，兼顾持续同步上游与双形态清晰解耦：
 
-- **双形态解析（`src/dalton/profile.py`）**：由 `DALTON_PROFILE` / `APP_ENV` 决定当前部署形态（`DeploymentProfile.EVERFLOW` 或 `DeploymentProfile.CORE`，冲突组合在启动时直接报错）。`src/ptc_agent/config/file_utils.py:load_yaml_config` 按形态把叠加配置合并在根目录基准配置 `agent_config.yaml`、`config.yaml` 之上：
+- **双形态解析（`src/dalton/profile.py`）**：由 `DALTON_PROFILE` / `APP_ENV` 决定当前部署形态（`DeploymentProfile.EVERFLOW` 或 `DeploymentProfile.CORE`，冲突组合在启动时直接报错）。`src/harness/config/file_utils.py:load_yaml_config` 按形态把叠加配置合并在根目录基准配置 `agent_config.yaml`、`config.yaml` 之上：
   - **Everflow 形态**（`APP_ENV=dalton`）：叠加 `agent_config.dalton.yaml`、`config.dalton.yaml`、`src/dalton/dalton.yaml`，编排用 `docker-compose.yml` + `docker-compose.dalton.yml`。
   - **独立核心形态**（`APP_ENV=core` 或 `DALTON_PROFILE=core`）：叠加 `agent_config.core.yaml`、`config.core.yaml`、`src/dalton/dalton.core.yaml`（通过 `apply_core_yaml_overrides` 清空私密默认模型与子代理覆盖，改由已配凭据动态选默认模型），编排用 `docker-compose.yml` + `docker-compose.core.yml`（及 `deploy/standalone/docker-compose.tls*.yml`）。
   - YAML 映射按层级合并，列表则整体替换（例如 `config.dalton.yaml` / `config.core.yaml` 里的 `market_data.providers` 会完整换掉上游默认链）。
@@ -45,7 +45,7 @@ Dalton 靠**双形态配置叠加 + 能力注册表 + 目录隔离 + Hook 标记
 - `src/dalton/embeddings/`：后端直连向量嵌入模块（`client.py`、`config.py`、`metadata.py`），不再经旧研究桥中转；迁移 `d052` 锁定提供商、模型、维度（Everflow 3072 维，核心新装默认 1536 维）与 `task_type`。
 - `src/dalton/integrations/`：个人日历与邮箱 OAuth 底座（Google 日历、Gmail、飞书日历、飞书邮箱），包含私密会话门禁、断开清理账本与财报日历官方接口通道（`tracker_calendar.py`）。
 - `src/dalton/mcp_gateway/`：可选的远程 MCP 网关（`CapabilityId.MCP_GATEWAY`，默认关闭），提供符合 RFC 8414 / 9728 与 PKCE S256 的自建 OAuth 2.1 授权层（`oauth.py`）、个人访问令牌 `dmcp_`（`pats.py`）、受众隔离与限额守卫（`guards.py`）以及 `/mcp` 端点上的数据与研究工具。
-- `src/dalton/extended_hours.py`、`src/dalton/market_data_fallback.py`、`src/dalton/market_data/`、`src/dalton/data_map/`、`src/dalton/web_search/`、`src/dalton/crawl_service/`：美股盘前盘后与周末扩展时段行情补全、`yfinance` 优先 / FMP 兜底、按 `(cache_date, capabilities_fingerprint)` 隔离的数据地图缓存（`d046`）、Gemini Grounding / xAI X 检索，以及隔离网络 `crawl` 中的独立网页抓取微服务（`crawler:8100`）。
+- `src/dalton/extended_hours.py`、`src/dalton/market_data_fallback.py`、`src/dalton/market_data/`、`src/dalton/data_map/`、`src/dalton/web_search/`、`src/dalton/crawl_service/`：美股盘前盘后与周末扩展时段行情补全、`yfinance` 优先 / FMP 兜底、按 `(cache_date, capabilities_fingerprint)` 隔离的数据地图缓存（`d046`）、联网搜索（Everflow 默认 Serper，支持按日期范围搜索；配置了 `GEMINI_API_KEY` 时成员可改选 Gemini Grounding）与 xAI X 检索，以及隔离网络 `crawl` 中的独立网页抓取微服务（`crawler:8100`）。
 
 ### 2.4 自主运行、数据任务、监控面板、渠道与可观测性
 
@@ -93,30 +93,30 @@ FastAPI backend（Everflow 监听 127.0.0.1:8000；核心安装仅监听容器�
 
 ## 4. 数据库表与迁移编号
 
-Dalton 在上游库之外维护独立的 Alembic 版本表 `alembic_version_dalton`（配置文件 `src/dalton/alembic.ini`），迁移脚本放在 `src/dalton/migrations/versions/`（编号 `d001`–`d074`，无 `d034`），当前单一头节点为 **`d074`**。自 `d031` 起的实际非线性串联顺序为：
+Dalton 在上游库之外维护独立的 Alembic 版本表 `alembic_version_dalton`（配置文件 `src/dalton/alembic.ini`），迁移脚本放在 `src/dalton/migrations/versions/`（编号 `d001`–`d079`，无 `d034`），当前单一头节点为 **`d079`**。自 `d031` 起的实际非线性串联顺序为：
 
-`d031 -> d035 -> d036 -> d032 -> d033 -> d037 -> ... -> d044 -> d045 -> d047 -> d048 -> d046 -> d049 -> d052 -> d050 -> d051 -> d053 -> ... -> d074`
+`d031 -> d035 -> d036 -> d032 -> d033 -> d037 -> ... -> d044 -> d045 -> d047 -> d048 -> d046 -> d049 -> d052 -> d050 -> d051 -> d053 -> ... -> d079`
 
 | 迁移范围 | 核心表与数据结构 | 用途说明 |
 |---|---|---|
-| `d001`, `d007`, `d044`, `d067` | `dalton_budget_config`、`dalton_budget_task_caps`、`dalton_budget_reservations`、`dalton_llm_journal`、`dalton_llm_journal_attempts`、`dalton_provider_events`、无人值守现金保底账本 | 本地美元预算与预占账本、LLM 逐次调用记账、模型事件（含安全拒答）与无人值守现金保底 |
+| `d001`, `d007`, `d044`, `d067`, `d079` | `dalton_budget_config`（`d079` 起个人日预算留空时跟随团队默认值）、`dalton_budget_task_caps`、`dalton_budget_reservations`、`dalton_llm_journal`、`dalton_llm_journal_attempts`、`dalton_provider_events`、无人值守现金保底账本 | 本地美元预算与预占账本、LLM 逐次调用记账、模型事件（含安全拒答）与无人值守现金保底 |
 | `d002`, `d012`, `d051`, `d055` | `dalton_openclaw_sync_runs`、团队模型目录与版本历史表（`d055` 删除未启用价格提醒表） | 原生模型巡检台账、团队模型目录在线增改与退役回滚 |
 | `d003`–`d005`, `d021`, `d024` | `dalton_knowledge_versions`、`dalton_verdicts`、`dalton_publish_requests`、`dalton_publications`、`dalton_publication_files`、`dalton_report_issues`、`provenance_records` | 知识版本、跨模型审阅、正式发布、行业知识文档与问题上报 |
-| `d006`, `d008`, `d013`, `d037`, `d050`, `d057`, `d062`, `d066` | `dalton_watch_state`、`dalton_signals`、`dalton_preflight_log`、`dalton_daily_plans`、`dalton_price_move_firings`、外发配置确认、失败通知回执与后端排空状态表 | 自主研判状态、唤醒预检、自动化系统执行与外发确认、额度失败回执与部署有界排空 |
+| `d006`, `d008`, `d013`, `d037`, `d050`, `d057`, `d062`, `d066`, `d077` | `dalton_watch_state`、`dalton_signals`、`dalton_preflight_log`、`dalton_daily_plans`、`dalton_price_move_firings`、外发配置确认、失败通知回执与后端排空状态表（`d077` 为早期财报任务补写 `metadata.dalton_kind`） | 自主研判状态、唤醒预检、自动化系统执行与外发确认、额度失败回执与部署有界排空 |
 | `d009`, `d010`, `d017`, `d022`, `d033`, `d052`, `d065` | `dalton_conversation_cards`、`dalton_wiki_ingests`、`dalton_transcription_jobs`、`dalton_chat_file_uploads`、`dalton_embedding_metadata`、摘要版本表 | 历史对话只读卡片归档、嵌入元数据与维度锁定、Wiki 入库、语音转写与大文件上传登记 |
 | `d011`, `d015`, `d023`, `d025`–`d027`, `d041`, `d046`, `d056`, `d074` | `dalton_data_source_health`、`dalton_data_map_cache`、`dalton_data_map_scoped_cache`、`dalton_coverage_units`、`dalton_sector_members`、个人三档关注列表与各档策略表（`d074` 增财报日历开关） | 按能力指纹隔离的数据地图缓存、团队覆盖单元协同与个人三档关注列表策略 |
-| `d016`, `d018`, `d020`, `d028`, `d045`, `d047`, `d048`, `d073` | `dalton_members`、`dalton_invites`（`d048` 扩至 `admin` 档）、`dalton_user_roles`、`dalton_credential_holder`、本地认证会话与自举表、成员档位导入与审计表、`dalton_plugin_disable_overrides`、`dalton_workspace_sharing`、`dalton_workspace_settings` | 成员三档权限统一落库、团队凭据持有人、本地账号登录与自举、插件禁用覆写及工作区共享 |
+| `d016`, `d018`, `d020`, `d028`, `d045`, `d047`, `d048`, `d073`, `d075` | `dalton_members`、`dalton_invites`（`d048` 扩至 `admin` 档）、`dalton_user_roles`、`dalton_credential_holder`、本地认证会话与自举表、成员档位导入与审计表、成员删除台账 `dalton_member_removals`（`d075`）、`dalton_plugin_disable_overrides`、`dalton_workspace_sharing`、`dalton_workspace_settings` | 成员三档权限统一落库、团队凭据持有人、本地账号登录与自举、成员删除（数据转交与 30 天回收站）、插件禁用覆写及工作区共享 |
 | `d014`, `d019`, `d029`, `d035`, `d040`, `d042`, `d043` | `dalton_notify_deliveries`、`dalton_feishu_read_scopes`、`dalton_data_task_defs`、`dalton_data_task_slot`、`dalton_data_task_runs`、`dalton_internal_feishu_groups`、`dalton_report_delivery_admin_notices`、`automations.reasoning_effort` | 通知投递台账、飞书授权范围、确定性数据任务、公司自动化与任务级思考强度 |
-| `d030`–`d032`, `d036`, `d049`, `d053`, `d054`, `d058`, `d069` | 渠道身份绑定与会话表、`dalton_channel_weixin_accounts`、`dalton_channel_weixin_account_tokens`、`dalton_channel_weixin_login_sessions`、`dalton_channel_weixin_audit_logs`、群聊机器人话题、动作令牌与上下文菜单草稿表 | 多渠道接入网关、个人微信多账号、群聊开话题、自动化执行绑定与交互动作令牌 |
+| `d030`–`d032`, `d036`, `d049`, `d053`, `d054`, `d058`, `d069`, `d078` | 渠道身份绑定与会话表、`dalton_channel_weixin_accounts`、`dalton_channel_weixin_account_tokens`、`dalton_channel_weixin_login_sessions`、`dalton_channel_weixin_audit_logs`、群聊机器人话题、动作令牌与上下文菜单草稿表（`d078` 删除渠道交互开关表 `dalton_channel_interrupt_runtime_config`，开关改由部署环境变量决定） | 多渠道接入网关、个人微信多账号、群聊开话题、自动化执行绑定与交互动作令牌 |
 | `d038`, `d039`, `d059`, `d060`, `d061` | `dalton_monitors`、`dalton_monitor_members`、`dalton_monitor_data`、`dalton_monitor_publish_runs`、`dalton_monitor_versions`、分享脱敏元数据与分享文档表 | 监控面板元数据、ACL、实时数据、发布前候选核验、公开分享脱敏与分享文档 |
-| `d063`, `d064`, `d068` | `dalton_deployment_settings_audit`、`dalton_user_integrations`、`dalton_integration_purge_ledger`（`d068` 将飞书应用凭据迁入 `deployment_settings`） | 部署级加密凭据审计、个人日历/邮箱 OAuth 集成与断开清理账本 |
+| `d063`, `d064`, `d068`, `d076` | `dalton_deployment_settings_audit`、`dalton_user_integrations`、`dalton_integration_purge_ledger`（`d068` 将飞书应用凭据迁入 `deployment_settings`；`d076` 在 OAuth 授权状态上记录本次是否申请日历写入） | 部署级加密凭据审计、个人日历/邮箱 OAuth 集成与断开清理账本 |
 | `d070`, `d071`, `d072` | 远程 MCP 网关 OAuth 2.1 客户端/授权/刷新令牌表、审计日志与 `dalton_mcp_pats` | 远程 MCP 网关授权、个人访问令牌（`dmcp_`）与审计 |
 
 ## 5. 宿主机常驻进程（`launchd` 服务概览）
 
 Everflow 的 macOS 宿主机通过 `launchd` 托管常驻与定时服务（模板位于 `scripts/dalton/launchd/`、`scripts/dalton/ops/launchd/`、`scripts/dalton/ops/prod/launchd/` 与 `scripts/dalton/monitor_feeds/`，涵盖生产常驻、数据采集、增量与异地备份及预置守护进程；独立核心安装运行在 Linux Docker Compose 上，不依赖 `launchd`）。带 `StartCalendarInterval` 的定时任务按宿主机本地时区触发（生产完整清单与重启命令见 [OPERATIONS.md §3](./OPERATIONS.md#3-宿主机-launchd-服务运维)）：
 
-- **研究宿主、桥接、转写与消息网关**：`com.dalton.research-host`（`127.0.0.1:8951`，承载宿主机研究连接器与 Guidepoint/AlphaEngine 排他锁）、`com.dalton.researchdata-bridge`（`127.0.0.1:8960`，保留 `discord-history`、飞书/通知、市场摘要/AI Finance 与宿主数据任务入口）、`com.dalton.transcription`（`127.0.0.1:8965`，独立语音转写服务）、`com.dalton.channel-gateway`（`127.0.0.1:8962`，飞书 / Discord / 多账号微信网关）、`com.dalton.host-task-daemon`（宿主机任务独立守护进程模板，代码预置待后续批次接线）。
+- **研究宿主、桥接、转写与消息网关**：`com.dalton.research-host`（`127.0.0.1:8951`，承载宿主机研究连接器与 Guidepoint/AlphaEngine 排他锁）、`com.dalton.researchdata-bridge`（`127.0.0.1:8960`，保留 `discord-history`、飞书/通知、市场摘要/AI Finance 与宿主数据任务入口）、`com.dalton.transcription`（`127.0.0.1:8965`，独立语音转写服务）、`com.dalton.channel-gateway`（`127.0.0.1:8962`，飞书 / Discord / 多账号微信网关）、`com.dalton.host-task-daemon`（`127.0.0.1:8952`，执行宿主机数据任务的独立守护进程，部署时随研究宿主一起自检并重启）。
 - **研究数据代理、公众号同步与计量**：`com.dalton.alphaengine-mcp`（`127.0.0.1:8950`）、`com.dalton.alphaengine-desktop-watchdog`（120s 巡检）、`com.dalton.guidepoint-mcp-proxy`（`127.0.0.1:8943`，研究宿主接管后 Guidepoint 归属在 `:8951`）、`com.dalton.wechat-mp-sync` & `com.dalton.wechat-mp-backfill`（公众号文章库每日同步与补库）、`com.dalton.usage-collector`（60s 用量账本采集）。
 - **实时看板采集与状态导出**：`com.dalton.monitor-feeds`（交易时段 60s 轮询，推送 `cn-intraday` 与 `hk-momentum` 实时快照）、`com.dalton.ops-status-exporter`（定时导出运维任务状态 JSON 文件供后端读取）。
 - **生产底座与灾备**：`com.dalton.colima`（容器虚拟机）、`com.dalton.backend-watchdog`（60s 巡检）、`com.dalton.portwatch`（300s 端口观测）、`com.dalton.pg-basebackup`（PostgreSQL 18 每日增量 / 每周全量物理备份）、`com.dalton.pg-backup`（本地逻辑备份）、`com.dalton.config-git-backup`、`com.dalton.db-offsite`、`com.dalton.data-backup`（三层异地加密备份）。

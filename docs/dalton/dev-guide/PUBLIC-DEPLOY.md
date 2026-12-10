@@ -18,7 +18,7 @@
         ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Docker Compose: edge (caddy:2.9.1-alpine, 宿主机 127.0.0.1:8088 -> 8088) │
-│   - 访问日志：format filter 将 query 中 token 替换为 REDACTED            │
+│   - 访问日志：format filter 将令牌类参数与分享码替换为 REDACTED            │
 │   - 响应头：nosniff / strict-origin-when-cross-origin / SAMEORIGIN       │
 │                                                                         │
 │   ├─ /api/v1/threads/<id>/messages/replay                               │
@@ -83,7 +83,7 @@
   在展开后的 `config` 输出中确认 `backend`、`frontend`、`edge` 的 `ports` 均只有一条规则且包含 `host_ip: 127.0.0.1`。
 
 ### 2.2 `.env` 必填变量
-除 [`AUTH-DEPLOY.md`](AUTH-DEPLOY.md) §1 所列的前后端认证变量（`DALTON_AUTH_MODE=supabase`、`SUPABASE_URL`、`SUPABASE_PUBLISHABLE_KEY`、`INTERNAL_SERVICE_TOKEN`、`VITE_DALTON_AUTH=supabase`、`VITE_SUPABASE_URL`、`VITE_SUPABASE_PUBLISHABLE_KEY`；管理员 / 成员名单在数据库「设置 → 团队管理 → 成员」维护，凭据持有人见 `dalton_credential_holder`）外，建议在 `.env` 中设置：
+除 [`AUTH-DEPLOY.md`](AUTH-DEPLOY.md) §1 所列的前后端认证变量（`DALTON_AUTH_MODE=supabase`、`SUPABASE_URL`、`SUPABASE_PUBLISHABLE_KEY`、`INTERNAL_SERVICE_TOKEN`、`VITE_DALTON_AUTH=supabase`、`VITE_SUPABASE_URL`、`VITE_SUPABASE_PUBLISHABLE_KEY`；管理员 / 成员名单在数据库「设置 → 团队管理 → 成员与权限」维护，凭据持有人见 `dalton_credential_holder`）外，建议在 `.env` 中设置：
 
 ```dotenv
 PUBLIC_APP_URL=https://<主机名>.<tailnet>.ts.net:8443
@@ -181,12 +181,12 @@ tailscale funnel status
 - **自检方式与局限**：
   - 后端没有回显原始请求头的公开接口。
   - 在 `src/server/utils/api.py` 中，当后端已配置合法的 `INTERNAL_SERVICE_TOKEN`（长度 `>= 32`）时：
-    - 若外来伪造的 `X-Service-Token` 未被网关剥离而到达后端，`_service_token_user_id()`（`src/server/utils/api.py:70-71`）会直接抛出 `401 {"detail": "Invalid service token"}`；若携带真令牌匹配成功但缺 `X-User-Id`，则由调用它的 `get_current_user_id()`（`src/server/utils/api.py:88-91`）抛出 `401 {"detail": "Missing X-User-Id"}`。
+    - 若外来伪造的 `X-Service-Token` 未被网关剥离而到达后端，`_service_token_user_id()`（`src/server/utils/api.py`）会直接抛出 `401 {"detail": "Invalid service token"}`；若携带真令牌匹配成功但缺 `X-User-Id`，则由调用它的 `get_current_user_id()`（`src/server/utils/api.py`）抛出 `401 {"detail": "Missing X-User-Id"}`。
     - 若网关已剥离 `X-Service-Token`，`_service_token_user_id()` 看到请求无该头而跳过服务认证分支，交由 `verify_dalton_bearer()` 返回 `401 {"detail": "Missing authentication"}`。
   - **局限**：`scripts/dalton/check_public_edge.sh` 通过断言返回状态码为 `401` 且 `detail == "Missing authentication"` 来验证剥离。如果后端未配置 `INTERNAL_SERVICE_TOKEN`（或长度不足 32），即使请求头未被剥离，后端也会跳过服务令牌分支并返回 `401 {"detail": "Missing authentication"}`。因此上线验收时应确保后端 `INTERNAL_SERVICE_TOKEN` 已按要求配置，或用真实 `INTERNAL_SERVICE_TOKEN` + `X-User-Id` 经 `:8088` 请求确认仍返回 `401`。
 
 ### 6.2 访问日志 `?token=` 脱敏方案选择
-- **选择方案**：采用 Caddy 的 `log` + `format filter`（`request>uri query { replace token REDACTED }`），输出 JSON 结构化日志。
+- **选择方案**：采用 Caddy 的 `log` + `format filter`（`deploy/dalton/Caddyfile`），输出 JSON 结构化日志：对 `request>uri` 与 `request>headers>Referer` 用正则把 `token`、`dl_token`、`ticket`、`code`、`state` 等查询参数的值、分享链接路径里的分享码以及 MCP 授权路径替换为 `REDACTED`，并删除 `Authorization`、`Cookie` 请求头与 `Location` 响应头。
 - **取舍原因**：相比直接删除整个查询字符串，按参数名过滤 `token` 既能确保 `/ws/v1/market-data/aggregates/{market}?token=<jwt>` 握手中的 Supabase JWT 被替换为 `token=REDACTED`（绝不以明文进日志），又能保留 `interval=second`、`tier=realtime`、`format=cmdp` 以及 REST 接口的分页筛选参数，兼顾安全性与线上排障可观测性。
 
 ### 6.3 站点级 `encode` 与 SSE 流式响应（含历史回放压缩）
@@ -224,7 +224,7 @@ tailscale funnel status
 
 ## 8. 上线检查清单（Launch Checklist）
 
-- [ ] **前端构建产物体检**：`web/dist/index.html` 与 `web/dist/version.json` 存在，且构建时 `VITE_DALTON_AUTH=supabase`。
+- [ ] **前端构建产物体检**：`web/releases/current/index.html` 与 `web/releases/current/version.json` 存在，且构建时 `VITE_DALTON_AUTH=supabase`。
 - [ ] **无令牌 401**：`curl -i http://127.0.0.1:8088/api/v1/users/me` 返回 `HTTP/1.1 401 Unauthorized`（`{"detail":"Missing authentication"}`）。
 - [ ] **服务令牌头被剥**：
   ```bash

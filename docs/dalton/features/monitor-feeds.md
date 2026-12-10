@@ -27,7 +27,7 @@
 早期高频全市场扫描加 6 并发（曾与历史本地脚本共用同一出口 IP）每次要发出约 70 个东方财富分页请求，容易触发 502 限流。当前 `scripts/dalton/monitor_feeds/ashare_monitor/collect.py` 采用下面这套节流参数：
 
 - **分模块差异刷新缓存**：指数和涨跌广度保持 1 分钟粒度实时刷新；重扫描改成按档 TTL 缓存——ETF 扫描 `ETF_SCAN_TTL_TRADING = 120`（交易时段 120s）/ `ETF_SCAN_TTL_CLOSED = 300`，全市场股票扫描 `STOCK_SCAN_TTL_TRADING = 300` / `STOCK_SCAN_TTL_CLOSED = 600`，历史序列 `HISTORY_TTL = 900`（15 分钟）。
-- **并发与域名降级**：分页并发降至 **`EASTMONEY_PAGE_WORKERS = 2`**；每页最多尝试 **`EASTMONEY_PAGE_ATTEMPTS = 3`** 次，前两次走 `push2delay.eastmoney.com`，最后一次回退主域 `push2.eastmoney.com`（定义在 `EASTMONEY_HOSTS`）。
+- **分批与域名降级**：行情按 **`EASTMONEY_ULIST_BATCH_SIZE = 500`** 个代码一批请求，批与批之间间隔 **`EASTMONEY_BATCH_SLEEP_SEC = 1.0`** 秒；每页最多尝试 **`EASTMONEY_PAGE_ATTEMPTS = 3`** 次，前两次走 `push2delay.eastmoney.com`，最后一次回退主域 `push2.eastmoney.com`（定义在 `EASTMONEY_HOSTS`）。
 - 启动 Dalton 的 `com.dalton.monitor-feeds` 前，先核对宿主机仅运行单一抓取进程，避免同一出口 IP 发出重复并发请求。
 
 ## 4. 上线切换步骤

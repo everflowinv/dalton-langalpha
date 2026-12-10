@@ -11,7 +11,7 @@
 1. **前端偏好与线程设置**（`web/src/`）：
    - 按非注释代码词法识别所有导入 `zod` 并引用偏好或线程存储的模式文件，逐项提取并核对字段路径（含递归展开的 `z.object` / `z.looseObject` / `z.strictObject` / `z.array`、`.extend` / `.merge`、对象展开与计算属性，以及 `other_preference` 子模式条目的 `schema_fields`）；
    - `ModelPreferences` / `AccountTuning` / `ModelProfile` 接口（支持带分号与省略分号的属性写法）与 `MOVED_KEYS`、`MODEL_PREF_KEYS`、`TUNING_FIELDS`；
-   - `PROFILE_FIELDS`（`web/src/pages/Onboarding/welcome/profile.ts`）与 `ThreadField`（`web/src/lib/threadFieldMutations.ts`）；
+   - `PROFILE_FIELDS`（`web/src/packs/finance/welcome/profile.ts`）与 `ThreadField`（`web/src/lib/threadFieldMutations.ts`）；
    - `web/src/` 全量非测试代码中的 `usePreferenceKey`、`readOtherPreference`、`otherPreferencePatch` 调用点，以及 `{ other_preference: { ... } }`、`{ model_preference: { ... } }` 对象字面量。
 2. **桌面端本机通知设置**（`desktop/src/`）：
    - `desktop/src/desktopSettings.js` 中的 `NOTIFICATION_KINDS` 通知开关清单。

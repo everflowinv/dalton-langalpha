@@ -50,7 +50,7 @@
 
 ## 4. 厂商级额度冷却
 
-同一 Antigravity OAuth 账号下，同一上游厂商的内置模型共用一个额度池（`src/dalton/llm/antigravity_series.py:quota_cooldown_target` 与 `src/ptc_agent/agent/middleware/model_resilience.py`）：
+同一 Antigravity OAuth 账号下，同一上游厂商的内置模型共用一个额度池（`src/dalton/llm/antigravity_series.py:quota_cooldown_target` 与 `src/harness/agent/middleware/model_resilience.py`）：
 
 - **厂商分组规则（`ANTIGRAVITY_VENDOR_PREFIXES`）**：
   - `gemini-` → `google`（Neon / Hydrogen / Argon / Carbon 共用）

@@ -61,14 +61,14 @@ uv run python scripts/dalton/check_report_claims.py --strict <path/to/report.md>
 `scripts/dalton/pr_baseline.sh` 按顺序强制跑这三步（不传 `--baseline-only` 时还会串行跑 9 项 J1 验收和调试探测，其中 J1 Debug 6/9 对照归档报告 `docs/dalton/archive/dev-guide/P0I-round3-dev-report.md`）：
 
 1. `./scripts/dalton/check_hooks.sh --strict --audit`（叠加层与受保护文件守卫）。
-2. `uv run --with pytest-xdist ... pytest tests/unit -q -n ${DALTON_BASELINE_WORKERS:-4} --dist loadgroup --durations=25`（macOS 下按约定跳过少数 Linux 专用的 `xattr`/`lchown`/`setuid` 用例）。
+2. `uv run --with pytest-xdist ... pytest tests/unit tests/standalone -q -n ${DALTON_BASELINE_WORKERS:-4} --dist loadgroup --durations=25`（macOS 下按约定跳过少数 Linux 专用的 `xattr`/`lchown`/`setuid` 用例）。
 3. `pnpm --dir web typecheck && pnpm --dir web test -- --run`（前端 TypeScript 类型检查和 Vitest 单测）。
 
 传入 `--pr <PR_NUMBER>` 时，脚本还会核对远端 `headRefOid` 和本地 `HEAD` 是否一致，拉取 PR 描述跑 `scripts/dalton/check_report_claims.py --strict` 核验报告里引的标识符、路径和口径；不加 `--no-comment` 时，结果会自动评论到对应 PR。
 
 ## 5. 前端首屏体积预算与按需导入规则
 
-生产前端包会用 `web/scripts/check-critical-path.mjs` 强制卡住两项指标：首屏 JS 块集合必须等于 `EXPECTED = ['index', 'rolldown-runtime', 'vendor-react']`，首屏总负载上限是 **`MAX_EAGER_KB = 512`**（单位为 **KiB**，即 `bytes / 1024`）。统计范围包括 **gzip** 压缩后的入口 `index.html`、所有被引用的首屏 JS/CSS 资源，以及体积最大的语言包（当前为默认中文包 `zh-CN`）字节总和。
+生产前端包会用 `web/scripts/check-critical-path.mjs` 强制卡住两项指标：首屏 JS 块集合必须等于 `EXPECTED = ['index', 'rolldown-runtime', 'vendor-react']`，首屏总负载上限是 **`MAX_EAGER_KB = 515`**（单位为 **KiB**，即 `bytes / 1024`）。统计范围包括 **gzip** 压缩后的入口 `index.html`、所有被引用的首屏 JS/CSS 资源，以及体积最大的语言包（当前为默认中文包 `zh-CN`）字节总和。
 
 - **按需文案命名空间（`locales/<ns>/<locale>.json`）**：仅懒加载页面使用的文案放在 `web/src/locales/<ns>/` 下，并在懒加载入口通过 `withCopy(..., ['<ns>'])` 声明所需命名空间；构建插件 `copyNamespaces` 会在入口或懒加载块未声明就读取命名空间时直接令构建失败。
 - **严禁在 Settings 以外的页面从 `@/components/dalton/primitives`（即 `web/src/components/dalton/primitives/index.ts` 汇总导出入口）导入组件**。
@@ -81,14 +81,14 @@ uv run python scripts/dalton/check_report_claims.py --strict <path/to/report.md>
 
 - **双形态默认品牌与运行期下发**：助手统称 **Dalton**；独立核心安装默认产品品牌名为 **`Dalton`**，Everflow 生产配置为 **`Everflow`**。登录前公开配置（`auth_mode`、`profile`、`brand_name`、`brand_mark`、`invite_email_domain` 等）由免登录接口 `GET /api/v1/dalton/public-config` 在运行期下发给前端（构建期 `VITE_*` 仅作回退），管理员在网页修改 `BRAND_NAME` 后保存即生效。
 - **前端界面判断与文案插值**：前端统一通过 `web/src/config/brand.ts` 导出的 `isDaltonBuild`、`BRAND_NAME`、`BRAND_MARK` 识别 Dalton 界面与品牌，所有面向用户的产品文案使用国际化（i18n）插值占位符 `{{brand}}`。
-- **提示词自我介绍**：智能体基础提示词 `src/ptc_agent/agent/prompts/templates/system.md.j2` 默认中性身份 `Dalton`，配置 `BRAND_NAME=Everflow` 时渲染为 `Dalton, Everflow's investment research agent`。
-- **HTML 与分享降级页**：通过 `web/vite.config.js` 的 `brandIndexHtml` 和 `src/server/app/share_pages.py`，保证浏览器标签页、OpenGraph 链接预览和失效分享页按配置统一下发品牌与图标。
+- **提示词自我介绍**：智能体基础提示词 `src/harness/agent/prompts/templates/system.md.j2` 默认中性身份 `Dalton`，配置 `BRAND_NAME=Everflow` 时渲染为 `Dalton, Everflow's investment research agent`。
+- **HTML 与分享降级页**：通过 `web/vite.config.js` 注册的 `brandIndexHtmlPlugin`（`web/src/lib/dalton/brandIndexHtml.ts`）和 `src/server/app/share_pages.py`，保证浏览器标签页、OpenGraph 链接预览和失效分享页按配置统一下发品牌与图标。
 
 ## 7. 数据库迁移编号规则
 
 - Dalton 迁移独立于上游 `migrations/`，放在 `src/dalton/migrations/versions/`，配置文件是 `src/dalton/alembic.ini`，数据库里用独立版本表 `alembic_version_dalton`。
 - 迁移脚本统一写原生异步友好 SQL（`op.execute(...)`），不用 ORM 模型自动生成。
-- `d031` 之后由于多线并发合入，当前真实依赖链路（`d001`–`d074`，无 `d034`）的非线性段为：**`d031 -> d035 -> d036 -> d032 -> d033 -> d037 -> ... -> d044 -> d045 -> d047 -> d048 -> d046 -> d049 -> d052 -> d050 -> d051 -> d053 -> ... -> d074`**（当前唯一头节点为 **`d074`**）。
+- `d031` 之后由于多线并发合入，当前真实依赖链路（`d001`–`d079`，无 `d034`）的非线性段为：**`d031 -> d035 -> d036 -> d032 -> d033 -> d037 -> ... -> d044 -> d045 -> d047 -> d048 -> d046 -> d049 -> d052 -> d050 -> d051 -> d053 -> ... -> d079`**（当前唯一头节点为 **`d079`**）。
 - 新增迁移前，一定要先跑下面这条命令确认唯一线性头节点，再沿着它往下接 `down_revision`：
 
 ```bash
