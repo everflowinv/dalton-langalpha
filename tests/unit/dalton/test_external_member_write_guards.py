@@ -457,14 +457,9 @@ async def test_platform_mode_artifact_audience_kept_comments_binding_unaffected(
 
 
 @pytest.mark.asyncio
-async def test_dalton_disabled_list_shared_and_unshare_use_upstream_paths(
+async def test_list_shared_and_unshare_use_dalton_monitor_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        dalton_settings,
-        "is_dalton_enabled",
-        create_autospec(dalton_settings.is_dalton_enabled, return_value=False),
-    )
     executed_sqls: list[str] = []
 
     cur = create_autospec(AsyncCursor, instance=True)
@@ -489,21 +484,22 @@ async def test_dalton_disabled_list_shared_and_unshare_use_upstream_paths(
     monkeypatch.setattr(share_links_db, "get_db_connection", _conn_cm)
     await share_links_db.list_shared(WS_ID)
     assert len(executed_sqls) == 1
-    assert "dalton_monitors" not in executed_sqls[0]
+    assert "dalton_monitors" in executed_sqls[0]
 
-    # POST /artifacts/{id}/unshare when is_dalton_enabled() is False calls artifacts_db.unshare
+    # POST /artifacts/{id}/unshare always calls artifacts_db.unshare_artifact_and_downgrade_public_monitor
     art = _make_artifact(shared_at=None)
     monkeypatch.setattr(
         artifact_records_app,
-        "reached",
+        "reached_file",
         create_autospec(
-            artifact_records_app.reached,
+            artifact_records_app.reached_file,
             return_value=(art, Access("owner-1")),
         ),
     )
     unshare_spy = create_autospec(artifacts_db.unshare, return_value=art)
     dalton_unshare_spy = create_autospec(
-        artifacts_db.unshare_artifact_and_downgrade_public_monitor
+        artifacts_db.unshare_artifact_and_downgrade_public_monitor,
+        return_value=art,
     )
     monkeypatch.setattr(artifacts_db, "unshare", unshare_spy)
     monkeypatch.setattr(
@@ -517,8 +513,10 @@ async def test_dalton_disabled_list_shared_and_unshare_use_upstream_paths(
         create_autospec(artifact_records_app._changed, return_value=None),
     )
     await artifact_records_app.unshare_artifact(ARTIFACT_ID, x_user_id="owner-1")
-    unshare_spy.assert_awaited_once()
-    dalton_unshare_spy.assert_not_awaited()
+    dalton_unshare_spy.assert_awaited_once_with(
+        user_id="owner-1", artifact_id=ARTIFACT_ID
+    )
+    unshare_spy.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

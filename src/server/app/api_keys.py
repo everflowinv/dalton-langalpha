@@ -792,22 +792,18 @@ async def list_models(response: Response):
     )
 
     # DALTON-HOOK(team-model-catalog): confirm live PG catalog revision on every GET /api/v1/models,
-    # expose X-Dalton-Catalog-Revision header when enabled, and serve version-aligned curated setup candidates.
-    from src.dalton.services.team_model_catalog.billing import bind_billing_dalton_meta
+    # expose X-Dalton-Catalog-Revision header, and serve version-aligned curated setup candidates.
     from src.dalton.services.team_model_catalog.compiled import confirmed_catalog
     from src.dalton.services.team_model_catalog.constants import CATALOG_REVISION_HEADER
     from src.dalton.services.team_model_catalog.service import (
-        annotate_model_metadata_price_source,
+        build_annotated_model_metadata,
         derive_curated_setup_for_catalog,
     )
-    from src.dalton.settings import is_dalton_enabled
 
-    team_catalog_enabled = is_dalton_enabled()
     # provider_catalog / key_candidates key their caches on the ModelConfig object, so the
     # confirmed catalog becoming current is enough to refresh them.
     compiled_catalog = await confirmed_catalog()
-    if team_catalog_enabled:
-        response.headers[CATALOG_REVISION_HEADER] = str(compiled_catalog.revision)
+    response.headers[CATALOG_REVISION_HEADER] = str(compiled_catalog.revision)
     curated_setup_fields = derive_curated_setup_for_catalog(compiled_catalog)
 
     # DALTON-HOOK(team-model-catalog): derive models list directly from compiled_catalog.model_config
@@ -844,26 +840,10 @@ async def list_models(response: Response):
         if (cap := spec.capability(CAPABILITY_SEARCH)) is not None
     }
     # DALTON-HOOK(standalone-core): mark text-only models so core setup excludes non-tool models
-    # DALTON-HOOK(team-model-catalog): bind compiled_catalog.dalton_meta for this request's metadata
-    # pricing/tool-calling/price-source resolution (zero sync DB fallbacks) and attach read-only
-    # price source fields only when Dalton team catalog is enabled; fall back cleanly on errors.
-    with bind_billing_dalton_meta(None if llm_is_mocked else compiled_catalog.dalton_meta):
-        model_metadata = __import__(
-            "src.dalton.llm.role_policy", fromlist=["annotate_model_metadata_tool_calling"]
-        ).annotate_model_metadata_tool_calling(
-            config.get_model_metadata(), dalton_meta=compiled_catalog.dalton_meta
-        )
-        if team_catalog_enabled:
-            try:
-                model_metadata = annotate_model_metadata_price_source(
-                    model_metadata,
-                    model_config=config,
-                    dalton_meta=compiled_catalog.dalton_meta,
-                    compiled_catalog=None if llm_is_mocked else compiled_catalog,
-                    oauth_sync_enabled=compiled_catalog.oauth_sync_enabled,
-                )
-            except Exception as exc:
-                logger.warning("Failed to annotate model price source metadata: %s", exc)
+    # DALTON-HOOK(team-model-catalog): bind catalog billing metadata and annotate tool-calling & price-source
+    model_metadata = build_annotated_model_metadata(
+        config, compiled_catalog=compiled_catalog, llm_is_mocked=llm_is_mocked, log=logger
+    )
 
     return {
         "models": {
@@ -903,7 +883,7 @@ async def list_models(response: Response):
         # DALTON-HOOK(antigravity-series): expose Antigravity series grouping & centralized default efforts
         # DALTON-HOOK(team-model-catalog): serve compiled catalog series, capability flag, revision & version-aligned setup candidates
         "antigravity_series": compiled_catalog.antigravity_series,
-        "team_catalog_enabled": team_catalog_enabled,
+        "team_catalog_enabled": True,
         "catalog_revision": compiled_catalog.revision,
         **curated_setup_fields,
         # DALTON-HOOK(standalone-core): expose deployment profile (everflow vs core) for setup wizard gating

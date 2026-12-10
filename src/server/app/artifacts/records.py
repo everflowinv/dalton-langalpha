@@ -867,16 +867,9 @@ async def unshare_artifact(
     await refuse_link_change(access)
     with db_errors():
         # DALTON-HOOK(monitors): atomically downgrade any public monitor to 'own' when unsharing
-        from src.dalton.settings import is_dalton_enabled
-
-        if is_dalton_enabled():
-            artifact = await artifacts_db.unshare_artifact_and_downgrade_public_monitor(
-                user_id=access.owner_id, artifact_id=path_id(artifact_id)
-            )
-        else:
-            artifact = await artifacts_db.unshare(
-                user_id=access.owner_id, artifact_id=path_id(artifact_id)
-            )
+        artifact = await artifacts_db.unshare_artifact_and_downgrade_public_monitor(
+            user_id=access.owner_id, artifact_id=path_id(artifact_id)
+        )
     snapshot.record_unshared(x_user_id, artifact)
     return await _changed(access.owner_id, artifact, x_user_id)
 

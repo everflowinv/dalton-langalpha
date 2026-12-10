@@ -21,16 +21,9 @@ if TYPE_CHECKING:
 
 
 def self_hosted() -> bool:
-    from src.config.settings import HOST_MODE
     # DALTON-HOOK(dalton-auth): the setup routes trust whoever reaches them, so
-    # they stay off under any Dalton deployment (even OSS dev config) or sign-in mode.
-    from src.dalton.settings import get_dalton_auth_mode, is_dalton_enabled
-
-    return (
-        HOST_MODE == "oss"
-        and not is_dalton_enabled()
-        and get_dalton_auth_mode() == "oss"
-    )
+    # they stay off under Dalton deployments.
+    return False
 
 
 # DALTON-HOOK(deployment-credentials): keep /api/v1/setup/* closed under Dalton while enabling
@@ -42,9 +35,8 @@ def loads_saved_settings() -> bool:
 
 
 def autodetect_sandbox() -> bool:
-    from src.dalton.settings import is_dalton_enabled
-
-    return not is_dalton_enabled()
+    # DALTON-HOOK(deployment-credentials): Dalton keeps autodetect=False sandbox policy.
+    return False
 
 
 async def boot() -> ConfigReading:

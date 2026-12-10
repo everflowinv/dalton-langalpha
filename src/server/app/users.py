@@ -839,7 +839,6 @@ async def update_preferences(
         record_pending_report_route_changes_in_tx,
         run_with_feishu_group_prefetch,
     )
-    from src.dalton.settings import is_dalton_enabled
 
     base_model_pref = _copy.deepcopy(model_pref)
     base_profile = _copy.deepcopy(profile)
@@ -977,12 +976,8 @@ async def update_preferences(
                 conn=conn,
                 expect_other_preference=request.expect_other_preference,
             )
-            # DALTON-HOOK(report-delivery): record route_update DB audit & claim 10m admin-notify slot only when report routes changed and Dalton is enabled
-            if (
-                touches_dalton_notify
-                and is_dalton_enabled()
-                and has_pending_report_route_changes()
-            ):
+            # DALTON-HOOK(report-delivery): record route_update DB audit & claim 10m admin-notify slot when report routes changed
+            if touches_dalton_notify and has_pending_report_route_changes():
                 await record_pending_report_route_changes_in_tx(
                     conn, pref_row=prefs_row
                 )

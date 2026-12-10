@@ -350,22 +350,23 @@ class TestSwitchOnDaltonSupabaseAuth:
             _owner_only(_make_request())
         assert exc_dalton_unset.value.status_code == 403
 
-        # Pure upstream OSS (Dalton disabled + oss auth mode) restores upstream self_hosted()
-        # for trusted loopback owners while rejecting remote/untrusted requests (401).
+        # Even with APP_ENV empty and DALTON_AUTH_MODE=oss, self_hosted() stays False
+        # and _owner_only refuses all setup requests (403).
         monkeypatch.setenv("APP_ENV", "")
-        monkeypatch.setenv("DALTON_ENABLED", "0")
         monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
-        assert self_hosted() is True
-        _owner_only(
-            _make_request(headers={"Host": "localhost:8000"}, client=("127.0.0.1", 54321))
-        )
+        assert self_hosted() is False
+        with pytest.raises(HTTPException) as exc_local_oss:
+            _owner_only(
+                _make_request(headers={"Host": "localhost:8000"}, client=("127.0.0.1", 54321))
+            )
+        assert exc_local_oss.value.status_code == 403
         with pytest.raises(HTTPException) as exc_remote_oss:
             _owner_only(
                 _make_request(
                     headers={"Host": "app.example.com"}, client=("203.0.113.10", 54321)
                 )
             )
-        assert exc_remote_oss.value.status_code == 401
+        assert exc_remote_oss.value.status_code == 403
 
     @pytest.mark.asyncio
     async def test_invalid_token_returns_401(
