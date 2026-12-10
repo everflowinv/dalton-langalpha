@@ -2,6 +2,12 @@
 enabled: true
 timezone: "Asia/Shanghai"
 
+# Public brand: name shown in the UI, prompts and channel cards (BRAND_NAME env
+# overrides it), and the logo key the frontend shows.
+brand:
+  name: "Everflow"
+  mark: "everflow"
+
 credentials:
   sharing: team
 

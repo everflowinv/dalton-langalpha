@@ -14,25 +14,18 @@ export const DALTON_DISCORD_BOT_TOKEN_ENV = "DALTON_DISCORD_BOT_TOKEN";
 export const DALTON_DISCORD_APPLICATION_ID_ENV =
   "DALTON_DISCORD_APPLICATION_ID";
 export const BRAND_NAME_ENV = "BRAND_NAME";
-export const DALTON_PROFILE_ENV = "DALTON_PROFILE";
-export const APP_ENV_ENV = "APP_ENV";
+/** The one brand fallback when neither the backend nor `BRAND_NAME` supplies one. */
+export const DEFAULT_GATEWAY_BRAND_NAME = "Dalton";
 
 /**
- * Resolves the deployment brand name matching backend `get_brand_name()`:
- * explicit `BRAND_NAME` env -> `Dalton` when `DALTON_PROFILE` / `APP_ENV` is `core` -> default `Everflow`.
+ * Resolves the gateway's configured brand name: `BRAND_NAME` env, else
+ * {@link DEFAULT_GATEWAY_BRAND_NAME}. Runtime paths prefer the backend's
+ * `brand_name` and only fall back to this.
  */
 export function resolveNativeCommandBrandName(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const explicit = (env[BRAND_NAME_ENV] ?? "").trim();
-  if (explicit) {
-    return explicit;
-  }
-  // Empty DALTON_PROFILE counts as unset, matching backend `src.dalton.profile`.
-  const profile = (
-    (env[DALTON_PROFILE_ENV] ?? "").trim() || (env[APP_ENV_ENV] ?? "").trim()
-  ).toLowerCase();
-  return profile === "core" ? "Dalton" : "Everflow";
+  return (env[BRAND_NAME_ENV] ?? "").trim() || DEFAULT_GATEWAY_BRAND_NAME;
 }
 
 const DISCORD_SNOWFLAKE_PATTERN = /^\d{5,22}$/;

@@ -280,6 +280,7 @@ async def get_public_config_endpoint(
     from src.config import settings as app_settings
     from src.dalton.profile import DeploymentProfile, resolve_profile
     from src.dalton.settings import (
+        get_brand_mark,
         get_brand_name,
         get_dalton_auth_mode,
         get_dalton_invite_email_domain,
@@ -289,6 +290,7 @@ async def get_public_config_endpoint(
         get_supabase_publishable_key,
         get_supabase_url,
     )
+    from src.dalton.user_locale import default_user_locale
 
     if not is_dalton_enabled():
         raise HTTPException(status_code=404, detail="Dalton mode disabled")
@@ -296,13 +298,17 @@ async def get_public_config_endpoint(
 
     profile = resolve_profile()
     auth_mode = get_dalton_auth_mode()
-    brand_mark = "everflow" if profile is DeploymentProfile.EVERFLOW else "langalpha"
     payload: dict[str, Any] = {
         "auth_mode": auth_mode,
         "profile": profile.value,
         "brand_name": get_brand_name(),
-        "brand_mark": brand_mark,
+        "brand_mark": get_brand_mark(),
         "invite_email_domain": get_dalton_invite_email_domain(),
+        # Language for an account that never picked one; "" follows the browser.
+        "default_user_locale": default_user_locale(profile) or "",
+        # Only Everflow starts the onboarding interview on its own; Core runs it on
+        # the user's own keys, so it waits for a click (also the frontend default).
+        "onboarding_auto_start": profile is DeploymentProfile.EVERFLOW,
         "cookie_domain": get_public_cookie_domain(),
         "contact_emails": get_public_contact_emails(),
         "privacy_url": get_public_privacy_url(),

@@ -7,6 +7,10 @@
 enabled: true
 timezone: "UTC"
 
+brand:
+  name: "Dalton"
+  mark: "langalpha"
+
 colleague_dispatch:
   enabled: false
 

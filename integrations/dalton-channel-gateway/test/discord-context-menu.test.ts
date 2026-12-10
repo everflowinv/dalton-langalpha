@@ -55,14 +55,10 @@ function makeWriter() {
 }
 
 describe("Discord message context menu: native-commands composite key & --revoke-context-menu", () => {
-  it("resolves BRAND_NAME / DALTON_PROFILE=core and truncates context menu name to 32 UTF-16 code units", () => {
-    expect(resolveNativeCommandBrandName({})).toBe("Everflow");
-    expect(resolveNativeCommandBrandName({ DALTON_PROFILE: "core" })).toBe("Dalton");
-    expect(resolveNativeCommandBrandName({ APP_ENV: "core" })).toBe("Dalton");
-    expect(resolveNativeCommandBrandName({ DALTON_PROFILE: "", APP_ENV: "core" })).toBe("Dalton");
-    expect(
-      resolveNativeCommandBrandName({ DALTON_PROFILE: "core", BRAND_NAME: "AcmeResearch" }),
-    ).toBe("AcmeResearch");
+  it("resolves BRAND_NAME with one neutral default and truncates context menu name to 32 UTF-16 code units", () => {
+    expect(resolveNativeCommandBrandName({})).toBe("Dalton");
+    expect(resolveNativeCommandBrandName({ BRAND_NAME: "  " })).toBe("Dalton");
+    expect(resolveNativeCommandBrandName({ BRAND_NAME: "AcmeResearch" })).toBe("AcmeResearch");
 
     expect(buildDiscordContextMenuCommandName("Everflow")).toBe("转入 Everflow 研判");
     expect(buildDiscordContextMenuCommandName("Dalton")).toBe("转入 Dalton 研判");
@@ -201,7 +197,6 @@ describe("Discord message context menu: native-commands composite key & --revoke
         env: {
           DALTON_DISCORD_BOT_TOKEN: "test_token_value",
           DALTON_DISCORD_APPLICATION_ID: APP_ID,
-          DALTON_PROFILE: "core",
         },
         stdout,
         stderr,
@@ -1055,8 +1050,6 @@ describe("Discord message context menu: Orchestrator end-to-end (prepare -> Moda
 
   it("titles the Modal with the resolved deployment brand when prepare omits brand_name", async () => {
     vi.stubEnv("BRAND_NAME", "");
-    vi.stubEnv("DALTON_PROFILE", "");
-    vi.stubEnv("APP_ENV", "core");
     try {
       const h = buildOrchestratorHarness({ omitPrepareBrandName: true });
       await h.adapter.handleDispatch("INTERACTION_CREATE", {

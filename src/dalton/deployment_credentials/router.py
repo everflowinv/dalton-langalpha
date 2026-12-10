@@ -53,6 +53,7 @@ from src.dalton.deployment_credentials.store import (
     write_settings,
 )
 from src.dalton.deployment_credentials.worker_status import aggregate_worker_applied_state
+from src.dalton.embeddings.config import DEFAULT_EVERFLOW_PROVIDER
 from src.dalton.integrations.constants import (
     build_feishu_integration_events_url,
     build_integration_redirect_uri,
@@ -60,6 +61,8 @@ from src.dalton.integrations.constants import (
 from src.dalton.profile import DeploymentProfile, resolve_profile
 from src.dalton.settings import (
     get_dalton_public_app_url,
+    get_default_brand_name,
+    get_profile_dalton_config,
     is_dalton_enabled,
     resolve_runtime_boolean_setting,
 )
@@ -444,6 +447,16 @@ async def get_deployment_settings_endpoint(
             "feishu_events_url": build_feishu_integration_events_url(),
             "google_redirect_uri_eligible": google_eligible,
             "google_redirect_uri_reason": google_reason,
+            # What an empty field falls back to on this install (placeholders).
+            "defaults": {
+                "brand_name": get_default_brand_name(),
+                "timezone": get_profile_dalton_config(profile).timezone,
+                "embedding_provider": (
+                    DEFAULT_EVERFLOW_PROVIDER
+                    if profile is DeploymentProfile.EVERFLOW
+                    else "openai"
+                ),
+            },
         }
 
         content["required_cloud_providers"] = list(

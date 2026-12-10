@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { DALTON_DEFAULT_USER_LOCALE, daltonUserLocale } from '../userLocale';
 import { setLocaleCookie } from '../../locale';
+import { applyDaltonPublicConfig, resetDaltonPublicConfig } from '../../../config/publicConfig';
 
 function clearLocaleCookie() {
   document.cookie = 'locale=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT';
@@ -23,24 +24,26 @@ describe('daltonUserLocale', () => {
   });
 
   afterEach(() => {
+    resetDaltonPublicConfig();
     clearLocaleCookie();
     stubNavigatorLanguage(originalLanguage);
     vi.unstubAllEnvs();
   });
 
-  it('keeps the everflow default constant at zh-CN', () => {
+  it('uses zh-CN when public-config sends no default', () => {
     expect(DALTON_DEFAULT_USER_LOCALE).toBe('zh-CN');
+    expect(daltonUserLocale(null)).toBe('zh-CN');
   });
 
-  it('keeps a supported saved locale in both everflow and core profiles', () => {
-    expect(daltonUserLocale('en-US', 'everflow')).toBe('en-US');
-    expect(daltonUserLocale('zh-CN', 'everflow')).toBe('zh-CN');
-    expect(daltonUserLocale('en-US', 'core')).toBe('en-US');
-    expect(daltonUserLocale('zh-CN', 'core')).toBe('zh-CN');
+  it('keeps a supported saved locale whatever the deployment default is', () => {
+    expect(daltonUserLocale('en-US', 'zh-CN')).toBe('en-US');
+    expect(daltonUserLocale('zh-CN', 'zh-CN')).toBe('zh-CN');
+    expect(daltonUserLocale('en-US', '')).toBe('en-US');
+    expect(daltonUserLocale('zh-CN', '')).toBe('zh-CN');
   });
 
-  it('falls back to zh-CN in everflow profile for no / unsupported value even with English browser or cookie', () => {
-    vi.stubEnv('VITE_DALTON_PROFILE', 'everflow');
+  it('falls back to the deployment default zh-CN for no / unsupported value even with English browser or cookie', () => {
+    applyDaltonPublicConfig({ default_user_locale: 'zh-CN' });
     setLocaleCookie('en-US');
     stubNavigatorLanguage('en-US');
 
@@ -50,8 +53,8 @@ describe('daltonUserLocale', () => {
     expect(daltonUserLocale('fr-FR')).toBe('zh-CN');
   });
 
-  it('follows browser language in core profile when no cookie or saved locale exists', () => {
-    vi.stubEnv('VITE_DALTON_PROFILE', 'core');
+  it('follows browser language when the deployment default is empty and no cookie or saved locale exists', () => {
+    applyDaltonPublicConfig({ default_user_locale: '' });
 
     stubNavigatorLanguage('en-US');
     expect(daltonUserLocale(null)).toBe('en-US');
@@ -66,8 +69,8 @@ describe('daltonUserLocale', () => {
     expect(daltonUserLocale(null)).toBe('zh-CN');
   });
 
-  it('follows the locale cookie in core profile when users.locale is unset', () => {
-    vi.stubEnv('VITE_DALTON_PROFILE', 'core');
+  it('follows the locale cookie when the deployment default is empty and users.locale is unset', () => {
+    applyDaltonPublicConfig({ default_user_locale: '' });
     stubNavigatorLanguage('en-US');
     setLocaleCookie('zh-CN');
 

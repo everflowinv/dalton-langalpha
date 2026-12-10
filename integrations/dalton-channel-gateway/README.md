@@ -109,15 +109,17 @@ pnpm test        # 运行 Vitest 单元测试
 
 1. **只读预览（默认，不产生任何写入）**
 
+   Discord 的消息右键命令以品牌名命名（`转入 <品牌名> 研判`），运行时须用 `BRAND_NAME` 显式写明本部署的品牌（下例为 Everflow，按实际部署替换）：命令行只读取当前环境变量，未设置时会按中性默认名注册一条新命令「转入 Dalton 研判」，与已有的命令（例如「转入 Everflow 研判」）同时存在。
+
    ```bash
    # 飞书预览
    node dist/native-commands.mjs --platform feishu
 
    # Discord 全局预览（服务器 + 机器人私聊）
-   node dist/native-commands.mjs --platform discord
+   BRAND_NAME=Everflow node dist/native-commands.mjs --platform discord
 
    # Discord 指定测试服务器预览
-   node dist/native-commands.mjs --platform discord --guild-id <GUILD_ID>
+   BRAND_NAME=Everflow node dist/native-commands.mjs --platform discord --guild-id <GUILD_ID>
    ```
 
 2. **执行注册（显式传入 `--apply`）**
@@ -129,10 +131,10 @@ pnpm test        # 运行 Vitest 单元测试
    node dist/native-commands.mjs --platform feishu --apply
 
    # Discord 全局注册（支持服务器与机器人私聊）
-   node dist/native-commands.mjs --platform discord --apply
+   BRAND_NAME=Everflow node dist/native-commands.mjs --platform discord --apply
 
    # Discord 指定测试服务器注册
-   node dist/native-commands.mjs --platform discord --guild-id <GUILD_ID> --apply
+   BRAND_NAME=Everflow node dist/native-commands.mjs --platform discord --guild-id <GUILD_ID> --apply
    ```
 
    需要机器可读输出时可附加 `--json`。也可通过 `pnpm native-commands -- --platform <feishu|discord> ...` 调用。

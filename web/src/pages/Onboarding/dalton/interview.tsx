@@ -15,6 +15,7 @@ import { useTranslation } from 'react-i18next';
 import { BrandMark } from '@/components/brand/BrandMark';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/components/ui/use-toast';
+import { isOnboardingAutoStart } from '@/config/publicConfig';
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { resolveChatWorkspace } from '@/hooks/useHomeWorkspace';
 import { warmWorkspace } from '@/pages/ChatAgent/utils/warmWorkspace';
@@ -48,22 +49,22 @@ export function daltonInterviewKickoff(t: Translate): {
  * Lands a `/welcome` visit in Dalton's interview. `edit` (Settings' edit
  * link) reviews the saved preferences instead of walking the interview.
  *
- * DALTON-HOOK(standalone-core): In Core profile (`profile === 'core'`), initial
- * entry does not auto-send a message that consumes the user's BYOK quota; it
- * renders a "Start setup" button so the user opts in explicitly. Everflow
- * profile preserves the immediate redirect.
+ * DALTON-HOOK(standalone-core): Initial entry auto-sends the kickoff only where
+ * public-config sets `onboarding_auto_start` (Everflow). Elsewhere, and when
+ * public-config failed to load, it renders a "Start setup" button so a message
+ * that spends the user's own keys is sent only when they opt in.
  */
 export function DaltonOnboardingRedirect({ edit = false }: { edit?: boolean }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { t } = useTranslation();
   const { toast } = useToast();
-  const { profile, isLoading: capabilitiesLoading, brandName } = useCapabilities();
+  const { isLoading: capabilitiesLoading, brandName } = useCapabilities();
   const firedRef = useRef(false);
   const mountedRef = useRef(true);
   const [starting, setStarting] = useState(false);
 
-  const requireExplicitStart = !edit && profile === 'core';
+  const requireExplicitStart = !edit && !isOnboardingAutoStart();
 
   useEffect(() => {
     mountedRef.current = true;
