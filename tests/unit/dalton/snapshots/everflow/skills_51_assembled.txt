@@ -791,9 +791,9 @@ Guidepoint 只返回摘录，没有全文，也没有翻页游标。`ok: false` 
 
 ### 信源顺序
 
-第一层：财报、业绩快报、业绩会、港交所披露易、巨潮、公司 IR（投资者关系网站）、SEC 8-K。SEC 用 `finance`，不用 yfinance 的季度财务替代一手文件。yfinance 只给周报里的 3 个月和 12 个月涨跌幅。
+第一层：财报、业绩快报、业绩会、港交所披露易、巨潮、公司 IR（投资者关系网站）、SEC 8-K。SEC 用 `dalton_sec`，不用 yfinance 的季度财务替代一手文件。yfinance 只给周报里的 3 个月和 12 个月涨跌幅。
 
-第二层：AlphaEngine 先 `search_library` 再 `get_document`。业绩会纪要走 `research(route="transcript")`。`complete` 为 false 时，续查回到 `research(route="alphaengine", operation="search_library")`，不要再传回 transcript。
+第二层：AlphaEngine 先 `dalton_alphaengine.search_library` 再 `dalton_alphaengine.get_document`。业绩会纪要走 `dalton_alphaengine.transcript(...)`。`complete` 为 false 时，直接改用 `dalton_alphaengine.search_library(...)` 续查。
 
 第三层：Sensor Tower、七麦、QuestMobile、Similarweb、应用商店榜。X 用直接工具 `x_search`：先用 `handles`（最多 20 个，可带或不带 `@`）建固定账号底表，再用一次主题与媒体检索补充。日期放在 `from_date` 和 `to_date`（`YYYY-MM-DD`），账号放在 `handles`，不要写进 `query`。按原帖 URL 去重。只有带 URL 的帖子可以引用；摘要没有来源帖子时记 `no_evidence`。Reddit 当前未覆盖。未检索到的社区内容按未覆盖处理，不要把未检索写成不存在。不要调用 `xreach`。不要使用 firecrawl。时间不够可以跳过，报告末尾写明跳过了哪一层。第三层只作发现和拐点观察，不作为收入、用户数、增速的一手来源。
 
@@ -807,7 +807,7 @@ Guidepoint 只返回摘录，没有全文，也没有翻页游标。`ok: false` 
 
 ## 取数
 
-`research` 与 `finance`（AlphaEngine、业绩会转写 transcript、SEC）只在 ExecuteCode 里调用：`from tools.researchdata import research`，`from tools.researchdata import finance`；Guidepoint 在 ExecuteCode 里调用独立连接器：`from tools import dalton_guidepoint`（`dalton_guidepoint.search_library(...)`）。`WebSearch`、`x_search`、`feishu_create_doc`、`automation_report` 是直接工具。
+AlphaEngine / 业绩会转写（`dalton_alphaengine`）、SEC（`dalton_sec`）与 Guidepoint（`dalton_guidepoint`）均在 `ExecuteCode`（Python 代码执行工具）里调用对应独立连接器：`from tools import dalton_alphaengine`、`from tools import dalton_sec`、`from tools import dalton_guidepoint`。`WebSearch`、`x_search`、`feishu_create_doc`、`automation_report` 是直接工具。
 
 `WebSearch` 只传 `query`、`start_date`、`end_date`。日期用 `YYYY-MM-DD` 的具体日子。不要传 `date_after`、`date_before`、`freshness`、`country`、`language`、`domain_filter`、`count`、`time_range`、`topic`。
 
@@ -829,34 +829,27 @@ x_search(
 ```
 
 ```python
-from tools.researchdata import finance
+from tools import dalton_sec
 
-finance(
-    route="sec",
-    operation="list-filings",
+dalton_sec.list_filings(
     ticker="NET",
-    form="8-K",
+    forms="8-K",
 )
 ```
 
-`form` 必须写在顶层。不写时网关默认 10-Q。
+`forms` 必须写在顶层。
 
 ```python
-from tools import dalton_guidepoint
-from tools.researchdata import research
+from tools import dalton_alphaengine, dalton_guidepoint
 
-research(
-    route="alphaengine",
-    operation="search_library",
+dalton_alphaengine.search_library(
     query="Cloudflare AI revenue",
     start="2026-11-07",
     end="2026-11-13",
     limit=20,
     params={"search_in": "title", "sort": "relevance"},
 )
-research(
-    route="alphaengine",
-    operation="get_document",
+dalton_alphaengine.get_document(
     params={
         "doc_id": "290001790954279_inst_134249",
         "content_field": "original_text",
@@ -871,9 +864,7 @@ dalton_guidepoint.search_library(
     limit=10,
     params={"recency_bias": 30},
 )
-research(
-    route="transcript",
-    operation="transcript",
+dalton_alphaengine.transcript(
     ticker="NET",
     query="Cloudflare",
     start="2026-11-07",
@@ -1214,7 +1205,7 @@ python3 .agents/skills/dalton-ai-app-weekly-monitor/scripts/ai_application_weekl
 
 财务：业绩新闻稿与财报原文里公司自己写的同比百分比 > 自己算。XBRL 里 Q2、Q3 常常是累计口径，脚本相减容易算错。
 
-取数路径：美股走 SEC 10-Q/10-K（`finance(route="sec", operation="list-filings")`）加 AlphaEngine 电话会转写；港股走港交所公告加 AlphaEngine；A 股走巨潮定期报告与业绩说明会记录。
+取数路径：美股走 SEC 10-Q/10-K（`dalton_sec.list_filings`）加 AlphaEngine 电话会转写（`dalton_alphaengine.transcript`）；港股走港交所公告加 AlphaEngine；A 股走巨潮定期报告与业绩说明会记录。
 
 ## 五、缺口怎么标
 
@@ -13468,7 +13459,7 @@ requires_capabilities: [fund_automations]
 ## 分工与依赖
 
 - 美股扫描、正文补齐、分层、更正公告过滤、回购正文/摘要/导语生成和卡片版面由脚本完成。模型按脚本结果填写 `payload`（待渲染卡片的输入数据），保持重点区与例行区归类不变，不在 `payload` 中手写任何回购数字。
-- A 股和港股公告在 `ExecuteCode`（代码执行工具）里调用 `finance`（行情与公告接口）取回，写成一份 raw JSON（原始接口汇总数据）。`scan-cn-hk` 按窗口筛选、去重，写入 `id`（公告编号）、A 股正文（`body_excerpt` 正文摘录、`digest` 要点摘要、`ndr` 翌日披露结构化解析结果）以及回购校验结果 `buyback_results`（按公告 ID 或 URL 链接为键）。
+- A 股和港股公告在 `ExecuteCode`（代码执行工具）里调用 `dalton_cnhk.filings`（中港公告接口）取回，写成一份 raw JSON（原始接口汇总数据）。`scan-cn-hk` 按窗口筛选、去重，写入 `id`（公告编号）、A 股正文（`body_excerpt` 正文摘录、`digest` 要点摘要、`ndr` 翌日披露结构化解析结果）以及回购校验结果 `buyback_results`（按公告 ID 或 URL 链接为键）。
 - 港股及尚未完成解析的回购/翌日披露 PDF（便携式文档）由 `scripts/buyback_parse.py`（港交所/巨潮 FF305 翌日披露报表解析脚本，FF305 为港交所翌日披露报表编号）下载校验，并将结果写回同一份扫描输出文件（`--scan-output`）；解析时先用 `pdfplumber`，缺失时回退至 `pypdf`（均为 PDF 文本提取库），均缺失或校验失败时记录 `validated: false`（未通过校验）与 `error`（错误原因）。
 - 模型负责取回中港列表与 A 股正文、按规则运行扫描与 `buyback_parse.py`、撰写非回购摘要与精简 `payload`（回购条目只保留公告 `id`/`url` 与 `title` 标题、`date` 日期、`tag` 标签），再提交卡片。
 
@@ -13481,7 +13472,7 @@ python3 .agents/skills/dalton-daily-filing-alert/scripts/daily_filing_alert.py \
   --json window --workspace-dir <workspace>
 ```
 
-记下 `start`（开始日期）、`end`（结束日期）、`limit`（单次返回条数上限）和 `cn_hk`（中港股票查询配置列表）。`start` 与 `end` 是美股边界：报告日减去 `lookback_days` 到报告日，两端都包含。SEC `scan` 参数仍传 `--days`，无需传入这两个日期。`window` 会为 `watchlist_cn_hk.txt` 中的每只 A 股与港股生成完整 `cn_hk` 条目：`ticker`（传给 `finance` 的 5 位港股或 6 位 A 股代码）、`code`（卡片展示代码）、`name`（公司简称）、`market`（市场标识）、`start`、`end`，模型无需手工补齐。A 股在 `lookback_days` 为 1 时 `start` 和 `end` 都是报告日，只含当天；为 3 时含报告日和它前面的两天。港股 `start` 是报告日减去 `lookback_days`，`end` 是报告日的下一天。
+记下 `start`（开始日期）、`end`（结束日期）、`limit`（单次返回条数上限）和 `cn_hk`（中港股票查询配置列表）。`start` 与 `end` 是美股边界：报告日减去 `lookback_days` 到报告日，两端都包含。SEC `scan` 参数仍传 `--days`，无需传入这两个日期。`window` 会为 `watchlist_cn_hk.txt` 中的每只 A 股与港股生成完整 `cn_hk` 条目：`ticker`（传给 `dalton_cnhk.filings` 的 5 位港股或 6 位 A 股代码）、`code`（卡片展示代码）、`name`（公司简称）、`market`（市场标识）、`start`、`end`，模型无需手工补齐。A 股在 `lookback_days` 为 1 时 `start` 和 `end` 都是报告日，只含当天；为 3 时含报告日和它前面的两天。港股 `start` 是报告日减去 `lookback_days`，`end` 是报告日的下一天。
 
 自检可以单独跑。自检失败就按文末失败节处理，停止后续扫描。
 
@@ -13508,19 +13499,15 @@ python3 .agents/skills/dalton-daily-filing-alert/scripts/daily_filing_alert.py \
 对 `cn_hk` 里的每一个 `ticker` 调用一次。`start` 和 `end` 用该项自己的日期，`limit` 用窗口里的 `limit`。参数名用 `ticker`、`start`、`end`、`limit`。一次失败就重试这一次；仍然失败就在 raw JSON 里把该代码标成 `ok: false`，继续其余代码。
 
 ```python
-from tools.researchdata import finance
+from tools import dalton_cnhk
 
-finance(
-    route="cn-hk",
-    operation="filings",
+dalton_cnhk.filings(
     ticker="300308",
     start=A_START,
     end=A_END,
     limit=50,
 )
-finance(
-    route="cn-hk",
-    operation="filings",
+dalton_cnhk.filings(
     ticker="00700",
     start=HK_START,
     end=HK_END,
@@ -13530,9 +13517,9 @@ finance(
 
 `A_START`、`A_END` 用 300308 那一项的 `start`、`end`。`HK_START`、`HK_END` 用 00700 那一项的 `start`、`end`。其余代码同样用各自在 `cn_hk` 中的条目。
 
-一次返回的条数等于 `limit` 时，把该代码的日期区间拆成更小的几段，用同样的 `route`、`operation`、`ticker`、`limit` 再调用，只改 `start` 和 `end`。每一段都放进 `calls`，`ticker` 保持不变；那次达到 `limit` 的原始调用省略，只放拆分后的各段。脚本按标题、日期和链接合并去重。某一段的条数仍然等于 `limit`，就继续拆这一段。已经拆到单独一天并且仍然等于 `limit` 时停止，该代码会标成截断，写进确认发送后的缺口说明。严禁编造未返回的公告。
+一次返回的条数等于 `limit` 时，把该代码的日期区间拆成更小的几段，用同样的 `ticker`、`limit` 再调用 `dalton_cnhk.filings`，只改 `start` 和 `end`。每一段都放进 `calls`，`ticker` 保持不变；那次达到 `limit` 的原始调用省略，只放拆分后的各段。脚本按标题、日期和链接合并去重。某一段的条数仍然等于 `limit`，就继续拆这一段。已经拆到单独一天并且仍然等于 `limit` 时停止，该代码会标成截断，写进确认发送后的缺口说明。严禁编造未返回的公告。
 
-`finance` 的 `cn-hk` 只有列表，需要通过工具补取正文或解析 PDF。对 A 股公告的 `pdf_link`（公告链接）取正文；每条 A 股公告只调用一次 `WebFetch`（网页抓取工具）取回全文，即使标题里看不出翌日披露或回购也要取，正文开头可能才是翌日披露报表。
+`dalton_cnhk.filings` 只有列表，需要通过工具补取正文或解析 PDF。对 A 股公告的 `pdf_link`（公告链接）取正文；每条 A 股公告只调用一次 `WebFetch`（网页抓取工具）取回全文，即使标题里看不出翌日披露或回购也要取，正文开头可能才是翌日披露报表。
 
 ```python
 WebFetch(url, prompt)
@@ -13671,7 +13658,7 @@ automation_report(action="status", report_run_id=RUN_ID)
 
 ## 失败
 
-SEC 代码表不可用、美股扫描失败，或 A 股与港股的 `finance` 一次都没有写成 raw JSON：严禁编造公告或提交空卡片冒充成功。提交一行失败说明，`cards` 省略：
+SEC 代码表不可用、美股扫描失败，或 A 股与港股的 `dalton_cnhk.filings` 一次都没有写成 raw JSON：严禁编造公告或提交空卡片冒充成功。提交一行失败说明，`cards` 省略：
 
 ```python
 automation_report(
@@ -13688,7 +13675,7 @@ automation_report(
 
 ## 口径
 
-- 美股列表和正文来自 SEC EDGAR `submissions`（申报档案列表接口）与公告原文，由 `scan` 读取；代码到 CIK 精确匹配 `company_tickers.json`，若存在多个 CIK 则跳过并写入 `errors`。A 股和港股列表来自 `finance` 的 `cn-hk` `filings`，字段是日期、标题、类别和 `pdf_link`。A 股正文由 `WebFetch` 取回该链接，`scan-cn-hk` 生成 `body_excerpt`、`digest` 和翌日披露解析；港股及尚未解析的回购/翌日披露公告由 `buyback_parse.py` 提取回购明细。
+- 美股列表和正文来自 SEC EDGAR `submissions`（申报档案列表接口）与公告原文，由 `scan` 读取；代码到 CIK 精确匹配 `company_tickers.json`，若存在多个 CIK 则跳过并写入 `errors`。A 股和港股列表来自 `dalton_cnhk.filings`，字段是日期、标题、类别和 `pdf_link`。A 股正文由 `WebFetch` 取回该链接，`scan-cn-hk` 生成 `body_excerpt`、`digest` 和翌日披露解析；港股及尚未解析的回购/翌日披露公告由 `buyback_parse.py` 提取回购明细。
 - 回看按公告日期的日历日比较。SEC `scan` 的默认天数是 3，本轮改用窗口里的 `{LOOKBACK_DAYS}`，包含报告日减去该天数。`scan-cn-hk` 传入同一个天数。A 股只保留从报告日往前数的 `days` 个日历日，`days` 为 1 时只有报告日。港股保留报告日减去 `days` 到报告日的下一天。raw JSON 的 `end` 写香港报告日。
 - 观察名单之外的公司跳过入卡。调试时可以加 `--tickers` 或 `--no-enrich`，定时运行省略这两项。
 
@@ -22441,11 +22428,11 @@ python3 .agents/skills/dalton-mark-weekly-newenergy/scripts/mark_weekly.py \
 - `internal`：`handled_by` 为 `collect`。脚本先调用 `dalton_company_wiki.list`（公司 Wiki，`limit` 100，`indexed_since` 用窗口的 `date_from`），再调用 `dalton_sales_notes.search`、`dalton_tmtb.search`、`dalton_funda_ai.search`（内部邮件与笔记库）按公司检索，读正文时用 `dalton_research_all.read`。
 - `WebSearch` 与 `get_document`：在 `assemble` 之后执行，见第 4 节末。
 
-`researchdata`（AlphaEngine）与独立研究连接器（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）只能从 Python 调用。Bash 运行本技能脚本前会带上 `PYTHONPATH` 和 `PTC_WORKSPACE_CONFIG`，所以脚本里可以直接导入对应 `tools.*` 模块。`WebSearch`、`feishu_create_doc`、`automation_report` 是直接工具。
+独立研究连接器（`dalton_alphaengine`、`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）只能从 Python 调用。Bash 运行本技能脚本前会带上 `PYTHONPATH` 和 `PTC_WORKSPACE_CONFIG`，所以脚本里可以直接导入对应 `tools.*` 模块。`WebSearch`、`feishu_create_doc`、`automation_report` 是直接工具。
 
 ## 3. 采集
 
-`collect` 按 `plan` 调用 `research`，把 AlphaEngine 81 条、一条 company-wiki `list`、以及每家公司的内部库结果写入 `state/mark-weekly-news/runs/<saturday>/raw.json`。每写完一个键就原子替换这个文件。旁边的 `state/mark-weekly-news/runs/<saturday>/collect-state.json` 记录每个键已经尝试的次数。已经完成的键会跳过。失败或检索不完整的键记 1 次，累计满 2 次后进入 `exhausted_keys`，不再重试。默认预算 2400 秒。到点就停：还没发出的请求保持未完成，不记成失败，也不增加尝试次数。
+`collect` 按 `plan` 调用各独立研究连接器，把 AlphaEngine 81 条、一条 company-wiki `list`、以及每家公司的内部库结果写入 `state/mark-weekly-news/runs/<saturday>/raw.json`。每写完一个键就原子替换这个文件。旁边的 `state/mark-weekly-news/runs/<saturday>/collect-state.json` 记录每个键已经尝试的次数。已经完成的键会跳过。失败或检索不完整的键记 1 次，累计满 2 次后进入 `exhausted_keys`，不再重试。默认预算 2400 秒。到点就停：还没发出的请求保持未完成，不记成失败，也不增加尝试次数。
 
 ```bash
 python3 .agents/skills/dalton-mark-weekly-newenergy/scripts/mark_weekly.py \
@@ -22453,7 +22440,7 @@ python3 .agents/skills/dalton-mark-weekly-newenergy/scripts/mark_weekly.py \
   --end <saturday>
 ```
 
-返回里看 `remaining_keys`、`exhausted_keys` 和 `failed`。`remaining_keys` 是还没完成、并且尝试次数未满 2 次的键。`remaining_keys` 大于 0 时，再跑同一条 `collect`。整次运行最多跑 3 次 `collect`。满 3 次之后，无论 `remaining_keys`、`exhausted_keys` 和 `failed` 是多少，都继续 `prices`、`earnings`、`assemble`。失败的来源由 assemble 写进 `errors`，稿件「未核实与检索失败」照写。`exhausted_keys` 里的键不要再重试。不要自己补调 `research`，也不要手改 `state/mark-weekly-news/runs/<saturday>/raw.json` 或 `state/mark-weekly-news/runs/<saturday>/collect-state.json`。传输未配置时会立刻返回 `researchdata_transport_unconfigured`，这时不要按键重试。
+返回里看 `remaining_keys`、`exhausted_keys` 和 `failed`。`remaining_keys` 是还没完成、并且尝试次数未满 2 次的键。`remaining_keys` 大于 0 时，再跑同一条 `collect`。整次运行最多跑 3 次 `collect`。满 3 次之后，无论 `remaining_keys`、`exhausted_keys` 和 `failed` 是多少，都继续 `prices`、`earnings`、`assemble`。失败的来源由 assemble 写进 `errors`，稿件「未核实与检索失败」照写。`exhausted_keys` 里的键跳过重试。批量采集统一由 `collect` 脚本执行，对话中无需另行调用独立研究连接器；`state/mark-weekly-news/runs/<saturday>/raw.json` 与 `state/mark-weekly-news/runs/<saturday>/collect-state.json` 由脚本维护。传输未配置时会立刻返回 `researchdata_transport_unconfigured`，这时不要按键重试。
 
 内部库（company-wiki 企业维基，以及 sales-notes、tmtb、funda-ai 内部邮件与笔记库）由 `collect` 自动检索并截取摘录，`assemble` 会把摘录和失败信息写进证据与 `state/mark-weekly-news/runs/<saturday>/manifest.json` 的 `errors`。写稿时只用证据里的摘录，不要另编；凡是证据或 `errors` 里标了「内部库检索不完整：…」「company-wiki 新入库列表获取失败：…」或「内部库尚未完成检索（预算用尽或重试已满）」，都在稿件「七、未核实与检索失败」照写，不要写成命中 0 篇。
 
@@ -22495,11 +22482,9 @@ python3 .agents/skills/dalton-mark-weekly-newenergy/scripts/mark_weekly.py \
 需要 AlphaEngine 全文时，整次运行最多 6 篇。在 ExecuteCode（Python 代码执行工具）里运行，把 `doc_id` 换成检索命中的编号。下面的 `doc_id` 仅为格式示例：
 
 ```python
-from tools.researchdata import research
+from tools import dalton_alphaengine
 
-research(
-    route="alphaengine",
-    operation="get_document",
+dalton_alphaengine.get_document(
     params={
         "doc_id": "290001790954279_inst_134249",
         "content_field": "original_text",
@@ -24756,7 +24741,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
 每家公司单独查询，保持五类来源完整，严禁把多家公司合并到同一次查询中：
 
 1. **AlphaEngine（外部研报与新闻数据库）卖方研报与新闻点评**：
-   - 先用批量脚本在代码沙箱（脚本运行隔离环境）内通过 `tools.researchdata` 串行扫描 Core（持仓 Core 优先，其余 Core 随后）。每家查 2 次（研报/纪要类 `["sell_side_report", "sell_side_comment", "meeting_minutes"]` 与新闻/公告类 `["news", "announcement"]`），相关命中不足 3 条且存在另一语种别名时自动补查 1 次。
+   - 先用批量脚本在代码沙箱（脚本运行隔离环境）内通过 `dalton_alphaengine` 串行扫描 Core（持仓 Core 优先，其余 Core 随后）。每家查 2 次（研报/纪要类 `["sell_side_report", "sell_side_comment", "meeting_minutes"]` 与新闻/公告类 `["news", "announcement"]`），相关命中不足 3 条且存在另一语种别名时自动补查 1 次。
    - 单日检索额度约 190 次。若返回额度上限或无权访问错误，脚本立刻以退出码 `3` 停止：保留已保存的 `ae/*.json`，**停止后续公司的 AlphaEngine 检索（不再重试 AlphaEngine）**，继续完成其余来源与成稿，并将未查 AlphaEngine 的公司如实列入飞书文档「口径与缺口」。若出现登录过期类报错，按需对话模式提示用户重新认证后再补跑；定时自动化模式下同样停止 AlphaEngine 检索并记入「口径与缺口」，若全部关键来源均受阻则提交**失败说明**。
 
    ```bash
@@ -24767,12 +24752,10 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
      --date-from <search_from> --date-to <search_to> --tier Core
    ```
 
-   - 直接在沙箱外或单家补查时使用 `research` 工具（`get_document` 每次运行严格控制在 8 篇以内；日常先看 `ae-digest` 子命令输出的摘要挑重点，再按需拉取全文）：
+   - 直接在沙箱外或单家补查时使用 `dalton_alphaengine` 工具（`get_document` 每次运行严格控制在 8 篇以内；日常先看 `ae-digest` 子命令输出的摘要挑重点，再按需拉取全文）：
 
    ```python
-   research(
-       route="alphaengine",
-       operation="search_library",
+   dalton_alphaengine.search_library(
        query="Alphabet",
        start="2026-10-08",
        end="2026-10-17",
@@ -24782,9 +24765,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
    ```
 
    ```python
-   research(
-       route="alphaengine",
-       operation="get_document",
+   dalton_alphaengine.get_document(
        params={"doc_id": "123456", "content_field": "original_text", "offset": 0, "max_chars": 30000},
    )
    ```
@@ -24821,7 +24802,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
    )
    ```
 
-4. **X（原 Twitter 社交平台，`community` 路由 `x-timeline` 为主，`x_search` 辅助）**：
+4. **X（原 Twitter 社交平台，`dalton_community.x_timeline` 为主，`x_search` 辅助）**：
    - 批量抓取原帖并按浏览量与点赞数倒序排列阅读；港股、A 股或易混代码（如 `$BZ`）自动使用脚本内置的 `X_QUERY` 关键词表达式：
 
    ```bash
@@ -24835,8 +24816,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
    - 单家补充调用形式：
 
    ```python
-   community(
-       route="x-timeline",
+   dalton_community.x_timeline(
        operation="search",
        query="$GOOGL",
        since="2026-10-08",
@@ -24855,7 +24835,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
 
    - `x_search` 为合成检索，仅作交叉参考；结论须与行情及一手来源一致，有出入时弃用并在「口径与缺口」说明。
 
-5. **雪球（`community` 路由 `xueqiu`，仅作散户情绪参考）**：
+5. **雪球（`dalton_community.xueqiu`，仅作散户情绪参考）**：
    - 批量抓取雪球帖并本地按 `since` 过滤和 `view_count` 倒序排列（港股自动补全 5 位代码如 `03690`，A 股自动转为 `SH`/`SZ` 前缀）。
    - **抽样范围说明**：`xueqiu` 接口仅接受 `ticker` 与 `pages`，属于「近期帖子抽样（最近 N 页，可能遗漏较早热帖）」；`xq` 子命令把接口原始响应完整存入 `xq/<code>.json`，再把过滤排序后的窗口摘要另存为 `xq/<code>.summary.json`。若调用失败或返回为空，严禁写成「无讨论」，必须在文档「口径与缺口」如实说明调用失败或无返回，并明示雪球为近期帖子抽样：
 
@@ -24868,8 +24848,7 @@ python3 .agents/skills/dalton-richard-coverage-weekly/scripts/richard_coverage_w
    ```
 
    ```python
-   community(
-       route="xueqiu",
+   dalton_community.xueqiu(
        operation="posts",
        ticker="03690",
        pages=2,
@@ -27646,7 +27625,7 @@ python3 .agents/skills/dalton-thesis-delta/scripts/collect.py collect \
   --workspace-dir .
 ```
 
-   脚本默认经沙箱内 PTC 包装模块（`tools.researchdata`，与 `ExecuteCode` 调 researchdata 同一模块）取数；`DALTON_RESEARCHDATA_URL` 只作 HTTP 桥覆盖。若返回 `"researchdata_transport_unconfigured"`，是配置错误（两条调用路都不可用），本轮未采集任何来源：不要重试采集，按“所有来源取数失败”如实汇报并停下，严禁走短路分支或写成“本轮无新文档”。
+   脚本优先经沙箱内已挂载的独立研究连接器模块（`tools.dalton_*`）取数。若返回 `"researchdata_transport_unconfigured"`，是配置错误（无可用连接器），本轮未采集任何来源：不要重试采集，按“所有来源取数失败”如实汇报并停下，严禁走短路分支或写成“本轮无新文档”。
 
 3. **快速短路分支（不读任何文档全文）**：
    - 检查 `collect.py` 返回的汇总 JSON 中的 `internal_status`、`failed_sources`、`all_sources_ok` 与 `short_circuit_eligible`：
@@ -27672,9 +27651,9 @@ python3 .agents/skills/dalton-thesis-delta/scripts/collect.py collect \
 1. 按 `.agents/skills/dalton-knowledge/SKILL.md` 读序先读本工作区 `agent.md` 托管块、`thesis.md`、`debate.md`、`drivers.md`、`agenda.md` 及最近 `verdicts.md`；同时对照 `.agents/skills/dalton-knowledge/references/sector-signals.md` 核查本行业的高频领先信号是否出现新变化。
 2. 读取 `research/tracker/<run_id>/packet.md` 及关联的新文档摘段/原文（若存在 `ok: false` 的来源或 packet 写明某来源**本轮未扫完**或**跳过积压**〔如 AlphaEngine 翻页预算用完，未扫完的日期下一轮从覆盖边界继续；单日因翻页预算用完被越过时，该日剩余文档只可能在之后的 3 天回看中再次查到；积压超限跳过旧日期段时，须在 `commit --summary` 与笔记 `## 附注` 中写明跳过的日期范围〕，同步核实 `packet.md` / `internal_status` 中的原因并在机器记录 `verdict` 中如实登记；增量笔记中的缺口披露位置按 `.agents/skills/dalton-conventions/references/writing.md` §2 第 5 条执行）：
    - 一致预期（`deltas`）里的 `*_vs_last_pct` 已按真实财报期间（`period_end`）与上一份快照对齐：`period_alignment` 标 `rolled`（期间滚动，如 0q 从 3Q26 滚到 4Q26）或 `no_period_info` 的期间**不是**预期修正，不得当作上修/下修证据；标 `matched` 且带 `prev_key` 的是同一真实期间跨快照的真修正。
-   - 内部库新文档（`company-wiki`、`guidepoint`、`funda-ai`、`sales-notes`、`tmtb`）：先读摘段，必要时通过 PTC `dalton_research_all.read(document=...)`（或对应连接器 `dalton_company_wiki.read`、`dalton_sales_notes.read`、`dalton_tmtb.read`、`dalton_funda_ai.read`）读全文（**Guidepoint 例外：`dalton_guidepoint` 仅提供 `search_library` 问答摘录检索，无全文读取接口**；检索到的问答正文已在增量包该访谈条目的 `qa` 字段里，属于摘录而非完整访谈；`internal_status["guidepoint"]` 标注 `scope: "摘录检索，非全量"`，返回 0 条结果时应表述为“本轮检索未命中”，而非“Guidepoint 无新增”）；
-   - AlphaEngine 新研报与机构会议纪要：先看摘要，挑带新数字（盈利预测修正、capex/费用、目标价/评级变化、核心 KPI 调查）的文档调用 `researchdata.research(route="alphaengine", operation="get_document", params={"doc_id": ..., "content_field": "auto", "offset": 0, "max_chars": 30000})` 读全文（每轮最多 3 篇；`doc_id` 必须原样传入完整字符串如 `"290001790954279_inst_134249"`，不得转整数或截断 `_inst_` 后缀；`content_field` 仅接受 `"auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer"` 七个值——映射：摘要 → `digest`/`digest_cn`，要点 → `main_point`，问答 → `question_answer`，原文/转录 → `original_text`；当所选字段为空但返回 `warning` 与 `available_content_fields` 时，改读有字符数的合法字段如 `original_text`、`digest` 或 `question_answer`，同一分页序列必须固定同一 `content_field` 并按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空、核对 `content_sha256`；遇配额或未登录即停并记录状态）；
-   - SEC / 港股与 A 股新公告：若当日 `dalton-filing-review` 或 `dalton-earnings-flash` 已经在 `verdicts.md` 写过同一份公告的结论，直接引用，不重复拆解；否则美股读取对应 SEC Item 或附件，港股与 A 股调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=..., end=..., limit=20)` 读取巨潮法定公告原文（港股未覆盖时用 `WebSearch` 查披露易 `site:hkexnews.hk` 原文链接），并可调用 `researchdata.finance(route="cn-hk", operation="ask", query=..., limit=20)` 辅助核查资金流、两融、回购或股东变动（平台财务表仅作初值，核心数字回公告核实）。
+   - 内部库新文档（`company-wiki`、`guidepoint`、`funda-ai`、`sales-notes`、`tmtb`）：先读摘段，必要时在 `ExecuteCode`（Python 代码执行工具）中调用 `dalton_research_all.read(document=...)`（或对应连接器 `dalton_company_wiki.read`、`dalton_sales_notes.read`、`dalton_tmtb.read`、`dalton_funda_ai.read`）读全文（**Guidepoint 例外：`dalton_guidepoint` 仅提供 `search_library` 问答摘录检索，无全文读取接口**；检索到的问答正文已在增量包该访谈条目的 `qa` 字段里，属于摘录而非完整访谈；`internal_status["guidepoint"]` 标注 `scope: "摘录检索，非全量"`，返回 0 条结果时应表述为“本轮检索未命中”，而非“Guidepoint 无新增”）；
+   - AlphaEngine 新研报与机构会议纪要：先看摘要，挑带新数字（盈利预测修正、capex/费用、目标价/评级变化、核心 KPI 调查）的文档调用 `dalton_alphaengine.get_document(params={"doc_id": ..., "content_field": "auto", "offset": 0, "max_chars": 30000})` 读全文（每轮最多 3 篇；`doc_id` 必须原样传入完整字符串如 `"290001790954279_inst_134249"`，不得转整数或截断 `_inst_` 后缀；`content_field` 仅接受 `"auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer"` 七个值——映射：摘要 → `digest`/`digest_cn`，要点 → `main_point`，问答 → `question_answer`，原文/转录 → `original_text`；当所选字段为空但返回 `warning` 与 `available_content_fields` 时，改读有字符数的合法字段如 `original_text`、`digest` 或 `question_answer`，同一分页序列必须固定同一 `content_field` 并按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空、核对 `content_sha256`；遇配额或未登录即停并记录状态）；
+   - SEC / 港股与 A 股新公告：若当日 `dalton-filing-review` 或 `dalton-earnings-flash` 已经在 `verdicts.md` 写过同一份公告的结论，直接引用，不重复拆解；否则美股读取对应 SEC Item 或附件，港股与 A 股调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=..., end=..., limit=20)` 读取巨潮法定公告原文（港股未覆盖时用 `WebSearch` 查披露易 `site:hkexnews.hk` 原文链接），并可调用 `dalton_cnhk.ask(query=..., limit=20)` 辅助核查资金流、两融、回购或股东变动（平台财务表仅作初值，核心数字回公告核实）。
 3. 严格按 `.agents/skills/dalton-thesis-delta/references/materiality.md` 的十条标准判定本轮是否为**重要变化（`material=yes`）**：
    - **重要（任一命中即 `material=yes`）**：
      1. 自动提示命中下一财年 EPS、下一财年/下一季收入或目标价均值变化阈值，且经核查非单纯口径噪音；

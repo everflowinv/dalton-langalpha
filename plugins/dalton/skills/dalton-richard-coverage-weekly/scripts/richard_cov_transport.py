@@ -1,4 +1,4 @@
-"""Resolve and invoke Dalton sandbox ``tools.researchdata`` / ``mcp_client`` transport."""
+"""Resolve and invoke the Dalton sandbox ``mcp_client`` connector transport."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 
 
 def resolve_researchdata_transport() -> tuple[str, Any]:
-    """Return ``(kind, module)`` for ``tools.researchdata`` or ``mcp_client``, or raise RuntimeError."""
+    """Return ``("mcp_client", module)``, or raise RuntimeError."""
     candidates: list[str] = []
     env_dir = os.environ.get("MCP_CLIENT_DIR")
     if env_dir:
@@ -30,12 +30,6 @@ def resolve_researchdata_transport() -> tuple[str, Any]:
         import mcp_client as mod  # type: ignore[import-not-found]
 
         return "mcp_client", mod
-    except ImportError:
-        pass
-    try:
-        import tools.researchdata as mod  # type: ignore[import-not-found]  # b3b_steady-compat
-
-        return "tools.researchdata", mod
     except ImportError:
         pass
     raise RuntimeError(
@@ -59,7 +53,7 @@ def _merge_outer_meta(parsed: dict[str, Any], outer: dict[str, Any]) -> dict[str
 
 
 def unwrap_bridge_response(raw: Any) -> dict[str, Any]:
-    """Unwrap JSON-RPC / wrapper strings/dicts returned by ``tools.researchdata``."""
+    """Unwrap JSON-RPC / MCP content strings/dicts returned by connector calls."""
     if isinstance(raw, dict):
         content = raw.get("content")
         if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict):
@@ -209,18 +203,10 @@ def call_bridge_jsonrpc(tool_name: str, arguments: dict[str, Any]) -> dict[str, 
             if isinstance(res, dict) and isinstance(res.get("data"), dict):
                 return unwrap_bridge_response(res["data"])
             return unwrap_bridge_response(res)
-    kind, mod = resolve_researchdata_transport()
-    if kind == "tools.researchdata":
-        fn = getattr(mod, tool_name, None)  # b3b_steady-compat
-        if fn is None:
-            raise RuntimeError(f"tools.researchdata has no attribute {tool_name!r}")
-        raw = fn(**arguments)
-        return unwrap_bridge_response(raw)
-
-    flagged = getattr(mod, "call_mcp_tool_with_error_flag", None)
-    call_fn = flagged if callable(flagged) else getattr(mod, "_call_mcp_tool", None)
+    _kind, mod = resolve_researchdata_transport()
+    call_fn = getattr(mod, "call_mcp_tool_with_error_flag", None)
     if not callable(call_fn):
-        raise RuntimeError("mcp_client module exposes no call_mcp_tool_with_error_flag or _call_mcp_tool")
+        raise RuntimeError("sandbox mcp_client runtime lacks call_mcp_tool_with_error_flag")
     result = call_fn("researchdata", tool_name, arguments)
     is_error = False
     value = result

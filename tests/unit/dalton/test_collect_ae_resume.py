@@ -1,16 +1,14 @@
 """collect.py AlphaEngine 包含式覆盖边界与两步按日切分续采测试。
 
-替身规范：所有被测外部接口（urllib.request.urlopen、http.client.HTTPResponse、
-now_et、fetch_consensus_snapshot）一律使用 ``create_autospec``，分页与协议校验
+替身规范：所有被测外部接口（mcp_client.call_mcp_tool_with_error_flag、
+resolve_researchdata_transport、now_et、fetch_consensus_snapshot）一律使用 ``create_autospec``，分页与协议校验
 逻辑直接放进 ``side_effect`` 闭包中，不使用无规格自定义替身类。
 """
 
 from __future__ import annotations
 
-import http.client
 import importlib.util
 import json
-import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -18,11 +16,12 @@ from unittest.mock import create_autospec
 
 import pytest
 
+from harness.core.sandbox import mcp_client_runtime
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 COLLECT_SCRIPT_PATH = (
     REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-thesis-delta" / "scripts" / "collect.py"
 )
-_REAL_URLOPEN = urllib.request.urlopen
 
 
 def _load_collect_module():
@@ -35,24 +34,24 @@ def _load_collect_module():
 
 collect_mod = _load_collect_module()
 _REAL_NOW_ET = collect_mod.now_et
+_REAL_RESOLVE_TRANSPORT = collect_mod.resolve_researchdata_transport
 
 
-def _make_http_response(payload: dict[str, Any]) -> Any:
-    """用 create_autospec 构造 JSON-RPC HTTPResponse 上下文替身。"""
-    wrapped = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "result": {
-            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
-            "structuredContent": dict(payload),
-            "isError": not bool(payload.get("ok", True)),
-        },
-    }
-    resp = create_autospec(http.client.HTTPResponse, instance=True)
-    resp.read.return_value = json.dumps(wrapped).encode("utf-8")
-    resp.__enter__.return_value = resp
-    resp.__exit__.return_value = False
-    return resp
+def _install_connector_replies(monkeypatch: pytest.MonkeyPatch, reply: Any) -> None:
+    """把 ``reply(arguments) -> payload`` 装成沙箱 mcp_client 调用路（create_autospec 替身）。"""
+
+    def _flagged(server_name: str, tool_name: str, arguments: dict[str, Any]) -> tuple[bool, Any]:
+        payload = reply(arguments)
+        return not bool(payload.get("ok", True)), payload
+
+    fake_call = create_autospec(mcp_client_runtime.call_mcp_tool_with_error_flag, side_effect=_flagged)
+    monkeypatch.setattr(
+        collect_mod,
+        "resolve_researchdata_transport",
+        create_autospec(
+            _REAL_RESOLVE_TRANSPORT, return_value={"mode": "wrapper", "call": fake_call, "error": ""}
+        ),
+    )
 
 
 def _ae_page(
@@ -101,25 +100,23 @@ def _filter_mismatch_page() -> dict[str, Any]:
     }
 
 
-def _install_scripted_urlopen(
+def _install_scripted_pages(
     monkeypatch: pytest.MonkeyPatch,
     pages: list[dict[str, Any]],
     *,
     expire_cursors: set[str] | frozenset[str] = frozenset(),
     mismatch_cursors: set[str] | frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
-    """在 urllib.request.urlopen 上安装 create_autospec 替身，按脚本顺序返回 AE 页。"""
+    """安装沙箱连接器调用替身，按脚本顺序返回 AE 页。"""
     ae_requests: list[dict[str, Any]] = []
     issued: dict[str, tuple[str, str, str]] = {}
     state = {"idx": 0}
     expire_set = set(expire_cursors)
     mismatch_set = set(mismatch_cursors)
 
-    def _side_effect(req: urllib.request.Request, timeout: int | None = None) -> Any:
-        body = json.loads(req.data.decode("utf-8"))
-        arguments = (body.get("params") or {}).get("arguments") or {}
+    def _side_effect(arguments: dict[str, Any]) -> dict[str, Any]:
         if str(arguments.get("route") or "") != "alphaengine":
-            return _make_http_response({"ok": True, "status": "ok", "results": []})
+            return {"ok": True, "status": "ok", "results": []}
 
         ae_requests.append(json.loads(json.dumps(arguments)))
         key = (
@@ -131,21 +128,20 @@ def _install_scripted_urlopen(
         if cursor is not None:
             cursor = str(cursor)
             if cursor in expire_set:
-                return _make_http_response(_expired_cursor_page())
+                return _expired_cursor_page()
             if cursor in mismatch_set or issued.get(cursor) != key:
-                return _make_http_response(_filter_mismatch_page())
+                return _filter_mismatch_page()
         page = pages[min(state["idx"], len(pages) - 1)]
         state["idx"] += 1
         if page.get("cursor"):
             issued[str(page["cursor"])] = key
-        return _make_http_response(page)
+        return page
 
-    monkeypatch.setattr(urllib.request, "urlopen", create_autospec(_REAL_URLOPEN, side_effect=_side_effect))
-    monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://127.0.0.1:8961/rpc")
+    _install_connector_replies(monkeypatch, _side_effect)
     return ae_requests
 
 
-def _install_date_range_urlopen(
+def _install_date_range_pages(
     monkeypatch: pytest.MonkeyPatch,
     docs_by_day: dict[str, list[str]],
     *,
@@ -156,7 +152,7 @@ def _install_date_range_urlopen(
     cursor_unavail_end_days: set[str] | frozenset[str] = frozenset(),
     first_page_override: dict[tuple[str, str], list[tuple[str, str]]] | None = None,
 ) -> list[dict[str, Any]]:
-    """在 urllib.request.urlopen 上安装按日期范围分页的 create_autospec 替身。
+    """安装按日期范围分页的沙箱连接器调用替身。
 
     ``total_upstream_mode``:
     - ``"large"``: 模拟上游真实多页总量（``total_pages * AE_PAGE_LIMIT``）
@@ -172,11 +168,9 @@ def _install_date_range_urlopen(
     cur_unavail_days = set(cursor_unavail_end_days)
     overrides = dict(first_page_override or {})
 
-    def _side_effect(req: urllib.request.Request, timeout: int | None = None) -> Any:
-        body = json.loads(req.data.decode("utf-8"))
-        arguments = (body.get("params") or {}).get("arguments") or {}
+    def _side_effect(arguments: dict[str, Any]) -> dict[str, Any]:
         if str(arguments.get("route") or "") != "alphaengine":
-            return _make_http_response({"ok": True, "status": "ok", "results": []})
+            return {"ok": True, "status": "ok", "results": []}
 
         ae_requests.append(json.loads(json.dumps(arguments)))
         start = str(arguments.get("start") or "")
@@ -185,16 +179,16 @@ def _install_date_range_urlopen(
         key = (start, end, query)
 
         if end in fail_days:
-            return _make_http_response({"ok": False, "status": "error", "error": f"upstream timeout on {end}"})
+            return {"ok": False, "status": "error", "error": f"upstream timeout on {end}"}
 
         cursor = (arguments.get("params") or {}).get("cursor")
         if cursor is not None:
             meta = cursors.get(str(cursor))
             if meta is None:
-                return _make_http_response(_expired_cursor_page())
+                return _expired_cursor_page()
             bound_key, offset = meta
             if bound_key != key:
-                return _make_http_response(_filter_mismatch_page())
+                return _filter_mismatch_page()
         else:
             offset = 0
 
@@ -244,10 +238,9 @@ def _install_date_range_urlopen(
         if end in cur_unavail_days:
             payload["cursor"] = None
             payload["cursor_unavailable"] = "stale"
-        return _make_http_response(payload)
+        return payload
 
-    monkeypatch.setattr(urllib.request, "urlopen", create_autospec(_REAL_URLOPEN, side_effect=_side_effect))
-    monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://127.0.0.1:8961/rpc")
+    _install_connector_replies(monkeypatch, _side_effect)
     return ae_requests
 
 
@@ -310,7 +303,7 @@ def test_full_window_4_pages_completes_without_splitting(
         _ae_page([f"ae-{i}"], cursor=(f"c{i}" if i < 4 else None), has_more=(i < 4))
         for i in range(1, 5)
     ]
-    reqs = _install_scripted_urlopen(monkeypatch, pages)
+    reqs = _install_scripted_pages(monkeypatch, pages)
 
     internal, ae = collect_mod.collect_internal_and_ae(
         _META,
@@ -347,7 +340,7 @@ def test_missing_or_low_total_upstream_still_advances_every_round(
         "2026-11-14": ["d14-1", "d14-2"],
         "2026-11-15": ["d15-1", "d15-2"],
     }
-    reqs = _install_date_range_urlopen(
+    reqs = _install_date_range_pages(
         monkeypatch,
         docs_by_day,
         page_size=1,
@@ -383,7 +376,7 @@ def test_large_total_upstream_keeps_page1_future_day_doc_and_dedupes_returned(
     monkeypatch.setattr(collect_mod, "MAX_AE_REQUESTS_PER_QUERY", 5)
     days = [f"2026-11-{d:02d}" for d in range(12, 18)]
     docs_by_day = {day: [f"{day}-p1", f"{day}-p2"] for day in days}
-    reqs = _install_date_range_urlopen(
+    reqs = _install_date_range_pages(
         monkeypatch,
         docs_by_day,
         page_size=1,
@@ -446,7 +439,7 @@ def test_multi_round_catchup_zero_loss_when_lookback_fits(
     while True:
         rounds += 1
         assert rounds <= 5
-        _install_date_range_urlopen(
+        _install_date_range_pages(
             monkeypatch,
             docs_by_day,
             page_size=1,
@@ -490,7 +483,7 @@ def test_lookback_late_report_on_page4_not_lost_when_splitting(
         "2026-11-14": ["d14-1", "d14-2", "d14-3"],
     }
     seen = {"alphaengine:seen-1", "alphaengine:seen-2", "alphaengine:seen-3"}
-    reqs = _install_date_range_urlopen(
+    reqs = _install_date_range_pages(
         monkeypatch,
         docs_by_day,
         page_size=1,
@@ -525,7 +518,7 @@ def test_single_day_4_pages_completes_cleanly_within_remaining_budget(
         "2026-11-12": ["d12-1", "d12-2", "d12-3", "d12-4"],
         "2026-11-13": ["d13-1", "d13-2", "d13-3"],
     }
-    _install_date_range_urlopen(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
+    _install_date_range_pages(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
 
     internal, ae = collect_mod.collect_internal_and_ae(
         _META,
@@ -553,7 +546,7 @@ def test_single_day_8_pages_advances_past_day_and_names_date(
         "2026-11-12": [f"d12-{i}" for i in range(1, 9)],
         "2026-11-13": ["d13-1"],
     }
-    reqs = _install_date_range_urlopen(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
+    reqs = _install_date_range_pages(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
 
     internal, ae = collect_mod.collect_internal_and_ae(
         _META,
@@ -588,7 +581,7 @@ def test_heavy_second_day_after_advancing_stops_at_advanced_boundary(
         "2026-11-13": ["d13-1", "d13-2", "d13-3", "d13-4"],
         "2026-11-14": ["d14-1"],
     }
-    _install_date_range_urlopen(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
+    _install_date_range_pages(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
 
     internal, ae = collect_mod.collect_internal_and_ae(
         _META,
@@ -615,7 +608,7 @@ def test_ok_false_with_no_match_category_is_failure_not_completion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """以 bridge 返回的 ok 为准：ok: false 即使带“没有匹配”分类也一律视为失败，不推进边界。"""
-    _install_scripted_urlopen(
+    _install_scripted_pages(
         monkeypatch,
         [
             {
@@ -643,7 +636,7 @@ def test_ok_false_with_no_match_category_is_failure_not_completion(
     assert "[没有匹配]" in (st.get("incomplete_reason") or "")
 
     # 真正的空结果是 ok: true + 空列表 -> 正常完成并推进边界
-    _install_scripted_urlopen(monkeypatch, [_ae_page([], cursor=None, has_more=False)])
+    _install_scripted_pages(monkeypatch, [_ae_page([], cursor=None, has_more=False)])
     internal_ok, _ae_ok = collect_mod.collect_internal_and_ae(
         _META,
         since="2026-11-12",
@@ -661,7 +654,7 @@ def test_first_page_failure_records_actual_reason_and_packet_never_says_page_cap
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """整段首页即失败：incomplete_reason 写明实际失败原因，packet.md 渲染不得声称“已达本轮翻页上限”。"""
-    _install_scripted_urlopen(
+    _install_scripted_pages(
         monkeypatch,
         [{"ok": False, "status": "error", "error": "connection refused"}],
     )
@@ -705,7 +698,7 @@ def test_stale_or_cursor_unavailable_never_advances_boundary(
 ) -> None:
     """整段或子窗口命中 stale / cursor_unavailable：保留已返回文档，但绝不推进边界、不写 skipped_backlog。"""
     # (a) 整段阶段
-    _install_scripted_urlopen(
+    _install_scripted_pages(
         monkeypatch,
         [
             _ae_page(
@@ -736,7 +729,7 @@ def test_stale_or_cursor_unavailable_never_advances_boundary(
         "2026-11-13": ["d13-1", "d13-2"],
         "2026-11-14": ["d14-1", "d14-2"],
     }
-    _install_date_range_urlopen(
+    _install_date_range_pages(
         monkeypatch,
         docs_by_day,
         page_size=1,
@@ -765,7 +758,7 @@ def test_same_round_cursor_expiry_restarts_with_fresh_true_and_completes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """同一轮第 2 页游标失效且有余量：重拉第 1 页带 params.fresh=True 穿透缓存并完成。"""
-    reqs = _install_scripted_urlopen(
+    reqs = _install_scripted_pages(
         monkeypatch,
         [
             _ae_page(["ae-1"], cursor="c1", has_more=True),
@@ -803,7 +796,7 @@ def test_cursor_restart_then_budget_cap_does_not_advance_and_keeps_reason(
     incomplete_reason 保留具体游标失效原因。"""
     # start == until = 2026-11-12（预算 5）：第 1 页签 c1 -> 第 2 页 c1 失效 -> 第 3 页 fresh 重扫签 c2
     # -> 第 4 页签 c3 -> 第 5 页仍有 has_more=True
-    reqs = _install_scripted_urlopen(
+    reqs = _install_scripted_pages(
         monkeypatch,
         [
             _ae_page(["ae-1"], cursor="c1", has_more=True),
@@ -840,7 +833,7 @@ def test_double_cursor_expiry_never_sets_error_and_does_not_advance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """重扫后再次遇到游标失效：与末页分开判断，绝不把游标失效写进 scan['error']，不越过边界。"""
-    _install_scripted_urlopen(
+    _install_scripted_pages(
         monkeypatch,
         [
             _ae_page(["ae-1"], cursor="c1", has_more=True),
@@ -873,7 +866,7 @@ def test_full_window_cursor_expiry_preserved_in_cross_day_summary(
     monkeypatch.setattr(collect_mod, "MAX_AE_REQUESTS_PER_QUERY", 5)
     # start=11-12, until=11-14（多日，整段预算 4）：
     # 第 1-3 页成功，第 4 页 c3 游标失效；剩 1 页扫首子窗口 [11-09, 11-12] 完成（covered=11-12 < 11-14）
-    _install_scripted_urlopen(
+    _install_scripted_pages(
         monkeypatch,
         [
             _ae_page(["p1"], cursor="c1", has_more=True),
@@ -917,7 +910,7 @@ def test_first_run_inclusive_since_does_not_skip_start_day(
         "2026-11-16": ["d16-1", "d16-2"],
         "2026-11-17": ["d17-1", "d17-2"],
     }
-    reqs = _install_date_range_urlopen(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
+    reqs = _install_date_range_pages(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
     _freeze_now(monkeypatch, 2026, 11, 17, 23, 0)
 
     last_run = _run_collect_commit(monkeypatch, tmp_path, "first")
@@ -942,7 +935,7 @@ def test_20_day_backlog_cap_includes_cutoff_day_doc_and_only_writes_when_ran(
         "2026-11-20": ["d20-1", "d20-2"],
         "2026-11-21": ["d21-1"],
     }
-    reqs_ok = _install_date_range_urlopen(
+    reqs_ok = _install_date_range_pages(
         monkeypatch,
         docs_by_day,
         page_size=1,
@@ -968,7 +961,7 @@ def test_20_day_backlog_cap_includes_cutoff_day_doc_and_only_writes_when_ran(
     assert "AlphaEngine 积压超过 5 天，已跳过 2026-11-02 至 2026-11-17" in st_ok["note"]
 
     # 首页失败（ran=False）：边界维持 11-01，不写 skipped_backlog
-    _install_scripted_urlopen(
+    _install_scripted_pages(
         monkeypatch,
         [{"ok": False, "status": "error", "error": "connection refused"}],
     )
@@ -994,7 +987,7 @@ def test_same_day_rerun_uses_early_exit_and_4_page_cap_without_moving_boundary(
     """同日重跑（covered_until == until）：不禁用首页总数判断，且整段最多 4 次请求；
     扫不完如实标未完成、边界不动，报告不说“已越过该日”。"""
     # (a) 首页 total_upstream 超限 -> 1 次即停
-    reqs_early = _install_scripted_urlopen(
+    reqs_early = _install_scripted_pages(
         monkeypatch,
         [_ae_page(["ae-1"], cursor="c1", has_more=True, total_upstream=200)],
     )
@@ -1013,7 +1006,7 @@ def test_same_day_rerun_uses_early_exit_and_4_page_cap_without_moving_boundary(
     assert "越过" not in (st_early.get("incomplete_reason") or "")
 
     # (b) 缺 total_upstream -> 最多 4 次请求（MAX_CURSOR_PAGES - 1）
-    reqs_cap = _install_scripted_urlopen(
+    reqs_cap = _install_scripted_pages(
         monkeypatch,
         [_ae_page([f"ae-{i}"], cursor=f"c{i}", has_more=True) for i in range(1, 7)],
     )
@@ -1118,7 +1111,7 @@ def test_legacy_state_and_legacy_packet_commit_migrate_consistently(
     assert migrated_res is None
 
     _patch_snapshot(monkeypatch)
-    reqs = _install_scripted_urlopen(
+    reqs = _install_scripted_pages(
         monkeypatch,
         [_ae_page(["ae-recovered"], cursor=None, has_more=False)],
         expire_cursors={"expired-legacy-cursor"},
@@ -1147,14 +1140,14 @@ def test_old_state_no_ae_commits_derived_boundary(
         encoding="utf-8",
     )
 
-    reqs1 = _install_scripted_urlopen(monkeypatch, [])
+    reqs1 = _install_scripted_pages(monkeypatch, [])
     _freeze_now(monkeypatch, 2026, 11, 16, 23, 0)
     last_run = _run_collect_commit(monkeypatch, tmp_path, "noae", no_ae=True)
     assert last_run["ae_covered_until"] == "2026-11-12"
     assert last_run["ae_resume"] is None
     assert not reqs1
 
-    reqs2 = _install_scripted_urlopen(monkeypatch, [_ae_page(["ae-back"], cursor=None, has_more=False)])
+    reqs2 = _install_scripted_pages(monkeypatch, [_ae_page(["ae-back"], cursor=None, has_more=False)])
     _freeze_now(monkeypatch, 2026, 11, 17, 23, 0)
     last_run2 = _run_collect_commit(monkeypatch, tmp_path, "back")
     assert reqs2[0]["start"] == "2026-11-10"
@@ -1228,7 +1221,7 @@ def test_day_phase_first_page_bypasses_bridge_cache_and_still_advances(
     pages = [
         _ae_page([f"w{i}"], cursor=f"wc{i}", has_more=True) for i in range(1, 5)
     ] + [_ae_page(["day1"], cursor=None, has_more=False, publish_time="2026-11-12")]
-    reqs = _install_scripted_urlopen(monkeypatch, pages)
+    reqs = _install_scripted_pages(monkeypatch, pages)
 
     internal, _ae = collect_mod.collect_internal_and_ae(
         _META,
@@ -1252,7 +1245,7 @@ def test_first_pages_bypass_bridge_cache_and_cursor_pages_do_not(
         _ae_page(["s1"], cursor="real1", has_more=True),
         _ae_page(["s2"], cursor=None, has_more=False),
     ]
-    reqs = _install_scripted_urlopen(monkeypatch, pages)
+    reqs = _install_scripted_pages(monkeypatch, pages)
 
     internal, ae = collect_mod.collect_internal_and_ae(
         _META,
@@ -1285,7 +1278,7 @@ def test_round_level_cursor_restart_keeps_boundary_when_day_phase_runs_short(
         # 按日阶段首个子窗口：仍有更多页
         _ae_page(["d1"], cursor="dc1", has_more=True, publish_time="2026-11-12"),
     ]
-    reqs = _install_scripted_urlopen(monkeypatch, pages, expire_cursors={"dead"})
+    reqs = _install_scripted_pages(monkeypatch, pages, expire_cursors={"dead"})
 
     internal, _ae = collect_mod.collect_internal_and_ae(
         _META,
@@ -1314,7 +1307,7 @@ def test_cursor_expiry_on_last_window_request_keeps_boundary_without_restart(
         _ae_page(["w3"], cursor="c3", has_more=True),
         _ae_page(["d1"], cursor="dc1", has_more=True, publish_time="2026-11-12"),
     ]
-    reqs = _install_scripted_urlopen(monkeypatch, pages, expire_cursors={"c3"})
+    reqs = _install_scripted_pages(monkeypatch, pages, expire_cursors={"c3"})
 
     internal, _ae = collect_mod.collect_internal_and_ae(
         _META,
@@ -1340,7 +1333,7 @@ def test_cursor_restart_failure_keeps_first_page_items_and_both_reasons(
         _ae_page(["keep1"], cursor="x1", has_more=True),
         {"ok": False, "status": "timeout", "error": "alphaengine timed out after 60s"},
     ]
-    _install_scripted_urlopen(monkeypatch, pages, expire_cursors={"x1"})
+    _install_scripted_pages(monkeypatch, pages, expire_cursors={"x1"})
 
     internal, ae = collect_mod.collect_internal_and_ae(
         _META,
@@ -1389,7 +1382,7 @@ def test_day_phase_stale_copy_keeps_window_summary(
     window[0]["results"][0]["snippet"] = "正常摘要"
     stale_day = _ae_page(["dup"], cursor=None, has_more=False, publish_time="2026-11-12", stale=True)
     stale_day["results"][0]["snippet"] = ""
-    _install_scripted_urlopen(monkeypatch, window + [stale_day])
+    _install_scripted_pages(monkeypatch, window + [stale_day])
 
     internal, ae = collect_mod.collect_internal_and_ae(
         _META,
@@ -1417,7 +1410,7 @@ def test_consecutive_over_cap_days_advance_in_single_round(
         "2026-11-13": [f"d13-{i}" for i in range(1, 9)],
         "2026-11-14": [f"d14-{i}" for i in range(1, 9)],
     }
-    reqs = _install_date_range_urlopen(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
+    reqs = _install_date_range_pages(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
     _patch_snapshot(monkeypatch)
     _freeze_now(monkeypatch, 2026, 11, 14, 23, 0)
 
@@ -1449,7 +1442,7 @@ def test_lookback_crowded_subwindow_rescans_single_day_and_advances(
         "2026-11-12": ["sat-doc"],
         "2026-11-13": ["sun-doc"],
     }
-    reqs = _install_date_range_urlopen(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
+    reqs = _install_date_range_pages(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
 
     internal, ae = collect_mod.collect_internal_and_ae(
         _META,
@@ -1479,7 +1472,7 @@ def test_13_day_backlog_jumps_to_until_minus_3_and_writes_note(
         "2026-11-21": ["kept-21"],
         "2026-11-24": ["kept-24"],
     }
-    reqs = _install_date_range_urlopen(monkeypatch, docs_by_day, page_size=20, total_upstream_mode="exact")
+    reqs = _install_date_range_pages(monkeypatch, docs_by_day, page_size=20, total_upstream_mode="exact")
     _patch_snapshot(monkeypatch)
     _freeze_now(monkeypatch, 2026, 11, 24, 22, 17)
 
@@ -1516,7 +1509,7 @@ def test_round_budget_exhausted_midway_stops_and_resumes_next_round(
         "2026-11-14": ["d14-1"],
         "2026-11-15": ["d15-1"],
     }
-    _install_date_range_urlopen(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
+    _install_date_range_pages(monkeypatch, docs_by_day, page_size=1, total_upstream_mode="large")
     internal1, _ae1 = collect_mod.collect_internal_and_ae(
         _META,
         since="2026-11-12",
@@ -1530,7 +1523,7 @@ def test_round_budget_exhausted_midway_stops_and_resumes_next_round(
     assert "本轮请求次数已用完，2026-11-14 起留待下一轮" in (st1.get("incomplete_reason") or "")
 
     # 下一轮从 2026-11-14 继续完成 11-14 与 11-15
-    reqs2 = _install_date_range_urlopen(monkeypatch, docs_by_day, page_size=10, total_upstream_mode="exact")
+    reqs2 = _install_date_range_pages(monkeypatch, docs_by_day, page_size=10, total_upstream_mode="exact")
     internal2, ae2 = collect_mod.collect_internal_and_ae(
         _META,
         since="2026-11-14",
@@ -1558,7 +1551,7 @@ def test_search_in_config_forwarded_to_alphaengine_params(
     meta = collect_mod.resolve_company_meta("META", tmp_path)
     assert meta["ae_search_in"] == "title"
 
-    reqs = _install_scripted_urlopen(
+    reqs = _install_scripted_pages(
         monkeypatch,
         [
             _ae_page(["m1"], cursor="c1", has_more=True),
@@ -1599,7 +1592,7 @@ def test_tight_budget_1_or_2_requests_advances_every_round_without_loss(
     while True:
         rounds += 1
         assert rounds <= len(days)
-        reqs = _install_date_range_urlopen(
+        reqs = _install_date_range_pages(
             monkeypatch,
             docs_by_day,
             page_size=1,
@@ -1641,7 +1634,7 @@ def test_tight_budget_1_or_2_requests_advances_every_round_without_loss(
         while True:
             r2 += 1
             assert r2 <= 3
-            reqs2 = _install_date_range_urlopen(
+            reqs2 = _install_date_range_pages(
                 monkeypatch,
                 docs_two,
                 page_size=1,
@@ -1691,7 +1684,7 @@ def test_low_budget_3_5_6_with_crowded_lookback_never_stalls_or_misattributes_pa
         docs_by_day["2026-11-13"] = ["target-13"]
         until = "2026-11-13"
 
-    reqs = _install_date_range_urlopen(
+    reqs = _install_date_range_pages(
         monkeypatch,
         docs_by_day,
         page_size=20,
@@ -1866,7 +1859,7 @@ def test_same_day_rerun_overflow_wording_matches_actual_4_page_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """同日重跑 4 页预算、total_upstream=81 时不出现「超过 100 条」与「共 81 条」矛盾。"""
-    _install_scripted_urlopen(
+    _install_scripted_pages(
         monkeypatch,
         [_ae_page(["d1"], cursor="c1", has_more=True, total_upstream=81)],
     )
@@ -1930,8 +1923,8 @@ def test_thesis_delta_alphaengine_capability_gating_in_skill_and_collect(
     md_target = assemble_markdown_text(raw_md, path=skill_md_path, capabilities=target_caps)
     assert "DALTON_CAP" not in md_everflow and "DALTON_CAP" not in md_target
     assert "--no-ae" not in md_everflow
-    assert 'route="alphaengine"' in md_everflow
-    assert 'route="alphaengine"' not in md_target
+    assert "dalton_alphaengine.get_document" in md_everflow
+    assert "dalton_alphaengine.get_document" not in md_target
     if cap_mode == "bridge_on_ae_off":
         assert "--no-ae" in md_target
     else:

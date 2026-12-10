@@ -39,9 +39,6 @@ def _load_collect_module():
 # below or listed here with an explicit reason.
 COVERED_BRIDGE_CALLER_FILES: set[str] = {
     "src/dalton/autonomy/probes/cnhk.py",
-    "plugins/dalton/skills/dalton-thesis-delta/scripts/collect.py",
-    "plugins/dalton/skills/dalton-stock-move/scripts/cn_price_fallback.py",
-    "plugins/dalton/skills/dalton-conventions/scripts/connector_transport.py",
     "src/dalton/data_map/health.py",
     "scripts/dalton/research_runtime/host_connectors/bridge_alphaengine_proxy.py",
     "scripts/dalton/ops/prod/preflight.py",
@@ -636,6 +633,7 @@ def test_collect_source_failure_never_short_circuits_and_surfaces_status(
 
 def test_connector_transport_legacy_fallback_matches_bridge_route_contract(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Verify connector_transport.py legacy fallback calls conform to ROUTE_CONTRACT_SPECS."""
     import importlib.util
@@ -654,25 +652,31 @@ def test_connector_transport_legacy_fallback_matches_bridge_route_contract(
     ct_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ct_mod)
 
+    import sys
+    import types
+
+    from harness.core.sandbox import mcp_client_runtime
+
     captured: list[tuple[str, dict[str, Any]]] = []
 
-    def _capture_http(
-        bridge_url: str,
+    def _capture_call(
+        server_name: str,
         tool_name: str,
         arguments: dict[str, Any],
-        timeout: int = 120,
-    ) -> dict[str, Any]:
-        del bridge_url, timeout
+    ) -> tuple[bool, Any]:
+        assert server_name == "researchdata"
         assert_valid_bridge_call(tool_name, arguments)
         captured.append((tool_name, dict(arguments)))
-        return {"ok": True, "status": "ok", "data": {"ok": True, "results": []}}
+        return False, {"ok": True, "status": "ok", "results": []}
 
-    monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://127.0.0.1:8960/mcp")
-    monkeypatch.setattr(
-        ct_mod,
-        "_call_bridge_http",
-        create_autospec(ct_mod._call_bridge_http, side_effect=_capture_http),
+    cfg = tmp_path / "mcp_client_config.json"
+    cfg.write_text(json.dumps({"servers": {"researchdata": {"enabled": True}}}), encoding="utf-8")
+    monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg))
+    fake_mcp = types.ModuleType("mcp_client")
+    fake_mcp.call_mcp_tool_with_error_flag = create_autospec(  # type: ignore[attr-defined]
+        mcp_client_runtime.call_mcp_tool_with_error_flag, side_effect=_capture_call
     )
+    monkeypatch.setitem(sys.modules, "mcp_client", fake_mcp)
 
     assert ct_mod.call_sec_operation("list-filings", {"ticker": "NVDA", "limit": 2})["ok"] is True
     assert ct_mod.call_macro_operation("fred", {"series": "DGS10", "start": "2026-01-01", "end": "2026-06-01", "limit": 5})["ok"] is True

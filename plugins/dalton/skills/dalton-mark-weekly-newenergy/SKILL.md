@@ -97,12 +97,11 @@ python3 .agents/skills/dalton-mark-weekly-newenergy/scripts/mark_weekly.py \
 - `internal`：`handled_by` 为 `collect`。脚本先调用 `dalton_company_wiki.list`（公司 Wiki，`limit` 100，`indexed_since` 用窗口的 `date_from`），再调用 `dalton_sales_notes.search`、`dalton_tmtb.search`、`dalton_funda_ai.search`（内部邮件与笔记库）按公司检索，读正文时用 `dalton_research_all.read`。
 - `WebSearch` 与 `get_document`：在 `assemble` 之后执行，见第 4 节末。
 
-<!-- DALTON_CAP:batch4_connectors -->独立研究连接器（`dalton_alphaengine`、`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）只能从 Python 调用。Bash 运行本技能脚本前会带上 `PYTHONPATH` 和 `PTC_WORKSPACE_CONFIG`，所以脚本里可以直接导入对应 `tools.*` 模块。`WebSearch`、`feishu_create_doc`、`automation_report` 是直接工具。
-<!-- DALTON_CAP_ELSE -->`researchdata`（AlphaEngine）与独立研究连接器（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）只能从 Python 调用。Bash 运行本技能脚本前会带上 `PYTHONPATH` 和 `PTC_WORKSPACE_CONFIG`，所以脚本里可以直接导入对应 `tools.*` 模块。`WebSearch`、`feishu_create_doc`、`automation_report` 是直接工具。
-<!-- /DALTON_CAP -->
+独立研究连接器（`dalton_alphaengine`、`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）只能从 Python 调用。Bash 运行本技能脚本前会带上 `PYTHONPATH` 和 `PTC_WORKSPACE_CONFIG`，所以脚本里可以直接导入对应 `tools.*` 模块。`WebSearch`、`feishu_create_doc`、`automation_report` 是直接工具。
+
 ## 3. 采集
 
-`collect` 按 `plan` 调用 `research`，把 AlphaEngine 81 条、一条 company-wiki `list`、以及每家公司的内部库结果写入 `state/mark-weekly-news/runs/<saturday>/raw.json`。每写完一个键就原子替换这个文件。旁边的 `state/mark-weekly-news/runs/<saturday>/collect-state.json` 记录每个键已经尝试的次数。已经完成的键会跳过。失败或检索不完整的键记 1 次，累计满 2 次后进入 `exhausted_keys`，不再重试。默认预算 2400 秒。到点就停：还没发出的请求保持未完成，不记成失败，也不增加尝试次数。
+`collect` 按 `plan` 调用各独立研究连接器，把 AlphaEngine 81 条、一条 company-wiki `list`、以及每家公司的内部库结果写入 `state/mark-weekly-news/runs/<saturday>/raw.json`。每写完一个键就原子替换这个文件。旁边的 `state/mark-weekly-news/runs/<saturday>/collect-state.json` 记录每个键已经尝试的次数。已经完成的键会跳过。失败或检索不完整的键记 1 次，累计满 2 次后进入 `exhausted_keys`，不再重试。默认预算 2400 秒。到点就停：还没发出的请求保持未完成，不记成失败，也不增加尝试次数。
 
 ```bash
 python3 .agents/skills/dalton-mark-weekly-newenergy/scripts/mark_weekly.py \
@@ -110,7 +109,7 @@ python3 .agents/skills/dalton-mark-weekly-newenergy/scripts/mark_weekly.py \
   --end <saturday>
 ```
 
-返回里看 `remaining_keys`、`exhausted_keys` 和 `failed`。`remaining_keys` 是还没完成、并且尝试次数未满 2 次的键。`remaining_keys` 大于 0 时，再跑同一条 `collect`。整次运行最多跑 3 次 `collect`。满 3 次之后，无论 `remaining_keys`、`exhausted_keys` 和 `failed` 是多少，都继续 `prices`、`earnings`、`assemble`。失败的来源由 assemble 写进 `errors`，稿件「未核实与检索失败」照写。`exhausted_keys` 里的键不要再重试。不要自己补调 `research`，也不要手改 `state/mark-weekly-news/runs/<saturday>/raw.json` 或 `state/mark-weekly-news/runs/<saturday>/collect-state.json`。传输未配置时会立刻返回 `researchdata_transport_unconfigured`，这时不要按键重试。
+返回里看 `remaining_keys`、`exhausted_keys` 和 `failed`。`remaining_keys` 是还没完成、并且尝试次数未满 2 次的键。`remaining_keys` 大于 0 时，再跑同一条 `collect`。整次运行最多跑 3 次 `collect`。满 3 次之后，无论 `remaining_keys`、`exhausted_keys` 和 `failed` 是多少，都继续 `prices`、`earnings`、`assemble`。失败的来源由 assemble 写进 `errors`，稿件「未核实与检索失败」照写。`exhausted_keys` 里的键跳过重试。批量采集统一由 `collect` 脚本执行，对话中无需另行调用独立研究连接器；`state/mark-weekly-news/runs/<saturday>/raw.json` 与 `state/mark-weekly-news/runs/<saturday>/collect-state.json` 由脚本维护。传输未配置时会立刻返回 `researchdata_transport_unconfigured`，这时不要按键重试。
 
 内部库（company-wiki 企业维基，以及 sales-notes、tmtb、funda-ai 内部邮件与笔记库）由 `collect` 自动检索并截取摘录，`assemble` 会把摘录和失败信息写进证据与 `state/mark-weekly-news/runs/<saturday>/manifest.json` 的 `errors`。写稿时只用证据里的摘录，不要另编；凡是证据或 `errors` 里标了「内部库检索不完整：…」「company-wiki 新入库列表获取失败：…」或「内部库尚未完成检索（预算用尽或重试已满）」，都在稿件「七、未核实与检索失败」照写，不要写成命中 0 篇。
 
@@ -151,7 +150,7 @@ python3 .agents/skills/dalton-mark-weekly-newenergy/scripts/mark_weekly.py \
 
 需要 AlphaEngine 全文时，整次运行最多 6 篇。在 ExecuteCode（Python 代码执行工具）里运行，把 `doc_id` 换成检索命中的编号。下面的 `doc_id` 仅为格式示例：
 
-<!-- DALTON_CAP:batch4_connectors -->```python
+```python
 from tools import dalton_alphaengine
 
 dalton_alphaengine.get_document(
@@ -163,21 +162,7 @@ dalton_alphaengine.get_document(
     },
 )
 ```
-<!-- DALTON_CAP_ELSE -->```python
-from tools.researchdata import research
 
-research(
-    route="alphaengine",
-    operation="get_document",
-    params={
-        "doc_id": "290001790954279_inst_134249",
-        "content_field": "original_text",
-        "offset": 0,
-        "max_chars": 30000,
-    },
-)
-```
-<!-- /DALTON_CAP -->
 优先读摘要。只在要写进稿件的数字或原话对不上摘要时才读全文。这 6 篇不代替 `collect` 已经做过的 `search_library`。
 
 网页检索在对话里调用。工具名是 `WebSearch`。只传 `query`、`start_date`、`end_date`。不要传 `count`、`country`、`language`、`domain_filter`、`freshness`、`date_after`、`date_before`、`time_range`、`topic`。日期用 `plan` 里该条的 `start_date` 和 `end_date`。样例窗口是 2026-10-31 至 2026-11-08：

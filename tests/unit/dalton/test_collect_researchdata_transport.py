@@ -1,4 +1,4 @@
-"""collect.py 的 researchdata 调用路解析：默认走沙箱 PTC 包装模块，两条路都不可用时启动即一次性报配置错误。"""
+"""collect.py 的调用路解析：经沙箱 mcp_client 运行时调用，不可用时启动即一次性报配置错误。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from typing import Any
 from unittest.mock import create_autospec
 
 import pytest
+
+from harness.core.sandbox import mcp_client_runtime
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 COLLECT_SCRIPT_PATH = (
@@ -28,20 +30,17 @@ def _load_collect_module():
 
 
 def _fake_mcp_call(server_name: str, tool_name: str, arguments: dict[str, Any]) -> Any:
-    """真实 _call_mcp_tool 的同签名替身：返回 researchdata research 工具的解包结果。"""
+    """call_mcp_tool_with_error_flag 的同签名替身：返回 research 工具的 (is_error, 值)。"""
     assert server_name == "researchdata"
     assert tool_name == "research"
-    return {"ok": True, "status": "ok", "results": [{"document_id": "wiki:x", "title": "t"}]}
+    return False, {"ok": True, "status": "ok", "results": [{"document_id": "wiki:x", "title": "t"}]}
 
 
 def _install_wrapper_modules(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    tools_pkg = types.ModuleType("tools")
-    wrapper = types.ModuleType("tools.researchdata")
-    wrapper._call_mcp_tool = create_autospec(_fake_mcp_call, side_effect=_fake_mcp_call)
-    tools_pkg.researchdata = wrapper
     mcp_client = types.ModuleType("mcp_client")
-    monkeypatch.setitem(sys.modules, "tools", tools_pkg)
-    monkeypatch.setitem(sys.modules, "tools.researchdata", wrapper)
+    mcp_client.call_mcp_tool_with_error_flag = create_autospec(
+        mcp_client_runtime.call_mcp_tool_with_error_flag, side_effect=_fake_mcp_call
+    )
     monkeypatch.setitem(sys.modules, "mcp_client", mcp_client)
     config = tmp_path / "mcp_client_config.json"
     config.write_text(
@@ -50,12 +49,11 @@ def _install_wrapper_modules(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(config))
 
 
-def test_no_env_var_routes_through_sandbox_wrapper_module(
+def test_routes_through_sandbox_mcp_client(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """无 DALTON_RESEARCHDATA_URL 时默认走包装模块 tools.researchdata._call_mcp_tool。"""
+    """默认经沙箱 mcp_client.call_mcp_tool_with_error_flag 调用。"""
     collect_mod = _load_collect_module()
-    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
     _install_wrapper_modules(monkeypatch, tmp_path)
 
     transport = collect_mod.resolve_researchdata_transport()
@@ -68,9 +66,8 @@ def test_no_env_var_routes_through_sandbox_wrapper_module(
     assert res["ok"] is True
     assert res["status"] == "ok"
     assert res["data"]["results"][0]["document_id"] == "wiki:x"
-    # 包装模块按 (server, tool, arguments) 被调用，与 ExecuteCode 的调用约定一致
-    wrapper = sys.modules["tools.researchdata"]
-    wrapper._call_mcp_tool.assert_called_once_with(
+    # 按 (server, tool, arguments) 被调用，与 ExecuteCode 的调用约定一致
+    sys.modules["mcp_client"].call_mcp_tool_with_error_flag.assert_called_once_with(
         "researchdata", "research", {"route": "company-wiki", "operation": "list", "limit": 1}
     )
 
@@ -78,13 +75,10 @@ def test_no_env_var_routes_through_sandbox_wrapper_module(
 def test_both_transports_unavailable_fails_fast_once(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """包装模块与 HTTP 桥都不可用时，collect 启动即返回一次配置错误，不逐来源失败。"""
+    """mcp_client 运行时不可用时，collect 启动即返回一次配置错误，不逐来源失败。"""
     collect_mod = _load_collect_module()
-    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
     monkeypatch.delenv("PTC_WORKSPACE_CONFIG", raising=False)
-    for name in ("tools", "tools.researchdata", "mcp_client"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
-    # 让 from tools import researchdata 必然失败：把 import 限定在真实 sys.modules
+    monkeypatch.delitem(sys.modules, "mcp_client", raising=False)
     monkeypatch.setattr(collect_mod, "collect_internal_and_ae", create_autospec(collect_mod.collect_internal_and_ae))
     monkeypatch.setattr(collect_mod, "collect_sec_filings", create_autospec(collect_mod.collect_sec_filings))
     monkeypatch.setattr(
@@ -115,25 +109,13 @@ def test_both_transports_unavailable_fails_fast_once(
     assert per_call["status"] == "researchdata_transport_unconfigured"
 
 
-def test_env_var_still_overrides_with_http_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
-    """设了 DALTON_RESEARCHDATA_URL 时保持走 HTTP 桥（显式覆盖）。"""
-    collect_mod = _load_collect_module()
-    monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://127.0.0.1:8961/rpc")
-
-    transport = collect_mod.resolve_researchdata_transport()
-    assert transport == {"mode": "bridge", "call": "http://127.0.0.1:8961/rpc", "error": ""}
-
-
 def test_wrapper_rejects_mcp_error_flag_through_the_real_settle_chain(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """isError=true 的应答走运行时真实解包链（_settle_reply → _unwrap_mcp_content
     → _is_error_result）：解包值里没有任何错误标志，is_error 是唯一判据，
     collect 判失败并保留值里的错误文本。"""
-    from harness.core.sandbox import mcp_client_runtime
-
     collect_mod = _load_collect_module()
-    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
     _install_wrapper_modules(monkeypatch, tmp_path)
     mcp_client = sys.modules["mcp_client"]
 
@@ -179,10 +161,7 @@ def test_transport_prefers_the_flag_preserving_entry(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """运行时带 call_mcp_tool_with_error_flag 时，传输路选它而不是值通道。"""
-    from harness.core.sandbox import mcp_client_runtime
-
     collect_mod = _load_collect_module()
-    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
     _install_wrapper_modules(monkeypatch, tmp_path)
     mcp_client = sys.modules["mcp_client"]
     mcp_client.call_mcp_tool_with_error_flag = create_autospec(
@@ -195,19 +174,17 @@ def test_transport_prefers_the_flag_preserving_entry(
     assert transport["call"] is mcp_client.call_mcp_tool_with_error_flag
 
 
-def test_wrapper_fallback_still_fails_on_value_level_error_fields(
+def test_wrapper_still_fails_on_value_level_error_fields(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """旧运行时（无带标志入口）退回 _call_mcp_tool 的值：值里的非空 error /
-    ok=False / error 状态仍判失败。"""
+    """错误标志为 False 时，值里的非空 error / ok=False / error 状态仍判失败。"""
     collect_mod = _load_collect_module()
-    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
     _install_wrapper_modules(monkeypatch, tmp_path)
-    wrapper = sys.modules["tools.researchdata"]
-    wrapper._call_mcp_tool.side_effect = None
+    flagged = sys.modules["mcp_client"].call_mcp_tool_with_error_flag
+    flagged.side_effect = None
 
     # 解包后的 {"error": ...}（无 ok/status 字段）
-    wrapper._call_mcp_tool.return_value = {"error": "rate limit exceeded: 429"}
+    flagged.return_value = (False, {"error": "rate limit exceeded: 429"})
     res_unwrapped = collect_mod.call_bridge_jsonrpc("research", {"route": "company-wiki"})
     assert res_unwrapped["ok"] is False
     assert res_unwrapped["status"] == "error"
@@ -218,9 +195,8 @@ def test_missing_or_corrupt_workspace_config_fails_fast(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """PTC_WORKSPACE_CONFIG 指向的文件缺失或 JSON 损坏：启动探测即报
-    researchdata_transport_unconfigured（含原因），不再认为包装模块可用。"""
+    researchdata_transport_unconfigured（含原因），不再认为调用路可用。"""
     collect_mod = _load_collect_module()
-    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
     _install_wrapper_modules(monkeypatch, tmp_path)
 
     # 1. 配置文件缺失
@@ -269,13 +245,12 @@ def test_wrapper_rejects_non_dict_result_as_format_error(
 ) -> None:
     """非字典结果不默认 ok=True，按格式异常判失败。"""
     collect_mod = _load_collect_module()
-    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
     _install_wrapper_modules(monkeypatch, tmp_path)
-    wrapper = sys.modules["tools.researchdata"]
-    wrapper._call_mcp_tool.side_effect = None
+    flagged = sys.modules["mcp_client"].call_mcp_tool_with_error_flag
+    flagged.side_effect = None
 
     for bad_value in (["unexpected", "list"], 42, None, True):
-        wrapper._call_mcp_tool.return_value = bad_value
+        flagged.return_value = (False, bad_value)
         res = collect_mod.call_bridge_jsonrpc("research", {"route": "company-wiki"})
         assert res["ok"] is False
         assert res["status"] == "invalid_format"
@@ -288,7 +263,6 @@ def test_structurally_wrong_config_is_unconfigured_not_an_error(
     """合法 JSON 但结构不对（顶层非对象 / null / servers 非对象）：启动探测报
     researchdata_transport_unconfigured 并说明结构错误，不抛 AttributeError。"""
     collect_mod = _load_collect_module()
-    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
     _install_wrapper_modules(monkeypatch, tmp_path)
 
     cases = {
@@ -306,3 +280,39 @@ def test_structurally_wrong_config_is_unconfigured_not_an_error(
         assert str(config) in transport["error"], label
         per_call = collect_mod.call_bridge_jsonrpc("research", {"route": "tmtb"})
         assert per_call["status"] == "researchdata_transport_unconfigured", label
+
+
+def test_missing_flag_entry_point_is_a_clear_error_without_wrapper_module(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """mcp_client 缺 call_mcp_tool_with_error_flag 时：connector_transport 与 collect 都报出
+    缺的入口名，不回退到 tools.researchdata 包装模块。"""
+    collect_mod = _load_collect_module()
+    ct_spec = importlib.util.spec_from_file_location(
+        "connector_transport_missing_flag",
+        REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-conventions" / "scripts" / "connector_transport.py",
+    )
+    assert ct_spec is not None and ct_spec.loader is not None
+    ct_mod = importlib.util.module_from_spec(ct_spec)
+    ct_spec.loader.exec_module(ct_mod)
+
+    _install_wrapper_modules(monkeypatch, tmp_path)
+    monkeypatch.setitem(sys.modules, "mcp_client", types.ModuleType("mcp_client"))
+    tools_pkg = types.ModuleType("tools")
+    legacy_wrapper = types.ModuleType("tools.researchdata")
+    legacy_wrapper._call_mcp_tool = create_autospec(  # type: ignore[attr-defined]
+        mcp_client_runtime._call_mcp_tool
+    )
+    tools_pkg.researchdata = legacy_wrapper  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tools", tools_pkg)
+    monkeypatch.setitem(sys.modules, "tools.researchdata", legacy_wrapper)
+
+    transport = ct_mod.resolve_connector_transport("company-wiki")
+    assert transport["mode"] is None
+    assert "call_mcp_tool_with_error_flag" in transport["error"]
+
+    collect_transport = collect_mod.resolve_researchdata_transport()
+    assert collect_transport["mode"] is None
+    assert "call_mcp_tool_with_error_flag" in collect_transport["error"]
+
+    legacy_wrapper._call_mcp_tool.assert_not_called()
