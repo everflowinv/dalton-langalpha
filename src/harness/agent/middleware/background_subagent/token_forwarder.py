@@ -17,7 +17,7 @@ from harness.agent.parts import AgentPart, merge_by_part
 from harness.agent.parts import installed as installed_parts
 from src.llms.content_utils import ReasoningSpacer
 from src.llms.content_normalizer import normalize_text_content
-from src.server.utils.thinking_leak import CardTextFilter  # DALTON-HOOK(thinking-leak)
+from src.dalton.thinking_leak import CardTextFilter  # DALTON-HOOK(thinking-leak)
 
 logger = structlog.get_logger(__name__)
 

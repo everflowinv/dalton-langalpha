@@ -59,7 +59,7 @@ def projection_sources() -> list[Path]:
             _SRC / "llms/content_normalizer.py",
             _SRC / "server/utils/text_phase.py",
             # DALTON-HOOK(thinking-leak): the display filter shapes replayed assistant text
-            _SRC / "server/utils/thinking_leak.py",
+            _SRC / "dalton/thinking_leak.py",
             # DALTON-HOOK(share-redaction): mixed-phase text block splitter & thinking span scanner shape replayed lines
             _SRC / "dalton/history_phase.py",
             _SRC / "dalton/thinking_spans.py",

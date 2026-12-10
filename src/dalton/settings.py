@@ -1649,7 +1649,7 @@ def managed_secret_token_values() -> tuple[str, ...]:
             values.append(token)
     try:
         from src.dalton.deployment_credentials.snapshot import active_deployment_secret_values
-        from src.server.utils.secret_redactor import MIN_REDACT_SECRET_LEN
+        from src.dalton.redaction_limits import MIN_REDACT_SECRET_LEN
 
         for name, raw in active_deployment_secret_values():
             min_len = (

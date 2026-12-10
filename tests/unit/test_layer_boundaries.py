@@ -107,7 +107,7 @@ HARNESS_INTERNAL_IMPORTS: Counter[tuple[str, str]] = Counter({
     ("server", "core.mcp_sanitize"): 15,
     ("server", "core.mcp_schema"): 1,
     ("server", "core.path_fold"): 4,
-    ("server", "core.sandbox"): 109,
+    ("server", "core.sandbox"): 106,
     ("tools", "agent.backends"): 2,
     ("tools", "agent.limits"): 1,
     ("tools", "agent.middleware"): 11,
@@ -266,10 +266,8 @@ PORTS_THROUGH_DATABASE: Counter[str] = Counter()
 # counts here so they can only shrink, leaving upstream's tables untouched.
 _DALTON_HARNESS_ABOVE_ALLOWLIST: Counter[tuple[str, str]] = Counter({
     ("src/harness/agent/claude_code/agent.py", "tools"): 1,
-    ("src/harness/agent/middleware/background_subagent/token_forwarder.py", "server"): 1,
     ("src/harness/agent/middleware/background_subagent/workflow/driver.py", "server"): 1,
     ("src/harness/agent/middleware/tool/empty_call_retry.py", "tools"): 1,
-    ("src/harness/agent/tools/command_handoff.py", "tools"): 1,
     ("src/harness/core/mcp_registry.py", "data_client"): 1,
     ("src/harness/core/mcp_registry.py", "server"): 1,
     ("src/harness/core/sandbox/sandbox.py", "server"): 1,
@@ -280,8 +278,13 @@ _DALTON_HARNESS_ABOVE_ALLOWLIST: Counter[tuple[str, str]] = Counter({
 
 _DALTON_HARNESS_INTERNAL_DELTA: Counter[tuple[str, str]] = Counter({
     ("server", "agent.middleware"): 2,
+    # browser-kill-switch: src/server/services/toolset.py filters the table with
+    # toolset_runtime.units (upstream #971 dropped its own import of it).
+    ("server", "core.sandbox"): 1,
     ("tools", "agent.limits"): 2,
-    ("tools", "agent.tools"): 1,
+    # channel-chart-snapshot: chart_annotation/layers.py reads the outbox turn
+    # identity from harness.agent.tools.turn_identity.
+    ("tools", "agent.tools"): 2,
 })
 
 _DALTON_FINANCE_CROSSINGS: Counter[str] = Counter({
@@ -301,7 +304,6 @@ _DALTON_FINANCE_CROSSINGS: Counter[str] = Counter({
     "src/dalton/watchlist/reconciler.py": 2,
     "src/dalton/workflows/as_of.py": 1,
     "src/dalton/yfinance_cache.py": 1,
-    "src/harness/agent/tools/command_handoff.py": 1,
     "src/harness/core/mcp_registry.py": 1,
     "src/server/app/lifespan.py": 1,
     "src/server/services/data_tokens.py": 1,

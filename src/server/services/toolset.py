@@ -33,9 +33,10 @@ from dataclasses import dataclass, field
 from typing import Any, Final
 from uuid import uuid4
 
-from harness.core.sandbox._shared import TOOLSET_SOURCE_DIR, package_files
+from harness.core.sandbox import toolset_table
+from harness.core.sandbox._shared import TOOLSET_SOURCE_DIR
 from harness.core.sandbox.root_package import SHIP_TIMEOUT_S, RootPackage
-from harness.core.sandbox.toolset_runtime import units
+from harness.core.sandbox.toolset_runtime import units  # DALTON-HOOK(browser-kill-switch)
 
 logger = logging.getLogger(__name__)
 
@@ -76,10 +77,11 @@ CONVERGE_BOUND_S: Final = 2 * CONVERGE_TIMEOUT_S + SHIP_TIMEOUT_S + 60
 #: would be code they could swap before root runs it. Nothing on the machine
 #: replaces the copy it ran from, so a new copy drops the old ones, keeping
 #: two beside this server's: during a deploy the outgoing server runs its own.
+#: Its table is this server's, with the wheels of the parts it runs.
 TOOLSET: Final = RootPackage(
     TOOLSET_SOURCE_DIR,
     "/var/lib/langalpha/toolset",
-    listing=package_files,
+    files=toolset_table.package,
     keep_copies=2,
 )
 
@@ -133,13 +135,13 @@ def _excluded_units() -> tuple[str, ...]:
     converged and not retired) when ``features.browser`` is off."""
     if _browser_enabled():
         return ()
-    present = {u["name"] for u in units.load().units}
+    present = {u["name"] for u in toolset_table.table().units}
     return tuple(sorted(units.BROWSER_UNITS & present))
 
 
 def _table() -> units.Table:
     """DALTON-HOOK(browser-kill-switch): active tool table for this deployment."""
-    table = units.load()
+    table = toolset_table.table()
     excluded = _excluded_units()
     return units.without(table, excluded) if excluded else table
 

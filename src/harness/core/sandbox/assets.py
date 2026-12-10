@@ -42,7 +42,6 @@ from ..tool_generator import MCP_CLIENT_CODEGEN_VERSION
 from ..project_context import ProjectContext, current_project
 from .tool_overlay import read_union_ledger
 from .tree_upload import upload_tree
-from .vault_helper import VAULT_MODULE_SOURCE
 from harness.core.sandbox._shared import (
     _LOCK_VOLATILE_KEYS,
     _MCP_SHARED_RUNTIME_FILES,
@@ -238,7 +237,9 @@ def _compute_tool_schema_hash(sandbox: "Sandbox") -> str:
 
 
 from harness.core.tool_generator import _sandbox_research_host_headers  # noqa: E402  DALTON-HOOK(standalone-core)
-from src.dalton.research_source_access import sandbox_discord_history_headers  # noqa: E402  DALTON-HOOK(discord-history-token)
+
+
+from src.dalton.discord_history_headers import sandbox_discord_history_headers  # noqa: E402  DALTON-HOOK(discord-history-token)
 
 
 def _compute_builtin_remote_config_hash(sandbox: "Sandbox") -> str:
@@ -570,7 +571,7 @@ async def _compute_sandbox_manifest(
         repo_root = config_dir or Path.cwd()
         src_dir = (repo_root / "src").resolve()
         internal_map = {
-            str(rel): _sha256_file(local)
+            str(rel): hashlib.sha256(local).hexdigest() if isinstance(local, bytes) else _sha256_file(local)
             for local, rel in _internal_package_files(src_dir, provider_cls)
         }
         return mcp_map, internal_map
@@ -578,13 +579,6 @@ async def _compute_sandbox_manifest(
     mcp_files, internal_files = await asyncio.to_thread(_hash_host_assets)  # DALTON-HOOK(event-loop-offload)
     mcp_version = _hash_dict(mcp_files)
     modules["mcp_servers"] = {"version": mcp_version, "files": mcp_files}
-    if internal_files:
-        # The vault helper ships in the same upload but is generated rather
-        # than read from a file, so its source is hashed here; otherwise an
-        # edit to it never reaches a warm sandbox.
-        internal_files["vault.py"] = hashlib.sha256(
-            VAULT_MODULE_SOURCE.encode("utf-8")
-        ).hexdigest()
     modules["internal_packages"] = {
         "version": _hash_dict(internal_files),
         "files": internal_files,

@@ -216,11 +216,11 @@ async def test_http_sandbox_assets_manifest_and_transfer_offload_read_bytes(
 ) -> None:
     from harness.core.sandbox import assets
     from src.server.services import home_handback_transfer
-    from src.server.services.persistence import transfer
+    from src.server.services.persistence import runtime_call as transfer
 
     loop_tid = threading.get_ident()
 
-    # 1) transfer._upload_runtime offloads _TRANSFER_RUNTIME_SOURCE.read_bytes
+    # 1) runtime_call._upload_runtime offloads _TRANSFER_RUNTIME_SOURCE.read_bytes
     runtime_file = tmp_path / "wsfiles_transfer_runtime.py"
     runtime_file.write_bytes(b"print('runtime')\n")
     read_tids: list[int] = []

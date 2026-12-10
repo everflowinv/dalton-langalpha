@@ -230,7 +230,7 @@ export function buildImageCorrectionText(params: {
 /**
  * Strip opening harness thinking markers (``<thinking_mode>...</thinking_mode>``,
  * ``<thinking>...</thinking>``, or ``NEED MORE THINKING`` opening paragraph),
- * matching ``src/server/utils/thinking_leak.py:visible_assistant_text(..., followed_by_tool_call=False)``.
+ * matching ``src/dalton/thinking_leak.py:visible_assistant_text(..., followed_by_tool_call=False)``.
  */
 export function stripOpeningThinkingLeak(text: string): string {
   if (!text) return "";

@@ -345,7 +345,7 @@ async def test_the_registry_builds_yfinance_first_behind_fmp():
                 registry, "_yfinance_available", return_value=True, autospec=True
             ),
             patch.object(
-                registry, "_ginlix_data_available", return_value=False, autospec=True
+                registry, "_langalpha_data_available", return_value=False, autospec=True
             ),
             patch("src.data_client.fmp.get_fmp_client", autospec=True),
         ):

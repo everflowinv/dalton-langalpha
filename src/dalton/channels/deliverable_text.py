@@ -36,7 +36,7 @@ from harness.agent.middleware.image_capture import (
 )
 from harness.agent.middleware.plan_close_out import is_close_out_reply
 from src.dalton.history_phase import split_content_blocks_by_phase
-from src.server.utils.thinking_leak import visible_assistant_text
+from src.dalton.thinking_leak import visible_assistant_text
 
 #: Stamped on superseded non-continuation retry attempts kept in injected history.
 RETRIED_ATTEMPT_KWARG = "dalton_retried_attempt"

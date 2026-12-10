@@ -67,9 +67,8 @@ import traceback
 
 ABOVE = ("server", "tools", "packs", "data_client", "market_protocol", "edgar_engine")
 # DALTON-HOOK(sync17-layers): allow Dalton's existing src.dalton transitive imports
-# and the two direct Dalton hooks in harness during sync17.
+# and the direct Dalton hook in harness during sync17.
 _DALTON_DIRECT_ALLOW = (
-    ("/src/harness/agent/middleware/background_subagent/token_forwarder.py:", "src.server.utils.thinking_leak"),
     ("/src/harness/agent/claude_code/agent.py:", "src.tools.secretary"),
 )
 refused = []

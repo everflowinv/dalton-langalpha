@@ -8,9 +8,10 @@ import { driveMemo } from "./driveMemo.js";
 import { models } from "./models.js";
 import { skills } from "./skills.js";
 import { threads } from "./threads.js";
+import { vault } from "./vault.js";
 import { workspaces } from "./workspaces.js";
 
-export const COMMANDS: readonly Command[] = [...auth, ...computers, ...workspaces, ...threads, ...automations, ...drive, ...driveMemo, ...skills, ...models, ...apps];
+export const COMMANDS: readonly Command[] = [...auth, ...computers, ...workspaces, ...threads, ...automations, ...drive, ...driveMemo, ...skills, ...vault, ...models, ...apps];
 
 const DRIVE_COMMANDS = new Set<Command>(drive);
 const DRIVE_MEMO_COMMANDS = new Set<Command>(driveMemo);

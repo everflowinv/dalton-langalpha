@@ -2,7 +2,7 @@
 """Fundamentals MCP Server.
 
 Fundamental data for programmatic analysis via MCP. A CN listing is served
-first from ginlix-data (vendor Tushare), whose rows come in FMP's camelCase
+first from LangAlpha Data (vendor Tushare), whose rows come in FMP's camelCase
 shape; every other listing, and any CN miss, comes from FMP. A CN read that
 failed, rather than came back empty, still falls back to FMP, but the answer
 then says so (`fallback_from`), and an FMP miss after it is an error.
@@ -69,8 +69,8 @@ from data_client.normalize import (
     populated,
     series_labels,
 )
-from data_client.ginlix_data import close_ginlix_mcp_client, get_ginlix_mcp_client
-from data_client.ginlix_data.cn_financial import GinlixDataCnFinancialSource
+from data_client.langalpha_data import close_langalpha_data_mcp_client, get_langalpha_data_mcp_client
+from data_client.langalpha_data.cn_financial import LangAlphaDataCnFinancialSource
 from mcp_servers._envelope import error_from_exception, make_error, make_response
 from mcp_servers._ownership_tools import (
     prune_hosted_only_tools,  # DALTON-HOOK(standalone-core)
@@ -114,7 +114,7 @@ except ModuleNotFoundError:  # imported as a package module (tests)
     from mcp_servers._yf_common import boundary as _yf_boundary
 
 
-_lifespan = closing_lifespan(close_ginlix_mcp_client, close_fmp_client)
+_lifespan = closing_lifespan(close_langalpha_data_mcp_client, close_fmp_client)
 
 
 mcp = MCPServer("FundamentalsMCP", lifespan=_lifespan)
@@ -167,8 +167,8 @@ def _fmp_symbol(symbol: str) -> str:
     return f"^{legacy}" if is_family_index(ref) else legacy
 
 
-def _tushare_for(symbol: str) -> GinlixDataCnFinancialSource | None:
-    """CN fundamentals (vendor: Tushare) served by ginlix-data, for CN symbols.
+def _tushare_for(symbol: str) -> LangAlphaDataCnFinancialSource | None:
+    """CN fundamentals (vendor: Tushare) served by LangAlpha Data, for CN symbols.
 
     Returns ``None`` otherwise, and :func:`_cn_first` goes straight to FMP.
     """
@@ -176,7 +176,7 @@ def _tushare_for(symbol: str) -> GinlixDataCnFinancialSource | None:
         return None
     global _tushare_financial
     if _tushare_financial is None:
-        _tushare_financial = GinlixDataCnFinancialSource(get_ginlix_mcp_client())
+        _tushare_financial = LangAlphaDataCnFinancialSource(get_langalpha_data_mcp_client())
     return _tushare_financial
 
 
@@ -797,7 +797,7 @@ async def _cn_first(
     """Serve a tool from tushare for a CN listing, from FMP otherwise.
 
     The single definition of the cn-branch contract: gate on ``_tushare_for``
-    and a configured ginlix-data, envelope a tushare hit with
+    and a configured LangAlpha Data, envelope a tushare hit with
     ``source="tushare"``, and let an empty payload fall through to FMP, read by
     *fmp_read*. A tushare error falls through too, but it is not a miss: FMP's
     rows then carry ``fallback_from``, an FMP error keeps its code with the
@@ -813,7 +813,7 @@ async def _cn_first(
         )
 
     ts = _tushare_for(disp)
-    if ts is None or not await get_ginlix_mcp_client().ensure():
+    if ts is None or not await get_langalpha_data_mcp_client().ensure():
         return await fmp()
     try:
         data = await cn_read(ts)
@@ -821,10 +821,10 @@ async def _cn_first(
         # An upstream miss (a 503, a 429, a dropped connection) is expected; the
         # FMP path answers instead, so one line is enough.
         failed = _http_miss(exc)
-        logger.warning("ginlix-data %s unavailable for %s: %s", data_type, disp, failed)
+        logger.warning("LangAlpha Data %s unavailable for %s: %s", data_type, disp, failed)
     except Exception as exc:  # noqa: BLE001 — FMP answers instead
         failed = type(exc).__name__
-        logger.warning("ginlix-data %s failed for %s", data_type, disp, exc_info=True)
+        logger.warning("LangAlpha Data %s failed for %s", data_type, disp, exc_info=True)
     else:
         if populated(data):
             return make_response(
@@ -886,7 +886,7 @@ async def get_financial_statements(
     disp = _canonical(symbol)
     api = _fmp_symbol(symbol)
 
-    async def _cn_statements(ts: GinlixDataCnFinancialSource):
+    async def _cn_statements(ts: LangAlphaDataCnFinancialSource):
         if statement_type == "income":
             return await ts.get_income_statements(disp, period=period, limit=limit)
         if statement_type == "balance":
@@ -985,7 +985,7 @@ async def get_financial_ratios(
     disp = _canonical(symbol)
     api = _fmp_symbol(symbol)
 
-    async def _cn_ratios(ts: GinlixDataCnFinancialSource):
+    async def _cn_ratios(ts: LangAlphaDataCnFinancialSource):
         key_metrics, ratios = await asyncio.gather(
             ts.get_key_metrics_periods(disp, period=period, limit=limit),
             ts.get_ratios_periods(disp, period=period, limit=limit),
@@ -997,7 +997,7 @@ async def get_financial_ratios(
         ratios = await client.get_financial_ratios(api, period=period, limit=limit)
         return {"key_metrics": key_metrics or [], "ratios": ratios or []}
 
-    # CN rows carry the accounting half only: ginlix-data prices no period, so
+    # CN rows carry the accounting half only: LangAlpha Data prices no period, so
     # they have no marketCap, enterpriseValue or priceToEarningsRatio, and FMP's
     # are not mixed in to stand for them.
     return await _cn_first(

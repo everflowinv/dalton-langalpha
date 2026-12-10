@@ -491,7 +491,7 @@ stateDiagram-v2
    - 实时流 `src/server/services/runs/sse_producer.py:1545, 1641` 逐块透传 OpenAI Responses 的 `phase`（`"commentary"` 过程解说与 `"final_answer"` 正式回答）；但历史回放 `src/server/services/history/projector.py:536-571` 的 `split_content_blocks` 先执行 `"".join(texts)` 将同一条消息内不同 `phase` 的文本块合并成一个字符串，再调用 `agreed_phase(phases)`（当同时含 `"commentary"` 与 `"final_answer"` 时返回 `None`），导致 `_project_ai_message`（`:322, 343-350`）与 `_to_sse`（`:151-164`）发给网关的回放帧已混入 `commentary` 且丢失 `phase` 标签，网关断线补放时已无法剥离解说词！
    - 同时，计划收尾中间件 `src/ptc_agent/agent/middleware/plan_close_out.py:15, 48, 93-94` 在实时流中使用 `unstreamed` 静默执行（不发实时 SSE 工具帧），但检查点回放 `projector.py:323-327, 352-358` 与 `_to_sse`（`:165-178`）仍会为 `is_close_out_reply(message)` 投射一条不带收尾标记的 `"tool_calls"` 事件，若网关将所有工具调用视作重置边界，断线回放时就会把收尾 `UpdatePlan` 之前的正式回答误清空！
 4. **错例 4：自动化结算读取检查点未经过开头思考标记过滤器**
-   - `automation_excerpt.py:140-148` 未调用 `src/server/utils/thinking_leak.py:visible_assistant_text`，模型开头的 `<thinking>...</thinking>` 泄漏会进入飞书卡片摘要。
+   - `automation_excerpt.py:140-148` 未调用 `src/dalton/thinking_leak.py:visible_assistant_text`，模型开头的 `<thinking>...</thinking>` 泄漏会进入飞书卡片摘要。
 5. **错例 5：线程输出接口拼接整轮全部中间过程文本**
    - `src/server/services/history/committed.py:249-260` 与 `src/server/services/thread_output.py:533-556` 将整轮所有主通道文本块无差别拼接。
 

@@ -40,7 +40,7 @@ from src.llms.content_normalizer import (
     is_thinking_status_signal,
 )
 # DALTON-HOOK(thinking-leak): live assistant text is filtered before it is framed.
-from src.server.utils.thinking_leak import ThinkingLeakGate
+from src.dalton.thinking_leak import ThinkingLeakGate  # DALTON-HOOK(thinking-leak)
 from src.server.utils.pg_sanitize import finite_json_dumps
 from src.llms.claude_code import QUEUE_FIELDS, QUEUE_EVENT_TYPE, computer_lost, queue_record
 from src.server.contracts.status import classify_interrupts

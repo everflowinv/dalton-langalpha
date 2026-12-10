@@ -303,6 +303,9 @@ def test_official_startup_writes_host_env_to_os_environ_normalizes_dirs_and_resp
     - Subprocess envs carry `GEMINI_API_KEY`, normalized dirs, proxy + loopback `NO_PROXY`, and missing
       `GEMINI_API_KEY` returns `503 embedding_not_configured`.
     """
+    # sync19: upstream tests/conftest.py sets PYTHON_DOTENV_DISABLED for unit runs;
+    # this test reads the .env files it writes, so it turns the switch back off.
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
     for excluded in ("DALTON_MARKET_DIGEST_RUN_SH", "HTTP_PROXY", "HTTPS_PROXY", "GEMINI_API_KEY"):
         assert excluded not in host_connectors.EXTRA_HOST_ENV_KEYS
     assert "DALTON_AI_FINANCE_FIRST_REPORT_DATE" in host_connectors.EXTRA_HOST_ENV_KEYS

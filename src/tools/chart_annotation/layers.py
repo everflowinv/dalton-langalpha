@@ -45,6 +45,7 @@ from chartkit.schema import (
     VLineDrawing,
     parse_layer,
 )
+from harness.agent.tools.turn_identity import TURN_IDENTITY  # DALTON-HOOK(channel-chart-snapshot)
 from harness.core.sandbox.jobs.protocol import OUTBOX_READ_MAX, Outbox
 from src.packs.finance.database.chart_annotation import add_layers
 from src.server.models.chart_layer import (
@@ -165,6 +166,10 @@ async def publish_outbox(
     the job has ended either way, and what went wrong is told in the text."""
     if not outbox:
         return Published()
+    # DALTON-HOOK(channel-chart-snapshot): the taken turn's identity when none is passed
+    turn = TURN_IDENTITY.get()
+    if turn is not None and not (thread_id or run_id or user_id):
+        thread_id, run_id, user_id = turn
     try:
         return await _publish(
             outbox,
@@ -228,6 +233,9 @@ async def _publish(
                 return staged.unsaved()
             staged.emit()
             if registered_snapshots and user_id:
+                # DALTON-HOOK(channel-chart-snapshot): the detached render starts
+                # outside the taken turn, so it does not inherit its identity.
+                cleared = TURN_IDENTITY.set(None)
                 try:
                     schedule_chart_snapshots_render(
                         thread_id=thread_id,
@@ -241,6 +249,8 @@ async def _publish(
                         "[chart_layers] scheduling DM chart snapshot render failed",
                         exc_info=True,
                     )
+                finally:
+                    TURN_IDENTITY.reset(cleared)
             return staged.stored()
     try:
         await add_layers(staged.bodies)

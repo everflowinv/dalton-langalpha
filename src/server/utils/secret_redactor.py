@@ -29,7 +29,7 @@ _SETUP_TOKEN_RE = re.compile(r"sk-ant-oat\d+-[A-Za-z0-9_-]+")
 
 # Minimum character length for a vault/config value to be treated as a secret
 # in text redaction and binary copy scanning.
-MIN_REDACT_SECRET_LEN = 8  # DALTON-HOOK(workspace-sharing-settings): shared minimum secret length threshold
+from src.dalton.redaction_limits import MIN_REDACT_SECRET_LEN  # noqa: E402  # DALTON-HOOK(workspace-sharing-settings): shared minimum secret length threshold
 
 
 class SecretRedactor:

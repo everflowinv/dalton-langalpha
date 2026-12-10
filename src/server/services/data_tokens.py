@@ -28,7 +28,7 @@ from src.config.env import (
     PLATFORM_SERVICE_URL,
 )
 # DALTON-HOOK(standalone-core): share whitespace/placeholder check with MCP ownership tools
-from src.data_client.ginlix_data.mcp_client import is_configured_value
+from src.data_client.langalpha_data.mcp_client import is_configured_value
 from src.server.auth import computer_token_core
 from src.server.database import computer_data_tokens as db
 from src.server.database.shared_workspaces import is_holder
@@ -254,6 +254,9 @@ def _payload(minted: Minted) -> dict[str, Any]:
             "%Y-%m-%dT%H:%M:%SZ"
         ),
         # Sandboxes are remote, so they reach LangAlpha Data at its sandbox address.
+        "langalpha_data_url": LANGALPHA_DATA_SANDBOX_URL,
+        # The same under its former key, for a sandbox still running a data
+        # client synced before the rename, until its next acquire syncs it.
         "ginlix_data_url": LANGALPHA_DATA_SANDBOX_URL,
     }
 

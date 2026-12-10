@@ -252,21 +252,21 @@ class TestFMPFinancialSource:
 
 
 # ---------------------------------------------------------------------------
-# GinlixMarketIntelSource delegation
+# LangAlphaDataMarketIntelSource delegation
 # ---------------------------------------------------------------------------
 
-class TestGinlixMarketIntelSource:
+class TestLangAlphaDataMarketIntelSource:
     @pytest.fixture
     def mock_client(self):
         return AsyncMock()
 
     @pytest.fixture
     def source(self, mock_client):
-        from src.data_client.ginlix_data.market_intel_source import (
-            GinlixMarketIntelSource,
+        from src.data_client.langalpha_data.market_intel_source import (
+            LangAlphaDataMarketIntelSource,
         )
 
-        return GinlixMarketIntelSource(mock_client)
+        return LangAlphaDataMarketIntelSource(mock_client)
 
     @pytest.mark.asyncio
     async def test_get_options_chain(self, source, mock_client):
@@ -373,7 +373,7 @@ class TestGetFinancialDataProviderFactory:
 
         with (
             patch("src.data_client.registry._fmp_available", return_value=True),
-            patch("src.data_client.registry._ginlix_data_available", return_value=False),
+            patch("src.data_client.registry._langalpha_data_available", return_value=False),
             patch("src.data_client.fmp.get_fmp_client", return_value=mock_fmp_client),
             patch("src.data_client.fmp.financial_source.FMPFinancialSource") as MockFMP,
         ):
@@ -387,27 +387,27 @@ class TestGetFinancialDataProviderFactory:
         self._reset_singleton()
 
     @pytest.mark.asyncio
-    async def test_ginlix_only(self):
+    async def test_langalpha_data_only(self):
         self._reset_singleton()
         mock_client = AsyncMock()
 
         with (
             patch("src.data_client.registry._fmp_available", return_value=False),
             patch("src.data_client.registry._yfinance_available", return_value=False),
-            patch("src.data_client.registry._ginlix_data_available", return_value=True),
+            patch("src.data_client.registry._langalpha_data_available", return_value=True),
             patch(
-                "src.data_client.ginlix_data.get_ginlix_data_client",
+                "src.data_client.langalpha_data.get_langalpha_data_client",
                 return_value=mock_client,
             ),
             patch(
-                "src.data_client.ginlix_data.market_intel_source.GinlixMarketIntelSource"
+                "src.data_client.langalpha_data.market_intel_source.LangAlphaDataMarketIntelSource"
             ) as MockIntel,
         ):
             from src.data_client import get_financial_data_provider
 
             provider = await get_financial_data_provider()
 
-        # ginlix-data serves CN fundamentals: routed wrappers with no default fundamentals.
+        # LangAlpha Data serves CN fundamentals: routed wrappers with no default fundamentals.
         assert provider.financial._default is None
         assert "cn" in provider.financial._by_market
         assert provider.intel._default is MockIntel.return_value
@@ -424,15 +424,15 @@ class TestGetFinancialDataProviderFactory:
             patch("src.data_client.registry._fmp_available", return_value=True),
             # DALTON-HOOK(market-data-fallback): without yfinance FMP is the bare default.
             patch("src.data_client.registry._yfinance_available", return_value=False),
-            patch("src.data_client.registry._ginlix_data_available", return_value=True),
+            patch("src.data_client.registry._langalpha_data_available", return_value=True),
             patch("src.data_client.fmp.get_fmp_client", return_value=mock_fmp_client),
             patch("src.data_client.fmp.financial_source.FMPFinancialSource") as MockFMP,
             patch(
-                "src.data_client.ginlix_data.get_ginlix_data_client",
+                "src.data_client.langalpha_data.get_langalpha_data_client",
                 return_value=mock_client,
             ),
             patch(
-                "src.data_client.ginlix_data.market_intel_source.GinlixMarketIntelSource"
+                "src.data_client.langalpha_data.market_intel_source.LangAlphaDataMarketIntelSource"
             ) as MockIntel,
         ):
             from src.data_client import get_financial_data_provider
@@ -453,7 +453,7 @@ class TestGetFinancialDataProviderFactory:
         with (
             patch("src.data_client.registry._fmp_available", return_value=False),
             patch("src.data_client.registry._yfinance_available", return_value=True),
-            patch("src.data_client.registry._ginlix_data_available", return_value=False),
+            patch("src.data_client.registry._langalpha_data_available", return_value=False),
             patch(
                 "src.data_client.yfinance.financial_source.YFinanceFinancialSource"
             ) as MockYF,
@@ -473,7 +473,7 @@ class TestGetFinancialDataProviderFactory:
         with (
             patch("src.data_client.registry._fmp_available", return_value=False),
             patch("src.data_client.registry._yfinance_available", return_value=False),
-            patch("src.data_client.registry._ginlix_data_available", return_value=False),
+            patch("src.data_client.registry._langalpha_data_available", return_value=False),
         ):
             from src.data_client import get_financial_data_provider
 
@@ -484,8 +484,8 @@ class TestGetFinancialDataProviderFactory:
         self._reset_singleton()
 
     @pytest.mark.asyncio
-    async def test_ginlix_data_wraps_sources_in_routing_proxies(self):
-        """With ginlix-data configured, both sources get the per-market routing wrapper."""
+    async def test_langalpha_data_wraps_sources_in_routing_proxies(self):
+        """With LangAlpha Data configured, both sources get the per-market routing wrapper."""
         self._reset_singleton()
         mock_fmp_client = AsyncMock()
 
@@ -493,10 +493,10 @@ class TestGetFinancialDataProviderFactory:
             patch("src.data_client.registry._fmp_available", return_value=True),
             # DALTON-HOOK(market-data-fallback): without yfinance FMP is the bare default.
             patch("src.data_client.registry._yfinance_available", return_value=False),
-            patch("src.data_client.registry._ginlix_data_available", return_value=True),
+            patch("src.data_client.registry._langalpha_data_available", return_value=True),
             patch("src.data_client.fmp.get_fmp_client", return_value=mock_fmp_client),
             patch("src.data_client.fmp.financial_source.FMPFinancialSource") as MockFMP,
-            patch("src.data_client.ginlix_data.get_ginlix_data_client", return_value=AsyncMock()),
+            patch("src.data_client.langalpha_data.get_langalpha_data_client", return_value=AsyncMock()),
         ):
             from src.data_client import get_financial_data_provider
             from src.data_client.financial_data_provider import (

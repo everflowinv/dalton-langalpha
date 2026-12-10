@@ -18,7 +18,6 @@ import { Loader } from '@/components/ui/loader';
 import { ModalShell } from '@/components/ui/ModalShell';
 // --- DALTON-HOOK(cos-settings-tools): end ---
 import { patchComputerStatusInCaches, useComputers } from '../hooks/useComputers';
-import { isComputerPreparing } from '../utils/computerStatus';
 import { denialMessage } from '../utils/denialMessage';
 import { ListEmpty, ListSkeleton } from '@/components/mcp/McpPrimitives';
 import { McpTab } from './mcp/McpTab';
@@ -263,9 +262,7 @@ export function SandboxSettingsContent({ workspaceId }: { workspaceId: string })
               onStartStop={handleStartStop}
               canStop={computerId !== null}
               onRefresh={loadStats}
-              computerName={computer?.name ?? null}
-              recoverableCreating={computer?.status === 'creating'}
-              preparing={isComputerPreparing(computer)}
+              computer={!workspace || (computerId !== null && computerData === undefined) ? undefined : computer}
               dirName={workspace?.dir_name ?? null}
               // DALTON-HOOK(cos-settings-tools): gate Archive button on archivable === true and open whole-computer modal
               archivable={displayStats?.archivable === true}

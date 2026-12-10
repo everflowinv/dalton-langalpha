@@ -210,16 +210,17 @@ async def settle(
     The log stays: it is the agent's.
 
     The outbox is published as the job's call would have published it had
-    the job ended there: checked here by the pack that takes it
+    the job ended there: checked here by the packs that take its kinds
     (``outbox.stage``, which never raises), and stored by the guarded
     finalize, in its transaction, so it is stored once, by the settle that
     ends the command, with the report and the entries that ride its notice.
     A settle that loses the finalize (a stopper and the watcher racing, a
     retry of one that committed) stores nothing, so what was deleted since
     never comes back.
-    The live events go out after the commit, and reach only a turn whose
-    own call settles it (a stop from ThreadStatus); from the watcher there
-    is no stream, and the notice's card and the row are what show it."""
+    The finalize streams what it stored once it has committed, which
+    reaches only a turn whose own call settles it (a stop from
+    ThreadStatus); from the watcher there is no stream, and the notice's
+    card and the row are what show it."""
     found = runtime is not None and state is not GONE and state.found
     ref = jobs.JobRef.from_dict(row["job_ref"])
     trace, staged = None, None
@@ -251,28 +252,27 @@ async def settle(
                 f"[COMMANDS] recording public stdio metrics for {row['command_id']} failed",
                 exc_info=True,
             )
-    if staged is not None and ended.get("outbox_layers"):
-        staged.emit()
-        # DALTON-HOOK(channel-chart-snapshot): spawn background render for DM chart snapshots committed as pending in finalize
-        staged_bodies = job_outbox.extract_layer_bodies(staged)
-        if ended.get("_pending_chart_snapshots") and staged_bodies:
-            try:
-                from src.dalton.channel_chart_snapshots import (
-                    schedule_chart_snapshots_render,
-                )
+    # DALTON-HOOK(channel-chart-snapshot): spawn background render for DM chart snapshots committed as pending in finalize
+    # (the finalize already streamed what it stored).
+    staged_bodies = job_outbox.extract_layer_bodies(staged)
+    if ended.get("_pending_chart_snapshots") and staged_bodies:
+        try:
+            from src.dalton.channel_chart_snapshots import (
+                schedule_chart_snapshots_render,
+            )
 
-                schedule_chart_snapshots_render(
-                    thread_id=str(ended["conversation_thread_id"]),
-                    run_id=str(ended["run_id"]),
-                    user_id=str(ended.get("user_id") or ""),
-                    bodies=staged_bodies,
-                    registered_entries=ended.get("_pending_chart_snapshots"),
-                )
-            except Exception:
-                logger.warning(
-                    f"[COMMANDS] scheduling DM chart snapshot render for {row['command_id']} failed",
-                    exc_info=True,
-                )
+            schedule_chart_snapshots_render(
+                thread_id=str(ended["conversation_thread_id"]),
+                run_id=str(ended["run_id"]),
+                user_id=str(ended.get("user_id") or ""),
+                bodies=staged_bodies,
+                registered_entries=ended.get("_pending_chart_snapshots"),
+            )
+        except Exception:
+            logger.warning(
+                f"[COMMANDS] scheduling DM chart snapshot render for {row['command_id']} failed",
+                exc_info=True,
+            )
     if found:
         try:
             await jobs.discard_jobs(runtime.exec, [ref])
