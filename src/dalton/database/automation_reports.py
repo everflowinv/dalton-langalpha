@@ -53,6 +53,7 @@ from src.dalton.data_jobs.notification_payloads import (
     split_feishu_card_to_chunks,
 )
 from src.dalton.channel_targets import parse_channel_target
+from src.dalton.company_identity import is_company_system_user
 from src.dalton.channels.card_sender import (
     ChannelCardSender,
     card_sender_for,
@@ -1005,6 +1006,7 @@ async def submit_automation_report(
     resolve_targets_fn: Callable[[str | None], Awaitable[list[str]]] | None = None,
     resolve_routes_fn: Callable[[str | None], Awaitable[dict[str, list[str]]]] | None = None,
     is_admin_fn: Callable[[str | None], Awaitable[bool]] | None = None,
+    continues_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Register one report batch, or return the immutable batch already saved.
 
@@ -1012,6 +1014,8 @@ async def submit_automation_report(
     stores nothing. ``no``, ``no_change``, and ``no-change`` store nothing.
     The same body submitted by a later running execution of the same task
     returns the first payload and the first target snapshot.
+    ``continues_run_id`` is the execution's recorded run when this turn is a
+    retry or approval resume of it (``_identity_code``).
     """
     action = "submit"
     identity = _clean_identity(
@@ -1021,6 +1025,7 @@ async def submit_automation_report(
         run_id=run_id,
         automation_id=automation_id,
         execution_id=execution_id,
+        continues_run_id=continues_run_id,
     )
     early = _early_identity_code(identity)
     if early:
@@ -1352,6 +1357,7 @@ async def read_automation_report_status(
     execution_id: str,
     report_run_id: str,
     conn: Any = None,
+    continues_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Read one saved batch for a running execution of the same task and owner.
 
@@ -1366,6 +1372,7 @@ async def read_automation_report_status(
         run_id=run_id,
         automation_id=automation_id,
         execution_id=execution_id,
+        continues_run_id=continues_run_id,
     )
     early = _early_identity_code(identity)
     if early:
@@ -1652,8 +1659,9 @@ def _clean_identity(
     run_id: str,
     automation_id: str,
     execution_id: str,
+    continues_run_id: str | None = None,
 ) -> dict[str, str]:
-    return {
+    identity = {
         "user_id": str(user_id or "").strip(),
         "workspace_id": str(workspace_id or "").strip(),
         "thread_id": str(thread_id or "").strip(),
@@ -1661,6 +1669,10 @@ def _clean_identity(
         "automation_id": str(automation_id or "").strip(),
         "execution_id": str(execution_id or "").strip(),
     }
+    continues = str(continues_run_id or "").strip()
+    if continues:
+        identity["continues_run_id"] = continues
+    return identity
 
 
 def _early_identity_code(identity: Mapping[str, str]) -> str | None:
@@ -1692,10 +1704,13 @@ def _identity_code(row: Mapping[str, Any] | None, identity: Mapping[str, str]) -
     row_thread = str(row.get("conversation_thread_id") or "").strip().lower()
     if not row_thread or row_thread != identity["thread_id"].lower():
         return "thread_mismatch"
+    # A retry or approval resume of the execution's run reports for it after
+    # the firing settled: the row still names the run it continues.
+    continues = identity.get("continues_run_id")
     row_run = str(row.get("conversation_response_id") or "").strip().lower()
-    if not row_run or row_run != identity["run_id"].lower():
+    if not row_run or row_run != (continues or identity["run_id"]).lower():
         return "run_mismatch"
-    if str(row.get("status") or "").strip().lower() != "running":
+    if not continues and str(row.get("status") or "").strip().lower() != "running":
         return "execution_not_running"
     return None
 
@@ -2316,9 +2331,14 @@ async def _authorize_all_targets(
             if parsed is None:
                 return None, "profile_invalid"
             platform, kind, ident = parsed
+            if kind == "group" and include_chat_targets is False:
+                return None, "unit_managed_dm_only"
+            if is_company_system_user(owner_user_id):
+                # A company task has no channel accounts of its own: its
+                # admin-set task-row route (checked above) is the grant, as
+                # for its completion notices.
+                continue
             if kind == "group":
-                if include_chat_targets is False:
-                    return None, "unit_managed_dm_only"
                 ok_group, _group_err, _name = await _verify_group_target_deliverable(
                     cur,
                     user_id=owner_user_id,
@@ -3697,7 +3717,9 @@ async def _authorize_failure_alert_row(
                 code=reason or "toggle_off",
                 message="Current notification settings do not allow this failure recipient.",
             )
-        if target_kind == "group":
+        if is_company_system_user(owner_user_id):
+            pass  # The company task's task-row route is the grant (``_authorize_all_targets``).
+        elif target_kind == "group":
             ok_group, group_err, _name = await channel_gateway_db._verify_group_target_deliverable(
                 cur,
                 user_id=owner_user_id,
@@ -4066,7 +4088,9 @@ async def authorize_saved_report_target(
                 code=skip_code,
                 message="Current notification settings do not allow this saved target.",
             )
-        if target_kind == "group":
+        if is_company_system_user(owner_user_id):
+            pass  # The company task's task-row route is the grant (``_authorize_all_targets``).
+        elif target_kind == "group":
             ok_group, group_err, _name = await channel_gateway_db._verify_group_target_deliverable(
                 cur,
                 user_id=owner_user_id,

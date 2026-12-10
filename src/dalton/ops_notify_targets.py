@@ -48,7 +48,6 @@ logger = logging.getLogger(__name__)
 OPS_NOTIFY_TARGETS_SETTING_KEY = "DALTON_OPS_NOTIFY_TARGETS"
 MAX_OPS_NOTIFY_TARGETS = 10
 
-_TEST_MESSAGE_TEXT = "Dalton 运维通知测试：该接收位置可正常接收系统与任务异常告警。"
 _GATEWAY_TEST_TIMEOUT_S = 15.0
 
 
@@ -622,8 +621,13 @@ async def send_ops_notify_target_test(
     *,
     timeout_s: float = _GATEWAY_TEST_TIMEOUT_S,
 ) -> dict[str, Any]:
-    """Validate ``target`` and ask the channel gateway to send one plain-text test message."""
+    """Send the gateway's fixed test message to ``target``, which must be a saved target."""
     cleaned = validate_single_ops_notify_target(target, check_capabilities=True)
+    saved = await read_ops_notify_targets()
+    if cleaned not in saved.targets:
+        raise DeploymentSettingValidationError(
+            [{"setting_name": "target", "reason": "target_not_saved"}]
+        )
     base_url = get_dalton_channel_gateway_url().strip().rstrip("/")
     token = _resolve_internal_service_token()
     if not base_url or not token:
@@ -644,7 +648,7 @@ async def send_ops_notify_target_test(
                     "X-Service-Token": token,
                     "Content-Type": "application/json",
                 },
-                json={"target": cleaned, "text": _TEST_MESSAGE_TEXT},
+                json={"target": cleaned},
             )
     except httpx.HTTPError as exc:
         logger.warning(

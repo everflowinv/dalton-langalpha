@@ -1182,6 +1182,7 @@
       "discardButton": "还原",
       "testButton": "发送测试",
       "testingButton": "发送中…",
+      "testSaveFirst": "请先保存该接收位置，再发送测试消息。",
       "removeButton": "移除",
       "refreshLatestButton": "刷新最新配置",
       "refreshDiscardsDraftHint": "刷新会放弃本次修改",

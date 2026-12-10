@@ -619,6 +619,11 @@ async def _handle_send_message(
         # the public body (see docstring).
         if request.retry_of_run_id != retry_of_run_id:
             request = request.model_copy(update={"retry_of_run_id": retry_of_run_id})
+        # DALTON-HOOK(report-continuation): only /retry says whether it named a checkpoint
+        if request.retry_checkpoint_explicit != bool(retry_checkpoint_id):
+            request = request.model_copy(
+                update={"retry_checkpoint_explicit": bool(retry_checkpoint_id)}
+            )
 
         # Burst slot: server-stamped from the admission dependency; never
         # trust a client-sent value (see ChatRequest.burst_slot_id).

@@ -201,6 +201,23 @@ function extractTestErrorDetail(err: unknown, fallback: string): string {
   return fallback;
 }
 
+/** The words for a 422 test refusal's reasons, or null when none is known. */
+function testRefusalDetail(
+  reasons: readonly string[],
+  t: (key: string) => string,
+): string | null {
+  if (reasons.includes('target_not_saved')) {
+    return t('settings:dalton.opsNotifyTargets.testSaveFirst');
+  }
+  if (reasons.includes('channel_capability_disabled')) {
+    return t('settings:dalton.opsNotifyTargets.validationCapabilityDisabled');
+  }
+  if (reasons.includes('invalid_target')) {
+    return t('settings:dalton.opsNotifyTargets.validationInvalidTarget');
+  }
+  return null;
+}
+
 /**
  * Admin-only global operations notification targets configuration card in
  * Settings -> Team Management -> Team Channels & Ops.
@@ -246,6 +263,7 @@ export function DaltonOpsNotifyTargetsCard() {
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<NoticeState | null>(null);
   const [testStates, setTestStates] = useState<Record<string, TargetTestState>>({});
+  const [refreshFailed, setRefreshFailed] = useState(false);
 
   const opsQuery = useQuery<DaltonOpsNotifyTargetsResponse>({
     queryKey: queryKeys.dalton.opsNotifyTargets(),
@@ -492,19 +510,20 @@ export function DaltonOpsNotifyTargetsCard() {
     setNotice(null);
   };
 
-  const handleRefresh = async () => {
+  // Only the conflict notice's refresh discards the draft; a failed refresh
+  // leaves the notice and the draft as they were.
+  const handleRefresh = async (discardDraft: boolean) => {
     setFormError(null);
     const result = await opsQuery.refetch();
     if (result.isError || !result.data) {
-      setNotice({
-        tone: 'error',
-        text: t('settings:dalton.opsNotifyTargets.loadFailed'),
-        testId: 'dalton-ops-notify-refresh-error',
-      });
+      setRefreshFailed(true);
       return;
     }
-    setDraft(null);
-    setNotice(null);
+    setRefreshFailed(false);
+    if (discardDraft || draft === null) {
+      setDraft(null);
+      setNotice(null);
+    }
   };
 
   const handleSave = () => {
@@ -536,7 +555,10 @@ export function DaltonOpsNotifyTargetsCard() {
         },
       }));
     } catch (err: unknown) {
-      const rawDetail = extractTestErrorDetail(err, '').trim() || null;
+      const parsed = parseOpsNotifyError(err);
+      const reasonDetail =
+        parsed.status === 422 ? testRefusalDetail(parsed.reasons, t) : null;
+      const rawDetail = reasonDetail ?? (extractTestErrorDetail(err, '').trim() || null);
       setTestStates((prev) => ({
         ...prev,
         [target]: {
@@ -625,7 +647,7 @@ export function DaltonOpsNotifyTargetsCard() {
           )}
           <DaltonRefreshButton
             busy={opsQuery.isFetching}
-            onClick={() => void handleRefresh()}
+            onClick={() => void handleRefresh(false)}
             testId="dalton-ops-notify-refresh"
           />
         </div>
@@ -759,7 +781,7 @@ export function DaltonOpsNotifyTargetsCard() {
                       size="sm"
                       className="tap-target h-7 text-xs"
                       disabled={opsQuery.isFetching}
-                      onClick={() => void handleRefresh()}
+                      onClick={() => void handleRefresh(true)}
                       data-testid="dalton-ops-notify-conflict-refresh"
                     >
                       {t('settings:dalton.opsNotifyTargets.refreshLatestButton')}
@@ -767,6 +789,12 @@ export function DaltonOpsNotifyTargetsCard() {
                   </div>
                 )}
               </div>
+            </DaltonInlineNotice>
+          )}
+
+          {refreshFailed && (
+            <DaltonInlineNotice tone="error" testId="dalton-ops-notify-refresh-error">
+              {t('settings:dalton.opsNotifyTargets.loadFailed')}
             </DaltonInlineNotice>
           )}
 
@@ -812,6 +840,7 @@ export function DaltonOpsNotifyTargetsCard() {
                     ? candidate.label
                     : target;
                 const test = testStates[target];
+                const isSaved = serverTargets.includes(target);
 
                 return (
                   <DaltonItemRow
@@ -845,7 +874,12 @@ export function DaltonOpsNotifyTargetsCard() {
                           variant="ghost"
                           size="sm"
                           className="h-8 gap-1 text-xs"
-                          disabled={test?.sending === true}
+                          disabled={test?.sending === true || !isSaved}
+                          title={
+                            isSaved
+                              ? undefined
+                              : t('settings:dalton.opsNotifyTargets.testSaveFirst')
+                          }
                           aria-label={`${t('settings:dalton.opsNotifyTargets.testButton')} ${displayTitle}`}
                           onClick={() => void handleSendTest(target)}
                           data-testid={`dalton-ops-notify-test-${target}`}
