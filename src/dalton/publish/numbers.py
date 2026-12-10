@@ -290,10 +290,9 @@ def _extract_footnote_target_token(raw_rhs: str) -> str:
         if m_cell := _MODEL_FN_CELL_RE.match(rhs):
             return m_cell.group(1).strip().strip("`")
         if m_sheet := _MODEL_FN_SHEET_RE.match(rhs):
-            tok = m_sheet.group(1).strip().strip("`")
-            # Strip trailing inline commentary only after an explicit separator (keep spaces before CJK in sheet names like `#2024 年报`)
-            tok = re.split(r"\s+[-–—:：]", tok, maxsplit=1)[0].strip()
-            return tok
+            # Keep the whole name (`#2024 年报 - 调整版`); sheet lookup drops trailing commentary
+            # only when no sheet carries the full name (`match._resolve_sheet_match`).
+            return m_sheet.group(1).strip().strip("`")
     return re.split(r"[\s（(]", rhs, maxsplit=1)[0].strip().strip("`")
 
 
@@ -722,7 +721,7 @@ def _split_md_table_row(line: str) -> list[str]:
 
 
 def _is_separator_row(cells: list[str]) -> bool:
-    return bool(cells) and all(bool(re.match(r"^:?-{2,}:?$", c.strip())) for c in cells if c.strip())
+    return any(c.strip() for c in cells) and all(bool(re.match(r"^:?-{2,}:?$", c.strip())) for c in cells if c.strip())
 
 
 _EXCLUDED_MASK_PATTERNS = (
@@ -945,7 +944,7 @@ def extract_figures(markdown_text: str) -> list[ExtractedFigure]:
                             raw=raw_tok, val=val, decimals=dec, unit=unit, scale=scale, currency=cur,
                             metric=_clean_metric_header(hdr_cell[s_st:s_en]), period=eff_p,
                             fn_list=_find_footnotes_for_span(hdr_cell, raw_end, start_pos=nm.start()),
-                            loc={"line": line_no, "table": True, "row": "", "col": _ANY_FOOTNOTE_REF_RE.sub("", hdr_cell).strip(" *"), "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": p_exp, "char_start": nm.start(), "char_end": raw_end},
+                            loc={"line": line_no, "table": True, "row": "", "col": _ANY_FOOTNOTE_REF_RE.sub("", hdr_cell).strip(" *"), "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": p_exp, "char_start": nm.start(), "char_end": raw_end, "cell_text": hdr_cell},
                             has_exp=has_exp,
                         )
                 i += 2
@@ -1002,7 +1001,7 @@ def extract_figures(markdown_text: str) -> list[ExtractedFigure]:
                             raw=raw_tok, val=val, decimals=dec, unit=unit, scale=scale, currency=cur,
                             metric=metric, period=eff_p,
                             fn_list=_find_footnotes_for_span(cell_text, raw_end, start_pos=sp_st) or row_fns or col_fns or table_shared_fns,
-                            loc={"line": line_no, "table": True, "row": eff_row_hdr, "col": col_header, "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": eff_p_exp, "char_start": sp_st, "char_end": raw_end},
+                            loc={"line": line_no, "table": True, "row": eff_row_hdr, "col": col_header, "sentence": stripped, "section": sec_title, "section_chain": section_chain, "period_explicit": eff_p_exp, "char_start": sp_st, "char_end": raw_end, "cell_text": cell_text},
                             range_lo=r_lo, range_hi=r_hi, has_exp=has_exp,
                         )
                 i += 1
