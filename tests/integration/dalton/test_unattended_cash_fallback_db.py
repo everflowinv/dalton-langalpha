@@ -169,7 +169,6 @@ async def test_concurrent_unattended_fallback_acquire_never_exceeds_daily_cap(
         user_id,
         daily_cap_usd=Decimal("100.00"),
         default_task_cap_usd=None,
-        timezone_str="Asia/Shanghai",
         unattended_cash_daily_cap_usd=Decimal("2.00"),
     )
 
@@ -230,7 +229,6 @@ async def test_duplicate_submission_and_reconcile_charge_strictly_once(
         user_id,
         daily_cap_usd=Decimal("100.00"),
         default_task_cap_usd=None,
-        timezone_str="Asia/Shanghai",
         unattended_cash_daily_cap_usd=Decimal("2.00"),
     )
 
@@ -414,7 +412,6 @@ async def test_shared_run_ref_conversion_checks_whole_reservation_and_keeps_flag
         user_id,
         daily_cap_usd=Decimal("100.00"),
         default_task_cap_usd=None,
-        timezone_str="Asia/Shanghai",
         unattended_cash_daily_cap_usd=Decimal("0.00"),
     )
     parent_run = str(uuid.uuid4())
@@ -445,7 +442,6 @@ async def test_shared_run_ref_conversion_checks_whole_reservation_and_keeps_flag
         user_id,
         daily_cap_usd=Decimal("100.00"),
         default_task_cap_usd=None,
-        timezone_str="Asia/Shanghai",
         unattended_cash_daily_cap_usd=Decimal("0.20"),
     )
     v_conv_partial = await LOCAL_PORT.acquire(
@@ -467,7 +463,6 @@ async def test_shared_run_ref_conversion_checks_whole_reservation_and_keeps_flag
         user_id,
         daily_cap_usd=Decimal("100.00"),
         default_task_cap_usd=None,
-        timezone_str="Asia/Shanghai",
         unattended_cash_daily_cap_usd=Decimal("2.00"),
     )
     v_conv_ok = await LOCAL_PORT.acquire(
@@ -497,7 +492,6 @@ async def test_subagent_release_clears_unattended_fallback_flag_in_db(
         user_id,
         daily_cap_usd=Decimal("100.00"),
         default_task_cap_usd=None,
-        timezone_str="Asia/Shanghai",
         unattended_cash_daily_cap_usd=Decimal("1.00"),
     )
 
@@ -541,7 +535,6 @@ async def test_cross_day_renewal_uses_original_budget_day_and_isolates_new_day(
         user_id,
         daily_cap_usd=Decimal("100.00"),
         default_task_cap_usd=None,
-        timezone_str="Asia/Shanghai",
         unattended_cash_daily_cap_usd=Decimal("2.00"),
     )
     today, _, _, _ = _local_day_bounds("Asia/Shanghai")
@@ -616,7 +609,6 @@ async def test_start_txn_binds_reservation_and_released_orphan_counts_zero(
         user_id,
         daily_cap_usd=Decimal("100.00"),
         default_task_cap_usd=None,
-        timezone_str="Asia/Shanghai",
         unattended_cash_daily_cap_usd=Decimal("2.00"),
     )
 
@@ -763,7 +755,6 @@ async def test_summary_uses_actual_usage_not_reserved_and_detects_subagent_only_
             user_id,
             daily_cap_usd=Decimal("100.00"),
             default_task_cap_usd=None,
-            timezone_str="Asia/Shanghai",
             unattended_cash_daily_cap_usd=Decimal("2.00"),
         )
 

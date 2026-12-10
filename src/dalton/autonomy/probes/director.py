@@ -406,7 +406,7 @@ async def probe_director(
     """Emit a daily or weekly director wake signal when actionable work exists (PK.16 / PK.19 / A7)."""
     settings = get_dalton_settings()
     try:
-        tz = ZoneInfo(settings.autonomy.timezone)
+        tz = ZoneInfo(settings.timezone)
     except Exception:
         tz = timezone.utc
     now_dt = datetime.now(tz)

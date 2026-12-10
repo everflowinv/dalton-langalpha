@@ -67,16 +67,16 @@ def reject_company_system_auth(user_id: str | None) -> None:
 
 
 def _normalize_timezone(raw_tz: Any) -> str:
-    candidate = str(raw_tz or "Asia/Shanghai").strip() or "Asia/Shanghai"
+    candidate = str(raw_tz or "UTC").strip() or "UTC"
     try:
         ZoneInfo(candidate)
         return candidate
     except Exception:
         logger.warning(
-            "Invalid budget timezone %r while seeding company budget; falling back to Asia/Shanghai",
+            "Invalid budget timezone %r while seeding company budget; falling back to UTC",
             raw_tz,
         )
-        return "Asia/Shanghai"
+        return "UTC"
 
 
 def resolve_company_budget_seed(
@@ -88,7 +88,7 @@ def resolve_company_budget_seed(
     - ``(CompanyBudgetSeed(...), True)`` when ``default_daily_cap_usd`` is configured and valid.
     - ``(None, True)`` when ``default_daily_cap_usd`` is ``None`` so ``resolve_user_budget_config``
       preserves its unconfigured fail-closed ``daily_cap_usd=0, configured=False`` semantics.
-    - ``(CompanyBudgetSeed(Decimal('0'), None, 'Asia/Shanghai'), False)`` when config loading or
+    - ``(CompanyBudgetSeed(Decimal('0'), None, 'UTC'), False)`` when config loading or
       numeric validation fails, locking a fail-closed ``$0`` cap rather than risking open access.
     """
     try:
@@ -97,7 +97,8 @@ def resolve_company_budget_seed(
             if budget_settings is not None
             else get_dalton_settings().budget
         )
-        tz = _normalize_timezone(getattr(cfg, "timezone", "Asia/Shanghai"))
+        # The DB column is not read for the budget day; seed it with the deployment timezone.
+        tz = _normalize_timezone(get_dalton_settings().timezone)
         raw_task_cap = getattr(cfg, "default_task_cap_usd", None)
         task_cap: Decimal | None = None
         if raw_task_cap is not None:
@@ -131,7 +132,7 @@ def resolve_company_budget_seed(
             CompanyBudgetSeed(
                 daily_cap_usd=Decimal("0"),
                 default_task_cap_usd=None,
-                timezone="Asia/Shanghai",
+                timezone="UTC",
             ),
             False,
         )

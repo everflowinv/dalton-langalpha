@@ -411,10 +411,7 @@ async def _build_create_snapshot(
             action="create",
         )
 
-    default_tz = (
-        str(getattr(get_dalton_settings().autonomy, "timezone", "") or "").strip()
-        or "Asia/Shanghai"
-    )
+    default_tz = str(get_dalton_settings().timezone)
     tz = writes._parse_and_validate_timezone(args.get("timezone"), default_tz=default_tz)
 
     clean_cron: str | None = None

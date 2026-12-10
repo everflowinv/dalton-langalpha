@@ -322,7 +322,6 @@ export async function fetchDaltonBudget(): Promise<DaltonBudgetSettings> {
 export async function updateDaltonBudget(payload: {
   daily_cap_usd: number;
   default_task_cap_usd: number | null;
-  timezone: string;
   unattended_cash_daily_cap_usd?: number | null;
   company_unattended_cash_daily_cap_usd?: number | null;
 }): Promise<DaltonBudgetSettings> {

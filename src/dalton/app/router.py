@@ -83,7 +83,6 @@ class ProviderProbeRequest(BaseModel):
 class BudgetSettingsUpdateRequest(BaseModel):
     daily_cap_usd: float = Field(..., ge=0.0)
     default_task_cap_usd: float | None = Field(default=None, gt=0.0)
-    timezone: str = Field(default="Asia/Shanghai")
     unattended_cash_daily_cap_usd: float | None = Field(default=None, ge=0.0)
     company_unattended_cash_daily_cap_usd: float | None = Field(default=None, ge=0.0)
 
@@ -979,7 +978,6 @@ async def update_budget_endpoint(
             user_id,
             daily_cap_usd=body.daily_cap_usd,
             default_task_cap_usd=body.default_task_cap_usd,
-            timezone_str=body.timezone,
             unattended_cash_daily_cap_usd=ucash_arg,
             company_unattended_cash_daily_cap_usd=company_ucash_arg,
             include_company=caller_is_admin,

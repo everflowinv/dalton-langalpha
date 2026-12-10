@@ -1075,10 +1075,7 @@ async def create_company_agent_for_admin(
             detail=f"Unsupported trigger_type {trigger_type!r}; expected 'cron' or 'once'",
         )
 
-    default_tz = (
-        str(getattr(get_dalton_settings().autonomy, "timezone", "") or "").strip()
-        or "Asia/Shanghai"
-    )
+    default_tz = str(get_dalton_settings().timezone)
     tz = _parse_and_validate_timezone(timezone, default_tz=default_tz)
 
     clean_cron: str | None = None

@@ -5,7 +5,6 @@ import { Button } from '@/components/ui/button';
 import { Disclosure } from '@/components/ui/Disclosure';
 import { Input } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
-import TimezonePicker from '@/components/TimezonePicker';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { useLocale } from '@/hooks/useLocale';
 import { useAllWorkspaces } from '@/hooks/useAllWorkspaces';
@@ -57,7 +56,6 @@ export function DaltonBudgetCard() {
   const [companyUnattendedCashCapInput, setCompanyUnattendedCashCapInput] = useState('');
   const [unattendedCashCapDirty, setUnattendedCashCapDirty] = useState(false);
   const [companyUnattendedCashCapDirty, setCompanyUnattendedCashCapDirty] = useState(false);
-  const [timezoneInput, setTimezoneInput] = useState('Asia/Shanghai');
 
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState('');
   const [wsCapInput, setWsCapInput] = useState('');
@@ -97,7 +95,6 @@ export function DaltonBudgetCard() {
     }
     setUnattendedCashCapDirty(false);
     setCompanyUnattendedCashCapDirty(false);
-    setTimezoneInput(settings.timezone || 'Asia/Shanghai');
   }, [settings]);
 
   const cashFallbackEnabled = settings?.unattended_cash_fallback_enabled === true;
@@ -160,7 +157,6 @@ export function DaltonBudgetCard() {
       await updateBudget.mutateAsync({
         daily_cap_usd: parsedDaily,
         default_task_cap_usd: parsedTaskCap,
-        timezone: timezoneInput || 'Asia/Shanghai',
         ...(parsedUnattendedCashCap !== undefined
           ? { unattended_cash_daily_cap_usd: parsedUnattendedCashCap }
           : {}),
@@ -373,20 +369,6 @@ export function DaltonBudgetCard() {
                 />
               </SettingRow>
             )}
-
-            <SettingRow
-              id="dalton-budget-timezone"
-              label={t('settings:dalton.budget.timezoneLabel')}
-            >
-              <TimezonePicker
-                value={timezoneInput}
-                onChange={(tz) => {
-                  setTimezoneInput(tz);
-                  setBudgetSaved(false);
-                }}
-                className="w-full md:w-56"
-              />
-            </SettingRow>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3">

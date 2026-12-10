@@ -945,7 +945,7 @@ def _schedule_day() -> str:
     from src.dalton.settings import get_dalton_settings
 
     try:
-        tz = ZoneInfo(get_dalton_settings().autonomy.timezone)
+        tz = ZoneInfo(get_dalton_settings().timezone)
     except Exception:
         tz = timezone.utc
     return datetime.now(tz).date().isoformat()

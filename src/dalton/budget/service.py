@@ -62,7 +62,7 @@ def _local_day_bounds(
     try:
         tz = ZoneInfo(tz_name)
     except Exception:
-        tz = ZoneInfo("Asia/Shanghai")
+        tz = ZoneInfo("UTC")
 
     now = now_utc or datetime.now(timezone.utc)
     local_now = now.astimezone(tz)
@@ -479,7 +479,10 @@ async def resolve_user_budget_config(conn: Any, user_id: str) -> dict[str, Any]:
     and `configured` is False.
     """
     row = await fetch_budget_config(conn, user_id)
-    settings = get_dalton_settings().budget
+    dalton_settings = get_dalton_settings()
+    settings = dalton_settings.budget
+    # The budget day follows the deployment timezone; the per-user DB column is not read.
+    deployment_tz = str(dalton_settings.timezone)
     default_ucash_cap = default_unattended_cash_daily_cap_usd(user_id)
     if row is not None:
         raw_ucash = row.get("unattended_cash_daily_cap_usd")
@@ -498,7 +501,7 @@ async def resolve_user_budget_config(conn: Any, user_id: str) -> dict[str, Any]:
             "unattended_cash_daily_cap_usd": (
                 Decimal(str(raw_ucash)) if raw_ucash is not None else default_ucash_cap
             ),
-            "timezone": str(row.get("timezone") or settings.timezone or "Asia/Shanghai"),
+            "timezone": deployment_tz,
             "configured": True,
         }
 
@@ -512,7 +515,7 @@ async def resolve_user_budget_config(conn: Any, user_id: str) -> dict[str, Any]:
                 else None
             ),
             "unattended_cash_daily_cap_usd": default_ucash_cap,
-            "timezone": str(settings.timezone or "Asia/Shanghai"),
+            "timezone": deployment_tz,
             "configured": True,
         }
 
@@ -525,7 +528,7 @@ async def resolve_user_budget_config(conn: Any, user_id: str) -> dict[str, Any]:
             else None
         ),
         "unattended_cash_daily_cap_usd": default_ucash_cap,
-        "timezone": str(settings.timezone or "Asia/Shanghai"),
+        "timezone": deployment_tz,
         "configured": False,
     }
 
@@ -919,15 +922,12 @@ async def save_budget_settings(
     *,
     daily_cap_usd: float | Decimal,
     default_task_cap_usd: float | Decimal | None = None,
-    timezone_str: str = "Asia/Shanghai",
     unattended_cash_daily_cap_usd: Any = _UNSET,
     company_unattended_cash_daily_cap_usd: Any = _UNSET,
     include_company: bool = False,
 ) -> dict[str, Any]:
     from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
 
-    # Validate timezone via ZoneInfo
-    ZoneInfo(timezone_str)
     cap_dec = Decimal(str(daily_cap_usd))
     if cap_dec < 0:
         raise ValueError("daily_cap_usd must be >= 0")
@@ -953,7 +953,7 @@ async def save_budget_settings(
         user_id,
         cap_dec,
         task_dec,
-        timezone_str,
+        str(get_dalton_settings().timezone),
         unattended_cash_daily_cap_usd=ucash_arg,
     )
     if company_unattended_cash_daily_cap_usd is not _UNSET:

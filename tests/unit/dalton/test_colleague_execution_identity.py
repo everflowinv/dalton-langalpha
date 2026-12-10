@@ -1249,7 +1249,7 @@ async def test_round4_item9_schedule_db_metadata_and_pm_target_resolution(
     monkeypatch.setattr(
         sched_mod,
         "get_dalton_settings",
-        lambda: type("S", (), {"pm_user_ids": ["pm-1"], "autonomy": type("A", (), {"timezone": "Asia/Shanghai"})()})(),
+        lambda: type("S", (), {"pm_user_ids": ["pm-1"], "timezone": "Asia/Shanghai"})(),
     )
     monkeypatch.setattr(
         "src.dalton.autonomy.system_jobs.is_pm_user",
@@ -1369,7 +1369,7 @@ async def test_round5_pm_resume_recomputes_next_run_and_refuses_concurrent_unbin
     monkeypatch.setattr(
         sched_mod,
         "get_dalton_settings",
-        lambda: type("S", (), {"pm_user_ids": ["pm-1"], "autonomy": type("A", (), {"timezone": "Asia/Shanghai"})()})(),
+        lambda: type("S", (), {"pm_user_ids": ["pm-1"], "timezone": "Asia/Shanghai"})(),
     )
     monkeypatch.setattr("src.dalton.autonomy.system_jobs.is_pm_user", lambda uid: uid == "pm-1")
     monkeypatch.setattr(invites_mod, "is_invite_pm", lambda uid: uid == "pm-1")

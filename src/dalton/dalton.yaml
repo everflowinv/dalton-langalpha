@@ -99,7 +99,6 @@ budget:
   reserve_chunk_usd: 1.00
   admission_floor_usd: 0.25
   lease_ttl_seconds: 300
-  timezone: "Asia/Shanghai"
 
 knowledge:
   max_doc_bytes: 1048576

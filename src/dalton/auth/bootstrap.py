@@ -41,6 +41,7 @@ from src.dalton.company_identity import COMPANY_SYSTEM_EMAIL, COMPANY_SYSTEM_USE
 from src.dalton.profile import DaltonStartupConfigError
 from src.dalton.settings import (
     get_dalton_auth_mode,
+    get_dalton_settings,
     is_dalton_local_auth_enabled,
     is_dalton_supabase_auth_enabled,
     validate_dalton_auth_config,
@@ -561,7 +562,7 @@ async def bootstrap_first_admin(
         if isinstance(name, str) and name.strip()
         else (clean_username or clean_email.split("@", 1)[0])
     )
-    default_tz = os.getenv("DALTON_TIMEZONE", "UTC").strip() or "UTC"
+    default_tz = str(get_dalton_settings().timezone)
 
     candidate_token = str(bootstrap_token or "").strip()
     candidate_hash = _sha256_hex(candidate_token) if candidate_token else ""

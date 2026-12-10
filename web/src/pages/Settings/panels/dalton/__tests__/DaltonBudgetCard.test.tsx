@@ -39,16 +39,6 @@ vi.mock('@/hooks/useAllWorkspaces', () => ({
   }),
 }));
 
-vi.mock('@/components/TimezonePicker', () => ({
-  default: ({ value, onChange }: { value: string; onChange: (tz: string) => void }) => (
-    <input
-      aria-label="timezone"
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-    />
-  ),
-}));
-
 vi.mock('../../../hooks/useOpenClaw', () => ({
   useDaltonBudget: () => ({
     data: h.budgetData,
@@ -132,36 +122,28 @@ describe('DaltonBudgetCard unattended cash fallback daily cap', () => {
       screen.queryByTestId('dalton-budget-company-unattended-cash-cap-input'),
     ).not.toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText('timezone'), {
-      target: { value: 'America/New_York' },
-    });
     fireEvent.click(screen.getByTestId('dalton-budget-save'));
 
     await waitFor(() => {
       expect(h.mutateAsync).toHaveBeenCalledWith({
         daily_cap_usd: 100,
         default_task_cap_usd: null,
-        timezone: 'America/New_York',
       });
     });
   });
 
-  it('does not submit untouched cash fallback caps when switch is enabled and only timezone changes', async () => {
+  it('does not submit untouched cash fallback caps when switch is enabled and saving without edits', async () => {
     renderCard();
 
     expect(screen.getByTestId('dalton-budget-unattended-cash-cap-input')).toHaveValue(2);
     expect(screen.getByTestId('dalton-budget-company-unattended-cash-cap-input')).toHaveValue(10);
 
-    fireEvent.change(screen.getByLabelText('timezone'), {
-      target: { value: 'America/New_York' },
-    });
     fireEvent.click(screen.getByTestId('dalton-budget-save'));
 
     await waitFor(() => {
       expect(h.mutateAsync).toHaveBeenCalledWith({
         daily_cap_usd: 100,
         default_task_cap_usd: null,
-        timezone: 'America/New_York',
       });
     });
   });
@@ -178,7 +160,6 @@ describe('DaltonBudgetCard unattended cash fallback daily cap', () => {
       expect(h.mutateAsync).toHaveBeenCalledWith({
         daily_cap_usd: 100,
         default_task_cap_usd: null,
-        timezone: 'Asia/Shanghai',
         unattended_cash_daily_cap_usd: 3.5,
       });
     });
@@ -196,7 +177,6 @@ describe('DaltonBudgetCard unattended cash fallback daily cap', () => {
       expect(h.mutateAsync).toHaveBeenCalledWith({
         daily_cap_usd: 100,
         default_task_cap_usd: null,
-        timezone: 'Asia/Shanghai',
         company_unattended_cash_daily_cap_usd: 15,
       });
     });
@@ -219,7 +199,6 @@ describe('DaltonBudgetCard unattended cash fallback daily cap', () => {
       expect(h.mutateAsync).toHaveBeenCalledWith({
         daily_cap_usd: 100,
         default_task_cap_usd: null,
-        timezone: 'Asia/Shanghai',
         unattended_cash_daily_cap_usd: 3.5,
         company_unattended_cash_daily_cap_usd: 15,
       });
@@ -254,7 +233,6 @@ describe('DaltonBudgetCard unattended cash fallback daily cap', () => {
       expect(h.mutateAsync).toHaveBeenCalledWith({
         daily_cap_usd: 100,
         default_task_cap_usd: null,
-        timezone: 'Asia/Shanghai',
         unattended_cash_daily_cap_usd: 0,
       });
     });

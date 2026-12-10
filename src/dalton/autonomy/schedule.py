@@ -413,7 +413,7 @@ def build_sector_watch_specs(
     """
     s_slug = re.sub(r"[^a-z0-9._-]+", "-", str(slug or "").strip().lower()).strip("-.") or "sector"
     name = str(display_name or s_slug).strip() or s_slug
-    tz = timezone_name or get_dalton_settings().autonomy.timezone
+    tz = timezone_name or get_dalton_settings().timezone
     return [
         {
             "name": f"dalton-sector-{s_slug}-agenda",
@@ -468,7 +468,7 @@ def build_global_director_specs(
     timezone_name: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build Home-level automations: earnings calendar scan, daily director, weekly director (PK.15/PK.19/A13)."""
-    tz = timezone_name or get_dalton_settings().autonomy.timezone
+    tz = timezone_name or get_dalton_settings().timezone
     return [
         {
             "name": "dalton-earnings-calendar",
@@ -1250,7 +1250,7 @@ async def schedule_dalton_automation_helper(
     # Timezone the caller actually named; ``tz`` adds the deployment default for creation.
     # An update without one must keep the stored timezone, not reset it to the default.
     tz_given = str(merged_spec.get("timezone") or merged_spec.get("timezone_name") or "").strip() or None
-    tz = tz_given or str(get_dalton_settings().autonomy.timezone)
+    tz = tz_given or str(get_dalton_settings().timezone)
     resolved_ticker = ticker or (merged_spec.get("metadata") or {}).get("ticker") or merged_spec.get("ticker")
 
     if resolved_action == "list":

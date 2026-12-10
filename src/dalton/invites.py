@@ -28,6 +28,7 @@ from src.dalton.database import members as members_db
 from src.dalton.settings import (
     get_dalton_frontend_url,
     get_dalton_invite_email_domain,
+    get_dalton_settings,
     get_dalton_trusted_proxies,
     get_supabase_secret_key,
     get_supabase_url,
@@ -1008,7 +1009,7 @@ async def _redeem_invite_token_local(
     await _require_invite_email_not_removed(email)
 
     password_hash = await hash_password_async(password)
-    default_tz = os.getenv("DALTON_TIMEZONE", "UTC").strip() or "UTC"
+    default_tz = str(get_dalton_settings().timezone)
     user_id = str(uuid4())
 
     try:

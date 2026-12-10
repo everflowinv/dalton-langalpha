@@ -5928,7 +5928,7 @@ async def test_earnings_calendar_check_done_expired_signal_is_not_missing(
     # is ever queried; historical weeks are not.
     assert fetched.call_count == 1
     queried_key = fetched.call_args[0][2]
-    tz = ZoneInfo(get_dalton_settings().autonomy.timezone)
+    tz = ZoneInfo(get_dalton_settings().timezone)
     local_now = datetime.now(timezone.utc).astimezone(tz).date()
     iso_year, iso_week, _ = local_now.isocalendar()
     assert queried_key == f"weekly:{iso_year}-W{iso_week:02d}"
@@ -6987,7 +6987,7 @@ async def test_b5b_coverage_board_two_freshness_no_change_vs_scenario_version_in
     from zoneinfo import ZoneInfo
 
     today_str = (
-        datetime.now(ZoneInfo(board_mod.get_dalton_settings().autonomy.timezone))
+        datetime.now(ZoneInfo(board_mod.get_dalton_settings().timezone))
         .date()
         .isoformat()
     )

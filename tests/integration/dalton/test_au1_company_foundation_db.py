@@ -843,7 +843,6 @@ async def test_company_budget_idempotency_and_external_auth_rejection_real_db(
             budget_settings=DaltonBudgetDefaults(
                 default_daily_cap_usd=250.0,
                 default_task_cap_usd=25.0,
-                timezone="UTC",
             ),
         )
         assert res_second["budget_inserted"] is False
@@ -858,11 +857,11 @@ async def test_company_budget_idempotency_and_external_auth_rejection_real_db(
         none_budget = DaltonBudgetDefaults(
             default_daily_cap_usd=None,
             default_task_cap_usd=None,
-            timezone="Asia/Shanghai",
         )
         await ensure_company_system_identity(conn=db_conn, budget_settings=none_budget)
 
         class _NoDefaultSettings:
+            timezone = "Asia/Shanghai"
             budget = none_budget
 
         monkeypatch.setattr(

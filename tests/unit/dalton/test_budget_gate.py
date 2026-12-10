@@ -49,8 +49,6 @@ def test_dalton_timezone_override_applies_to_both_profiles_and_clears_cache(
     monkeypatch.setenv("DALTON_TIMEZONE", "Europe/London")
     overridden = dalton_settings.get_dalton_config()
     assert overridden.timezone == "Europe/London"
-    assert overridden.budget.timezone == "Europe/London"
-    assert overridden.autonomy.timezone == "Europe/London"
 
     # Refresh hook clears Dalton config cache when DALTON_TIMEZONE changes
     cleared: list[bool] = []
@@ -72,7 +70,7 @@ def test_dalton_timezone_override_applies_to_both_profiles_and_clears_cache(
 
 
 @pytest.mark.asyncio
-async def test_personal_budget_timezone_takes_precedence_over_deployment_default(
+async def test_budget_day_follows_deployment_timezone_not_saved_row_timezone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DALTON_PROFILE", "core")
@@ -91,7 +89,7 @@ async def test_personal_budget_timezone_takes_precedence_over_deployment_default
     resolved_default = await budget_service.resolve_user_budget_config(fake_conn, "user-default")
     assert resolved_default["timezone"] == "Europe/London"
 
-    # 2. User with a saved personal budget row keeps their own timezone over DALTON_TIMEZONE
+    # 2. A saved row's timezone column is ignored; the deployment timezone still applies
     personal_row = {
         "user_id": "user-personal",
         "daily_cap_usd": Decimal("25.00"),
@@ -107,4 +105,4 @@ async def test_personal_budget_timezone_takes_precedence_over_deployment_default
         ),
     )
     resolved_personal = await budget_service.resolve_user_budget_config(fake_conn, "user-personal")
-    assert resolved_personal["timezone"] == "America/New_York"
+    assert resolved_personal["timezone"] == "Europe/London"
