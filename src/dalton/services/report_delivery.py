@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import hashlib
 import importlib
@@ -11,7 +10,6 @@ import logging
 import os
 import re
 import secrets
-import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -19,11 +17,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
-import httpx
 from psycopg.rows import dict_row
 
 from src.dalton.access_tiers import get_user_tier
-from src.dalton.channel_targets import parse_channel_target
+from src.dalton.channel_targets import ChannelTarget, parse_channel_target
+from src.dalton.channels.card_sender import card_sender_for
 from src.dalton.database.automation_reports import (
     GENERAL_CARD_REPORT_CAPABILITY_DISABLED_MESSAGE,
     GENERAL_CARD_REPORT_PROFILE,
@@ -37,7 +35,6 @@ from src.dalton.database.channel_gateway import (
     _verify_workspace_write_permission,
     bump_version_str,
     default_app_settings,
-    get_feishu_open_id_for_user,
 )
 from src.dalton.llm.model_prefs import (
     DALTON_NOTIFY_OVERRIDES_KEY,
@@ -55,7 +52,6 @@ from src.dalton.notify.dispatch import (
     evaluate_user_notify_eligibility,
     send_dalton_gateway_notice,
 )
-from src.dalton.deployment_credentials import resolve_feishu_app_credentials
 from src.dalton.report_skills import report_skills, shared_helper_script_paths
 from src.dalton.services.company_automations import (
     AutomationVersionConflictError,
@@ -96,23 +92,11 @@ PASSWORDLESS_OSS_CONFIRM_REFUSED_MESSAGE = (
     "请管理员先启用登录认证（DALTON_AUTH_MODE=local 或 supabase）后再操作。"
 )
 
+_GROUP_CHECK_CONCURRENCY = 4
+_GROUP_CHECK_TOTAL_TIMEOUT_S = 15.0
+
 # Process-local fallback for unit tests whose fake DB connection has no SQL cursor.
 _IN_MEMORY_HITL_SNAPSHOTS: dict[tuple[str, str], dict[str, Any]] = {}
-
-_FEISHU_TENANT_TOKEN_URL = (
-    "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
-)
-_FEISHU_CHAT_MEMBERS_URL = (
-    "https://open.feishu.cn/open-apis/im/v1/chats/{chat_id}/members"
-)
-_FEISHU_HTTP_TIMEOUT_S = 10.0
-_FEISHU_MAX_MEMBER_PAGES = 200
-_FEISHU_CHECK_CONCURRENCY = 4
-_FEISHU_GET_TOTAL_TIMEOUT_S = 15.0
-_FEISHU_TOKEN_REFRESH_MARGIN_S = 300
-
-# Process-local cache of Feishu tenant_access_token keyed by (app_id, secret_digest) -> (token, expires_at_mono)
-_FEISHU_TENANT_TOKEN_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
 
 @lru_cache(maxsize=8)
 def _compile_skill_token_patterns(
@@ -156,10 +140,6 @@ def _strip_shared_helper_scripts(text: str) -> str:
     return pattern.sub(" ", text) if pattern is not None else text
 
 
-_FEISHU_CHAT_ID_RE = re.compile(r"^oc_[A-Za-z0-9_-]+$")
-_FEISHU_USER_ID_RE = re.compile(r"^ou_[A-Za-z0-9_-]+$")
-
-
 class ReportDeliveryError(ValueError):
     """Structured domain/permission error surfaced as a tool rejection or HTTP error."""
 
@@ -167,11 +147,6 @@ class ReportDeliveryError(ValueError):
         super().__init__(message)
         self.code = code
         self.message = message
-
-
-def clear_feishu_tenant_token_cache() -> None:
-    """Clear the process-local Feishu tenant token cache (mainly for tests)."""
-    _FEISHU_TENANT_TOKEN_CACHE.clear()
 
 
 def missing_profile_notice_id(automation_id: str) -> str:
@@ -588,167 +563,6 @@ async def list_authorized_group_bindings(
             }
         )
     return bindings
-
-
-async def _get_feishu_tenant_token(
-    client: Any,
-    app_id: str,
-    app_secret: str,
-    *,
-    use_cache: bool = True,
-) -> tuple[str | None, str | None, str | None]:
-    """Return ``(token, status_code, error_message)`` using an expiry-aware cache."""
-    secret_digest = hashlib.sha256(app_secret.encode("utf-8")).hexdigest()[:16]
-    cache_key = (app_id, secret_digest)
-    now_mono = time.monotonic()
-    if use_cache:
-        cached = _FEISHU_TENANT_TOKEN_CACHE.get(cache_key)
-        if cached is not None and cached[1] > now_mono:
-            return cached[0], None, None
-
-    tok_resp = await client.post(
-        _FEISHU_TENANT_TOKEN_URL,
-        json={"app_id": app_id, "app_secret": app_secret},
-    )
-    if tok_resp.status_code != 200:
-        return None, "token_failed", f"飞书获取访问令牌失败（HTTP {tok_resp.status_code}）"
-    tok_data = tok_resp.json()
-    if tok_data.get("code") != 0 or not tok_data.get("tenant_access_token"):
-        return None, "token_failed", "飞书获取访问令牌被拒，无法核对群成员资格"
-
-    token = str(tok_data["tenant_access_token"])
-    if use_cache:
-        raw_expire = tok_data.get("expire")
-        try:
-            expire_s = int(raw_expire) if raw_expire is not None else 7200
-        except (TypeError, ValueError):
-            expire_s = 7200
-        # Keep a 5-minute safety margin (or half the TTL when shorter than 600s).
-        margin = _FEISHU_TOKEN_REFRESH_MARGIN_S if expire_s > 600 else max(0, expire_s // 2)
-        ttl_s = max(0, expire_s - margin)
-        if ttl_s > 0:
-            _FEISHU_TENANT_TOKEN_CACHE[cache_key] = (token, time.monotonic() + ttl_s)
-    return token, None, None
-
-
-async def _resolve_feishu_app_credentials_dict() -> dict[str, str]:
-    result = await resolve_feishu_app_credentials()
-    if not result.ready:
-        return {}
-    return dict(result.values)
-
-
-async def _verify_feishu_chat_member_detailed(
-    chat_id: str,
-    open_id: str,
-    *,
-    get_credentials_fn: Callable[[], Awaitable[dict[str, str]]] | None = None,
-    http_client_factory: Callable[..., Any] | None = None,
-    use_token_cache: bool | None = None,
-) -> tuple[bool, str, str | None]:
-    """Check Feishu chat membership and return ``(is_member, status_code, message)``.
-
-    ``status_code`` distinguishes confirmed ``"not_member"`` from transient
-    ``"check_unavailable"`` / ``"credentials_unavailable"`` failures.
-    """
-    cleaned_chat = str(chat_id or "").strip()
-    cleaned_open_id = str(open_id or "").strip()
-    if not _FEISHU_CHAT_ID_RE.fullmatch(cleaned_chat):
-        return False, "invalid_chat_id", "飞书群 ID 非法"
-    if not _FEISHU_USER_ID_RE.fullmatch(cleaned_open_id):
-        return False, "missing_bound_feishu_open_id", "未绑定飞书账号（open_id 缺失），无法核对群成员资格"
-
-    creds_fn = get_credentials_fn or _resolve_feishu_app_credentials_dict
-    try:
-        creds = await creds_fn()
-    except Exception:
-        logger.warning("[REPORT_DELIVERY] Feishu credentials lookup failed", exc_info=True)
-        return False, "check_unavailable", "飞书应用凭据暂不可用，无法核对群成员资格"
-
-    app_id = str((creds or {}).get("DALTON_FEISHU_APP_ID") or "").strip()
-    app_secret = str((creds or {}).get("DALTON_FEISHU_APP_SECRET") or "").strip()
-    if not app_id or not app_secret:
-        return False, "check_unavailable", "飞书应用凭据未配置，无法核对群成员资格"
-
-    eff_cache = (
-        use_token_cache
-        if use_token_cache is not None
-        else (get_credentials_fn is None and http_client_factory is None)
-    )
-    client_factory = http_client_factory or httpx.AsyncClient
-    try:
-        async with client_factory(timeout=_FEISHU_HTTP_TIMEOUT_S) as client:
-            tenant_token, tok_code, tok_err = await _get_feishu_tenant_token(
-                client,
-                app_id,
-                app_secret,
-                use_cache=eff_cache,
-            )
-            if not tenant_token:
-                return False, tok_code or "check_unavailable", tok_err
-
-            headers = {"Authorization": f"Bearer {tenant_token}"}
-            page_token = ""
-            seen_tokens: set[str] = set()
-            for _ in range(_FEISHU_MAX_MEMBER_PAGES):
-                params: dict[str, Any] = {
-                    "member_id_type": "open_id",
-                    "page_size": 100,
-                }
-                if page_token:
-                    params["page_token"] = page_token
-                mem_resp = await client.get(
-                    _FEISHU_CHAT_MEMBERS_URL.format(chat_id=cleaned_chat),
-                    headers=headers,
-                    params=params,
-                )
-                if mem_resp.status_code != 200:
-                    return False, "check_unavailable", f"飞书查询群成员失败（HTTP {mem_resp.status_code}）"
-                mem_data = mem_resp.json()
-                if mem_data.get("code") != 0:
-                    return False, "check_unavailable", f"飞书查询群成员返回错误（code={mem_data.get('code')}）"
-                data_obj = mem_data.get("data") or {}
-                for item in data_obj.get("items") or []:
-                    if isinstance(item, Mapping) and str(item.get("member_id") or "").strip() == cleaned_open_id:
-                        return True, "member", None
-                has_more = bool(data_obj.get("has_more"))
-                next_token = str(data_obj.get("page_token") or "").strip()
-                if not has_more or not next_token or next_token in seen_tokens:
-                    break
-                seen_tokens.add(next_token)
-                page_token = next_token
-            return False, "not_member", "你不是该飞书群成员，无法将其设为报告发送对象"
-    except httpx.HTTPError:
-        logger.warning("[REPORT_DELIVERY] Feishu chat member check HTTP error", exc_info=True)
-        return False, "check_unavailable", "连接飞书开放平台失败，无法核对群成员资格"
-    except Exception:
-        logger.warning("[REPORT_DELIVERY] Feishu chat member check unexpected error", exc_info=True)
-        return False, "check_unavailable", "核对飞书群成员资格失败"
-
-
-async def verify_feishu_chat_member(
-    chat_id: str,
-    open_id: str,
-    *,
-    get_credentials_fn: Callable[[], Awaitable[dict[str, str]]] | None = None,
-    http_client_factory: Callable[..., Any] | None = None,
-    use_token_cache: bool | None = None,
-) -> tuple[bool, str | None]:
-    """Check via Feishu OpenAPI whether ``open_id`` belongs to ``chat_id``.
-
-    Fails closed on missing credentials, network/HTTP error, or non-zero Feishu code.
-    """
-    ok, _status_code, msg = await _verify_feishu_chat_member_detailed(
-        chat_id,
-        open_id,
-        get_credentials_fn=get_credentials_fn,
-        http_client_factory=http_client_factory,
-        use_token_cache=use_token_cache,
-    )
-    return ok, msg
-
-
-_DEFAULT_VERIFY_FEISHU_CHAT_MEMBER = verify_feishu_chat_member
 
 
 class _ConnContext:
@@ -2548,6 +2362,157 @@ async def consume_report_delivery_confirmation(
     return str(row["confirmation_id"])
 
 
+@dataclass
+class TargetCheckContext:
+    """What ``check_target_for_sender`` reads once per actor and owner."""
+
+    caller_tier: str
+    caller_dm_set: set[str]
+    owner_dm_set: set[str]
+    bindings_by_target: dict[str, dict[str, Any]]
+    owner_tier: str | None = None
+    # Actor's account per channel (``member_identity``), looked up once per check run.
+    sender_identities: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class CheckedTarget:
+    """A target that passed ``check_target_for_sender``; ``kind`` is ``"dm"`` or ``"group"``."""
+
+    canonical: str
+    kind: str
+    label: str
+    binding: dict[str, Any] | None = None
+    caller_dm: bool = False
+
+
+async def load_target_check_context(
+    actor: str,
+    owner: str | None = None,
+    *,
+    caller_tier: str | None = None,
+    get_tier_fn: Callable[[str], Awaitable[str]] | None = None,
+    list_dm_identities_fn: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
+    list_group_bindings_fn: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
+) -> TargetCheckContext:
+    """Load the actor's tier, the actor's and owner's DMs, and the groups open for reports."""
+    owner_id = owner or actor
+    if caller_tier is None:
+        caller_tier = await _require_internal_or_admin(actor, get_tier_fn=get_tier_fn)
+    eff_list_dm = list_dm_identities_fn or list_caller_dm_identities
+    caller_dm_set = {item["target"] for item in await eff_list_dm(actor)}
+    owner_dm_set = (
+        caller_dm_set
+        if owner_id == actor
+        else {item["target"] for item in await eff_list_dm(owner_id)}
+    )
+    eff_list_groups = list_group_bindings_fn or list_authorized_group_bindings
+    bindings = await eff_list_groups()
+    return TargetCheckContext(
+        caller_tier=caller_tier,
+        caller_dm_set=caller_dm_set,
+        owner_dm_set=owner_dm_set,
+        bindings_by_target={b["target"]: b for b in bindings},
+    )
+
+
+async def check_target_for_sender(
+    actor: str,
+    target: str,
+    owner: str | None = None,
+    *,
+    context: TargetCheckContext | None = None,
+    via_rest: bool = False,
+    require_group_membership: bool = False,
+    conn: Any = None,
+    get_tier_fn: Callable[[str], Awaitable[str]] | None = None,
+) -> CheckedTarget:
+    """Check that ``actor`` may send to ``target`` on behalf of ``owner`` (default: ``actor``).
+
+    A DM must be bound to the actor (an admin may also use the owner's). A group
+    must be open for reports, the owner needs write access to its bound
+    workspace, and a non-admin must pass the channel sender's
+    ``check_group_sender``; a channel without a sender is admin-only.
+    ``require_group_membership=True`` applies the membership check to admins
+    too (card pushes). Raises ``ReportDeliveryError`` with the refusal code.
+    """
+    owner_id = owner or actor
+    ctx = context or await load_target_check_context(actor, owner_id, get_tier_fn=get_tier_fn)
+    caller_tier = ctx.caller_tier
+    canonical, plat, kind, _ident = parse_delivery_target(target)
+
+    if kind == "dm":
+        if caller_tier != "admin" and canonical not in ctx.caller_dm_set:
+            raise ReportDeliveryError(
+                f"私信目标 {canonical} 未绑定在你的账号下，只能发送到你本人已绑定的私信渠道。",
+                code="dm_not_bound",
+            )
+        if caller_tier == "admin" and canonical not in (ctx.caller_dm_set | ctx.owner_dm_set):
+            raise ReportDeliveryError(
+                f"私信目标 {canonical} 未绑定在调用者或任务属主的账号下。",
+                code="dm_not_bound",
+            )
+        if canonical not in ctx.caller_dm_set:
+            return CheckedTarget(canonical, "dm", f"{canonical}（非本人私信）")
+        return CheckedTarget(canonical, "dm", f"{canonical}（本人私信）", caller_dm=True)
+
+    if via_rest and caller_tier != "admin":
+        raise ReportDeliveryError(
+            REST_GROUP_TARGET_FORBIDDEN_MESSAGE,
+            code="rest_group_target_forbidden",
+        )
+
+    if caller_tier == "admin" and owner_id != actor:
+        if ctx.owner_tier is None:
+            ctx.owner_tier = await (get_tier_fn or get_user_tier)(owner_id)
+        # A company task's owner is the company identity, which may use groups.
+        if ctx.owner_tier not in {"internal", "admin", "company"}:
+            raise ReportDeliveryError(
+                "外部成员的任务不能设置群发送目标。",
+                code="owner_tier_forbidden",
+            )
+
+    binding = ctx.bindings_by_target.get(canonical)
+    if not binding:
+        raise ReportDeliveryError(UNAUTHORIZED_GROUP_MESSAGE, code="unauthorized_group")
+
+    if binding.get("workspace_id"):
+        async with _use_conn(conn) as db_conn:
+            async with db_conn.cursor(row_factory=dict_row) as cur:
+                ok_ws, _, _ = await _verify_workspace_write_permission(
+                    cur, str(binding["workspace_id"]), owner_id, conn=db_conn
+                )
+                if not ok_ws:
+                    raise ReportDeliveryError(
+                        f"任务属主对群 {binding['chat_name']} 绑定的工作区没有写权限。",
+                        code="workspace_forbidden",
+                    )
+
+    parsed = parse_channel_target(canonical)
+    # Checking a saved target does not depend on the channel switch.
+    sender = card_sender_for(parsed, enabled_only=False) if parsed else None
+    if caller_tier != "admin" or require_group_membership:
+        if sender is None:
+            raise ReportDeliveryError(
+                "该渠道类型的群/频道暂无法核对成员资格，目前仅允许管理员设置。",
+                code="admin_only_channel",
+            )
+        if sender.platform not in ctx.sender_identities:
+            ctx.sender_identities[sender.platform] = await sender.member_identity(actor)
+        denial = await sender.check_group_sender(ctx.sender_identities[sender.platform], parsed)
+        if denial is not None:
+            raise ReportDeliveryError(denial.message, code=denial.code)
+
+    chat_name = str(binding.get("chat_name") or "").strip()
+    kind_label = sender.group_label if sender is not None else "频道"
+    label = (
+        f"{chat_name}（{kind_label}，{canonical}）"
+        if chat_name and chat_name != canonical
+        else f"{canonical}（{kind_label}）"
+    )
+    return CheckedTarget(canonical, "group", label, binding=binding)
+
+
 async def precheck_report_profile_change(
     actor: str,
     automation: Mapping[str, Any] | None,
@@ -2560,17 +2525,16 @@ async def precheck_report_profile_change(
     previous_dm_targets_override: Sequence[str] | None = None,
     skip_skill_match: bool = False,
     conn: Any = None,
-    verify_member_fn: Callable[[str, str], Awaitable[tuple[bool, str | None]]] | None = None,
     get_tier_fn: Callable[[str], Awaitable[str]] | None = None,
     list_dm_identities_fn: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
     list_group_bindings_fn: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
-    get_feishu_open_id_fn: Callable[..., Awaitable[str]] | None = None,
 ) -> ReportProfilePrecheckResult:
     """Read-only validation and confirmation-requirement precheck for ``report_profile`` changes.
 
     Validates caller tier, ownership, owner tier for group targets, profile schema & skill
     compatibility, DM binding ownership, REST non-admin group restriction, authorized group
-    bindings, workspace write access, and Feishu membership without mutating state.
+    bindings, workspace write access, and group membership (via
+    ``check_target_for_sender``) without mutating state.
     Sets ``needs_confirmation=True`` when any target is a group/channel (``kind != "dm"``)
     or a DM not belonging to ``actor`` (``kind == "dm" and canonical not in caller_dm_set``).
     """
@@ -2678,18 +2642,13 @@ async def precheck_report_profile_change(
                 code="profile_skill_mismatch",
             )
 
-    eff_list_dm = list_dm_identities_fn or list_caller_dm_identities
-    caller_identities = await eff_list_dm(actor)
-    caller_dm_set = {item["target"] for item in caller_identities}
-    owner_dm_set = (
-        caller_dm_set
-        if owner_user_id == actor
-        else {item["target"] for item in await eff_list_dm(owner_user_id)}
+    target_ctx = await load_target_check_context(
+        actor,
+        owner_user_id,
+        caller_tier=caller_tier,
+        list_dm_identities_fn=list_dm_identities_fn,
+        list_group_bindings_fn=list_group_bindings_fn,
     )
-
-    eff_list_groups = list_group_bindings_fn or list_authorized_group_bindings
-    bindings = await eff_list_groups()
-    bindings_by_target = {b["target"]: b for b in bindings}
     authorized_group_bindings: list[dict[str, Any]] = []
 
     norm_report = list(parsed_ok.get("report_targets") or [])
@@ -2722,98 +2681,30 @@ async def precheck_report_profile_change(
     group_targets: list[str] = []
     non_caller_dm_targets: list[str] = []
     target_labels: dict[str, str] = {}
-    caller_open_id: str | None = None
-    owner_tier_checked: str | None = None
-    eff_verify = verify_member_fn or verify_feishu_chat_member
-    eff_get_open_id = get_feishu_open_id_fn or get_feishu_open_id_for_user
-
     for raw in all_raw_targets:
-        canonical, plat, kind, ident = parse_delivery_target(raw)
+        canonical, plat, kind, _ = parse_delivery_target(raw)
         if canonical in checked_targets:
             continue
         checked_targets.add(canonical)
-
-        if kind == "dm":
-            if plat == "weixin" and canonical in prev_weixin_dm_targets:
-                continue
-            if caller_tier != "admin" and canonical not in caller_dm_set:
-                raise ReportDeliveryError(
-                    f"私信目标 {canonical} 未绑定在你的账号下，只能发送到你本人已绑定的私信渠道。",
-                    code="dm_not_bound",
-                )
-            if caller_tier == "admin" and canonical not in (caller_dm_set | owner_dm_set):
-                raise ReportDeliveryError(
-                    f"私信目标 {canonical} 未绑定在调用者或任务属主的账号下。",
-                    code="dm_not_bound",
-                )
-            if canonical not in caller_dm_set:
-                non_caller_dm_targets.append(canonical)
-                target_labels[canonical] = f"{canonical}（非本人私信）"
-            else:
-                target_labels[canonical] = f"{canonical}（本人私信）"
+        if kind == "dm" and plat == "weixin" and canonical in prev_weixin_dm_targets:
             continue
 
-        # Group / channel target checks:
-        if via_rest and caller_tier != "admin":
-            raise ReportDeliveryError(
-                REST_GROUP_TARGET_FORBIDDEN_MESSAGE,
-                code="rest_group_target_forbidden",
-            )
-
-        if caller_tier == "admin" and owner_user_id != actor:
-            if owner_tier_checked is None:
-                owner_tier_checked = await eff_get_tier(owner_user_id)
-            if owner_tier_checked not in {"internal", "admin"}:
-                raise ReportDeliveryError(
-                    "外部成员的任务不能设置群发送目标。",
-                    code="owner_tier_forbidden",
-                )
-
-        binding = bindings_by_target.get(canonical)
-        if not binding:
-            raise ReportDeliveryError(UNAUTHORIZED_GROUP_MESSAGE, code="unauthorized_group")
-
-        if binding.get("workspace_id"):
-            async with _use_conn(conn) as db_conn:
-                async with db_conn.cursor(row_factory=dict_row) as cur:
-                    ok_ws, _, _ = await _verify_workspace_write_permission(
-                        cur, str(binding["workspace_id"]), owner_user_id, conn=db_conn
-                    )
-                    if not ok_ws:
-                        raise ReportDeliveryError(
-                            f"任务属主对群 {binding['chat_name']} 绑定的工作区没有写权限。",
-                            code="workspace_forbidden",
-                        )
-
-        if caller_tier != "admin":
-            if plat != "feishu":
-                raise ReportDeliveryError(
-                    "该渠道类型的群/频道暂无法核对成员资格，目前仅允许管理员设置。",
-                    code="admin_only_channel",
-                )
-            if caller_open_id is None:
-                caller_open_id = await eff_get_open_id(actor)
-            if not caller_open_id:
-                raise ReportDeliveryError(
-                    "你尚未绑定飞书账号（open_id），无法核对飞书群成员资格。",
-                    code="feishu_not_bound",
-                )
-            is_member, member_err = await eff_verify(ident, caller_open_id)
-            if not is_member:
-                raise ReportDeliveryError(
-                    member_err or "你不是该飞书群成员，不能设置发送到此群。",
-                    code="not_group_member",
-                )
-
-        group_targets.append(canonical)
-        chat_name = str(binding.get("chat_name") or "").strip()
-        kind_label = "群" if plat == "feishu" else "频道"
-        target_labels[canonical] = (
-            f"{chat_name}（{kind_label}，{canonical}）"
-            if chat_name and chat_name != canonical
-            else f"{canonical}（{kind_label}）"
+        checked = await check_target_for_sender(
+            actor,
+            raw,
+            owner_user_id,
+            context=target_ctx,
+            via_rest=via_rest,
+            conn=conn,
+            get_tier_fn=eff_get_tier,
         )
-        authorized_group_bindings.append(binding)
+        target_labels[canonical] = checked.label
+        if checked.kind == "dm":
+            if not checked.caller_dm:
+                non_caller_dm_targets.append(canonical)
+            continue
+        group_targets.append(canonical)
+        authorized_group_bindings.append(checked.binding)
 
     stored_profile: dict[str, Any] = {
         "profile": parsed_ok["profile"],
@@ -2893,11 +2784,9 @@ async def validate_report_profile_change(
     previous_dm_targets_override: Sequence[str] | None = None,
     skip_skill_match: bool = False,
     conn: Any = None,
-    verify_member_fn: Callable[[str, str], Awaitable[tuple[bool, str | None]]] | None = None,
     get_tier_fn: Callable[[str], Awaitable[str]] | None = None,
     list_dm_identities_fn: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
     list_group_bindings_fn: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
-    get_feishu_open_id_fn: Callable[..., Awaitable[str]] | None = None,
 ) -> ValidatedReportProfileChange:
     """Single shared enforcement point for all ``report_profile`` / ``automation:<id>`` route writes.
 
@@ -2918,11 +2807,9 @@ async def validate_report_profile_change(
         previous_dm_targets_override=previous_dm_targets_override,
         skip_skill_match=skip_skill_match,
         conn=conn,
-        verify_member_fn=verify_member_fn,
         get_tier_fn=get_tier_fn,
         list_dm_identities_fn=list_dm_identities_fn,
         list_group_bindings_fn=list_group_bindings_fn,
-        get_feishu_open_id_fn=get_feishu_open_id_fn,
     )
     if precheck.action == "clear" or precheck.stored_profile is None:
         return precheck.change
@@ -2954,70 +2841,13 @@ async def _binding_accessible_for_caller(
         return False
 
 
-async def _check_feishu_bindings_bounded(
-    feishu_items: Sequence[tuple[int, dict[str, Any]]],
-    caller_open_id: str,
-    *,
-    verify_member_fn: Callable[[str, str], Awaitable[tuple[bool, str | None]]] | None = None,
-    concurrency: int = _FEISHU_CHECK_CONCURRENCY,
-    total_timeout_s: float = _FEISHU_GET_TOTAL_TIMEOUT_S,
-) -> dict[int, tuple[bool, str, str | None]]:
-    """Verify multiple Feishu groups concurrently with bounded concurrency and total timeout."""
-    if not feishu_items:
-        return {}
-
-    sem = asyncio.Semaphore(max(1, int(concurrency)))
-    results: dict[int, tuple[bool, str, str | None]] = {}
-
-    async def _check_one(idx: int, binding: dict[str, Any]) -> None:
-        ident = binding["chat_address"].split(":", 1)[1]
-        eff_fn = verify_member_fn or (
-            verify_feishu_chat_member
-            if verify_feishu_chat_member is not _DEFAULT_VERIFY_FEISHU_CHAT_MEMBER
-            else None
-        )
-        async with sem:
-            if eff_fn is not None:
-                try:
-                    ok, reason = await eff_fn(ident, caller_open_id)
-                except Exception:
-                    results[idx] = (False, "check_unavailable", "核对飞书群成员资格失败")
-                    return
-                if ok:
-                    results[idx] = (True, "member", None)
-                elif reason and any(
-                    marker in reason
-                    for marker in ("HTTP", "错误", "失败", "令牌", "凭据", "连接")
-                ):
-                    results[idx] = (False, "check_unavailable", reason)
-                else:
-                    results[idx] = (False, "not_member", reason or "你不是该飞书群成员，无法将其设为报告发送对象")
-                return
-
-            ok, status_code, msg = await _verify_feishu_chat_member_detailed(ident, caller_open_id)
-            results[idx] = (ok, status_code, msg)
-
-    tasks = [asyncio.create_task(_check_one(idx, b)) for idx, b in feishu_items]
-    try:
-        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=total_timeout_s)
-    except asyncio.TimeoutError:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        for idx, _ in feishu_items:
-            results.setdefault(idx, (False, "check_timeout", "飞书群成员核对超时，请稍后重试或直接指定目标群再试"))
-    return results
-
-
 async def get_report_delivery_config(
     *,
     caller_user_id: str,
     automation_id: str | None = None,
     check_group_membership: bool = True,
-    verify_member_fn: Callable[[str, str], Awaitable[tuple[bool, str | None]]] | None = None,
-    feishu_check_concurrency: int = _FEISHU_CHECK_CONCURRENCY,
-    feishu_total_timeout_s: float = _FEISHU_GET_TOTAL_TIMEOUT_S,
+    group_check_concurrency: int = _GROUP_CHECK_CONCURRENCY,
+    group_check_total_timeout_s: float = _GROUP_CHECK_TOTAL_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Read an automation's report_profile + notify eligibility and caller's selectable targets."""
     caller_tier = await _require_internal_or_admin(caller_user_id)
@@ -3029,15 +2859,14 @@ async def get_report_delivery_config(
     if automation_id:
         auto = await _load_automation_for_actor(automation_id, caller_user_id, caller_tier)
 
-    caller_open_id = ""
-    should_check_feishu = bool(
+    should_check_members = bool(
         automation_id and check_group_membership and caller_tier != "admin"
     )
-    if should_check_feishu:
-        caller_open_id = await get_feishu_open_id_for_user(caller_user_id)
+    # Caller's account per channel, looked up once (only when membership is checked).
+    caller_identities: dict[str, str] = {}
 
     available_groups: list[dict[str, Any]] = []
-    feishu_to_verify: list[tuple[int, dict[str, Any]]] = []
+    to_verify: dict[str, tuple[Any, list[ChannelTarget]]] = {}
     for binding in bindings:
         plat = binding["platform"]
         entry: dict[str, Any] = {
@@ -3046,46 +2875,55 @@ async def get_report_delivery_config(
             "chat_name": binding["chat_name"],
             "workspace_id": binding["workspace_id"],
         }
+        parsed = parse_channel_target(binding["target"])
+        sender = (
+            card_sender_for(parsed, enabled_only=False)
+            if parsed is not None and caller_tier != "admin"
+            else None
+        )
         if caller_tier == "admin":
             entry["selectable"] = True
             entry["membership_status"] = "admin_override"
-        elif plat == "feishu":
+        elif sender is not None:
+            if should_check_members and sender.platform not in caller_identities:
+                caller_identities[sender.platform] = await sender.member_identity(caller_user_id)
+            caller_identity = caller_identities.get(sender.platform, "")
             if not automation_id:
-                # Overview listing avoids fanning out Feishu OpenAPI calls across every group.
+                # Overview listing avoids fanning out membership calls across every group.
                 entry["selectable"] = False
                 entry["membership_status"] = "unchecked_in_list"
             elif not check_group_membership:
-                entry["selectable"] = bool(caller_open_id)
+                entry["selectable"] = bool(caller_identity)
                 entry["membership_status"] = "unchecked"
-            elif not caller_open_id:
+            elif not caller_identity:
                 entry["selectable"] = False
-                entry["membership_status"] = "missing_bound_feishu_open_id"
+                entry["membership_status"] = sender.unbound_status
             else:
                 has_ws_access = await _binding_accessible_for_caller(binding, caller_user_id)
                 if not has_ws_access:
                     entry["selectable"] = False
                     entry["membership_status"] = "workspace_forbidden"
                 else:
-                    idx = len(available_groups)
-                    feishu_to_verify.append((idx, binding))
+                    to_verify.setdefault(sender.platform, (sender, []))[1].append(parsed)
         else:
             entry["selectable"] = False
             entry["membership_status"] = "admin_only_channel"
         available_groups.append(entry)
 
-    if feishu_to_verify:
-        checked = await _check_feishu_bindings_bounded(
-            feishu_to_verify,
-            caller_open_id,
-            verify_member_fn=verify_member_fn,
-            concurrency=feishu_check_concurrency,
-            total_timeout_s=feishu_total_timeout_s,
+    entries_by_target = {entry["target"]: entry for entry in available_groups}
+    for platform, (sender, group_targets) in to_verify.items():
+        checked = await sender.group_membership_statuses(
+            caller_identities[platform],
+            group_targets,
+            concurrency=group_check_concurrency,
+            total_timeout_s=group_check_total_timeout_s,
         )
-        for idx, (ok, status_code, err_msg) in checked.items():
-            available_groups[idx]["selectable"] = ok
-            available_groups[idx]["membership_status"] = status_code
+        for target_key, (ok, status_code, err_msg) in checked.items():
+            entry = entries_by_target[target_key]
+            entry["selectable"] = ok
+            entry["membership_status"] = status_code
             if not ok and err_msg and status_code != "not_member":
-                available_groups[idx]["membership_error"] = err_msg
+                entry["membership_error"] = err_msg
 
     default_failure_targets: list[str] = []
     if caller_tier == "admin":
@@ -3865,7 +3703,6 @@ async def precheck_report_delivery_set(
     failure_targets: Sequence[str] | None = None,
     text_targets: Sequence[str] | None = None,
     conn: Any = None,
-    verify_member_fn: Callable[[str, str], Awaitable[tuple[bool, str | None]]] | None = None,
 ) -> ReportProfilePrecheckResult:
     """Read-only precheck for ``dalton_report_delivery(action='set')``."""
     caller_tier = await _require_internal_or_admin(caller_user_id)
@@ -3930,7 +3767,6 @@ async def precheck_report_delivery_set(
         via_rest=False,
         action="set",
         conn=conn,
-        verify_member_fn=verify_member_fn,
     )
 
 
@@ -3945,7 +3781,6 @@ async def set_report_delivery_config(
     hitl_confirmed: bool = False,
     expected_config_version: int | None = None,
     conn: Any = None,
-    verify_member_fn: Callable[[str, str], Awaitable[tuple[bool, str | None]]] | None = None,
     notify_admins_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Validate permissions/targets and atomically save ``metadata.report_profile`` + notify route."""
@@ -4021,7 +3856,6 @@ async def set_report_delivery_config(
         confirmed=bool(hitl_confirmed),
         action="set",
         conn=conn,
-        verify_member_fn=verify_member_fn,
     )
 
     route_key = f"automation:{aid_str}"

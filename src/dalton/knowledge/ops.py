@@ -342,18 +342,12 @@ def _resolve_schema_version(
     return 1
 
 
-def apply_hurdles_snapshot(
-    doc: dict[str, Any],
-    old_doc: dict[str, Any] | None,
-    mandate: Any = None,
-) -> None:
+def apply_hurdles_snapshot(doc: dict[str, Any], mandate: Any = None) -> None:
     """Set the server-owned `underwriting.hurdles` snapshot (§12.9); submitted hurdles never count.
 
-    A new thesis (``old_doc is None``) snapshots ``mandate`` (the workspace's
-    effective hurdles; ``dalton.yaml`` when absent). An existing thesis keeps its
-    saved snapshot, and keys it lacks (or a missing snapshot) are filled from
-    ``dalton.yaml`` rather than the current team value, so an ordinary edit never
-    changes the hurdles a thesis was judged by.
+    Every new version (a dry run included) snapshots ``mandate``, the workspace's
+    effective hurdles (``dalton.yaml`` when absent). Versions already saved keep
+    the snapshot they were saved with; the next update takes the current values.
     """
     uw = doc.get("underwriting")
     if not isinstance(uw, dict):
@@ -365,19 +359,7 @@ def apply_hurdles_snapshot(
         hm = int(hv.get("horizon_months") or 12) if isinstance(hv, dict) else 12
     except (TypeError, ValueError):
         hm = 12  # schema validation reports the bad horizon; the snapshot uses the default
-    if old_doc is None:
-        snap = (mandate or get_dalton_mandate_settings()).snapshot_hurdles(horizon_months=hm)
-    else:
-        snap = get_dalton_mandate_settings().snapshot_hurdles(horizon_months=hm)
-        old_uw = old_doc.get("underwriting") if isinstance(old_doc, dict) else None
-        old_h = old_uw.get("hurdles") if isinstance(old_uw, dict) else None
-        if isinstance(old_h, dict):
-            if old_h.get("max_adverse_move_act_now") is None and old_h.get("max_bear_loss_act_now") is not None:
-                snap["max_adverse_move_act_now"] = abs(float(old_h["max_bear_loss_act_now"]))
-            for k, v in old_h.items():
-                if v is not None and k in snap and k != "horizon_months":
-                    snap[k] = v
-    uw["hurdles"] = snap
+    uw["hurdles"] = (mandate or get_dalton_mandate_settings()).snapshot_hurdles(horizon_months=hm)
 
 
 def _maintain_underwriting_defaults(
@@ -414,7 +396,7 @@ def _maintain_underwriting_defaults(
     elif uw.get("scenario_version") is None:
         uw["scenario_version"] = 1
 
-    apply_hurdles_snapshot(doc, old_doc, mandate)
+    apply_hurdles_snapshot(doc, mandate)
 
     stress = uw.get("stress")
     if isinstance(stress, dict) and "needs_financing" in stress:

@@ -48,7 +48,7 @@ SERVER_PART_TOOLS = {
 # tools directly to the main agent without a server part.
 _DALTON_MAIN_AGENT_EXTRA_TOOLS = [
     "check_draft", "check_language", "check_model_numbers", "colleague_workspace",
-    "conversation_search", "dalton_calendar", "dalton_check_done",
+    "conversation_search", "dalton_calendar", "dalton_card_push", "dalton_check_done",
     "dalton_coverage_tracking", "dalton_mail", "dalton_notify_settings",
     "dalton_report_delivery", "dalton_schedule_automation", "dalton_system_jobs",
     "feishu_append", "feishu_create_doc", "feishu_grant_access", "feishu_list_wiki",

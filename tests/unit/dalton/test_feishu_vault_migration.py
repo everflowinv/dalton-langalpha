@@ -23,7 +23,7 @@ from src.dalton.deployment_credentials.snapshot import (
 )
 from src.dalton.deployment_credentials.store import _secret_fingerprint
 from src.dalton.migrations.versions import d068_feishu_vault_migration as d068
-from src.dalton.services import report_delivery as rd_svc
+from src.dalton.channels.feishu import membership as feishu_membership
 from src.server.services.setup_settings import environment as setup_env
 
 FAKE_ENC_KEY = "test-enc-key-not-real-d068-0001"
@@ -444,7 +444,7 @@ async def test_post_migration_report_delivery_and_legacy_feishu_endpoint_read_sa
     monkeypatch.delenv("DALTON_FEISHU_APP_SECRET", raising=False)
     monkeypatch.setattr(setup_env, "_at_start", {})
     reset_active_snapshot_for_test()
-    rd_svc.clear_feishu_tenant_token_cache()
+    feishu_membership.clear_feishu_tenant_token_cache()
 
     try:
         set_active_snapshot(
@@ -491,7 +491,7 @@ async def test_post_migration_report_delivery_and_legacy_feishu_endpoint_read_sa
         client_mock.post.return_value = tok_resp
         client_mock.get.return_value = mem_resp
 
-        ok, err = await rd_svc.verify_feishu_chat_member(
+        ok, err = await feishu_membership.verify_feishu_chat_member(
             "oc_group_d068",
             "ou_member_d068",
             http_client_factory=lambda **_kw: client_mock,
@@ -514,4 +514,4 @@ async def test_post_migration_report_delivery_and_legacy_feishu_endpoint_read_sa
         assert resp_missing.json()["code"] == "vault_credentials_missing"
     finally:
         reset_active_snapshot_for_test()
-        rd_svc.clear_feishu_tenant_token_cache()
+        feishu_membership.clear_feishu_tenant_token_cache()

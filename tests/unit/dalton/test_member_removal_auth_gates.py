@@ -757,18 +757,56 @@ async def test_non_blocking_ledger_phases_do_not_block_access(
     db = FakeMemberRemovalDB()
     _wire_fake_db(monkeypatch, db)
 
-    for idx, phase in enumerate(("restored", "completed")):
-        uid = f"44444444-dddd-4444-8444-44444444440{idx}"
-        await member_removals_db.insert_member_removal(
-            target_user_id=uid,
-            actor_user_id=ADMIN_ID,
-            mode="seal_external",
-            phase=phase,
-            previous_tier="external",
-            email_snapshot=f"user{idx}@example.com",
-            step="done",
-        )
-        assert await removal_state.is_user_access_revoked(uid) is False
+    uid = "44444444-dddd-4444-8444-444444444400"
+    await member_removals_db.insert_member_removal(
+        target_user_id=uid,
+        actor_user_id=ADMIN_ID,
+        mode="seal_external",
+        phase="restored",
+        previous_tier="external",
+        email_snapshot="user0@example.com",
+        step="done",
+    )
+    assert await removal_state.is_user_access_revoked(uid) is False
+
+
+@pytest.mark.asyncio
+async def test_transferred_uuid_stays_blocked_while_same_email_new_uuid_syncs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A finished transfer (``completed``, its ``users`` row deleted) keeps the old UUID
+    out like ``purged`` does, so an ``/auth/sync`` already past its token check cannot
+    recreate the row inside the account lock; the same email under a new UUID syncs."""
+    monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    db = FakeMemberRemovalDB()
+    _wire_fake_db(monkeypatch, db)
+
+    old_uid = "55555555-eeee-4555-8555-555555555511"
+    new_uid = "55555555-eeee-4555-8555-555555555512"
+    shared_email = "moved-on@example.com"
+    await member_removals_db.insert_member_removal(
+        target_user_id=old_uid,
+        actor_user_id=ADMIN_ID,
+        mode="transfer_to_admin",
+        phase="completed",
+        previous_tier="internal",
+        email_snapshot=shared_email,
+        step="done",
+    )
+
+    assert await member_removals_db.get_active_removal_phase(old_uid) == "completed"
+    assert await removal_state.is_user_access_revoked(old_uid) is True
+    # The recheck inside the sync's account lock.
+    with pytest.raises(HTTPException) as exc_sync:
+        await removal_state.require_member_sync_not_revoked(user_id=old_uid, email=shared_email)
+    assert exc_sync.value.status_code == 403
+
+    assert await member_removals_db.get_active_removal_phase_by_email(shared_email) is None
+    blocked_uids, blocked_emails = await member_removals_db.list_active_removal_identities()
+    assert old_uid in blocked_uids and new_uid not in blocked_uids
+    assert shared_email not in blocked_emails
+    await removal_state.require_member_sync_not_revoked(user_id=new_uid, email=shared_email)
 
 
 @pytest.mark.asyncio

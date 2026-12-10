@@ -25,7 +25,6 @@ from scripts.dalton.monitor_feeds.pm_cockpit import run as pm_run
 from scripts.dalton.monitor_feeds.run_feeds import FeedDaemon
 from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
 from src.dalton.data_jobs.evaluators import (
-    SENTIMENT_DASHBOARD_JOB_KEY,
     SENTIMENT_DASHBOARD_PANEL_SLUGS,
     TaskEvaluationContext,
     evaluate_task_run,
@@ -54,6 +53,9 @@ from src.server.services.artifacts.manifest import ManifestEntry
 from src.server.services.artifacts.reader import Reader
 from src.server.services.artifacts.snapshot import Snapshot
 from src.server.utils.api import get_current_user_id
+
+# Panels the deployment manifest declares for this task (plugins/dalton_data/data_jobs/manifest.yaml).
+SENTIMENT_DASHBOARD_JOB_KEY = "sentiment-dashboard-refresh"
 
 NOW = datetime(2026, 11, 27, 10, 0, 0, tzinfo=UTC)
 MONITOR_ID = "70000000-0000-4000-8000-000000000001"

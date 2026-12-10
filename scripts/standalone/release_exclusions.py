@@ -87,7 +87,6 @@ _DENY_PATHS: tuple[str, ...] = (
     "scripts/standalone/package_release.sh",
     "scripts/standalone/verify_release_tarball.py",
     "scripts/standalone/release_exclusions.py",
-    "src/dalton/data_jobs/everflow_defaults.yaml",
     "web/.env.dalton",
     # `docs-site/astro.config.mjs` omits the Everflow sidebar section and Feishu guide
     # under Core, so stripping them keeps the Core release clean.
@@ -112,6 +111,9 @@ PROPRIETARY_SCAN_TERMS: tuple[str, ...] = (
     "GuidepointTokenManager",
     "GuidepointOwnerLock",
     "com.dalton.guidepoint-mcp-proxy",
+    # Everflow person-named tasks and skills; their declarations live in the deployment's plugins.
+    "richard-",
+    "mark-weekly",
 )
 
 # Commercial host classes/domains that must have zero hits across the whole export.

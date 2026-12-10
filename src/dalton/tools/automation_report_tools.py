@@ -17,15 +17,16 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 
 from src.dalton.access_tiers import is_internal_or_admin
+from src.dalton.automations.report_continuation import (
+    REPORT_CONTINUATION_KEY,
+    read_report_continuation,
+)
+from src.dalton.channels.outbound_gate import outbound_refusal
+from src.dalton.company_identity import is_company_system_user
 from src.dalton.database.automation_reports import (
     read_automation_report_status,
+    report_card_sender,
     submit_automation_report,
-)
-from src.dalton.notify.card_normalize import normalize_feishu_cards
-from src.dalton.notify.card_validate import (
-    CardValidationError,
-    format_validation_errors_summary,
-    validate_feishu_cards,
 )
 from src.dalton.notify.dispatch import dispatch_automation_report
 
@@ -60,7 +61,7 @@ def create_automation_report_tools() -> list[BaseTool]:
         config: RunnableConfig,
     ) -> str:
         """Submit Feishu Schema 2.0 cards, Markdown text, or failure text for this server-started automation, or check its delivery status.
-        Available only to server-started automation runs for internal or admin members. Reuse one report_run_id across retries of the same report.
+        Available only to server-started automation runs for internal or admin members; in a chat, push cards with `dalton_card_push`. Reuse one report_run_id across retries of the same report.
 
         Args:
             action: "submit" or "status".
@@ -83,7 +84,11 @@ def create_automation_report_tools() -> list[BaseTool]:
                 "not_automation_run",
                 "This turn is not a server-started automation run.",
             )
-        if not await is_internal_or_admin(identity["user_id"]):
+        # A company task runs as the company identity, which reports as itself.
+        if not (
+            is_company_system_user(identity["user_id"])
+            or await is_internal_or_admin(identity["user_id"])
+        ):
             return _refuse(
                 chosen or "submit",
                 "not_allowed",
@@ -99,6 +104,7 @@ def create_automation_report_tools() -> list[BaseTool]:
                     automation_id=identity["turn_origin_automation_id"],
                     execution_id=identity["automation_execution_id"],
                     report_run_id=report_run_id,
+                    **_continuation_kwargs(identity),
                 )
             except asyncio.CancelledError:
                 raise
@@ -118,24 +124,9 @@ def create_automation_report_tools() -> list[BaseTool]:
                 "invalid_action",
                 "action must be submit or status.",
             )
-        from src.dalton.settings import is_dalton_sharing_auth_enabled
-
-        if is_dalton_sharing_auth_enabled():
-            from src.dalton.colleague_outbound_guard import (
-                OUTBOUND_GUARD_REFUSAL_MESSAGE,
-                is_run_outbound_blocked,
-            )
-
-            if await is_run_outbound_blocked(config):
-                return _refuse("submit", "colleague_outbound_blocked", OUTBOUND_GUARD_REFUSAL_MESSAGE)
-        from src.dalton.services.personal_integration_guard import is_thread_personal_private
-
-        if await is_thread_personal_private(identity["thread_id"]):
-            return _refuse(
-                "submit",
-                "personal_integration_private_only",
-                "该对话包含个人日历私密数据，不支持通过自动报告对外投递。",
-            )
+        refusal = await outbound_refusal(config, identity["thread_id"])
+        if refusal is not None:
+            return _refuse("submit", *refusal)
         if not isinstance(material, str):
             return _refuse(
                 "submit",
@@ -144,14 +135,16 @@ def create_automation_report_tools() -> list[BaseTool]:
             )
         normalized_cards = cards
         card_warnings: list[str] = []
-        if isinstance(cards, list):
-            normalized_cards, card_warnings = normalize_feishu_cards(cards)
+        sender = report_card_sender() if isinstance(cards, list) else None
+        if sender is not None:
+            prepared_cards = sender.prepare_cards(cards)
+            normalized_cards, card_warnings = prepared_cards.cards, prepared_cards.warnings
             has_other_body = (
                 (isinstance(failure_text, str) and bool(failure_text.strip()))
                 or (isinstance(text, str) and bool(text.strip()))
             )
             if material == "yes" and normalized_cards and not has_other_body:
-                card_errors = validate_feishu_cards(normalized_cards, normalize=False)
+                card_errors = prepared_cards.errors
                 if card_errors:
                     return _card_invalid(
                         report_run_id=report_run_id,
@@ -166,6 +159,7 @@ def create_automation_report_tools() -> list[BaseTool]:
                 automation_id=identity["turn_origin_automation_id"],
                 execution_id=identity["automation_execution_id"],
                 report_run_id=report_run_id,
+                **_continuation_kwargs(identity),
                 material=material,
                 cards=normalized_cards,
                 failure_text=failure_text,
@@ -209,6 +203,7 @@ def create_automation_report_tools() -> list[BaseTool]:
                 automation_id=identity["turn_origin_automation_id"],
                 execution_id=identity["automation_execution_id"],
                 report_run_id=report_run_id,
+                **_continuation_kwargs(identity),
             )
         except asyncio.CancelledError:
             raise
@@ -239,22 +234,41 @@ def create_automation_report_tools() -> list[BaseTool]:
 def _server_identity(config: RunnableConfig | None) -> dict[str, str] | None:
     """Return the six server fields, or None when any one is missing.
 
-    ``run_id`` may also be carried as ``response_id``. Nothing is read from
-    the database, and caller arguments are not consulted.
+    ``run_id`` may also be carried as ``response_id``. A retry or approval
+    resume of an automation turn names the execution it continues
+    (``REPORT_CONTINUATION_KEY``) and adds ``continues_run_id``. Nothing is
+    read from the database, and caller arguments are not consulted.
     """
     raw_config = config if isinstance(config, Mapping) else {}
     configurable = raw_config.get("configurable")
     cfg = configurable if isinstance(configurable, Mapping) else {}
+    continuation = read_report_continuation(cfg.get(REPORT_CONTINUATION_KEY))
     identity: dict[str, str] = {}
     for key in _IDENTITY_FIELDS:
         value = cfg.get(key)
         if key == "run_id" and not str(value or "").strip():
             value = cfg.get("response_id")
         text = str(value or "").strip()
+        if not text and continuation is not None:
+            if key == "turn_origin_automation_id":
+                text = continuation["automation_id"]
+            elif key == "automation_execution_id":
+                text = continuation["execution_id"]
         if not text:
             return None
         identity[key] = text
+    if (
+        continuation is not None
+        and identity["automation_execution_id"] == continuation["execution_id"]
+        and identity["turn_origin_automation_id"] == continuation["automation_id"]
+    ):
+        identity["continues_run_id"] = continuation["run_id"]
     return identity
+
+
+def _continuation_kwargs(identity: Mapping[str, str]) -> dict[str, str]:
+    run = identity.get("continues_run_id")
+    return {"continues_run_id": run} if run else {}
 
 
 def _refuse(action: str, code: str, error: str) -> str:
@@ -270,10 +284,19 @@ def _refuse(action: str, code: str, error: str) -> str:
     )
 
 
+def _card_errors_summary(errors: Sequence[Any]) -> str:
+    """One line per card error (its ``message``), then how to resubmit."""
+    if not errors:
+        return ""
+    lines = [err.message for err in errors]
+    lines.append("改好后用同一个 report_run_id 再提交。")
+    return "\n".join(lines)
+
+
 def _card_invalid(
     *,
     report_run_id: str,
-    errors: Sequence[CardValidationError],
+    errors: Sequence[Any],
 ) -> str:
     return json.dumps(
         {
@@ -283,7 +306,7 @@ def _card_invalid(
             "code": "card_invalid",
             "delivery_confirmed": False,
             "report_run_id": report_run_id,
-            "error": format_validation_errors_summary(errors),
+            "error": _card_errors_summary(errors),
             "errors": [err.to_dict() for err in errors],
         },
         ensure_ascii=False,

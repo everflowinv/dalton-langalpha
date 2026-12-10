@@ -1,4 +1,5 @@
-"""Lane 245 Steps 4c-4d: internal member transfer (claim, stop and back up, blob copy, transfer_db).
+"""Lane 245 Steps 4c-4f: internal member transfer (claim, stop and back up, blob copy,
+transfer_db, transfer_store, retire_source_user).
 
 Test doubles are ``create_autospec`` throughout; the ledger and the blob registry are
 small in-memory models behind the SQL functions' own signatures.
@@ -17,6 +18,7 @@ from psycopg import AsyncConnection, AsyncCursor
 
 from src.dalton.database import member_removals as member_removals_db
 from src.dalton.database import member_transfer_sql as transfer_sql
+from src.dalton.services import member_content_purge as content_purge
 from src.dalton.services import member_removal_worker as worker_mod
 from src.dalton.services import member_transfer as transfer_mod
 from src.dalton.services.member_runtime_stop import (
@@ -79,11 +81,32 @@ class World:
         self.record_raises = False
         self.transfer_db_calls: list[dict[str, Any]] = []
         self.transfer_db_fenced = False
+        self.transfer_store_calls: list[dict[str, Any]] = []
+        self.transfer_store_fenced = False
+        # Demoted after the pre-step check, as the store transaction's own lock sees it.
+        self.demoted_in_store = False
         # States whose first write raises once (a write that fails after the stop).
         self.raise_once_on: set[str] = set()
         self.stopped: set[str] = set()
         self.backed_up = True
         self.d3: list[tuple[str, str]] = []
+        # Step 4f: the plan the freeze computes, and what each part of the step did.
+        self.plan = content_purge.ContentPlan(
+            user_id=TARGET,
+            transfer=True,
+            delete_workspace_ids=["ws-stand-in"],
+            delete_thread_ids=["t-personal"],
+            computer_ids=["comp-1"],
+            store_prefixes=[f"{TARGET}.memory"],
+            automation_ids=["auto-deleted"],
+        )
+        self.retired: list[str] = []
+        self.plans_seen: list[content_purge.ContentPlan] = []
+        self.retire_rows_calls: list[dict[str, Any]] = []
+        self.demoted_in_retire = False
+        self.retire_fenced = False
+        self.sandboxes_busy_once = False
+        self.dropped_archives: list[str] = []
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         world = self
@@ -182,6 +205,16 @@ class World:
             world.row["summary_json"]["transfer_db"] = {"workspaces": 1}
             return copy.deepcopy(world.row)
 
+        async def _transfer_store(**kw: Any) -> dict[str, Any] | None:
+            world.transfer_store_calls.append(kw)
+            if world.demoted_in_store:
+                raise transfer_sql.RecipientNotActiveAdminError("recipient is no longer an active admin")
+            if world.transfer_store_fenced or kw["expected_attempt_gen"] != world.row["attempt_gen"]:
+                return None
+            world.row["step"] = "retire_source_user"
+            world.row["summary_json"]["transfer_store"] = {"memos": 1}
+            return copy.deepcopy(world.row)
+
         async def _stopped(target_uid: str) -> set[str]:
             return set(world.stopped)
 
@@ -196,6 +229,7 @@ class World:
             "_stopped_computers",
             create_autospec(transfer_mod._stopped_computers, side_effect=_stopped),
         )
+        self._install_retire(monkeypatch)
         monkeypatch.setattr(
             transfer_sql,
             "workspaces_backed_up_since",
@@ -210,6 +244,11 @@ class World:
             transfer_sql,
             "transfer_member_data",
             create_autospec(transfer_sql.transfer_member_data, side_effect=_transfer_db),
+        )
+        monkeypatch.setattr(
+            transfer_sql,
+            "transfer_member_store",
+            create_autospec(transfer_sql.transfer_member_store, side_effect=_transfer_store),
         )
         monkeypatch.setattr(
             transfer_sql,
@@ -261,6 +300,111 @@ class World:
             "_unreachable_own_machines",
             create_autospec(transfer_mod._unreachable_own_machines, side_effect=_unreachable),
         )
+
+
+    def _install_retire(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        world = self
+        conn = create_autospec(AsyncConnection, instance=True)
+
+        @asynccontextmanager
+        async def _tx(*_: Any, **__: Any):
+            yield None
+
+        conn.transaction.side_effect = _tx
+
+        @asynccontextmanager
+        async def _get_conn(c: Any = None):
+            yield conn
+
+        def _ours(gen: int) -> bool:
+            return (
+                not world.retire_fenced
+                and gen == world.row["attempt_gen"]
+                and world.row["step"] == "retire_source_user"
+            )
+
+        async def _lock_retire(c: Any, **kw: Any) -> bool:
+            world.retired.append("open")
+            if world.demoted_in_retire:
+                raise transfer_sql.RecipientNotActiveAdminError("recipient is no longer an active admin")
+            return _ours(kw["expected_attempt_gen"])
+
+        async def _lock_live(c: Any, **kw: Any) -> bool:
+            return _ours(kw["expected_attempt_gen"])
+
+        async def _compute(c: Any, user_id: str, *, transfer: bool = False) -> Any:
+            assert (user_id, transfer) == (TARGET, True)
+            world.retired.append("plan")
+            return copy.deepcopy(world.plan)
+
+        async def _sandboxes(plan: Any, *, renew: Any, fence: Any) -> dict[str, str]:
+            await renew()
+            await fence(conn)
+            world.plans_seen.append(plan)
+            if world.sandboxes_busy_once:
+                world.sandboxes_busy_once = False
+                raise RuntimeError("computer busy")
+            world.retired.append("sandboxes")
+            return {cid: "retired" for cid in plan.computer_ids}
+
+        async def _threads(plan: Any, *, renew: Any) -> int:
+            await renew()
+            world.retired.append("threads")
+            return len(plan.delete_thread_ids)
+
+        async def _objects(plan: Any, *, renew: Any) -> Any:
+            await renew()
+            world.retired.append("objects")
+            return {"attachment": ["att-1"]}, {"candidates": 2, "deleted": 1, "kept": 1}
+
+        async def _restore(c: Any, actor_uid: str, snapshot: Any) -> int:
+            assert actor_uid == ADMIN
+            world.retired.append("automations")
+            return 1
+
+        async def _skill_keys(c: Any, user_id: str) -> list[str]:
+            assert user_id == TARGET
+            return ["user-skills/k.zip"]
+
+        async def _drop_archives(user_id: str, keys: list[str]) -> None:
+            world.retired.append("archives")
+            world.dropped_archives.extend(keys)
+
+        async def _rows(c: Any, **kw: Any) -> dict[str, int]:
+            world.retired.append("rows")
+            world.retire_rows_calls.append(kw)
+            return {"users_deleted": 1}
+
+        async def _done(c: Any, **kw: Any) -> dict[str, Any] | None:
+            if not _ours(kw["expected_attempt_gen"]):
+                return None
+            world.retired.append("done")
+            world.row.update(phase="completed", step="done", lease_expires_at=None)
+            world.row["summary_json"].update(kw.get("summary_patch") or {})
+            return copy.deepcopy(world.row)
+
+        for mod, name, fake in (
+            (transfer_sql, "lock_retire_or_fenced", _lock_retire),
+            (transfer_sql, "lock_live_member_transfer", _lock_live),
+            (transfer_sql, "retire_source_user_rows", _rows),
+            (transfer_sql, "commit_member_transfer_done", _done),
+            (content_purge, "compute_content_plan", _compute),
+            (content_purge, "purge_sandboxes", _sandboxes),
+            (content_purge, "delete_plan_threads", _threads),
+            (content_purge, "delete_unreferenced_objects", _objects),
+            (transfer_mod, "_restore_transferred_automations", _restore),
+            (transfer_mod.purge_sql, "select_skill_archive_keys", _skill_keys),
+            (content_purge, "drop_skill_archives", _drop_archives),
+        ):
+            monkeypatch.setattr(mod, name, create_autospec(getattr(mod, name), side_effect=fake))
+        monkeypatch.setattr(transfer_mod, "get_db_connection", _get_conn)
+        monkeypatch.setattr(
+            transfer_mod,
+            "is_supabase_admin_mode",
+            create_autospec(transfer_mod.is_supabase_admin_mode, return_value=False),
+        )
+        for name in ("delete_supabase_user", "invalidate_member_removal_cache", "publish_member_removal_changed"):
+            monkeypatch.setattr(transfer_mod, name, create_autospec(getattr(transfer_mod, name)))
 
 
 @pytest.fixture
@@ -369,7 +513,9 @@ async def test_worker_skips_transfer_claim_when_normal_claim_has_work(
 # ---------------------------------------------------------------------------
 
 
-async def test_full_pass_stops_copies_transfers_and_parks_at_transfer_store(world: World) -> None:
+async def test_full_pass_stops_copies_transfers_and_retires_the_source_user(
+    world: World,
+) -> None:
     from src.server.services.computer_manager._lifecycle import (
         _effective_stop_deadline_s,
     )
@@ -379,7 +525,6 @@ async def test_full_pass_stops_copies_transfers_and_parks_at_transfer_store(worl
 
     assert world.stop_calls == 1
     assert world.row["runtime_stopped"] is True
-    assert world.row["step"] == "transfer_store"
     assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-1": "complete"}
     # The lease written with each record covers a whole stop, its backup and the
     # wait for the machine lock included.
@@ -399,10 +544,11 @@ async def test_full_pass_stops_copies_transfers_and_parks_at_transfer_store(worl
         ADMIN,
         "Dana Lee",
     )
-    # Parked at transfer_store (Step 4e) without a failure strike.
-    assert len(world.failures) == 1
-    assert world.failures[0]["expected_step"] == "transfer_store"
-    assert world.failures[0]["increment_attempt"] is False
+    (store_call,) = world.transfer_store_calls
+    assert (store_call["target_user_id"], store_call["actor_user_id"]) == (TARGET, ADMIN)
+    assert (world.row["phase"], world.row["step"]) == ("completed", "done")
+    assert world.failures == []
+    transfer_mod.invalidate_member_removal_cache.assert_called_once_with(TARGET)
     # Source blobs untouched.
     assert world.blobs[(TARGET, SHA_LOOSE)] == 1234
     assert world.blobs[(TARGET, SHA_PACK)] == 9_000_000
@@ -414,11 +560,16 @@ async def test_rerun_of_copy_step_copies_nothing_twice(world: World) -> None:
     assert await _run(world) == "processed"
     assert [c[1] for c in world.copies] == [SHA_PACK]
 
-    world.row.update(step="copy_ws_blobs", attempt_gen=2, lease_expires_at=datetime.now(timezone.utc))
+    world.row.update(
+        phase="transferring",
+        step="copy_ws_blobs",
+        attempt_gen=2,
+        lease_expires_at=datetime.now(timezone.utc),
+    )
     world.copies.clear()
     assert await _run(world) == "processed"
     assert world.copies == []
-    assert world.row["step"] == "transfer_store"
+    assert world.row["step"] == "done"
 
 
 async def test_recipient_removed_halts_before_touching_anything(world: World) -> None:
@@ -552,7 +703,7 @@ async def test_computer_without_backups_does_not_hold_the_step(world: World) -> 
     world.backup_off = {"comp-off"}
     assert await _run(world) == "processed"
     assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-off": "backup_off"}
-    assert world.row["step"] == "transfer_store"
+    assert world.row["step"] == "done"
 
 
 @pytest.mark.parametrize("earlier", ["pending", "missing", "unknown"])
@@ -564,7 +715,7 @@ async def test_backups_turned_off_later_rewrite_the_earlier_record(
     world.stops = []  # stopped by the earlier pass
     assert await _run(world) == "processed"
     assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-off": "backup_off"}
-    assert world.row["step"] == "transfer_store"
+    assert world.row["step"] == "done"
 
 
 async def test_failed_backup_record_write_releases_with_short_backoff(world: World) -> None:
@@ -591,7 +742,7 @@ async def test_result_lost_after_the_stop_is_settled_by_the_next_pass(world: Wor
     world.stopped = {"comp-1"}
     assert await _run(world) == "processed"
     assert world.row["summary_json"][transfer_mod.BACKUP_STATE_KEY] == {"comp-1": "complete"}
-    assert world.row["step"] == "transfer_store"
+    assert world.row["step"] == "done"
 
 
 async def test_stopped_pending_computer_without_a_backup_is_held_as_missing(
@@ -647,7 +798,12 @@ async def test_transfer_db_passes_sharing_and_seated_d3_workspaces(
     assert call["d3_workspace_ids"] == ["ws-same-org"]
 
     # No seat at all: no D3 workspace is handed over.
-    world.row.update(step="transfer_db", attempt_gen=2, lease_expires_at=datetime.now(timezone.utc))
+    world.row.update(
+        phase="transferring",
+        step="transfer_db",
+        attempt_gen=2,
+        lease_expires_at=datetime.now(timezone.utc),
+    )
     shared_access_mod.caller_seat.return_value = None
     world.transfer_db_calls.clear()
     assert await _run(world) == "processed"
@@ -668,6 +824,48 @@ async def test_transfer_db_recipient_no_longer_admin_fails(world: World) -> None
     assert await _run(world) == "failed"
     assert world.row["step"] == "transfer_db"
     assert "no longer an active admin" in world.failures[-1]["error_message"]
+
+
+async def test_transfer_store_fenced_out_stands_down(world: World) -> None:
+    world.row["step"] = "transfer_store"
+    world.transfer_store_fenced = True
+    assert await _run(world) == "lease_lost"
+    assert world.row["step"] == "transfer_store"
+    assert world.failures == []
+
+
+async def test_transfer_store_recipient_no_longer_admin_fails_before_moving(
+    world: World,
+) -> None:
+    world.row["step"] = "transfer_store"
+    world.admin_ok = False
+    assert await _run(world) == "failed"
+    assert world.transfer_store_calls == []
+    assert world.row["step"] == "transfer_store"
+    assert "no longer an active admin" in world.failures[-1]["error_message"]
+
+
+async def test_transfer_store_recipient_demoted_inside_its_transaction_fails(
+    world: World,
+) -> None:
+    world.row["step"] = "transfer_store"
+    world.demoted_in_store = True
+    assert await _run(world) == "failed"
+    assert world.row["step"] == "transfer_store"
+    assert "no longer an active admin" in world.failures[-1]["error_message"]
+    assert world.failures[-1]["increment_attempt"] is True
+
+
+async def test_memo_keys_match_former_memos() -> None:
+    """The listing row left behind and the mark stripped are ``former_memos``' own."""
+    from src.server.services.drive import former_memos
+
+    assert transfer_sql.MEMO_CATALOG_KEY == former_memos._CATALOG
+    assert transfer_sql.MEMO_MOVED_KEY == former_memos._MOVED
+    assert transfer_sql._key_tag("a.b%c-d_e12345") == "abc-d_e1"
+    assert transfer_sql._key_tag("...") == "member"
+    assert transfer_sql._key_tag("dana.lee@x.com", size=None) == "dana.lee@x.com"
+    assert transfer_sql._key_tag("a%2Eb/c", size=None) == "a2Ebc"
 
 
 # ---------------------------------------------------------------------------
@@ -807,3 +1005,113 @@ async def test_phase1_keeps_ssh_key_and_tunnels_only_for_transfer(
     for table in ("user_ssh_keys", "ssh_tunnels"):
         assert (f"DELETE FROM {table} WHERE user_id = %s" in seen) is expect_deleted
     assert "DELETE FROM user_vault_secrets WHERE user_id = %s" in seen
+
+
+# ---------------------------------------------------------------------------
+# Step 4f: retire_source_user
+# ---------------------------------------------------------------------------
+
+
+def _at_retire(world: World) -> None:
+    world.row.update(
+        step="retire_source_user", lease_expires_at=datetime.now(timezone.utc)
+    )
+
+
+async def test_retire_freezes_the_plan_then_deletes_in_order_and_completes(
+    world: World,
+) -> None:
+    _at_retire(world)
+    world.row["automation_snapshot"] = [{"automation_id": "a-1", "previous_status": "active"}]
+    assert await _run(world) == "processed"
+
+    assert world.retired == [
+        "open",
+        "plan",
+        "sandboxes",
+        "threads",
+        "objects",
+        "open",
+        "automations",
+        "rows",
+        "done",
+        "archives",
+    ]
+    assert world.dropped_archives == ["user-skills/k.zip"]
+    assert (world.row["phase"], world.row["step"]) == ("completed", "done")
+    assert world.row["summary_json"]["content_plan"] == world.plan.to_dict()
+    (rows,) = world.retire_rows_calls
+    assert rows == {
+        "target_user_id": TARGET,
+        "workspace_ids": ["ws-stand-in"],
+        "thread_ids": ["t-personal"],
+        "automation_ids": ["auto-deleted"],
+        "store_prefixes": [f"{TARGET}.memory"],
+        "candidate_rows": {"attachment": ["att-1"]},
+    }
+    done = world.row["summary_json"]["retire_source_user"]
+    assert done["sandbox_results"] == {"comp-1": "retired"}
+    assert done["threads"] == 1
+    assert done["drive_spaces"] == "skipped_until_drive_on"
+    transfer_mod.delete_supabase_user.assert_not_awaited()
+    transfer_mod.publish_member_removal_changed.assert_awaited_once_with(TARGET)
+
+
+async def test_retire_in_supabase_mode_deletes_the_auth_user_inside_the_transaction(
+    world: World,
+) -> None:
+    _at_retire(world)
+    transfer_mod.is_supabase_admin_mode.return_value = True
+    assert await _run(world) == "processed"
+    transfer_mod.delete_supabase_user.assert_awaited_once_with(TARGET)
+
+
+async def test_retire_retry_reuses_the_frozen_plan(world: World) -> None:
+    _at_retire(world)
+    world.sandboxes_busy_once = True
+    assert await _run(world) == "failed"
+    assert world.row["step"] == "retire_source_user"
+    assert "computer busy" in world.failures[-1]["error_message"]
+    assert world.retire_rows_calls == []
+
+    # The plan would differ now; the retry still works from the frozen one.
+    frozen = copy.deepcopy(world.plan)
+    world.plan.computer_ids = ["comp-new"]
+    world.row.update(attempt_gen=2, lease_expires_at=datetime.now(timezone.utc))
+    world.retired.clear()
+    assert await _run(world) == "processed"
+    assert "plan" not in world.retired
+    assert world.plans_seen[-1] == frozen
+    assert world.row["summary_json"]["retire_source_user"]["sandbox_results"] == {
+        "comp-1": "retired"
+    }
+
+
+async def test_retire_recipient_removed_before_the_step_deletes_nothing(world: World) -> None:
+    _at_retire(world)
+    world.admin_ok = False
+    assert await _run(world) == "failed"
+    assert world.retired == []
+    assert "no longer an active admin" in world.failures[-1]["error_message"]
+
+
+async def test_retire_recipient_demoted_inside_the_last_transaction_deletes_no_rows(
+    world: World,
+) -> None:
+    _at_retire(world)
+    world.row["summary_json"]["content_plan"] = world.plan.to_dict()
+    world.demoted_in_retire = True
+    assert await _run(world) == "failed"
+    assert world.retire_rows_calls == []
+    assert world.row["step"] == "retire_source_user"
+    assert "no longer an active admin" in world.failures[-1]["error_message"]
+    transfer_mod.delete_supabase_user.assert_not_awaited()
+
+
+async def test_retire_stale_generation_is_fenced_out(world: World) -> None:
+    _at_retire(world)
+    world.retire_fenced = True
+    assert await _run(world) == "lease_lost"
+    assert world.retired == ["open"]
+    assert world.row["step"] == "retire_source_user"
+    assert "content_plan" not in world.row["summary_json"]

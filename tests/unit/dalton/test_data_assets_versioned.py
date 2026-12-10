@@ -23,7 +23,7 @@ from src.dalton.data_jobs.notification_payloads import DataTaskNotificationPrepE
 from src.dalton.data_jobs.runner_wrapper import run_wrapped_command
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-MANIFEST_PATH = REPO_ROOT / "src" / "dalton" / "data_jobs" / "manifest.yaml"
+MANIFEST_PATH = REPO_ROOT / "plugins" / "dalton_data" / "data_jobs" / "manifest.yaml"
 BATCH3_MESSAGES_PATH = REPO_ROOT / "src" / "dalton" / "data_jobs" / "batch3_messages.py"
 PROD_README_PATH = REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "README.md"
 DATA_ASSETS_DIR = REPO_ROOT / "scripts" / "dalton" / "data_assets"
@@ -189,6 +189,7 @@ def test_data_assets_contain_no_everflow_identifiers_or_secrets() -> None:
         REPO_ROOT / "src" / "dalton" / "data_jobs" / "notification_payloads.py",
         REPO_ROOT / "src" / "dalton" / "data_jobs" / "scheduler.py",
         REPO_ROOT / "src" / "dalton" / "migrations" / "versions" / "d029_data_tasks.py",
+        REPO_ROOT / "plugins" / "dalton_data" / "data_jobs" / "builders.py",
     ):
         rel = extra_path.relative_to(REPO_ROOT).as_posix()
         text = extra_path.read_text(encoding="utf-8", errors="replace")
@@ -511,7 +512,7 @@ def test_semi_rescue_alert_reads_sec_user_agent_from_config_and_container_env(
 def test_batch3_messages_targets_require_config_and_read_data_tasks_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Core profile fails clearly when unset; Everflow profile loads everflow_defaults.yaml and lets env/config override."""
+    """Without the deployment defaults file, targets fail clearly when unset and read env/config when set."""
     for key in (
         "APP_ENV",
         "DALTON_PROFILE",
@@ -527,8 +528,10 @@ def test_batch3_messages_targets_require_config_and_read_data_tasks_env(
     ):
         monkeypatch.delenv(key, raising=False)
 
-    # 1. Core profile with no env/config -> MUST raise clear error for T2, T38, T73, T83
-    monkeypatch.setenv("DALTON_PROFILE", "core")
+    # 1. No deployment defaults file and no env/config -> MUST raise clear error for T2, T38, T73, T83
+    from src.dalton.data_jobs import task_config
+
+    monkeypatch.setattr(task_config, "_EVERFLOW_DEFAULTS_FILE", tmp_path / "absent" / "everflow_defaults.yaml")
     for job_key, expected_key in (
         ("fde-hiring-weekly-report", "DALTON_DATA_TASK_DISCORD_DEV_CHANNEL"),
         ("semi-bottom-checklist-1030et", "DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL"),
@@ -543,7 +546,7 @@ def test_batch3_messages_targets_require_config_and_read_data_tasks_env(
                 workspace_dir=tmp_path,
             )
 
-    # 2. Core profile WITH config/data_tasks.env -> resolves configured values
+    # 2. No defaults file but WITH config/data_tasks.env -> resolves configured values
     (tmp_path / "config").mkdir(parents=True)
     (tmp_path / "config" / "data_tasks.env").write_text(
         "DALTON_DATA_TASK_DISCORD_DEV_CHANNEL=channel:200000000000000001\n"
@@ -578,7 +581,7 @@ def test_batch3_messages_targets_require_config_and_read_data_tasks_env(
 def test_everflow_defaults_preserve_t2_t38_t58_t73_t83_without_env_and_core_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R5 #1: under Everflow profile with ZERO new env vars, T2/T38/T58/T73/T83 match pre-AT3 defaults; env overrides; Core fails."""
+    """R5 #1: with the deployment defaults file and ZERO new env vars, T2/T38/T58/T73/T83 match pre-AT3 defaults; env overrides; without the file they fail."""
     import scripts.dalton.researchdata_bridge as rb
 
     for key in (
@@ -597,8 +600,8 @@ def test_everflow_defaults_preserve_t2_t38_t58_t73_t83_without_env_and_core_fail
     ):
         monkeypatch.delenv(key, raising=False)
 
-    defaults_path = REPO_ROOT / "src" / "dalton" / "data_jobs" / "everflow_defaults.yaml"
-    assert defaults_path.is_file(), "src/dalton/data_jobs/everflow_defaults.yaml must exist"
+    defaults_path = REPO_ROOT / "plugins" / "dalton_data" / "data_jobs" / "everflow_defaults.yaml"
+    assert defaults_path.is_file(), "plugins/dalton_data/data_jobs/everflow_defaults.yaml must exist"
     expected_defaults = yaml.safe_load(defaults_path.read_text(encoding="utf-8"))
     assert isinstance(expected_defaults, dict)
     for req_key in (
@@ -613,8 +616,7 @@ def test_everflow_defaults_preserve_t2_t38_t58_t73_t83_without_env_and_core_fail
     empty_ws = tmp_path / "empty_ws"
     empty_ws.mkdir()
 
-    # 1. Everflow profile with ZERO new env vars and empty workspace -> exact pre-AT3 defaults
-    monkeypatch.setenv("APP_ENV", "dalton")
+    # 1. Defaults file present, ZERO new env vars and empty workspace -> exact pre-AT3 defaults
     t73 = adjust_batch3_payload(
         job_key="fde-hiring-weekly-report", payload=None, stdout_text="report\n", workspace_dir=empty_ws
     )
@@ -642,7 +644,7 @@ def test_everflow_defaults_preserve_t2_t38_t58_t73_t83_without_env_and_core_fail
     )
     assert t58_spec["command_argv"][0] == expected_defaults["DALTON_DATA_TASK_GS_PB_PYTHON"]
 
-    # 2. Environment variable overrides everflow_defaults.yaml under Everflow profile
+    # 2. Environment variable overrides everflow_defaults.yaml
     monkeypatch.setenv("DALTON_DATA_TASK_DISCORD_DEV_CHANNEL", "channel:999999999999999999")
     monkeypatch.setenv("DALTON_DATA_TASK_GS_PB_PYTHON", "/opt/override/gs-pb/bin/python")
     t73_override = adjust_batch3_payload(
@@ -658,11 +660,12 @@ def test_everflow_defaults_preserve_t2_t38_t58_t73_t83_without_env_and_core_fail
     )
     assert t58_override["command_argv"][0] == "/opt/override/gs-pb/bin/python"
 
-    # 3. Core profile ignores everflow_defaults.yaml and fails explicitly when unset
-    monkeypatch.delenv("APP_ENV", raising=False)
+    # 3. Without the defaults file (Core release) -> fails explicitly when unset
+    from src.dalton.data_jobs import task_config
+
     monkeypatch.delenv("DALTON_DATA_TASK_DISCORD_DEV_CHANNEL", raising=False)
     monkeypatch.delenv("DALTON_DATA_TASK_GS_PB_PYTHON", raising=False)
-    monkeypatch.setenv("DALTON_PROFILE", "core")
+    monkeypatch.setattr(task_config, "_EVERFLOW_DEFAULTS_FILE", tmp_path / "absent" / "everflow_defaults.yaml")
     with pytest.raises(DataTaskNotificationPrepError, match="DALTON_DATA_TASK_DISCORD_DEV_CHANNEL"):
         adjust_batch3_payload(
             job_key="fde-hiring-weekly-report", payload=None, stdout_text="report\n", workspace_dir=empty_ws
@@ -968,8 +971,10 @@ def test_package_release_core_strict_scan_and_end_to_end_core_seed(tmp_path: Pat
         "src/dalton/data_jobs/manifest.yaml",
         "src/dalton/data_jobs/manifest.py",
         "src/dalton/data_jobs/task_config.py",
-        "src/dalton/data_jobs/workspace.dalton.yaml",
-        "src/dalton/data_jobs/everflow_defaults.yaml",
+        "plugins/dalton_data/data_jobs/manifest.yaml",
+        "plugins/dalton_data/data_jobs/workspace.dalton.yaml",
+        "plugins/dalton_data/data_jobs/everflow_defaults.yaml",
+        "plugins/dalton_data/data_jobs/builders.py",
         "src/dalton/data_jobs/batch3_messages.py",
         "src/dalton/data_jobs/container_runner.py",
         "src/dalton/data_jobs/runner_wrapper.py",
@@ -1028,8 +1033,7 @@ def test_package_release_core_strict_scan_and_end_to_end_core_seed(tmp_path: Pat
     exported_assets = out_dir / "scripts" / "dalton" / "data_assets"
     assert not (exported_assets / "everflow_only.txt").exists()
     assert not (exported_assets / "skills").exists()
-    assert not (out_dir / "src" / "dalton" / "data_jobs" / "workspace.dalton.yaml").exists()
-    assert not (out_dir / "src" / "dalton" / "data_jobs" / "everflow_defaults.yaml").exists()
+    assert not (out_dir / "plugins" / "dalton_data").exists()
     for entry in everflow_only:
         assert not (exported_assets / entry).exists(), (
             f"Everflow-only script leaked into Core release: {entry}"
@@ -1126,8 +1130,8 @@ def test_seed_preflight_single_file_only_and_requires_backend_custom_config(
         "src/dalton/config_env.py",
         "src/dalton/data_jobs/__init__.py",
         "src/dalton/data_jobs/task_config.py",
-        "src/dalton/data_jobs/workspace.dalton.yaml",
-        "src/dalton/data_jobs/everflow_defaults.yaml",
+        "plugins/dalton_data/data_jobs/workspace.dalton.yaml",
+        "plugins/dalton_data/data_jobs/everflow_defaults.yaml",
         "scripts/dalton/seed_openclaw_data.sh",
         "scripts/dalton/data_assets/everflow_only.txt",
     ):
@@ -1537,11 +1541,12 @@ async def test_container_runner_forwards_all_keys_and_container_script_reads_the
 async def test_host_bridge_t58_missing_key_preserves_diagnostic_detail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R3 Codex 高2 + R5 #1: under Core profile, T58 missing DALTON_DATA_TASK_GS_PB_PYTHON returns diagnostic detail."""
+    """R3 Codex 高2 + R5 #1: without the deployment defaults file, T58 missing DALTON_DATA_TASK_GS_PB_PYTHON returns diagnostic detail."""
     import scripts.dalton.researchdata_bridge as rb
 
-    monkeypatch.delenv("APP_ENV", raising=False)
-    monkeypatch.setenv("DALTON_PROFILE", "core")
+    task_cfg = rb._load_host_task_config_module()
+    assert task_cfg is not None
+    monkeypatch.setattr(task_cfg, "_EVERFLOW_DEFAULTS_FILE", tmp_path / "absent" / "everflow_defaults.yaml")
     monkeypatch.delenv("DALTON_DATA_TASK_GS_PB_PYTHON", raising=False)
     monkeypatch.delenv("DALTON_DATA_TASKS_CONFIG", raising=False)
     cfg = rb.BridgeConfig()
@@ -1901,8 +1906,7 @@ def test_package_release_real_repo_passes_zero_leak_gate_and_rejects_injected_le
     assert tar_path.is_file() and tar_path.stat().st_size > 0
     assert not (out_dir / "scripts" / "standalone" / "package_release.sh").exists()
     assert not (out_dir / "scripts" / "standalone" / "verify_release_tarball.py").exists()
-    assert not (out_dir / "src" / "dalton" / "data_jobs" / "workspace.dalton.yaml").exists()
-    assert not (out_dir / "src" / "dalton" / "data_jobs" / "everflow_defaults.yaml").exists()
+    assert not (out_dir / "plugins" / "dalton_data").exists()
     bdc_skill = (out_dir / "plugins" / "dalton" / "skills" / "dalton-bdc-analyst" / "SKILL.md").read_text(
         encoding="utf-8"
     )
@@ -2079,7 +2083,7 @@ def test_release_scan_and_in_memory_tarball_reject_user_home_prefixes() -> None:
     overlay_buf = _build_mem_tar_gz(
         {
             "src/dalton/data_jobs/workspace.dalton.yaml": b"container_home: /home/x\n",
-            "src/dalton/data_jobs/everflow_defaults.yaml": b"DALTON_DATA_TASK_GS_PB_PYTHON: /opt/py\n",
+            "plugins/dalton_data/data_jobs/everflow_defaults.yaml": b"DALTON_DATA_TASK_GS_PB_PYTHON: /opt/py\n",
         }
     )
     overlay_violations = verify_mod.inspect_tarball(

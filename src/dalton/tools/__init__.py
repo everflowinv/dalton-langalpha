@@ -104,6 +104,16 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         description="内部定时简报发送对象（report_profile）自助配置",
     ),
     DaltonToolRegistration(
+        id="card_push_tools",
+        module="src.dalton.tools.card_push_tools",
+        builder_name="create_card_push_tools",
+        tool_names=("dalton_card_push",),
+        roles=_ALL_ROLES,
+        min_tier="non_external",
+        capability=CapabilityId.CHANNEL_GATEWAY,
+        description="对话里把卡片推送到群或本人私信（每次弹确认卡；没有已启用的卡片发送器时不出现）",
+    ),
+    DaltonToolRegistration(
         id="market_digest_tools",
         module="src.dalton.tools.market_digest_tools",
         builder_name="create_market_digest_tools",
@@ -721,6 +731,9 @@ def _attempt_is_automation(attempt: Mapping[str, Any] | None) -> bool:
     if meta.get("automation_tool_mount") is True:
         return True
     if meta.get("automation_id") or meta.get("automation_execution_id"):
+        return True
+    # A retry or approval resume that continues an automation's report run.
+    if meta.get("automation_report_continues"):
         return True
     if meta.get("automation_source_execution_id") and run_origin in (None, "turn"):
         return True

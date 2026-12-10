@@ -1,4 +1,4 @@
-"""Real PostgreSQL tests for the internal member transfer (Lane 245 Steps 4c-4d).
+"""Real PostgreSQL tests for the internal member transfer (Lane 245 Steps 4c-4f).
 
 A member (Dana) is moved to an admin (Ada) with "keep data". After ``transfer_db``
 the thread detail and replay gates are asked, with colleague sharing on and off:
@@ -17,6 +17,20 @@ the thread detail and replay gates are asked, with colleague sharing on and off:
 - A fence failure at the end of ``transfer_db`` rolls everything back, the new
   member row included.
 
+- ``transfer_store`` moves Dana's memos and the memory of the workspaces Ada now
+  holds to Ada's store label (a clashing key under a ``from-`` name), leaves her
+  personal memory and the memo listing for Step 4f, and moves nothing twice.
+
+- ``retire_source_user`` (4f), run on from ``transfer_db``: the personal
+  integration threads and Dana's ``store`` rows, computer, unreferenced
+  attachment and ``users`` row are deleted; every other thread, the attachment and
+  large upload a transferred thread names, and the memo original 4e moved stay;
+  transferred automations come back from the Phase 1 snapshot. A retry after the
+  last transaction failed works from the frozen plan, a stale generation is fenced
+  out, and a recipient demoted before the step leaves everything in place.
+
+The 4d and 4e tests stop at ``retire_source_user`` (``park_at_retire``).
+
 Also covers the Step 4c SQL: the transfer claim and the per-computer backup record.
 """
 
@@ -33,11 +47,13 @@ import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 from psycopg.rows import dict_row, tuple_row
+from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 import src.dalton.database.member_transfer_sql as transfer_sql
 import src.dalton.services.member_transfer as transfer_mod
 import src.server.database.pool as pool_mod
+from harness.agent.wire import store_label
 from src.server.database.home_workspace import get_home_workspace_id
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -243,6 +259,20 @@ async def _claim_and_run(live_conn: Any, removal_id: str) -> str:
 
 
 @pytest.fixture
+def park_at_retire(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop the runner at ``retire_source_user``, as a worker shutting down would."""
+
+    async def _stop(row: dict[str, Any], *, lease_seconds: int) -> dict[str, Any]:
+        raise transfer_mod._StoppedEarlyError("parked for the test")
+
+    monkeypatch.setattr(
+        transfer_mod,
+        "_step_retire_source_user",
+        create_autospec(transfer_mod._step_retire_source_user, side_effect=_stop),
+    )
+
+
+@pytest.fixture
 def seats(monkeypatch: pytest.MonkeyPatch):
     from src.server.services import membership
     from src.server.services.shared_workspaces import access
@@ -332,7 +362,11 @@ async def _replay(thread_id: str, who: str) -> int:
 
 @pytest.mark.parametrize("sharing_on", [True, False], ids=["sharing-on", "sharing-off"])
 async def test_transfer_db_hands_data_to_admin_and_opens_only_what_it_should(
-    live_conn: Any, seats: None, monkeypatch: pytest.MonkeyPatch, sharing_on: bool
+    live_conn: Any,
+    seats: None,
+    park_at_retire: None,
+    monkeypatch: pytest.MonkeyPatch,
+    sharing_on: bool,
 ) -> None:
     _set_sharing(monkeypatch, sharing_on)
     s = await _seed(live_conn)
@@ -344,7 +378,7 @@ async def test_transfer_db_hands_data_to_admin_and_opens_only_what_it_should(
         "SELECT step, summary_json FROM dalton_member_removals WHERE removal_id = %s::uuid",
         (s.removal_id,),
     )
-    assert ledger["step"] == "transfer_store"
+    assert ledger["step"] == "retire_source_user"
     done = ledger["summary_json"]["transfer_db"]
     assert done["shared_memberships_added"] == 1
     assert done["shared_private_threads"] == 1
@@ -535,6 +569,188 @@ async def test_recipient_demoted_before_transfer_db_writes_nothing(live_conn: An
 
 
 # ---------------------------------------------------------------------------
+# Step 4e: transfer_store
+# ---------------------------------------------------------------------------
+
+
+async def _store(live_conn: Any, *labels: str) -> dict[tuple[str, str], dict[str, Any]]:
+    rows = await _fetch(
+        live_conn,
+        "SELECT prefix, key, value FROM store WHERE split_part(prefix, '.', 1) = ANY(%s)",
+        (list(labels),),
+    )
+    return {(r["prefix"], r["key"]): r["value"] for r in rows}
+
+
+async def test_transfer_store_moves_memos_and_workspace_memory_once(
+    live_conn: Any, park_at_retire: None
+) -> None:
+    s = await _seed(live_conn)
+    dana, ada = store_label(s.target), store_label(s.admin)
+    gone_ws = str(uuid.uuid4())  # a workspace that did not go to Ada
+    memo = {
+        "content": "Q3 thesis",
+        "sha256": "abc",
+        "binary_ref": {"key": f"memos/{s.target}/q3.pdf"},
+        "moved_to": {"entry_id": "e-1", "sha256": "abc"},
+    }
+    seeded = [
+        (f"{dana}.memory", "prefs.md", {"content": "personal"}),
+        (f"{dana}.workspaces.{s.own_ws}.memory", "notes.md", {"content": "dana notes"}),
+        (f"{dana}.workspaces.{s.own_ws}.memory", "clash.md", {"content": "dana clash"}),
+        (f"{dana}.workspaces.{s.home}.memory", "home.md", {"content": "home"}),
+        (f"{dana}.workspaces.{gone_ws}.memory", "x.md", {"content": "stays"}),
+        (f"{ada}.workspaces.{s.own_ws}.memory", "clash.md", {"content": "ada clash"}),
+        (f"{dana}.workspaces.{s.own_ws}.memory", "twice.md", {"content": "dana twice"}),
+        (f"{ada}.workspaces.{s.own_ws}.memory", "twice.md", {"content": "ada twice"}),
+        (
+            f"{ada}.workspaces.{s.own_ws}.memory",
+            f"from-{s.target[:8]}/twice.md",
+            {"content": "ada twice 2"},
+        ),
+        (f"{dana}.memos", "q3", memo),
+        (f"{dana}.memos", "dup", {"content": "dana dup"}),
+        (f"{dana}.memos", "memo.md", {"content": "listing"}),
+        (f"{ada}.memos", "dup", {"content": "ada dup"}),
+        (f"{dana}.memos", "dup2", {"content": "dana dup2"}),
+        (f"{ada}.memos", "dup2", {"content": "ada dup2"}),
+        (f"{ada}.memos", f"dup2-from-{s.target[:8]}", {"content": "ada dup2 b"}),
+    ]
+    async with live_conn() as conn, conn.cursor() as cur:
+        for prefix, key, value in seeded:
+            await cur.execute(
+                "INSERT INTO store (prefix, key, value) VALUES (%s, %s, %s::jsonb)",
+                (prefix, key, Jsonb(value)),
+            )
+    try:
+        assert await _claim_and_run(live_conn, s.removal_id) == "processed"
+        (ledger,) = await _fetch(
+            live_conn,
+            "SELECT step, summary_json FROM dalton_member_removals WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+        assert ledger["step"] == "retire_source_user"
+        assert ledger["summary_json"]["transfer_store"] == {
+            "workspace_memory": 4,
+            "workspace_memory_renamed": 2,
+            "memos": 3,
+            "memos_renamed": 2,
+            "drive_spaces": "skipped_until_drive_on",
+        }
+        tag = s.target[:8]
+        after = await _store(live_conn, dana, ada)
+        moved_memo = {k: v for k, v in memo.items() if k != "moved_to"}
+        assert after == {
+            # Left for Step 4f: personal memory, the memo listing, memory of a
+            # workspace Ada did not get.
+            (f"{dana}.memory", "prefs.md"): {"content": "personal"},
+            (f"{dana}.memos", "memo.md"): {"content": "listing"},
+            (f"{dana}.workspaces.{gone_ws}.memory", "x.md"): {"content": "stays"},
+            (f"{ada}.workspaces.{s.own_ws}.memory", "notes.md"): {"content": "dana notes"},
+            (f"{ada}.workspaces.{s.own_ws}.memory", "clash.md"): {"content": "ada clash"},
+            (f"{ada}.workspaces.{s.own_ws}.memory", f"from-{tag}/clash.md"): {
+                "content": "dana clash"
+            },
+            (f"{ada}.workspaces.{s.home}.memory", "home.md"): {"content": "home"},
+            # The mark is dropped, so Ada's own pass files it once Drive is on.
+            (f"{ada}.memos", "q3"): moved_memo,
+            (f"{ada}.memos", "dup"): {"content": "ada dup"},
+            (f"{ada}.memos", f"dup-from-{tag}"): {"content": "dana dup"},
+            # Both names taken: the member's whole id, so nothing is left for 4f to delete.
+            (f"{ada}.workspaces.{s.own_ws}.memory", "twice.md"): {"content": "ada twice"},
+            (f"{ada}.workspaces.{s.own_ws}.memory", f"from-{tag}/twice.md"): {
+                "content": "ada twice 2"
+            },
+            (f"{ada}.workspaces.{s.own_ws}.memory", f"from-{s.target}/twice.md"): {
+                "content": "dana twice"
+            },
+            (f"{ada}.memos", "dup2"): {"content": "ada dup2"},
+            (f"{ada}.memos", f"dup2-from-{tag}"): {"content": "ada dup2 b"},
+            (f"{ada}.memos", f"dup2-from-{s.target}"): {"content": "dana dup2"},
+        }
+
+        # A rerun of the step (as after a crash past the commit) moves nothing twice.
+        async with live_conn() as conn:
+            await conn.execute(
+                "UPDATE dalton_member_removals SET step = 'transfer_store',"
+                " lease_expires_at = clock_timestamp() + INTERVAL '60 seconds'"
+                " WHERE removal_id = %s::uuid",
+                (s.removal_id,),
+            )
+        (gen,) = await _fetch(
+            live_conn,
+            "SELECT attempt_gen FROM dalton_member_removals WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+        again = await transfer_sql.transfer_member_store(
+            removal_id=s.removal_id,
+            expected_attempt_gen=int(gen["attempt_gen"]),
+            target_user_id=s.target,
+            actor_user_id=s.admin,
+        )
+        assert again is not None and again["step"] == "retire_source_user"
+        assert again["summary_json"]["transfer_store"]["workspace_memory"] == 0
+        assert again["summary_json"]["transfer_store"]["memos"] == 0
+        assert await _store(live_conn, dana, ada) == after
+
+        # A stale generation is fenced out and writes nothing.
+        assert (
+            await transfer_sql.transfer_member_store(
+                removal_id=s.removal_id,
+                expected_attempt_gen=int(gen["attempt_gen"]) - 1,
+                target_user_id=s.target,
+                actor_user_id=s.admin,
+            )
+            is None
+        )
+    finally:
+        async with live_conn() as conn:
+            await conn.execute(
+                "DELETE FROM store WHERE split_part(prefix, '.', 1) = ANY(%s)", ([dana, ada],)
+            )
+
+
+async def test_recipient_demoted_before_transfer_store_commits_writes_nothing(
+    live_conn: Any,
+) -> None:
+    s = await _seed(live_conn)
+    dana = store_label(s.target)
+    async with live_conn() as conn:
+        await conn.execute(
+            "INSERT INTO store (prefix, key, value) VALUES (%s, 'm.md', '{}'::jsonb)",
+            (f"{dana}.memos",),
+        )
+        await conn.execute(
+            "UPDATE dalton_member_removals SET step = 'transfer_store',"
+            " lease_expires_at = clock_timestamp() + INTERVAL '60 seconds'"
+            " WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+        # Demoted after the runner's own check, before the step's transaction.
+        await conn.execute(
+            "UPDATE dalton_user_roles SET tier = 'internal' WHERE user_id = %s", (s.admin,)
+        )
+    try:
+        with pytest.raises(transfer_sql.RecipientNotActiveAdminError):
+            await transfer_sql.transfer_member_store(
+                removal_id=s.removal_id,
+                expected_attempt_gen=0,
+                target_user_id=s.target,
+                actor_user_id=s.admin,
+            )
+        (ledger,) = await _fetch(
+            live_conn,
+            "SELECT step FROM dalton_member_removals WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+        assert ledger["step"] == "transfer_store"
+        assert list(await _store(live_conn, dana)) == [(f"{dana}.memos", "m.md")]
+    finally:
+        async with live_conn() as conn:
+            await conn.execute("DELETE FROM store WHERE split_part(prefix, '.', 1) = %s", (dana,))
+
+
+# ---------------------------------------------------------------------------
 # Step 4c SQL
 # ---------------------------------------------------------------------------
 
@@ -611,3 +827,450 @@ async def test_claim_takes_only_due_transferring_rows_and_backup_records_are_fen
         state="complete",
         lease_seconds=600,
     )
+
+
+# ---------------------------------------------------------------------------
+# Step 4f: retire_source_user
+# ---------------------------------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def retire_runtime(test_db_uri: str, live_conn: Any, monkeypatch: pytest.MonkeyPatch):
+    """Thread deletes go through the real mutation fence on a writer pool shaped like
+    the server's; a computer's removal is a double that marks its row deleted; the
+    buckets are doubles that record what is deleted."""
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+    import src.dalton.chat_upload_storage as chat_upload_storage
+    import src.server.services.skill_archive_storage as skill_archive_storage
+    import src.server.services.writer_guard as writer_guard
+    import src.utils.storage as main_storage
+    from src.server.services.workspace_manager import WorkspaceManager
+
+    async with await psycopg.AsyncConnection.connect(
+        test_db_uri, autocommit=True, row_factory=dict_row
+    ) as conn:
+        await AsyncPostgresSaver(conn).setup()
+
+    writer_pool = AsyncConnectionPool(
+        conninfo=test_db_uri,
+        min_size=1,
+        max_size=4,
+        kwargs={"autocommit": True, "prepare_threshold": 0},
+        open=False,
+    )
+    await writer_pool.open()
+    monkeypatch.setattr(writer_guard, "_writer_pool", writer_pool)
+    manager = create_autospec(WorkspaceManager, instance=True)
+
+    async def _remove(computer: dict[str, Any], named: Any = (), **_: Any) -> None:
+        async with live_conn() as c:
+            await c.execute(
+                "UPDATE computers SET status = 'deleted' WHERE computer_id = %s::uuid",
+                (str(computer["computer_id"]),),
+            )
+
+    manager.remove_computer_for_owner.side_effect = _remove
+    monkeypatch.setattr(
+        WorkspaceManager,
+        "get_instance",
+        create_autospec(WorkspaceManager.get_instance, return_value=manager),
+    )
+
+    deleted: list[str] = []
+
+    def _delete(key: str) -> bool:
+        deleted.append(key)
+        return True
+
+    for mod, configured in (
+        (main_storage, "is_storage_enabled"),
+        (chat_upload_storage, "is_chat_upload_storage_configured"),
+    ):
+        monkeypatch.setattr(
+            mod, configured, create_autospec(getattr(mod, configured), return_value=True)
+        )
+        monkeypatch.setattr(
+            mod, "delete_object", create_autospec(mod.delete_object, side_effect=_delete)
+        )
+    monkeypatch.setattr(
+        transfer_mod,
+        "is_supabase_admin_mode",
+        create_autospec(transfer_mod.is_supabase_admin_mode, return_value=False),
+    )
+    for name in ("invalidate_member_removal_cache", "publish_member_removal_changed"):
+        monkeypatch.setattr(transfer_mod, name, create_autospec(getattr(transfer_mod, name)))
+
+    async def _delete_archive(storage_key: str | None) -> bool:
+        deleted.append(str(storage_key))
+        return True
+
+    monkeypatch.setattr(
+        skill_archive_storage,
+        "delete_archive",
+        create_autospec(skill_archive_storage.delete_archive, side_effect=_delete_archive),
+    )
+    try:
+        yield SimpleNamespace(manager=manager, deleted=deleted)
+    finally:
+        await writer_pool.close()
+
+
+async def _seed_retire(live_conn: Any) -> SimpleNamespace:
+    """``_seed`` plus what Step 4f deletes or keeps: a computer, store rows, an
+    attachment a transferred thread names, one only a personal integration thread
+    names, one nothing names, a large upload in a transferred workspace, and the
+    Phase 1 snapshot of Dana's automation."""
+    s = await _seed(live_conn)
+    dana = store_label(s.target)
+    s.computer = str(uuid.uuid4())
+    s.att_kept, s.att_pi, s.att_free = (str(uuid.uuid4()) for _ in range(3))
+    s.key = {a: f"private-media/attachments/{a}/f.png" for a in (s.att_kept, s.att_pi, s.att_free)}
+    s.upload = str(uuid.uuid4())
+    s.upload_key = f"private-media/chat-uploads/{s.own_ws}/{s.upload}/big.zip"
+    s.memo_key = f"memos/{s.target}/q3.pdf"
+    s.plugin = str(uuid.uuid4())
+    s.skill_key = f"user-skills/{s.target}/{'2' * 64}.zip"
+    async with live_conn() as conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            "INSERT INTO computers (computer_id, user_id, name, kind, status, is_primary)"
+            " VALUES (%s::uuid, %s, 'Cloud', 'daytona', 'stopped', TRUE)",
+            (s.computer, s.target),
+        )
+        # A personal plugin with a skill of its own, and an uploaded skill whose
+        # archive sits in object storage.
+        await cur.execute(
+            "INSERT INTO user_plugins (user_plugin_id, user_id, name, source_type, manifest,"
+            " content_hash) VALUES (%s::uuid, %s, 'tools', 'zip', '{}'::jsonb, 'h')",
+            (s.plugin, s.target),
+        )
+        await cur.execute(
+            "INSERT INTO user_skills (user_id, name, plugin_id, content_hash, archive_blob)"
+            " VALUES (%s, 'plugged', %s::uuid, %s, '\\x00'::bytea)",
+            (s.target, s.plugin, "sha256:" + "1" * 64),
+        )
+        await cur.execute(
+            "INSERT INTO user_skills (user_id, name, content_hash, archive_key)"
+            " VALUES (%s, 'uploaded', %s, %s)",
+            (s.target, "sha256:" + "2" * 64, s.skill_key),
+        )
+        for prefix, key, value in (
+            (f"{dana}.memory", "prefs.md", {"content": "personal"}),
+            (f"{dana}.memos", "memo.md", {"content": "listing"}),
+            (f"{dana}.memos", "q3", {"content": "Q3", "binary_ref": {"key": s.memo_key}}),
+        ):
+            await cur.execute(
+                "INSERT INTO store (prefix, key, value) VALUES (%s, %s, %s::jsonb)",
+                (prefix, key, Jsonb(value)),
+            )
+        for att in (s.att_kept, s.att_pi, s.att_free):
+            await cur.execute(
+                """
+                INSERT INTO chat_attachments (
+                    attachment_id, user_id, name, mime_type, size, mode, object_key,
+                    state, expires_at
+                )
+                VALUES (%s::uuid, %s, 'f', 'image/png', 1, 'relay', %s, 'ready',
+                        NOW() + INTERVAL '1 day')
+                """,
+                (att, s.target, s.key[att]),
+            )
+        for tid, att in ((s.own, s.att_kept), (s.own_personal, s.att_pi)):
+            await cur.execute(
+                """
+                INSERT INTO conversation_queries (
+                    conversation_thread_id, turn_index, content, type, metadata, created_at
+                )
+                VALUES (%s::uuid, 1, 'q', 'follow_up', %s::jsonb, NOW())
+                """,
+                (tid, Jsonb({"attachments": [{"object_key": s.key[att]}]})),
+            )
+        await cur.execute(
+            """
+            INSERT INTO dalton_chat_file_uploads (
+                upload_id, user_id, workspace_id, filename, safe_filename,
+                size_bytes, part_size, part_count, object_key, store_upload_id,
+                state, used_at
+            )
+            VALUES (%s, %s, %s, 'big.zip', 'big.zip', 1, 1, 1, %s, 's', 'ready', NOW())
+            """,
+            (s.upload, s.target, s.own_ws, s.upload_key),
+        )
+        await cur.execute(
+            "INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, checkpoint, metadata)"
+            " VALUES (%s, '', 'cp-1', '{}'::jsonb, '{}'::jsonb)",
+            (s.own_personal,),
+        )
+        await cur.execute(
+            "SELECT automation_id::text AS id FROM automations WHERE user_id = %s", (s.target,)
+        )
+        s.automation = (await cur.fetchone())["id"]
+        await cur.execute(
+            "UPDATE dalton_member_removals SET automation_snapshot = %s::jsonb"
+            " WHERE removal_id = %s::uuid",
+            (
+                Jsonb(
+                    [
+                        {
+                            "automation_id": s.automation,
+                            "previous_status": "active",
+                            "desired_status": "active",
+                            "trigger_type": "cron",
+                            "cron_expression": "0 8 * * *",
+                            "timezone": "UTC",
+                            "next_run_at": None,
+                            "disable_reason": None,
+                        }
+                    ]
+                ),
+                s.removal_id,
+            ),
+        )
+    return s
+
+
+async def _cleanup_retire(live_conn: Any, s: SimpleNamespace) -> None:
+    async with live_conn() as conn, conn.cursor() as cur:
+        for label in (store_label(s.target), store_label(s.admin)):
+            await cur.execute("DELETE FROM store WHERE split_part(prefix, '.', 1) = %s", (label,))
+        await cur.execute("DELETE FROM chat_attachments WHERE user_id = %s", (s.target,))
+        await cur.execute("DELETE FROM dalton_chat_file_uploads WHERE user_id = %s", (s.target,))
+        await cur.execute("DELETE FROM checkpoints WHERE thread_id = %s", (s.own_personal,))
+        await cur.execute("DELETE FROM user_skills WHERE user_id = %s", (s.target,))
+        await cur.execute("DELETE FROM user_plugins WHERE user_id = %s", (s.target,))
+
+
+async def _thread_ids(live_conn: Any, s: SimpleNamespace) -> set[str]:
+    rows = await _fetch(
+        live_conn,
+        "SELECT conversation_thread_id::text AS id FROM conversation_threads"
+        " WHERE workspace_id = ANY(%s::uuid[])",
+        ([s.own_ws, s.home, s.colleague_ws, s.shared_ws, s.other_org_ws],),
+    )
+    return {r["id"] for r in rows}
+
+
+async def _rerun(live_conn: Any, s: SimpleNamespace) -> str:
+    async with live_conn() as conn:
+        await conn.execute(
+            "UPDATE dalton_member_removals SET next_retry_at = clock_timestamp()"
+            " WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+    claimed = await transfer_mod.claim_next_member_transfer(worker_id="w-357-retry")
+    assert claimed is not None and claimed["step"] == "retire_source_user"
+    return await transfer_mod.run_member_transfer_row(claimed)
+
+
+async def test_retire_source_user_runs_on_from_transfer_db_to_completed(
+    live_conn: Any, seats: None, retire_runtime: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_sharing(monkeypatch, True)
+    s = await _seed_retire(live_conn)
+    personal = {s.own_personal, s.shared_personal}
+    before = await _thread_ids(live_conn, s)
+
+    # The last transaction fails once, after the objects are deleted and before
+    # their rows are: the retry rechecks the frozen plan and finishes.
+    real_rows = transfer_sql.retire_source_user_rows
+    fail_once = [True]
+
+    async def _rows(conn: Any, **kw: Any) -> dict[str, int]:
+        if fail_once and fail_once.pop():
+            raise RuntimeError("connection reset")
+        return await real_rows(conn, **kw)
+
+    monkeypatch.setattr(
+        transfer_sql,
+        "retire_source_user_rows",
+        create_autospec(real_rows, side_effect=_rows),
+    )
+    try:
+        assert await _claim_and_run(live_conn, s.removal_id) == "failed"
+        (ledger,) = await _fetch(
+            live_conn,
+            "SELECT phase, step, attempt_gen, summary_json, last_error"
+            " FROM dalton_member_removals WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+        assert (ledger["phase"], ledger["step"]) == ("transferring", "retire_source_user")
+        assert "connection reset" in ledger["last_error"]
+        plan = ledger["summary_json"]["content_plan"]
+        assert plan["transfer"] is True
+        assert sorted(plan["delete_thread_ids"]) == sorted(personal)
+        assert plan["drive_space_ids"] == []
+        assert s.key[s.att_free] in retire_runtime.deleted
+        assert await _fetch(
+            live_conn, "SELECT 1 FROM users WHERE user_id = %s", (s.target,)
+        ) != []
+        assert await _fetch(
+            live_conn,
+            "SELECT 1 FROM chat_attachments WHERE attachment_id = %s::uuid",
+            (s.att_free,),
+        ) != []
+
+        # A worker holding an older generation is fenced out and deletes nothing.
+        stale = dict(
+            ledger,
+            removal_id=s.removal_id,
+            target_user_id=s.target,
+            actor_user_id=s.admin,
+            mode="transfer_to_admin",
+        )
+        async with live_conn() as conn:
+            await conn.execute(
+                "UPDATE dalton_member_removals SET lease_expires_at = clock_timestamp()"
+                " + INTERVAL '60 seconds', attempt_gen = attempt_gen + 1"
+                " WHERE removal_id = %s::uuid",
+                (s.removal_id,),
+            )
+        assert await transfer_mod.run_member_transfer_row(stale) == "lease_lost"
+        assert await _fetch(
+            live_conn, "SELECT 1 FROM users WHERE user_id = %s", (s.target,)
+        ) != []
+        async with live_conn() as conn:
+            await conn.execute(
+                "UPDATE dalton_member_removals SET lease_expires_at = NULL"
+                " WHERE removal_id = %s::uuid",
+                (s.removal_id,),
+            )
+
+        assert await _rerun(live_conn, s) == "processed"
+        (ledger,) = await _fetch(
+            live_conn,
+            "SELECT phase, step, supabase_synced, settled_at, summary_json"
+            " FROM dalton_member_removals WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+        assert (ledger["phase"], ledger["step"]) == ("completed", "done")
+        assert ledger["supabase_synced"] is True and ledger["settled_at"] is not None
+        done = ledger["summary_json"]["retire_source_user"]
+        # The first pass removed the computer; the retry finds it gone.
+        assert done["sandbox_results"] == {s.computer: "gone"}
+        assert done["users_deleted"] == 1
+        assert done["drive_spaces"] == "skipped_until_drive_on"
+        assert ledger["summary_json"]["content_plan"] == plan
+
+        # Only the personal integration threads are gone, with their checkpoints.
+        assert await _thread_ids(live_conn, s) == before - personal
+        assert await _fetch(
+            live_conn, "SELECT 1 FROM checkpoints WHERE thread_id = %s", (s.own_personal,)
+        ) == []
+        # The member is gone; the transferred data stays the admin's.
+        assert await _fetch(live_conn, "SELECT 1 FROM users WHERE user_id = %s", (s.target,)) == []
+        assert await _fetch(
+            live_conn, "SELECT 1 FROM dalton_user_roles WHERE user_id = %s", (s.target,)
+        ) == []
+        owners = await _fetch(
+            live_conn,
+            "SELECT user_id FROM workspaces WHERE workspace_id = ANY(%s::uuid[])",
+            ([s.own_ws, s.home],),
+        )
+        assert [r["user_id"] for r in owners] == [s.admin, s.admin]
+        (auto,) = await _fetch(
+            live_conn,
+            "SELECT user_id, status, next_run_at FROM automations WHERE automation_id = %s::uuid",
+            (s.automation,),
+        )
+        assert (auto["user_id"], auto["status"]) == (s.admin, "active")
+        assert auto["next_run_at"] is not None
+        retire_runtime.manager.remove_computer_for_owner.assert_awaited_once()
+
+        # Store: nothing left under Dana's label; the memo 4e moved keeps its original.
+        assert await _store(live_conn, store_label(s.target)) == {}
+        ada_memos = await _store(live_conn, store_label(s.admin))
+        assert ada_memos[(f"{store_label(s.admin)}.memos", "q3")]["binary_ref"] == {
+            "key": s.memo_key
+        }
+        assert s.memo_key not in retire_runtime.deleted
+
+        # Objects: what a transferred thread or workspace names stays, row and all.
+        assert s.key[s.att_kept] not in retire_runtime.deleted
+        assert s.upload_key not in retire_runtime.deleted
+        assert s.key[s.att_pi] in retire_runtime.deleted
+        atts = await _fetch(
+            live_conn,
+            "SELECT attachment_id::text AS id FROM chat_attachments WHERE user_id = %s",
+            (s.target,),
+        )
+        assert {r["id"] for r in atts} == {s.att_kept}
+        assert await _fetch(
+            live_conn, "SELECT 1 FROM dalton_chat_file_uploads WHERE upload_id = %s", (s.upload,)
+        ) != []
+
+        # Personal skills and plugins are gone, the uploaded skill's archive with them.
+        for table in ("user_skills", "user_plugins"):
+            assert await _fetch(
+                live_conn, f"SELECT 1 FROM {table} WHERE user_id = %s", (s.target,)
+            ) == [], table
+        assert s.skill_key in retire_runtime.deleted
+
+        # Settled: no transfer claim takes it again.
+        assert await transfer_mod.claim_next_member_transfer(worker_id="w-357-after") is None
+
+        # The old UUID stays blocked (an /auth/sync in flight cannot recreate the
+        # account); the same email under a new UUID is not.
+        import src.dalton.database.member_removals as member_removals_db
+
+        assert await member_removals_db.get_active_removal_phase(s.target) == "completed"
+        assert (
+            await member_removals_db.get_active_removal_phase_by_email(f"{s.target}@example.com")
+            is None
+        )
+        assert await member_removals_db.get_active_removal_phase(str(uuid.uuid4())) is None
+    finally:
+        await _cleanup_retire(live_conn, s)
+
+
+async def test_retire_source_user_recipient_demoted_deletes_nothing(
+    live_conn: Any, seats: None, retire_runtime: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_sharing(monkeypatch, True)
+    s = await _seed_retire(live_conn)
+    try:
+        async with live_conn() as conn:
+            await conn.execute(
+                "UPDATE dalton_member_removals SET step = 'retire_source_user'"
+                " WHERE removal_id = %s::uuid",
+                (s.removal_id,),
+            )
+            await conn.execute(
+                "UPDATE dalton_user_roles SET tier = 'internal' WHERE user_id = %s", (s.admin,)
+            )
+        claimed = await transfer_mod.claim_next_member_transfer(worker_id="w-357-demoted")
+        assert claimed is not None
+        assert await transfer_mod.run_member_transfer_row(claimed) == "failed"
+        (ledger,) = await _fetch(
+            live_conn,
+            "SELECT step, summary_json, last_error FROM dalton_member_removals"
+            " WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+        assert ledger["step"] == "retire_source_user"
+        assert "no longer an active admin" in ledger["last_error"]
+        assert "content_plan" not in ledger["summary_json"]
+        assert await _fetch(live_conn, "SELECT 1 FROM users WHERE user_id = %s", (s.target,)) != []
+        assert len(await _store(live_conn, store_label(s.target))) == 3
+        assert retire_runtime.deleted == []
+        retire_runtime.manager.remove_computer_for_owner.assert_not_awaited()
+
+        # The step's own transaction checks again under the recipient's role row
+        # lock (a demotion after the runner's check): the plan is not frozen.
+        async with live_conn() as conn:
+            await conn.execute(
+                "UPDATE dalton_member_removals SET lease_expires_at = clock_timestamp()"
+                " + INTERVAL '60 seconds' WHERE removal_id = %s::uuid",
+                (s.removal_id,),
+            )
+        (row,) = await _fetch(
+            live_conn,
+            "SELECT removal_id::text AS removal_id, attempt_gen, target_user_id,"
+            " actor_user_id, step, summary_json FROM dalton_member_removals"
+            " WHERE removal_id = %s::uuid",
+            (s.removal_id,),
+        )
+        with pytest.raises(transfer_mod.RecipientInvalidError):
+            await transfer_mod._step_retire_source_user(row, lease_seconds=60)
+        assert await _fetch(live_conn, "SELECT 1 FROM users WHERE user_id = %s", (s.target,)) != []
+    finally:
+        await _cleanup_retire(live_conn, s)

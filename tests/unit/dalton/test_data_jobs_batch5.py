@@ -25,9 +25,7 @@ from src.dalton.data_jobs.container_runner import build_path_map
 from src.dalton.data_jobs.host_runner import DataTaskHostBridgeClient
 from src.dalton.data_jobs.manifest import load_data_task_manifest
 from src.dalton.data_jobs.runner_wrapper import (
-    TASK_NOTIFY_PAYLOAD_SOURCES,
     SecretRedactor,
-    _TASK_ID_PAYLOAD_SOURCE_ALIASES,
     persist_redacted_outbox,
     resolve_task_payload_source,
 )
@@ -530,10 +528,13 @@ def test_none_payload_source_ignores_stdout_trigger_fields(
         "hk-momentum",  # T86
         "model-availability-watch",  # T87
     }
-    assert {key for key, source in TASK_NOTIFY_PAYLOAD_SOURCES.items() if source == "none"} == none_jobs
-    assert {
-        key for key, source in _TASK_ID_PAYLOAD_SOURCE_ALIASES.items() if source == "none"
-    } == {"T42", "T58", "T9", "T34", "T60", "T84", "T85", "T86", "T87"}
+    manifest_tasks = load_data_task_manifest().tasks
+    payload_sources = {t.job_key: t.payload_source for t in manifest_tasks}
+    assert {key for key, source in payload_sources.items() if source == "none"} == none_jobs
+    assert {t.task_code for t in manifest_tasks if t.payload_source == "none"} == {
+        "T1", "T5", "T7", "T8", "T10", "T25", "T28", "T29",
+        "T42", "T58", "T9", "T34", "T60", "T84", "T85", "T86", "T87",
+    }
     batch4_jobs = {
         "e-watch-daily",
         "e-watch-intraday",
@@ -582,7 +583,7 @@ def test_none_payload_source_ignores_stdout_trigger_fields(
     assert staged_out.is_file()
     assert not staging.exists()
 
-    for job_key, source in TASK_NOTIFY_PAYLOAD_SOURCES.items():
+    for job_key, source in payload_sources.items():
         if source == "none" or job_key in {"semi-rescue-alert-am", "semi-rescue-alert-pm"}:
             continue
         assert resolve_task_payload_source(job_key) == source

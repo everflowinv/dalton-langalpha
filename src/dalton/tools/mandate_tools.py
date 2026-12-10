@@ -33,6 +33,7 @@ from src.dalton.deployment_credentials.store import (
     DeploymentSettingEncryptionUnavailableError,
     DeploymentSettingValidationError,
 )
+from src.dalton.knowledge.scenario_math import format_hurdle_pct
 from src.dalton.mandate import (
     UNDERWRITING_MANDATE_SETTING_KEY,
     MandateReadError,
@@ -65,7 +66,7 @@ MANDATE_FIELD_LABELS: dict[str, str] = {
     "min_total_return": "短期限最低总回报",
     "max_adverse_move_act_now": "立即行动时不利波动上限",
     "max_entry_distance": "等待买点时买点偏离上限",
-    "call_hurdle_annual": "看涨期权年化门槛",
+    "call_hurdle_annual": "做多高确信推荐年化门槛",
     "anchor_stale_days": "锚价过期天数",
     "anchor_stale_move": "锚价偏离过期幅度",
 }
@@ -76,7 +77,7 @@ _SCOPE_CHANGED_MESSAGE = "门槛在确认前已被修改，本次没有写入，
 def _fmt(field: str, value: Any) -> str:
     if field == "anchor_stale_days":
         return f"{int(value)} 天"
-    return f"{round(float(value) * 100, 2):g}%"
+    return format_hurdle_pct(value)
 
 
 def _confirm_token(scope_key: str, revision: int, stored: dict[str, Any], shown: dict[str, Any]) -> str:
@@ -104,16 +105,16 @@ def build_mandate_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
         config: RunnableConfig = None,
         tool_call_id: Annotated[str, InjectedToolCallId] = "",
     ) -> Command:
-        """查看或修改赔率门槛（判断论点赔率够不够时用的几条数字）。
+        """查看或修改赔率门槛（判断论点赔率是否达标的一组参数）。
 
-        - `get`：查看当前生效的门槛（按当前工作区的属主取值：内部成员与公司工作区用团队一套，外部成员的工作区用他自己的一套，没设过的项沿用团队值），并返回默认值、团队一套和（外部成员）自己的一套。
+        - `get`：查看当前生效的门槛（按当前工作区的属主取值：内部成员与公司工作区用团队一套，外部成员的工作区用其自己的一套，未设项沿用团队值），并返回默认值、团队一套及外部成员自己的一套（仅外部成员返回）。
         - `set`：只改 `values` 里给出的项，某项传 `null` 表示该项恢复默认（外部成员恢复为沿用团队值）。
         - `reset`：整套恢复默认（外部成员恢复为整套沿用团队值）。
-        - 修改范围：管理员改团队一套，外部成员改自己的一套；其他内部成员只能查看。修改会弹出确认卡片，展示改前 / 改后，用户确认后才写入。已保存的论点继续用保存时的门槛，下次更新论点时才用新门槛。
+        - 修改范围：管理员改团队一套，外部成员改自己的一套；其他内部成员只能查看。修改会弹出确认卡片，展示改前 / 改后，用户确认后才写入。已保存的论点版本保留保存时的门槛快照；论点下次更新时改用当前生效的门槛。
 
         Args:
             action: `"get"`、`"set"` 或 `"reset"`。
-            values: `set` 时要改的项（比例用小数，如 0.18 表示 18%）：`long_hurdle_annual`（多头年化要求回报）、`short_hurdle_annual`（空头年化要求跌幅）、`min_total_return`（短期限最低总回报）、`max_adverse_move_act_now`（立即行动时不利波动上限）、`max_entry_distance`（等待买点时买点偏离上限）、`call_hurdle_annual`（看涨期权年化门槛）、`anchor_stale_days`（锚价过期天数，整数 1–365）、`anchor_stale_move`（锚价偏离过期幅度）。
+            values: `set` 时要改的项（比例用小数，如 0.18 表示 18%）：`long_hurdle_annual`（多头年化要求回报）、`short_hurdle_annual`（空头年化要求跌幅）、`min_total_return`（短期限最低总回报）、`max_adverse_move_act_now`（立即行动时不利波动上限）、`max_entry_distance`（等待买点时买点偏离上限）、`call_hurdle_annual`（做多高确信推荐年化门槛）、`anchor_stale_days`（锚价过期天数，整数 1–365）、`anchor_stale_move`（锚价偏离过期幅度）。
 
         Returns:
             `get` 返回门槛数值；`set` / `reset` 返回改前、改后与写入结果。
@@ -203,7 +204,7 @@ def build_mandate_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
                     else f"{_fmt(k, after_eff[k])}（数值不变）"
                 )
                 if pinned:
-                    text += f"；将固定为明确设置，之后不再跟随{fallback_label}"
+                    text += f"；将固定为单独设置，之后不再跟随{fallback_label}"
                 elif released:
                     text += "；将恢复沿用团队值" if tier == "external" else "；将恢复使用默认值"
                 card_args[MANDATE_FIELD_LABELS[k]] = text

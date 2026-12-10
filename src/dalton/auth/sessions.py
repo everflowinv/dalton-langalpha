@@ -461,7 +461,7 @@ async def verify_local_session_active(
                                SELECT 1
                                FROM dalton_member_removals mr
                                WHERE mr.target_user_id = s.user_id
-                                 AND mr.phase IN ('transferring', 'sealed', 'trashed', 'purging', 'purged')
+                                 AND mr.phase IN ('transferring', 'sealed', 'trashed', 'purging', 'purged', 'completed')
                            ) AS member_access_revoked
                     FROM dalton_local_sessions s
                     JOIN dalton_local_credentials c ON c.user_id = s.user_id

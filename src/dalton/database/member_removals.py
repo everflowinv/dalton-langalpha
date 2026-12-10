@@ -21,12 +21,14 @@ ACTIVE_BLOCKING_PHASES: tuple[str, ...] = (
 ACTIVE_BLOCKING_PHASE_SET: frozenset[str] = frozenset(ACTIVE_BLOCKING_PHASES)
 
 # Phases that permanently or actively block access by target_user_id (UUID).
-# ``purged`` is included here so stale JWTs minted before purge remain rejected
-# forever, while email-based checks stay scoped to ACTIVE_BLOCKING_PHASES so a
-# new UUID with the same email can still join the roster and sign in.
+# ``purged`` and ``completed`` (a finished transfer, whose ``users`` row is gone)
+# are included here so stale JWTs and an ``/auth/sync`` already in flight stay
+# rejected forever, while email-based checks stay scoped to ACTIVE_BLOCKING_PHASES
+# so a new UUID with the same email can still join the roster and sign in.
 UUID_BLOCKING_PHASES: tuple[str, ...] = (
     *ACTIVE_BLOCKING_PHASES,
     "purged",
+    "completed",
 )
 UUID_BLOCKING_PHASE_SET: frozenset[str] = frozenset(UUID_BLOCKING_PHASES)
 
@@ -96,7 +98,8 @@ async def get_active_removal_phase(
 ) -> str | None:
     """Return the UUID-blocking removal phase for ``user_id``, or ``None`` if not blocked.
 
-    Includes ``purged`` so old tokens/JWTs for a purged UUID stay rejected
+    Includes ``purged`` and ``completed`` so old tokens/JWTs for a purged or
+    transferred-away UUID stay rejected
     indefinitely, while email lookups remain limited to active non-purged phases.
     """
     uid = str(user_id or "").strip()
@@ -109,8 +112,8 @@ async def get_active_removal_phase(
                 SELECT phase
                 FROM dalton_member_removals
                 WHERE target_user_id = %s
-                  AND phase IN ('transferring', 'sealed', 'trashed', 'purging', 'purged')
-                ORDER BY CASE WHEN phase = 'purged' THEN 1 ELSE 0 END ASC,
+                  AND phase IN ('transferring', 'sealed', 'trashed', 'purging', 'purged', 'completed')
+                ORDER BY CASE WHEN phase IN ('purged', 'completed') THEN 1 ELSE 0 END ASC,
                          updated_at DESC
                 LIMIT 1
                 """,
@@ -185,7 +188,7 @@ async def list_active_removal_identities(
                 """
                 SELECT target_user_id, email_snapshot, phase
                 FROM dalton_member_removals
-                WHERE phase IN ('transferring', 'sealed', 'trashed', 'purging', 'purged')
+                WHERE phase IN ('transferring', 'sealed', 'trashed', 'purging', 'purged', 'completed')
                 """
             )
             rows = await cur.fetchall() or []

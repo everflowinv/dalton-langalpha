@@ -25,6 +25,7 @@ from src.dalton.data_jobs.container_runner import (
     build_path_map,
     read_validated_run_json_metadata,
 )
+from src.dalton.data_jobs.manifest import discord_mirror_enabled
 from src.dalton.data_jobs.notification_payloads import (
     DataTaskArtifactError,
     DataTaskArtifactNotFoundError,
@@ -260,7 +261,7 @@ def _load_persisted_run_raw_outbox(
         return dict(disk_outbox)
 
     cleaned_key = str(job_key or "").strip()
-    if cleaned_key == "quantum-ew-monitor" or resolve_task_payload_source(cleaned_key) == "stdout_text":
+    if resolve_task_payload_source(cleaned_key) == "stdout_text":
         tail_str = str(log_tail or "").strip()
         if tail_str:
             parsed_obj = extract_last_json_object(tail_str)
@@ -452,8 +453,18 @@ async def _authorize_saved_report_in_tx(
     resolve_routes_fn: Callable[[str | None], Awaitable[dict[str, list[str]]]] | None = None,
     is_admin_fn: Callable[[str | None], Awaitable[bool]] | None = None,
 ) -> AuthorizedDataTaskTarget | None:
-    """Return a report decision, or None when this execution saved no report."""
+    """Return a saved card batch decision, or None when this run saved none.
+
+    A card push (``source="card_push"``) is checked first, then a saved report.
+    """
     from src.dalton.database.automation_reports import authorize_saved_report_target
+    from src.dalton.services.card_push import authorize_card_push_target
+
+    push_decision = await authorize_card_push_target(
+        cur, conn, run_id=execution_id, target=target
+    )
+    if push_decision is not None:
+        return _authorized_target_from_report(push_decision)
 
     decision = await authorize_saved_report_target(
         cur,
@@ -962,6 +973,7 @@ def _is_candidate_outer_delivery_row(
     if isinstance(row_payload, Mapping) and str(row_payload.get("source") or "") in {
         "automation_report",
         "automation_report_failure_alert",
+        "card_push",
     }:
         return row_target == requested_target.strip()
     if row_target in (requested_target.strip(), canonical_target_address.strip()):
@@ -1969,7 +1981,7 @@ async def load_authorized_data_task_artifact(
             run_artifacts_dir=run_art_dir,
         )
     except DataTaskArtifactNotFoundError:
-        if job_key != "us-etf-monthly-flows":
+        if not discord_mirror_enabled(job_key):
             raise
         mirror_target = etf_discord_mirror_plan_target(raw_outbox, run_art_dir)
         if mirror_target is None:

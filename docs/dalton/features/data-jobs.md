@@ -5,12 +5,12 @@
 ## 1. 总开关与架构边界
 
 - **总开关**：`src/dalton/dalton.yaml` 下的 `data_jobs.enabled` 控制调度循环要不要启动，目前是 `true`，最低空闲内存保护阈值 `min_free_mem_mb: 1280`。
-- **单任务默认安全阀**：登记在 `src/dalton/data_jobs/manifest.yaml` 里的任务（当前共 42 项）默认都以 `enabled: false` 合入。真正在不在生产跑，看数据库 `dalton_data_task_defs` 表的运行期开关，免得合一次代码就把新任务意外拉起来。
+- **单任务默认安全阀**：登记在 `plugins/dalton_data/data_jobs/manifest.yaml` 里的任务（当前共 42 项）默认都以 `enabled: false` 合入。真正在不在生产跑，看数据库 `dalton_data_task_defs` 表的运行期开关，免得合一次代码就把新任务意外拉起来。
 - **表结构**：迁移 `d029_data_tasks` 建了三张表——`dalton_data_task_defs`（任务定义同步）、`dalton_data_task_slot`（调度槽位防重）和 `dalton_data_task_runs`（执行历史与输出摘要）。
 
 ## 2. Manifest 字段契约（`DataTaskManifestEntry`）
 
-每条任务都在 `src/dalton/data_jobs/manifest.yaml` 里定义，由 `src/dalton/data_jobs/manifest.py:DataTaskManifestEntry` 校验加载：
+每条任务都在 `plugins/dalton_data/data_jobs/manifest.yaml` 里定义，由 `src/dalton/data_jobs/manifest.py:DataTaskManifestEntry` 校验加载。这个文件存在就读；核心发布包剔除了 `plugins/dalton_data/`，此时读核心自带的空清单 `src/dalton/data_jobs/manifest.yaml`。同目录的 `everflow_defaults.yaml`（通知目标等默认值）和 `workspace.dalton.yaml`（容器内工作目录）也是存在就读；临时任务容器以只读方式挂载这个目录。
 
 | 字段 | 含义与类型 | 用途说明 |
 |---|---|---|
@@ -26,6 +26,17 @@
 | `secret_names` / `env` | 要注入的 Vault 密钥名列表与明文环境字典 | URL 等非敏感环境声明在 `env` 里 |
 | `freeze_paths` | 产物冻结路径 glob 列表 | 任务跑完后核对关键数据和 HTML 输出 |
 | `notify_enabled` / `enabled` | 默认通知开关与初始启用状态 | 控制跑完要不要发通知、要不要自动排期 |
+| `payload_source` | `"outbox_file"`（默认）\| `"stdout_json"` \| `"stdout_markdown"` \| `"stdout_text"` \| `"none"` | 通知内容从哪取：脚本写的 outbox 文件、标准输出里的 JSON / Markdown / 纯文本；`"none"` 表示不从标准输出取通知内容（脚本自己写出的 outbox 仍会读取；发不发由 `notify_enabled` 等决定） |
+| `text_attachments` | 列表，取值 `".md"`、`".txt"`（默认空） | 通知可附带的非图片文件类型；图片总是可以附带 |
+| `evaluator` | `"bbg_data_pull"` \| `"cn_leverage"` \| `"megacap_relative_signal"` \| `"sentiment_dashboard"` \| `null`（默认） | 退出码 0 之后再做的成败核对，实现登记在 `src/dalton/data_jobs/evaluators.py`；留空时退出码 0 即成功 |
+| `host_command` | `"manifest"`（默认）\| `"bridge"` | `runner="host"` 时由谁定命令：默认把清单的 `command_argv` 和 `cwd` 发给宿主机桥接；`"bridge"` 让桥接跑它内置的命令 |
+| `monitor_panels` | 面板列表（默认空），每项含 `slug`、`title`、`category`、`rel_dir` 等 | 任务跑完后发布哪些看板面板，字段见 [monitors.md](./monitors.md) §3 |
+| `monitor_failure_state_dir` | 数据目录下的相对路径 \| `null`（默认） | 面板发布失败时，从这个目录的 `index_meta.json`、`status.json` 读出数据日期与失败原因，补进失败提示 |
+| `message_builder` | 拼装器名 \| `null`（默认） | 把运行输出拼成要发的消息。核心提供 `"plain_text"`、`"announce_stdout"`（`src/dalton/data_jobs/batch3_messages.py:MESSAGE_BUILDERS`）；部署在清单旁的 `builders.py` 里登记自己的拼装器和发送后写回（`MESSAGE_BUILDERS`、`DELIVERY_WRITEBACKS`），核心按文件路径加载并合并。留空时按 `payload_source` 取到的内容原样发送 |
+| `message_target` | `{channel: "discord" \| "feishu", env: <设置名>}` \| `null` | 拼好的消息发到哪：`env` 写保存目标编号的设置名，取值依次读环境变量、工作区 `config/data_tasks.env`、部署默认值 `everflow_defaults.yaml` |
+| `discord_mirror` | 布尔（默认 `false`） | 主消息发出后，再把本次运行快照里的 Discord 副本（`writeback/etf_mirror.json`）发到快照记录的目标 |
+
+清单顶层的 `forwarded_env`（设置名列表）与各任务 `message_target.env` 一起，转发进临时任务容器；核心自己转发的设置名见 `task_config.CORE_DATA_TASK_KEY_SPECS`。
 
 ## 3. 容器执行器与宿主机执行器
 

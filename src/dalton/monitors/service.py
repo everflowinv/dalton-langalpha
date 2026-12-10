@@ -26,6 +26,7 @@ from src.dalton.auth_guards import (
 )
 from src.dalton.capabilities import CapabilityId, has_capability
 from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID, is_company_system_user
+from src.dalton.data_jobs.manifest import find_manifest_entry
 from src.dalton.monitors import db as monitor_db
 from src.dalton.monitors import verify as monitor_verify
 from src.dalton.monitors.data_job_registry import (
@@ -2469,10 +2470,12 @@ def _enrich_monitor_publish_failure_message(
     such as per-index actual data dates and missing-constituent failure reasons."""
     raw = str(failure_reason or "").strip()
     is_bare_exit = not raw or raw.startswith("exit_code_")
-    if job_key != "hk-momentum" or data_root is None:
+    entry = find_manifest_entry(job_key)
+    state_rel = entry.monitor_failure_state_dir if entry is not None else None
+    if not state_rel or data_root is None:
         return raw or terminal_status
 
-    st_dir = Path(data_root) / "state" / "monitor-feeds" / "hk_momentum"
+    st_dir = Path(data_root) / state_rel
     meta = _read_json_if_exists(st_dir / "index_meta.json") or {}
     status_doc = _read_json_if_exists(st_dir / "status.json") or {}
 

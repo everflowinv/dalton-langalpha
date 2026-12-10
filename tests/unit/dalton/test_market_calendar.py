@@ -294,10 +294,11 @@ def test_t5_cn_leverage_evaluator_uses_cn_trading_day_across_2027_holidays(
 ) -> None:
     """T5 (`cn-leverage-daily`) freshness check uses CN previous trading day across 2027 holidays."""
     from src.dalton.data_jobs.evaluators import (
-        T5_JOB_KEY,
         TaskEvaluationContext,
         evaluate_task_run,
     )
+
+    T5_JOB_KEY = "cn-leverage-daily"
 
     state_dir = tmp_path / "state" / "cn-leverage"
     state_dir.mkdir(parents=True, exist_ok=True)

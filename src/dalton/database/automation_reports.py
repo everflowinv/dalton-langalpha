@@ -52,7 +52,13 @@ from src.dalton.data_jobs.notification_payloads import (
     is_feishu_card_within_envelope,
     split_feishu_card_to_chunks,
 )
-from src.dalton.notify.card_normalize import normalize_feishu_cards
+from src.dalton.channel_targets import parse_channel_target
+from src.dalton.company_identity import is_company_system_user
+from src.dalton.channels.card_sender import (
+    ChannelCardSender,
+    card_sender_for,
+    card_senders,
+)
 from src.dalton.notify.card_validate import (
     format_feishu_rejection_reason,
     parse_feishu_rejection_error,
@@ -877,38 +883,9 @@ def prepare_automation_report_content(
             "expected_item_count": 1,
         }, None
     assert card_list is not None
-    if len(card_list) == 1 and isinstance(card_list[0], list):
-        card_list = card_list[0]
-    if not card_list or len(card_list) > MAX_CARDS:
-        return None, "invalid_card"
-    stored: list[dict[str, Any]] = []
-    for item in card_list:
-        if not isinstance(item, Mapping):
-            return None, "invalid_card"
-        copied = deepcopy(dict(item))
-        if _validate_card(copied):
-            return None, "invalid_card"
-        if is_feishu_card_within_envelope(copied):
-            stored.append(copied)
-        else:
-            try:
-                chunks = split_feishu_card_to_chunks(copied)
-            except DataTaskNotificationError as exc:
-                return None, exc.code or "card_limit_exceeded"
-            for chunk in chunks:
-                if _validate_card(chunk):
-                    return None, "invalid_card"
-                stored.append(chunk)
-    if not stored or len(stored) > MAX_CARDS:
-        return None, "invalid_card"
-    try:
-        encoded = json.dumps(
-            stored, ensure_ascii=False, separators=(",", ":")
-        ).encode("utf-8")
-    except (TypeError, ValueError):
-        return None, "invalid_card"
-    if len(encoded) > MAX_CARD_JSON_BYTES:
-        return None, "content_too_large"
+    stored, card_err = prepare_card_batch(card_list, report_card_sender())
+    if card_err or stored is None:
+        return None, card_err or "invalid_card"
     digest = automation_report_content_sha256(
         profile=profile,
         content_kind="cards",
@@ -922,6 +899,52 @@ def prepare_automation_report_content(
         "content_sha256": digest,
         "expected_item_count": len(stored),
     }, None
+
+
+def prepare_card_batch(
+    card_list: Sequence[Any],
+    sender: ChannelCardSender | None,
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Check one card batch against ``sender`` and the batch limits; split oversized cards.
+
+    Returns ``(stored_cards, None)`` or ``(None, code)``. Shared by saved
+    reports and card pushes so both store the same bytes.
+    """
+    if len(card_list) == 1 and isinstance(card_list[0], list):
+        card_list = card_list[0]
+    if not card_list or len(card_list) > MAX_CARDS:
+        return None, "invalid_card"
+    if sender is None:
+        return None, "invalid_card"
+    stored: list[dict[str, Any]] = []
+    for item in card_list:
+        if not isinstance(item, Mapping):
+            return None, "invalid_card"
+        copied = deepcopy(dict(item))
+        if _validate_card(copied, sender):
+            return None, "invalid_card"
+        if is_feishu_card_within_envelope(copied):
+            stored.append(copied)
+        else:
+            try:
+                chunks = split_feishu_card_to_chunks(copied)
+            except DataTaskNotificationError as exc:
+                return None, exc.code or "card_limit_exceeded"
+            for chunk in chunks:
+                if _validate_card(chunk, sender):
+                    return None, "invalid_card"
+                stored.append(chunk)
+    if not stored or len(stored) > MAX_CARDS:
+        return None, "invalid_card"
+    try:
+        encoded = json.dumps(
+            stored, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return None, "invalid_card"
+    if len(encoded) > MAX_CARD_JSON_BYTES:
+        return None, "content_too_large"
+    return stored, None
 
 
 def aggregate_report_delivery(
@@ -983,6 +1006,7 @@ async def submit_automation_report(
     resolve_targets_fn: Callable[[str | None], Awaitable[list[str]]] | None = None,
     resolve_routes_fn: Callable[[str | None], Awaitable[dict[str, list[str]]]] | None = None,
     is_admin_fn: Callable[[str | None], Awaitable[bool]] | None = None,
+    continues_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Register one report batch, or return the immutable batch already saved.
 
@@ -990,6 +1014,8 @@ async def submit_automation_report(
     stores nothing. ``no``, ``no_change``, and ``no-change`` store nothing.
     The same body submitted by a later running execution of the same task
     returns the first payload and the first target snapshot.
+    ``continues_run_id`` is the execution's recorded run when this turn is a
+    retry or approval resume of it (``_identity_code``).
     """
     action = "submit"
     identity = _clean_identity(
@@ -999,6 +1025,7 @@ async def submit_automation_report(
         run_id=run_id,
         automation_id=automation_id,
         execution_id=execution_id,
+        continues_run_id=continues_run_id,
     )
     early = _early_identity_code(identity)
     if early:
@@ -1106,6 +1133,25 @@ async def submit_automation_report(
                         lock=True,
                     )
                     upgrade_delete_ids: list[str] = []
+                    if not existing:
+                        resent = await _load_resent_card_push_rows(
+                            cur,
+                            automation_id=str(row["automation_id"]),
+                            report_run_id=cleaned_run,
+                        )
+                        if resent:
+                            resent_result = _resent_in_chat_result(
+                                resent,
+                                report_run_id=cleaned_run,
+                                profile=str(parsed["profile"]),
+                            )
+                            if resent_result["content_sha256"] != prepared["content_sha256"]:
+                                return _error(
+                                    action,
+                                    "content_conflict",
+                                    "This report_run_id was already resent from a chat with a different body.",
+                                )
+                            return resent_result
                     if existing:
                         if _same_saved_body(
                             existing,
@@ -1311,6 +1357,7 @@ async def read_automation_report_status(
     execution_id: str,
     report_run_id: str,
     conn: Any = None,
+    continues_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Read one saved batch for a running execution of the same task and owner.
 
@@ -1325,6 +1372,7 @@ async def read_automation_report_status(
         run_id=run_id,
         automation_id=automation_id,
         execution_id=execution_id,
+        continues_run_id=continues_run_id,
     )
     early = _early_identity_code(identity)
     if early:
@@ -1350,6 +1398,22 @@ async def read_automation_report_status(
                     lock=False,
                 )
                 if not existing:
+                    resent = await _load_resent_card_push_rows(
+                        cur,
+                        automation_id=str(row["automation_id"]),
+                        report_run_id=cleaned_run,
+                    )
+                    if resent:
+                        parsed, _ = parse_report_profile(row.get("metadata"))
+                        result = _resent_in_chat_result(
+                            resent,
+                            report_run_id=cleaned_run,
+                            profile=str((parsed or {}).get("profile") or ""),
+                            action=action,
+                        )
+                        result["found"] = True
+                        result.pop("created", None)
+                        return result
                     return {
                         "ok": True,
                         "action": action,
@@ -1385,9 +1449,13 @@ def _target_allowed(target: str, *, outcome: str) -> bool:
     if any(ch.isspace() for ch in target):
         return False
     if outcome == "cards":
-        return bool(
-            _FEISHU_CHAT_TARGET_RE.fullmatch(target)
-            or _FEISHU_USER_TARGET_RE.fullmatch(target)
+        # Saved card targets are canonical and use the report card sender.
+        # Whether that channel is on is checked when sending.
+        parsed = parse_channel_target(target)
+        return (
+            parsed is not None
+            and parsed.canonical == target
+            and _report_card_sender_for(parsed) is not None
         )
     if outcome in ("text", "failure_text"):
         return bool(
@@ -1509,14 +1577,26 @@ def _outcome_targets(profile: Mapping[str, Any], content_kind: str) -> list[str]
     return list(raw)
 
 
-def _validate_card(card: Mapping[str, Any]) -> str | None:
-    if card.get("schema") != "2.0":
-        return "invalid_card"
-    body = card.get("body")
-    if not isinstance(body, Mapping):
-        return "invalid_card"
-    elements = body.get("elements")
-    if not isinstance(elements, list) or not elements:
+def report_card_sender() -> ChannelCardSender | None:
+    """The card sender whose format ``automation_report`` cards use.
+
+    Always the first sender registered in the capability table, so profile
+    checks, card preparation and delivery items agree on one format. It does
+    not depend on the channel switch; sending does. When a second card channel
+    needs report cards, pick the sender by target instead.
+    """
+    senders = card_senders(enabled_only=False)
+    return senders[0] if senders else None
+
+
+def _report_card_sender_for(target: Any) -> ChannelCardSender | None:
+    """``target``'s card sender when it is the report card sender, else ``None``."""
+    sender = card_sender_for(target, enabled_only=False)
+    return sender if sender is not None and sender is report_card_sender() else None
+
+
+def _validate_card(card: Mapping[str, Any], sender: ChannelCardSender) -> str | None:
+    if not sender.is_card(card):
         return "invalid_card"
     return _scan_value(card)
 
@@ -1579,8 +1659,9 @@ def _clean_identity(
     run_id: str,
     automation_id: str,
     execution_id: str,
+    continues_run_id: str | None = None,
 ) -> dict[str, str]:
-    return {
+    identity = {
         "user_id": str(user_id or "").strip(),
         "workspace_id": str(workspace_id or "").strip(),
         "thread_id": str(thread_id or "").strip(),
@@ -1588,6 +1669,10 @@ def _clean_identity(
         "automation_id": str(automation_id or "").strip(),
         "execution_id": str(execution_id or "").strip(),
     }
+    continues = str(continues_run_id or "").strip()
+    if continues:
+        identity["continues_run_id"] = continues
+    return identity
 
 
 def _early_identity_code(identity: Mapping[str, str]) -> str | None:
@@ -1619,10 +1704,13 @@ def _identity_code(row: Mapping[str, Any] | None, identity: Mapping[str, str]) -
     row_thread = str(row.get("conversation_thread_id") or "").strip().lower()
     if not row_thread or row_thread != identity["thread_id"].lower():
         return "thread_mismatch"
+    # A retry or approval resume of the execution's run reports for it after
+    # the firing settled: the row still names the run it continues.
+    continues = identity.get("continues_run_id")
     row_run = str(row.get("conversation_response_id") or "").strip().lower()
-    if not row_run or row_run != identity["run_id"].lower():
+    if not row_run or row_run != (continues or identity["run_id"]).lower():
         return "run_mismatch"
-    if str(row.get("status") or "").strip().lower() != "running":
+    if not continues and str(row.get("status") or "").strip().lower() != "running":
         return "execution_not_running"
     return None
 
@@ -1663,7 +1751,10 @@ def _normalized_cards_digest(
 ) -> str | None:
     if not profile or not cards:
         return None
-    normalized_cards, _ = normalize_feishu_cards(cards)
+    sender = report_card_sender()
+    if sender is None:
+        return None
+    normalized_cards = sender.prepare_cards(cards).cards
     if len(normalized_cards) == 1 and isinstance(normalized_cards[0], list):
         normalized_cards = normalized_cards[0]
     if not normalized_cards or not all(isinstance(card, Mapping) for card in normalized_cards):
@@ -1998,6 +2089,85 @@ async def _load_report_rows(
     return [dict(row) for row in fetched if isinstance(row, Mapping)]
 
 
+async def _load_resent_card_push_rows(
+    cur: Any,
+    *,
+    automation_id: str,
+    report_run_id: str,
+) -> list[dict[str, Any]]:
+    """Rows of a card push that already resent this report run from a chat."""
+    await cur.execute(
+        """
+        SELECT delivery_id::text AS delivery_id,
+               execution_id,
+               automation_id,
+               user_id,
+               channel,
+               target,
+               status,
+               error_code,
+               attempt_count,
+               payload_json
+        FROM dalton_notify_deliveries
+        WHERE COALESCE(payload_json->>'source', '') = 'card_push'
+          AND lower(COALESCE(payload_json->>'origin_automation_id', '')) = lower(%s)
+          AND COALESCE(payload_json->>'origin_report_run_id', '') = %s
+        ORDER BY target ASC, delivery_id ASC
+        """,
+        (automation_id, report_run_id),
+    )
+    fetched = await cur.fetchall()
+    if not isinstance(fetched, list):
+        return []
+    return [dict(r) for r in fetched if isinstance(r, Mapping)]
+
+
+def _resent_in_chat_result(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    report_run_id: str,
+    profile: str,
+    action: str = "submit",
+) -> dict[str, Any]:
+    """The run's report was already resent from a chat: report that push, send nothing.
+
+    ``content_sha256`` is the push's cards hashed under this report's
+    ``profile``, so callers can compare it with the body they meant to send.
+    No ``execution_id`` is returned, so the caller does not dispatch; the
+    original execution's delivery state is left as it is.
+    """
+    view = report_status_view(rows)
+    payload = view.get("payload") if isinstance(view.get("payload"), Mapping) else {}
+    cards = payload.get("cards")
+    digest = (
+        automation_report_content_sha256(
+            profile=profile,
+            content_kind="cards",
+            cards=cards,
+            failure_text=None,
+        )
+        if isinstance(cards, list) and cards
+        else ""
+    )
+    return {
+        "ok": True,
+        "action": action,
+        "quiet": False,
+        "code": "resent_in_chat",
+        "report_run_id": report_run_id,
+        "profile": profile,
+        "push_id": str(rows[0].get("execution_id") or "") if rows else "",
+        "content_kind": view.get("content_kind", ""),
+        "content_sha256": digest,
+        "delivery_confirmed": bool(view.get("delivery_confirmed")),
+        "status": view.get("status"),
+        "targets": view.get("targets", []),
+        "results": view.get("results", []),
+        "payload": payload,
+        "created": False,
+    }
+
+
 async def _execution_has_other_report(
     cur: Any,
     *,
@@ -2161,9 +2331,14 @@ async def _authorize_all_targets(
             if parsed is None:
                 return None, "profile_invalid"
             platform, kind, ident = parsed
+            if kind == "group" and include_chat_targets is False:
+                return None, "unit_managed_dm_only"
+            if is_company_system_user(owner_user_id):
+                # A company task has no channel accounts of its own: its
+                # admin-set task-row route (checked above) is the grant, as
+                # for its completion notices.
+                continue
             if kind == "group":
-                if include_chat_targets is False:
-                    return None, "unit_managed_dm_only"
                 ok_group, _group_err, _name = await _verify_group_target_deliverable(
                     cur,
                     user_id=owner_user_id,
@@ -2185,12 +2360,16 @@ async def _authorize_all_targets(
 
 def native_items_from_report_payload(
     payload: Mapping[str, Any],
+    *,
+    target: str | None = None,
 ) -> tuple[list[dict[str, Any]] | None, str | None]:
     """Return ordered native items copied from a saved report payload.
 
-    Cards stay in stored order and carry no images and no artifact. A text
-    report and a failure text are each one text item. The digest is not
-    rebuilt from jsonb.
+    Cards stay in stored order and carry no images and no artifact; their item
+    kind comes from ``target``'s registered card sender (``invalid_target``
+    when no channel registers one, or when it is not the report card sender).
+    A text report and a failure text are each one text item. The digest is
+    not rebuilt from jsonb.
     """
     if not is_automation_report_payload(payload):
         return None, "payload_invalid"
@@ -2204,6 +2383,10 @@ def native_items_from_report_payload(
         cards = payload.get("cards")
         if not isinstance(cards, list) or not cards or expected != len(cards):
             return None, "payload_invalid"
+        # The channel switch is enforced at delivery, not here.
+        sender = _report_card_sender_for(target) if target else None
+        if sender is None:
+            return None, "invalid_target"
         items: list[dict[str, Any]] = []
         for index, card in enumerate(cards):
             if not isinstance(card, Mapping):
@@ -2211,7 +2394,7 @@ def native_items_from_report_payload(
             items.append(
                 {
                     "item_index": index,
-                    "kind": "feishu_card",
+                    "kind": sender.card_item_kind,
                     "card": deepcopy(dict(card)),
                     "images": [],
                 }
@@ -3534,7 +3717,9 @@ async def _authorize_failure_alert_row(
                 code=reason or "toggle_off",
                 message="Current notification settings do not allow this failure recipient.",
             )
-        if target_kind == "group":
+        if is_company_system_user(owner_user_id):
+            pass  # The company task's task-row route is the grant (``_authorize_all_targets``).
+        elif target_kind == "group":
             ok_group, group_err, _name = await channel_gateway_db._verify_group_target_deliverable(
                 cur,
                 user_id=owner_user_id,
@@ -3754,7 +3939,7 @@ async def authorize_saved_report_target(
             code="owner_mismatch",
             message="Saved report owner does not match the delivery row.",
         )
-    items, item_err = native_items_from_report_payload(payload)
+    items, item_err = native_items_from_report_payload(payload, target=cleaned_target)
     if item_err or items is None:
         return _deny_report(
             status="failed",
@@ -3903,7 +4088,9 @@ async def authorize_saved_report_target(
                 code=skip_code,
                 message="Current notification settings do not allow this saved target.",
             )
-        if target_kind == "group":
+        if is_company_system_user(owner_user_id):
+            pass  # The company task's task-row route is the grant (``_authorize_all_targets``).
+        elif target_kind == "group":
             ok_group, group_err, _name = await channel_gateway_db._verify_group_target_deliverable(
                 cur,
                 user_id=owner_user_id,

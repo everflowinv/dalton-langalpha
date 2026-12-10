@@ -10,7 +10,6 @@ Keep this module stdlib-only so both backend code and standalone helpers can imp
 
 from __future__ import annotations
 
-import importlib.util
 import os
 from pathlib import Path
 from typing import Mapping
@@ -18,27 +17,12 @@ from typing import Mapping
 GENERIC_CONTAINER_HOME = "/home/dalton"
 GENERIC_WORKSPACE_DIR = "/workspace"
 WORKSPACE_PLACEHOLDER = "${DALTON_DATA_TASK_WORKSPACE}"
-_EVERFLOW_WORKSPACE_OVERLAY = Path(__file__).resolve().parent / "workspace.dalton.yaml"
-_EVERFLOW_DEFAULTS_FILE = Path(__file__).resolve().parent / "everflow_defaults.yaml"
-
-
-def _is_everflow_profile() -> bool:
-    try:
-        from src.dalton.profile import DeploymentProfile, resolve_profile
-
-        return resolve_profile() is DeploymentProfile.EVERFLOW
-    except ImportError:
-        profile_path = Path(__file__).resolve().parents[1] / "profile.py"
-        if not profile_path.is_file():
-            return False
-        spec = importlib.util.spec_from_file_location("_dalton_profile_standalone", profile_path)
-        if spec is None or spec.loader is None:
-            return False
-        profile_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(profile_mod)
-        return profile_mod.resolve_profile() is profile_mod.DeploymentProfile.EVERFLOW
-    except Exception:
-        return False
+# Deployment-specific data-task files live with the deployment's data plugin, which
+# Standalone Core releases strip (scripts/standalone/release_exclusions.py); each file
+# is read when it exists.
+DEPLOYMENT_DATA_JOBS_DIR = Path(__file__).resolve().parents[3] / "plugins" / "dalton_data" / "data_jobs"
+_EVERFLOW_WORKSPACE_OVERLAY = DEPLOYMENT_DATA_JOBS_DIR / "workspace.dalton.yaml"
+_EVERFLOW_DEFAULTS_FILE = DEPLOYMENT_DATA_JOBS_DIR / "everflow_defaults.yaml"
 
 
 def _read_simple_yaml_mapping(yaml_path: Path) -> dict[str, str]:
@@ -60,24 +44,17 @@ def _read_simple_yaml_mapping(yaml_path: Path) -> dict[str, str]:
 
 
 def _read_everflow_workspace_overlay() -> dict[str, str]:
-    """Read optional Everflow-only ``workspace.dalton.yaml`` when profile is Everflow."""
-    if not _is_everflow_profile():
-        return {}
+    """Read the deployment's ``workspace.dalton.yaml`` when it exists."""
     return _read_simple_yaml_mapping(_EVERFLOW_WORKSPACE_OVERLAY)
 
 
 def load_everflow_data_task_defaults() -> dict[str, str]:
-    """Load Everflow-only ``everflow_defaults.yaml`` when ``src.dalton.profile`` is Everflow.
-
-    Under ``core`` profile this always returns an empty dict and never reads the file.
-    """
-    if not _is_everflow_profile():
-        return {}
+    """Load the deployment's ``everflow_defaults.yaml``; empty when the file is absent (Core)."""
     return _read_simple_yaml_mapping(_EVERFLOW_DEFAULTS_FILE)
 
 
 def get_everflow_data_task_default(key: str) -> str:
-    """Return the Everflow-only default for ``key``, or ``""`` under Core / when unset."""
+    """Return the deployment default for ``key``, or ``""`` when the file or key is absent."""
     return load_everflow_data_task_defaults().get(key, "").strip()
 
 
@@ -100,44 +77,19 @@ def resolve_default_workspace_dir() -> str:
 DEFAULT_CONTAINER_HOME = resolve_default_container_home()
 DEFAULT_WORKSPACE_DIR = resolve_default_workspace_dir()
 
-# Required Everflow data-task keys. Each tuple is `(canonical_key, alias1, alias2, ...)`.
-REQUIRED_EVERFLOW_KEY_SPECS: tuple[tuple[str, ...], ...] = (
-    ("DALTON_DATA_TASK_BBG_HOST", "DALTON_BBG_HOST"),
-    ("DALTON_DATA_TASK_BBG_CSV_REMOTE", "DALTON_BBG_CSV_REMOTE"),
-    ("DALTON_DATA_TASK_BBG_XLSX_REMOTE", "DALTON_BBG_XLSX_REMOTE"),
-    ("DALTON_DATA_TASK_BBG_REFRESH_CMD", "DALTON_BBG_REFRESH_CMD"),
-    ("DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID", "DALTON_FEISHU_TRACKING_CHAT_ID"),
-    ("DALTON_DATA_TASK_FEISHU_SEMI_CHAT_ID", "DALTON_FEISHU_SEMI_CHAT_ID"),
-    ("DALTON_DATA_TASK_FEISHU_ASIA_TARGET", "DALTON_FEISHU_ASIA_TARGET"),
-    ("DALTON_DATA_TASK_FEISHU_MEGACAP_TARGET", "DALTON_MEGACAP_FEISHU_TARGET"),
-    (
-        "DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID",
-        "DALTON_SENTIMENT_DIGEST_CHAT_ID",
-        "SENTIMENT_DIGEST_CHAT_ID",
-    ),
-    ("DALTON_DATA_TASK_FEISHU_A_SHARE_DM_TARGET",),
-    ("DALTON_DATA_TASK_DISCORD_DM_TARGET",),
-    ("DALTON_DATA_TASK_DISCORD_DEV_CHANNEL",),
-    ("DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL",),
+# Data-task keys every deployment forwards into task containers (canonical key first,
+# then aliases). Keys only a deployment's own tasks read are declared in its task
+# manifest (``forwarded_env`` and each task's ``message_target.env``).
+CORE_DATA_TASK_KEY_SPECS: tuple[tuple[str, ...], ...] = (
     ("DALTON_SEC_USER_AGENT", "DALTON_DATA_TASK_SEC_USER_AGENT", "SEC_USER_AGENT"),
-    ("DALTON_DATA_TASK_GS_PB_PYTHON",),
-)
-
-# Optional data-task keys (including custom config file path) forwarded into task containers.
-OPTIONAL_DATA_TASK_KEY_SPECS: tuple[tuple[str, ...], ...] = (
     ("DALTON_DATA_TASKS_CONFIG",),
     ("DALTON_DATA_TASK_LEGACY_WORKSPACE_PREFIX",),
     ("DALTON_DATA_TASK_OPENCLAW_CONFIG", "DALTON_OPENCLAW_CONFIG"),
-    ("DALTON_DATA_TASK_CHINA_2C_UNIVERSE_DIR",),
 )
 
-# Flat ordered tuple of every key (canonical + alias) forwarded into task containers.
+# Flat ordered tuple of every Core key (canonical + alias) forwarded into task containers.
 CONTAINER_FORWARDED_DATA_TASK_ENV_KEYS: tuple[str, ...] = tuple(
-    dict.fromkeys(
-        key
-        for group in (*REQUIRED_EVERFLOW_KEY_SPECS, *OPTIONAL_DATA_TASK_KEY_SPECS)
-        for key in group
-    )
+    dict.fromkeys(key for group in CORE_DATA_TASK_KEY_SPECS for key in group)
 )
 
 
@@ -282,13 +234,15 @@ def collect_container_data_task_env(
     container_workspace_dir: Path | None = None,
 ) -> dict[str, str]:
     """Extract all non-empty data-task configuration keys to forward into a task container."""
+    from src.dalton.data_jobs.manifest import manifest_forwarded_env_keys
+
     src = os.environ if env_source is None else env_source
     forwarded: dict[str, str] = {}
     for profile_key in ("APP_ENV", "DALTON_PROFILE"):
         pval = str(src.get(profile_key) or "").strip()
         if pval:
             forwarded[profile_key] = pval
-    for key in CONTAINER_FORWARDED_DATA_TASK_ENV_KEYS:
+    for key in dict.fromkeys((*CONTAINER_FORWARDED_DATA_TASK_ENV_KEYS, *manifest_forwarded_env_keys())):
         val = str(src.get(key) or "").strip()
         if not val:
             continue

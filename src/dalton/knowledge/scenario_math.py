@@ -32,6 +32,11 @@ def _mandate_value(value: float | None, key: str) -> float:
     return float(value) if value is not None else _mandate_defaults()[key]
 
 
+def format_hurdle_pct(value: float) -> str:
+    """A hurdle rate as the settings page shows it: up to two decimals, no trailing zeros (25.4%, 15%)."""
+    return f"{round(float(value) * 100, 2):g}%"
+
+
 def _to_float(val: Any, default: float = 0.0) -> float:
     if val is None or isinstance(val, bool):
         return default
@@ -807,7 +812,7 @@ def check_entry_band(
         distance = abs(mid - p0) / p0
         if distance > max_entry_distance + EPSILON:
             errors.append(
-                f"`house_view.entry_band` 中点与基准股价 `underwriting.anchor.price` 的偏离度为 {distance:.2%}，超过上限 {max_entry_distance:.0%}"
+                f"`house_view.entry_band` 中点与基准股价 `underwriting.anchor.price` 的偏离度为 {distance:.2%}，超过上限 {format_hurdle_pct(max_entry_distance)}"
             )
 
     if stance == "long":

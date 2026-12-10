@@ -76,7 +76,8 @@ export const OPS_ALERT_TARGETS_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 export const OPS_ALERT_TARGETS_CACHE_FILENAME = "ops-alerts.targets-cache.json";
 const DEFAULT_TEST_MESSAGE_TEXT =
   "Dalton 运维通知测试：该接收位置可正常接收系统与任务异常告警。";
-const ALLOWED_TEST_BODY_KEYS = new Set(["target", "text"]);
+// The test message body is fixed here; callers name only the target.
+const ALLOWED_TEST_BODY_KEYS = new Set(["target"]);
 
 const FEISHU_CHAT_TARGET_RE = /^feishu:chat:oc_[A-Za-z0-9_-]{3,128}$/;
 const FEISHU_USER_TARGET_RE = /^feishu:user:ou_[A-Za-z0-9_-]{3,128}$/;
@@ -843,28 +844,11 @@ export async function handleOpsAlertTest(options: {
       },
     };
   }
-  let text = DEFAULT_TEST_MESSAGE_TEXT;
-  if (options.body.text !== undefined) {
-    if (
-      typeof options.body.text !== "string" ||
-      options.body.text.trim().length === 0
-    ) {
-      return {
-        status: 400,
-        data: {
-          ok: false,
-          code: "invalid_request",
-          message: "text must be a non-empty string.",
-        },
-      };
-    }
-    text = options.body.text.trim();
-  }
   if (typeof options.sendPlainText !== "function") {
     return invalidConfig();
   }
   try {
-    const sent = await options.sendPlainText(target, text);
+    const sent = await options.sendPlainText(target, DEFAULT_TEST_MESSAGE_TEXT);
     return {
       status: 200,
       data: {
