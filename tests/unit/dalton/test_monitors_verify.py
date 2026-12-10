@@ -54,6 +54,9 @@ from src.server.services.artifacts.reader import Reader
 from src.server.services.artifacts.snapshot import Snapshot
 from src.server.utils.api import get_current_user_id
 
+# Panels the deployment manifest declares for this task (plugins/dalton_data/data_jobs/manifest.yaml).
+SENTIMENT_DASHBOARD_JOB_KEY = "sentiment-dashboard-refresh"
+
 NOW = datetime(2026, 11, 27, 10, 0, 0, tzinfo=UTC)
 MONITOR_ID = "70000000-0000-4000-8000-000000000001"
 ARTIFACT_ID = "71000000-0000-4000-8000-000000000001"
@@ -843,7 +846,7 @@ def test_sentiment_dashboard_evaluator_and_kweb_no_upload_failure(
 
     res_ok = evaluate_task_run(
         TaskEvaluationContext(
-            job_key=data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY,
+            job_key=SENTIMENT_DASHBOARD_JOB_KEY,
             exit_code=0,
             stdout='{"ok": true}',
             data_root=tmp_path,
@@ -856,7 +859,7 @@ def test_sentiment_dashboard_evaluator_and_kweb_no_upload_failure(
     (base / "signals.json").write_text(json.dumps({"date": "2026-11-10"}), encoding="utf-8")
     res_stale = evaluate_task_run(
         TaskEvaluationContext(
-            job_key=data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY,
+            job_key=SENTIMENT_DASHBOARD_JOB_KEY,
             exit_code=0,
             stdout='{"ok": true}',
             data_root=tmp_path,

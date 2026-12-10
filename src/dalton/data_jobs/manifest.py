@@ -56,6 +56,34 @@ CONTAINER_PYTHON_BIN = "/app/.venv/bin/python"
 PayloadSource = Literal["outbox_file", "stdout_json", "stdout_markdown", "stdout_text", "none"]
 # Core success/failure checks a task may name; ``src/dalton/data_jobs/evaluators.py`` registers each.
 EvaluatorName = Literal["bbg_data_pull", "cn_leverage", "megacap_relative_signal", "sentiment_dashboard"]
+# How a run's text becomes the message to send; ``src/dalton/data_jobs/batch3_messages.py``
+# registers each (``MESSAGE_BUILDERS``).
+MessageBuilderName = Literal["plain_text", "announce_stdout", "fde_weekly", "semi_rescue"]
+
+
+class MonitorPanelDecl(BaseModel):
+    """One monitor panel a task publishes (``src/dalton/monitors/data_job_registry.py``)."""
+
+    slug: str
+    title: str
+    category: str
+    visibility: str = "company"
+    rel_dir: str
+    entry_file: str = "index.html"
+    data_keys: list[str] = Field(default_factory=list)
+    sort_order: int | None = None
+    shared_rel_dir: str | None = None
+    approved_by_admin_user_id: str | None = None
+    dependencies_only: bool = False
+    status_rel_path: str | None = None
+    required_status_sources: list[str] = Field(default_factory=list)
+
+
+class MessageTargetDecl(BaseModel):
+    """Where a built message goes: the channel, and the setting that holds the target id."""
+
+    channel: Literal["discord", "feishu"]
+    env: str
 
 
 class DataTaskManifestEntry(BaseModel):
@@ -93,6 +121,11 @@ class DataTaskManifestEntry(BaseModel):
     # Host tasks: "bridge" lets the host bridge pick its built-in command instead of
     # sending the manifest argv and cwd.
     host_command: Literal["manifest", "bridge"] = "manifest"
+    monitor_panels: list[MonitorPanelDecl] = Field(default_factory=list)
+    # Data-root folder whose ``index_meta.json`` / ``status.json`` explain a failed monitor run.
+    monitor_failure_state_dir: str | None = None
+    message_builder: MessageBuilderName | None = None
+    message_target: MessageTargetDecl | None = None
     enabled: bool = False
 
     @model_validator(mode="before")

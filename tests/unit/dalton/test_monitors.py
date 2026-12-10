@@ -46,6 +46,10 @@ from src.server.services.artifacts.manifest import ManifestEntry
 from src.server.services.artifacts.snapshot import Snapshot
 from src.server.utils.api import get_current_user_id
 
+# Panels the deployment manifest declares for this task (plugins/dalton_data/data_jobs/manifest.yaml).
+SENTIMENT_DASHBOARD_JOB_KEY = "sentiment-dashboard-refresh"
+SENTIMENT_SHARED_REL_DIR = "research-outputs/sentiment-dashboard/panels/_shared"
+
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=UTC)
 MONITOR_ID = "60000000-0000-4000-8000-000000000001"
 ARTIFACT_ID = "61000000-0000-4000-8000-000000000001"
@@ -3740,7 +3744,7 @@ def test_sentiment_dashboard_refresh_registers_six_company_panels() -> None:
     from src.dalton.monitors import data_job_registry
 
     bindings = data_job_registry.get_registered_monitor_bindings(
-        data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY
+        SENTIMENT_DASHBOARD_JOB_KEY
     )
     assert [b.slug for b in bindings] == [
         "market-overview",
@@ -3765,7 +3769,7 @@ def test_sentiment_dashboard_refresh_registers_six_company_panels() -> None:
         assert binding.entry_file == "index.html"
         assert (
             data_job_registry.get_registered_monitor_binding_by_slug(
-                data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY, binding.slug
+                SENTIMENT_DASHBOARD_JOB_KEY, binding.slug
             )
             == binding
         )
@@ -3789,7 +3793,7 @@ async def test_republish_sentiment_dashboard_publishes_six_isolated_panels(
     expected_slugs = [
         b.slug
         for b in data_job_registry.get_registered_monitor_bindings(
-            data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY
+            SENTIMENT_DASHBOARD_JOB_KEY
         )
     ]
     for slug in expected_slugs:
@@ -3954,7 +3958,7 @@ async def test_republish_sentiment_dashboard_publishes_six_isolated_panels(
     )
 
     res = await monitor_service.republish_data_job_monitor(
-        job_key=data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY,
+        job_key=SENTIMENT_DASHBOARD_JOB_KEY,
         run_id="run-1",
         data_root=data_root,
     )
@@ -3972,7 +3976,7 @@ async def test_republish_sentiment_dashboard_publishes_six_isolated_panels(
 
     # Failure run records failure on existing monitors without cutting a new version
     await monitor_service.maybe_publish_data_job_monitor(
-        job_key=data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY,
+        job_key=SENTIMENT_DASHBOARD_JOB_KEY,
         run_id="run-fail",
         terminal_status="failed",
         failure_reason="upstream failed",
@@ -3997,7 +4001,7 @@ async def test_republish_data_job_slug_conflict_fails_without_renaming_and_logs_
     (shared_dir / "panel.css").write_text(":root{}", encoding="utf-8")
     (shared_dir / "panel.js").write_text("// js", encoding="utf-8")
     for b in data_job_registry.get_registered_monitor_bindings(
-        data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY
+        SENTIMENT_DASHBOARD_JOB_KEY
     ):
         pdir = panels_dir / b.slug
         pdir.mkdir(parents=True)
@@ -4093,7 +4097,7 @@ async def test_republish_data_job_slug_conflict_fails_without_renaming_and_logs_
 
     with caplog.at_level("ERROR"), pytest.raises(HTTPException) as exc_info:
         await monitor_service.republish_data_job_monitor(
-            job_key=data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY,
+            job_key=SENTIMENT_DASHBOARD_JOB_KEY,
             run_id="run-conflict",
             data_root=data_root,
         )
@@ -4118,7 +4122,7 @@ async def test_republish_data_job_first_publish_failure_leaves_no_orphan_rows(
     data_root = tmp_path / "openclaw-data"
     # Note: market-overview/index.html is intentionally absent on first publish!
     single_binding = data_job_registry.get_registered_monitor_binding_by_slug(
-        data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY, "market-overview"
+        SENTIMENT_DASHBOARD_JOB_KEY, "market-overview"
     )
     assert single_binding is not None
 
@@ -4165,7 +4169,7 @@ async def test_write_monitor_data_internal_requires_exact_slug_match(
     mismatched_slug_monitor = _make_monitor(
         slug="us-market-2",
         source_kind="data_job",
-        source_ref=data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY,
+        source_ref=SENTIMENT_DASHBOARD_JOB_KEY,
     )
     monkeypatch.setattr(
         monitor_db,
@@ -4174,7 +4178,7 @@ async def test_write_monitor_data_internal_requires_exact_slug_match(
     )
     # Give binding[0] an explicit data_keys allowlist to prove there is NO fallback to bindings[0]
     first_binding = data_job_registry.get_registered_monitor_bindings(
-        data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY
+        SENTIMENT_DASHBOARD_JOB_KEY
     )[0]
     def _lookup_binding(job_key: str, slug: str) -> MonitorDataJobBinding | None:
         del job_key
@@ -4215,9 +4219,9 @@ async def test_all_registered_data_job_monitors_coexist_without_overwriting(
         "cn-intraday",
         "pm-market-state",
         "richard-relative-dashboard-refresh",
-        data_job_registry.SENTIMENT_DASHBOARD_JOB_KEY,
+        SENTIMENT_DASHBOARD_JOB_KEY,
     )
-    shared_dir = data_root / data_job_registry.SENTIMENT_SHARED_REL_DIR
+    shared_dir = data_root / SENTIMENT_SHARED_REL_DIR
     shared_dir.mkdir(parents=True)
     (shared_dir / "panel.css").write_text(":root{}", encoding="utf-8")
     pm_status_file = data_root / "state" / "monitor-feeds" / "pm_cockpit" / "status.json"
