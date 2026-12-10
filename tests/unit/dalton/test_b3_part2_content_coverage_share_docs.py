@@ -450,7 +450,7 @@ class TestContentAssembly:
         )
         knowledge_mock = create_autospec(
             check_done._check_knowledge_versions,
-            return_value={"thesis": False, "debate": False, "drivers": False, "management": False},
+            return_value={"thesis": False, "debate": False, "drivers": False, "management": False, "models": False},
         )
         monkeypatch.setattr(check_done, "_check_verdicts", verdicts_mock)
         monkeypatch.setattr(check_done, "_check_knowledge_versions", knowledge_mock)
