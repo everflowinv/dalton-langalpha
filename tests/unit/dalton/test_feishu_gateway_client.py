@@ -26,7 +26,7 @@ from src.dalton.settings import get_feishu_doc_grant_chat_id
 
 
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
-_CHANNEL_FEISHU_ROUTES = ("bot-info", "chats")
+_CHANNEL_FEISHU_ROUTES = ("bot-info", "chats", "chat-member")
 _FEISHU_DOCS_ROUTES = (
     "doc/read",
     "wiki/nodes",

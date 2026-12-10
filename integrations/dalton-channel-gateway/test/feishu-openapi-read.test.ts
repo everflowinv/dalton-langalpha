@@ -5,6 +5,7 @@ import { loadConfig } from "../src/config.js";
 import {
   createIsolatedFeishuTokenCache,
   FEISHU_BOT_CHATS_MAX_PAGES,
+  FEISHU_CHAT_MEMBERS_MAX_PAGES,
   FEISHU_DEFAULT_CONTENT_CHARS,
   FEISHU_MAX_CONTENT_CHARS,
   FEISHU_MIN_CONTENT_CHARS,
@@ -816,6 +817,10 @@ describe("POST /internal/feishu/* read-only gateway routes", () => {
     for (const [path, body] of [
       [FEISHU_READ_ROUTE_PATHS.botInfo, "{}"],
       [FEISHU_READ_ROUTE_PATHS.chats, "{}"],
+      [
+        FEISHU_READ_ROUTE_PATHS.chatMember,
+        JSON.stringify({ chat_id: "oc_group_1", open_id: "ou_member_1" }),
+      ],
       [FEISHU_READ_ROUTE_PATHS.docRead, JSON.stringify({ token: "doccn123" })],
       [FEISHU_READ_ROUTE_PATHS.wikiNodes, JSON.stringify({ space_id: "" })],
       [FEISHU_READ_ROUTE_PATHS.wikiNode, JSON.stringify({ token: "wikcn123" })],
@@ -983,6 +988,128 @@ describe("POST /internal/feishu/* read-only gateway routes", () => {
     });
     expect(calls[0]!.params).toEqual({ page_size: 100 });
     expect(calls[1]!.params).toEqual({ page_size: 100, page_token: "pt_next" });
+  });
+
+  it("chat-member pages the group's members until the open_id is found, and rejects malformed ids", async () => {
+    let pageNum = 0;
+    const { app, calls } = makeGatewayWithFeishuSdk({
+      sdkHandler: () => {
+        pageNum += 1;
+        if (pageNum === 1) {
+          return {
+            code: 0,
+            data: {
+              items: [{ member_id: "ou_someone_else" }],
+              has_more: true,
+              page_token: "pt_2",
+            },
+          };
+        }
+        return {
+          code: 0,
+          data: { items: [{ member_id: "ou_target_member" }], has_more: false },
+        };
+      },
+    });
+
+    const found = await dispatchToGateway(app, FEISHU_READ_ROUTE_PATHS.chatMember, {
+      headers: { "X-Service-Token": TEST_SERVICE_TOKEN },
+      body: JSON.stringify({ chat_id: "oc_group_1", open_id: "ou_target_member" }),
+    });
+    expect(found.status).toBe(200);
+    expect(found.json()).toEqual({ ok: true, is_member: true });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.url).toBe("/open-apis/im/v1/chats/oc_group_1/members");
+    expect(calls[0]!.params).toEqual({ member_id_type: "open_id", page_size: 100 });
+    expect(calls[1]!.params).toEqual({
+      member_id_type: "open_id",
+      page_size: 100,
+      page_token: "pt_2",
+    });
+
+    pageNum = 1;
+    const missing = await dispatchToGateway(app, FEISHU_READ_ROUTE_PATHS.chatMember, {
+      headers: { "X-Service-Token": TEST_SERVICE_TOKEN },
+      body: JSON.stringify({ chat_id: "oc_group_1", open_id: "ou_not_there" }),
+    });
+    expect(missing.json()).toEqual({ ok: true, is_member: false });
+
+    for (const [body, error] of [
+      [{ chat_id: "group_1", open_id: "ou_x1" }, "invalid_chat_id"],
+      [{ chat_id: "oc_group_1", open_id: "" }, "invalid_open_id"],
+      [{ chat_id: ["oc_group_1"], open_id: "ou_x1" }, "invalid_chat_id"],
+      [{ chat_id: "oc_group_1", open_id: ["ou_x1"] }, "invalid_open_id"],
+      [{ chat_id: 12345, open_id: "ou_x1" }, "invalid_chat_id"],
+    ] as const) {
+      const bad = await dispatchToGateway(app, FEISHU_READ_ROUTE_PATHS.chatMember, {
+        headers: { "X-Service-Token": TEST_SERVICE_TOKEN },
+        body: JSON.stringify(body),
+      });
+      expect(bad.status).toBe(400);
+      expect(bad.json()).toEqual({ ok: false, error });
+    }
+  });
+
+  it("chat-member errors instead of answering not-a-member when the member scan is incomplete", async () => {
+    const cases: Array<{
+      name: string;
+      pages: (page: number) => unknown;
+      error: string;
+      calls?: number;
+    }> = [
+      {
+        name: "missing page token while has_more",
+        pages: () => ({ code: 0, data: { items: [], has_more: true } }),
+        error: "feishu_members_incomplete",
+      },
+      {
+        name: "repeated page token",
+        pages: () => ({
+          code: 0,
+          data: { items: [{ member_id: "ou_other" }], has_more: true, page_token: "pt_same" },
+        }),
+        error: "feishu_members_incomplete",
+        calls: 2,
+      },
+      {
+        name: "page limit reached",
+        pages: (page) => ({
+          code: 0,
+          data: { items: [], has_more: true, page_token: `pt_${page}` },
+        }),
+        error: "feishu_members_incomplete",
+        calls: FEISHU_CHAT_MEMBERS_MAX_PAGES,
+      },
+      {
+        name: "empty body",
+        pages: () => ({ code: 0 }),
+        error: "feishu_invalid_response",
+      },
+      {
+        name: "items not a list",
+        pages: () => ({ code: 0, data: { items: "ou_target_member", has_more: false } }),
+        error: "feishu_invalid_response",
+      },
+    ];
+    for (const testCase of cases) {
+      let page = 0;
+      const { app, calls } = makeGatewayWithFeishuSdk({
+        sdkHandler: () => {
+          page += 1;
+          return testCase.pages(page);
+        },
+      });
+      const resp = await dispatchToGateway(app, FEISHU_READ_ROUTE_PATHS.chatMember, {
+        headers: { "X-Service-Token": TEST_SERVICE_TOKEN },
+        body: JSON.stringify({ chat_id: "oc_group_1", open_id: "ou_target_member" }),
+      });
+      expect(resp.status, testCase.name).toBe(502);
+      expect(resp.json<{ ok: boolean; error: string }>(), testCase.name).toMatchObject({
+        ok: false,
+        error: testCase.error,
+      });
+      expect(calls, testCase.name).toHaveLength(testCase.calls ?? 1);
+    }
   });
 
   it("paginates doc/read by Unicode code points (Emoji + CJK), rejects /constructor/..., and keeps out-of-range offsets empty", async () => {

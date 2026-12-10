@@ -1,6 +1,6 @@
 /**
  * Read-only Feishu OpenAPI proxy service (`FeishuOpenApiService`) and handlers
- * for `POST /internal/feishu/{bot-info,chats,doc/read,wiki/nodes,wiki/node}`.
+ * for `POST /internal/feishu/{bot-info,chats,chat-member,doc/read,wiki/nodes,wiki/node}`.
  *
  * Reads Feishu credentials independently from `config.channels.feishu` (decoupled
  * from inbound WebSocket adapters) and automatically rebuilds the SDK client
@@ -36,6 +36,7 @@ export const FEISHU_READ_BODY_TIMEOUT_MS = 15_000;
 export const FEISHU_READ_ROUTE_PATHS = {
   botInfo: "/internal/feishu/bot-info",
   chats: "/internal/feishu/chats",
+  chatMember: "/internal/feishu/chat-member",
   docRead: "/internal/feishu/doc/read",
   wikiNodes: "/internal/feishu/wiki/nodes",
   wikiNode: "/internal/feishu/wiki/node",
@@ -48,6 +49,9 @@ const FEISHU_READ_ONLY_PATH_SET: ReadonlySet<string> = new Set(
 export function isFeishuReadOnlyRoute(pathname: string): boolean {
   return FEISHU_READ_ONLY_PATH_SET.has(pathname);
 }
+
+const FEISHU_CHAT_ID_RE = /^oc_[A-Za-z0-9_-]+$/;
+const FEISHU_OPEN_ID_RE = /^ou_[A-Za-z0-9_-]+$/;
 
 export interface FeishuRouteResult {
   status: number;
@@ -240,6 +244,30 @@ export class FeishuOpenApiService {
     });
   }
 
+  /** `{chat_id: "oc_*", open_id: "ou_*"}` -> `{ok: true, is_member}`; the backend's report-target check. */
+  async handleChatMember(
+    body: Record<string, unknown>,
+  ): Promise<FeishuRouteResult> {
+    if (typeof body.chat_id !== "string") {
+      return { status: 400, data: { ok: false, error: "invalid_chat_id" } };
+    }
+    if (typeof body.open_id !== "string") {
+      return { status: 400, data: { ok: false, error: "invalid_open_id" } };
+    }
+    const chatId = body.chat_id.trim();
+    const openId = body.open_id.trim();
+    if (!FEISHU_CHAT_ID_RE.test(chatId)) {
+      return { status: 400, data: { ok: false, error: "invalid_chat_id" } };
+    }
+    if (!FEISHU_OPEN_ID_RE.test(openId)) {
+      return { status: 400, data: { ok: false, error: "invalid_open_id" } };
+    }
+    return await this.run(async (client) => ({
+      ok: true,
+      is_member: await client.isChatMember(chatId, openId),
+    }));
+  }
+
   async handleDocRead(
     body: Record<string, unknown>,
   ): Promise<FeishuRouteResult> {
@@ -359,6 +387,8 @@ export class FeishuOpenApiService {
         return await this.handleBotInfo(body);
       case FEISHU_READ_ROUTE_PATHS.chats:
         return await this.handleChats(body);
+      case FEISHU_READ_ROUTE_PATHS.chatMember:
+        return await this.handleChatMember(body);
       case FEISHU_READ_ROUTE_PATHS.docRead:
         return await this.handleDocRead(body);
       case FEISHU_READ_ROUTE_PATHS.wikiNodes:

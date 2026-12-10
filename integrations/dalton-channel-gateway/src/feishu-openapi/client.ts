@@ -28,6 +28,8 @@ export const FEISHU_PAGE_SIZE = 50;
 export const FEISHU_MAX_PAGES = 20;
 export const FEISHU_BOT_CHATS_PAGE_SIZE = 100;
 export const FEISHU_BOT_CHATS_MAX_PAGES = 10;
+export const FEISHU_CHAT_MEMBERS_PAGE_SIZE = 100;
+export const FEISHU_CHAT_MEMBERS_MAX_PAGES = 200;
 
 export type FeishuTokenKind = "" | "wiki" | "docx";
 
@@ -1096,6 +1098,57 @@ export class FeishuOpenApiClient {
     }
 
     return chats;
+  }
+
+  /**
+   * Whether `openId` is a member of group `chatId`. `false` only after the last
+   * page; a page without `has_more`, a missing or repeated page token, or the
+   * page limit throws, so the caller cannot read an incomplete scan as "not a member".
+   */
+  async isChatMember(chatId: string, openId: string): Promise<boolean> {
+    const seenTokens = new Set<string>();
+    let pageToken: string | undefined;
+    for (let page = 0; page < FEISHU_CHAT_MEMBERS_MAX_PAGES; page += 1) {
+      const data = await this.request(
+        "GET",
+        `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members`,
+        {
+          query: {
+            member_id_type: "open_id",
+            page_size: FEISHU_CHAT_MEMBERS_PAGE_SIZE,
+            page_token: pageToken,
+          },
+        },
+      );
+      const items = data.items ?? [];
+      if (typeof data.has_more !== "boolean" || !Array.isArray(items)) {
+        throw new FeishuApiError(
+          "feishu_invalid_response",
+          "chat members page has no has_more flag or item list",
+        );
+      }
+      for (const item of items) {
+        if (isPlainRecord(item) && asTrimmedString(item.member_id) === openId) {
+          return true;
+        }
+      }
+      if (!data.has_more) {
+        return false;
+      }
+      const nextPageToken = asTrimmedString(data.page_token);
+      if (!nextPageToken || seenTokens.has(nextPageToken)) {
+        throw new FeishuApiError(
+          "feishu_members_incomplete",
+          "chat members page token missing or repeated",
+        );
+      }
+      seenTokens.add(nextPageToken);
+      pageToken = nextPageToken;
+    }
+    throw new FeishuApiError(
+      "feishu_members_incomplete",
+      `chat members not exhausted within ${FEISHU_CHAT_MEMBERS_MAX_PAGES} pages`,
+    );
   }
 
   // -- docx --

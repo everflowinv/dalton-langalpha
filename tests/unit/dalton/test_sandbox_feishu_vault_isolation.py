@@ -23,7 +23,6 @@ from unittest.mock import create_autospec
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-import httpx
 import pytest
 
 from harness.config.core import MCPServerConfig
@@ -1295,7 +1294,8 @@ async def test_controlled_backend_and_gateway_reads_keep_feishu_credentials_inta
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """get_user_secrets_decrypted, /feishu-credentials,
-    report_delivery, and SecretRedactor all retain full Feishu credentials."""
+    and SecretRedactor retain full Feishu credentials; the report-target membership check
+    goes through the gateway."""
     full_vault = {
         "USER_TOKEN": _FAKE_NORMAL_SECRET,
         "DALTON_FEISHU_APP_ID": _FAKE_FEISHU_ID,
@@ -1373,35 +1373,15 @@ async def test_controlled_backend_and_gateway_reads_keep_feishu_credentials_inta
         }
     }
 
-    # 4. report_delivery.py still receives Feishu credentials and verifies membership.
-    client_mock = create_autospec(httpx.AsyncClient, instance=True)
-    client_mock.__aenter__.return_value = client_mock
-    client_mock.__aexit__.return_value = False
-    tok_resp = create_autospec(httpx.Response, instance=True)
-    tok_resp.status_code = 200
-    tok_resp.json.return_value = {"code": 0, "tenant_access_token": "test-tenant-tok-0001"}
-    members_resp = create_autospec(httpx.Response, instance=True)
-    members_resp.status_code = 200
-    members_resp.json.return_value = {
-        "code": 0,
-        "data": {"has_more": False, "items": [{"member_id": "ou_member_1"}]},
-    }
-    client_mock.post.return_value = tok_resp
-    client_mock.get.return_value = members_resp
-
-    ok, err = await feishu_membership.verify_feishu_chat_member(
-        "oc_group_1",
-        "ou_member_1",
-        get_credentials_fn=create_autospec(
-            feishu_membership._resolve_feishu_app_credentials_dict,
-            return_value={
-                "DALTON_FEISHU_APP_ID": _FAKE_FEISHU_ID,
-                "DALTON_FEISHU_APP_SECRET": _FAKE_FEISHU_SECRET,
-            },
-        ),
-        http_client_factory=lambda **_kw: client_mock,
+    # 4. The report-target membership check goes through the channel gateway, without app credentials.
+    bridge = create_autospec(
+        feishu_membership.post_bridge_feishu, return_value={"ok": True, "is_member": True}
     )
+    monkeypatch.setattr(feishu_membership, "post_bridge_feishu", bridge)
+    ok, err = await feishu_membership.verify_feishu_chat_member("oc_group_1", "ou_member_1")
     assert ok is True and err is None
+    sent_body = bridge.await_args.args[1]
+    assert _FAKE_FEISHU_SECRET not in json.dumps(sent_body)
 
     # 5. Output redactor (SecretRedactor) still redacts Feishu secrets from model output.
     redactor = SecretRedactor()

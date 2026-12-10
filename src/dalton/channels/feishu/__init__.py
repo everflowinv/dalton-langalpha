@@ -1,7 +1,9 @@
 """Feishu card sender, registered on ``CHANNEL_FEISHU`` in the capability table.
 
-For now it wraps the existing card modules in ``src/dalton/notify/``; they
-move here in a later step. The group membership check is in ``membership``.
+It wraps the existing Feishu card modules (normalize and validate in
+``src/dalton/notify/``, size limits and splitting in
+``src/dalton/data_jobs/notification_payloads.py``, which data tasks also use).
+The group membership check is in ``membership`` and goes through the gateway.
 """
 
 from __future__ import annotations
@@ -17,6 +19,12 @@ from src.dalton.channels.card_sender import (
     TargetOption,
 )
 from src.dalton.channels.feishu import membership
+from src.dalton.data_jobs.notification_payloads import (
+    DataTaskNotificationError,
+    extract_feishu_cards_body_fingerprint,
+    is_feishu_card_within_envelope,
+    split_feishu_card_to_chunks,
+)
 from src.dalton.notify.card_normalize import normalize_feishu_cards
 from src.dalton.notify.card_validate import validate_feishu_cards
 
@@ -26,6 +34,7 @@ class FeishuCardSender:
     capability = CapabilityId.CHANNEL_FEISHU
     card_item_kind = "feishu_card"
     group_label = "群"
+    card_target_formats = ("feishu:chat:oc_*", "feishu:user:ou_*")
     unbound_status = "missing_bound_feishu_open_id"
 
     def supports_cards(self, target: ChannelTarget) -> bool:
@@ -47,6 +56,21 @@ class FeishuCardSender:
             return False
         elements = body.get("elements")
         return isinstance(elements, list) and bool(elements)
+
+    def fits_one_message(self, card: Mapping[str, Any]) -> bool:
+        """Within the gateway's byte, element and table limits for one Feishu card."""
+        return is_feishu_card_within_envelope(card)
+
+    def split_card(self, card: Mapping[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
+        """Split by sections and tables into cards that each fit; ``card_limit_exceeded`` otherwise."""
+        try:
+            return split_feishu_card_to_chunks(card), None
+        except DataTaskNotificationError as exc:
+            return [], exc.code or "card_limit_exceeded"
+
+    def body_fingerprint(self, cards: Sequence[Mapping[str, Any]]) -> str:
+        """Ignores split numbering, continuation markers and repeated table headers."""
+        return extract_feishu_cards_body_fingerprint(cards)
 
     def preview_lines(self, card: Mapping[str, Any]) -> list[str]:
         """Header title, then text from the body in order (Markdown kept as typed)."""

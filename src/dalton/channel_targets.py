@@ -78,6 +78,59 @@ def _group(platform: str, ident: str) -> ChannelTarget | None:
     return None
 
 
+# Canonical target forms, named in error messages.
+TARGET_FORMATS: tuple[str, ...] = (
+    "feishu:chat:oc_*",
+    "feishu:user:ou_*",
+    "discord:channel:*",
+    "discord:user:*",
+    "weixin:user:*",
+)
+
+# A target that starts with one of these but does not parse is a malformed id
+# of that kind; the error names the kind.
+_KIND_PREFIX_LABELS: tuple[tuple[str, str], ...] = (
+    ("feishu:oc_", "飞书群"),
+    ("feishu:chat:", "飞书群"),
+    ("feishu:user:", "飞书私信"),
+    ("discord:channel:", "Discord 频道"),
+    ("discord:user:", "Discord 私信"),
+    ("weixin:user:", "微信私信"),
+)
+
+# Platforms that deliver to a person who has not written first. A Weixin DM
+# needs a token from the member's last inbound message, so an unprompted
+# notice (to an admin, or to a task owner) uses these only.
+UNPROMPTED_DM_PLATFORMS: frozenset[str] = frozenset({"feishu", "discord"})
+
+
+def target_format_error(raw: str) -> str:
+    """Why ``raw`` is not a deliverable target, for a string that did not parse (or is ``@me``)."""
+    cleaned = str(raw or "").strip()
+    for prefix, label in _KIND_PREFIX_LABELS:
+        if cleaned.startswith(prefix):
+            return f"非法的{label}目标格式: {raw!r}"
+    formats = " / ".join(TARGET_FORMATS)
+    # Group-shaped ids of channels without groups, and the ``@me`` shorthand.
+    if ":chat:" in cleaned or ":channel:" in cleaned or cleaned.endswith(":@me"):
+        return f"暂不支持该目标格式 {raw!r}；仅支持 {formats}"
+    return f"非法的发送目标格式 {raw!r}；应使用 {formats}"
+
+
+def is_unprompted_dm(raw: str) -> bool:
+    """Whether ``raw`` names a DM (``<platform>:user:``) on a platform in ``UNPROMPTED_DM_PLATFORMS``."""
+    return any(raw.startswith(f"{plat}:user:") for plat in UNPROMPTED_DM_PLATFORMS)
+
+
+# Canonical group prefixes (only Feishu and Discord have groups).
+_GROUP_PREFIXES: tuple[str, ...] = ("feishu:chat:", "discord:channel:")
+
+
+def is_group_target(raw: str) -> bool:
+    """Whether ``raw`` is in canonical group form (``feishu:chat:`` / ``discord:channel:``)."""
+    return raw.startswith(_GROUP_PREFIXES)
+
+
 def parse_channel_target(raw: object) -> ChannelTarget | None:
     """Parse a target string, or return ``None`` when it is not a valid target."""
     if not isinstance(raw, str):
