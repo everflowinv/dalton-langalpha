@@ -1,14 +1,13 @@
-"""Channel Phase 2 Batch 3: interactive action tokens, runtime barrier config,
+"""Channel Phase 2 Batch 3: interactive action tokens, runtime switches,
 three-terminal HITL resume contention, card binding/self-heal, and recovery.
 
 Implements §3.1–§3.3, §3.5 (shared predicates), §5.2, and §5.4:
 - Authoritative outer-kind + inner-type L0–L3 risk classification and strict
   managed-cloud ``create_workspace`` snapshot verification.
-- Single-row Level 7b-0 runtime barrier (``dalton_channel_interrupt_runtime_config``)
-  strictly separating button-only toggle (``set_interrupt_runtime_config``) from
-  three-switch drain mode (``enter_interrupt_drain_mode``).
+- Button / interrupt-ledger / BT2 link-recovery switches read from deployment
+  environment variables (``read_interrupt_runtime_flags``).
 - Global strictly ascending lock hierarchy (Levels 0b-1 -> 0b-2 -> 3a -> 6 -> 7a ->
-  7b-0 -> 7b-1 -> 7b-2 -> 7b-3) with immediate ``weixin_account_id`` lock-set
+  7b-1 -> 7b-2 -> 7b-3) with immediate ``weixin_account_id`` lock-set
   verification after locking ``dalton_channel_inbound_events``, unconditional
   ``claim_id`` re-verification after locking ``7b-2``, and ``cur.rowcount == 1``
   guards on every insert/takeover.
@@ -53,6 +52,11 @@ from src.dalton.capabilities import (
 from src.dalton.company_identity import reject_company_system_auth
 from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import weixin_multi_account as wx_db
+from src.dalton.settings import (
+    is_channel_bt2_link_recovery_enabled,
+    is_channel_interactive_actions_enabled,
+    is_channel_interrupt_ledger_enabled,
+)
 from src.server.contracts.status import (
     INTERRUPT_REASON_CREDIT_PAUSE,
     asked_for,
@@ -152,8 +156,6 @@ class _ResumeInboundLockSetChanged(Exception):
 
 # Deterministic concurrency test hooks (always None in production).
 _after_preview_hook: Callable[[str], Awaitable[None]] | None = None
-_before_7b0_lock_hook: Callable[[str], Awaitable[None]] | None = None
-_after_7b0_lock_hook: Callable[[str], Awaitable[None]] | None = None
 _after_7a_inbound_lock_hook: Callable[[str], Awaitable[None]] | None = None
 _before_7b2_lock_hook: Callable[[str], Awaitable[None]] | None = None
 _after_7b2_lock_hook: Callable[[str], Awaitable[None]] | None = None
@@ -675,251 +677,23 @@ async def classify_interrupt_for_channel(
 
 
 # ---------------------------------------------------------------------------
-# Level 7b-0 Runtime Barrier Config (Path A vs Path B)
+# Interrupt runtime switches (environment variables)
 # ---------------------------------------------------------------------------
 
 
-async def read_effective_interrupt_runtime_config_in_tx(
-    cur: Any,
-    *,
-    for_update: bool = False,
-) -> dict[str, Any]:
-    """Lock ``dalton_channel_interrupt_runtime_config (singleton_id = 1)`` at Level 7b-0
-    and return both raw DB values and effective booleans (buttons need the ledger)."""
-    lock_clause = "FOR UPDATE" if for_update else "FOR SHARE"
-    await cur.execute(
-        f"""
-        SELECT singleton_id,
-               interactive_actions_enabled,
-               interrupt_ledger_enabled,
-               bt2_link_recovery_enabled,
-               config_revision,
-               updated_at
-        FROM dalton_channel_interrupt_runtime_config
-        WHERE singleton_id = 1
-        {lock_clause}
-        """
-    )
-    row = await cur.fetchone()
-    if row is None:
-        await cur.execute(
-            """
-            INSERT INTO dalton_channel_interrupt_runtime_config (singleton_id)
-            VALUES (1)
-            ON CONFLICT (singleton_id) DO NOTHING
-            """
-        )
-        await cur.execute(
-            f"""
-            SELECT singleton_id,
-                   interactive_actions_enabled,
-                   interrupt_ledger_enabled,
-                   bt2_link_recovery_enabled,
-                   config_revision,
-                   updated_at
-            FROM dalton_channel_interrupt_runtime_config
-            WHERE singleton_id = 1
-            {lock_clause}
-            """
-        )
-        row = await cur.fetchone()
-    row = dict(row) if row else {
-        "interactive_actions_enabled": True,
-        "interrupt_ledger_enabled": True,
-        "bt2_link_recovery_enabled": True,
-        "config_revision": 1,
-        "updated_at": None,
-    }
-    db_interactive = bool(row["interactive_actions_enabled"])
-    db_ledger = bool(row["interrupt_ledger_enabled"])
-    db_bt2 = bool(row["bt2_link_recovery_enabled"])
+def read_interrupt_runtime_flags() -> dict[str, bool]:
+    """Effective button / interrupt-ledger / BT2 link-recovery switches.
 
+    Read from deployment environment variables (``src.dalton.settings``); buttons
+    need the ledger, so ``interactive_actions_enabled`` is only true when both are on.
+    """
+    ledger = is_channel_interrupt_ledger_enabled()
     return {
-        "config_revision": int(row["config_revision"]),
-        "db_interactive_actions_enabled": db_interactive,
-        "db_interrupt_ledger_enabled": db_ledger,
-        "db_bt2_link_recovery_enabled": db_bt2,
-        "interactive_actions_enabled": db_interactive and db_ledger,
-        "interrupt_ledger_enabled": db_ledger,
-        "bt2_link_recovery_enabled": db_bt2,
-        "updated_at": _iso(row.get("updated_at")),
+        "interactive_actions_enabled": ledger and is_channel_interactive_actions_enabled(),
+        "interrupt_ledger_enabled": ledger,
+        "bt2_link_recovery_enabled": is_channel_bt2_link_recovery_enabled(),
     }
 
-
-async def set_interrupt_runtime_config(
-    *,
-    interactive_actions_enabled: bool | None = None,
-    interrupt_ledger_enabled: bool | None = None,
-    bt2_link_recovery_enabled: bool | None = None,
-    conn: Any = None,
-) -> dict[str, Any]:
-    """Path A (Lock Order ⑫ branch 1): update ONLY ``interactive_actions_enabled`` on
-    the single-row Level 7b-0 barrier table.
-
-    ``interrupt_ledger_enabled`` and ``bt2_link_recovery_enabled`` are strictly
-    rejected on Path A and may only be changed through ``enter_interrupt_drain_mode``
-    (Path B / ``mode='enter_drain'``). Existing tokens and BT2 settings stay untouched.
-    """
-    if interrupt_ledger_enabled is not None or bt2_link_recovery_enabled is not None:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "code": "drain_mode_required",
-                "message": "interrupt_ledger_enabled and bt2_link_recovery_enabled can only be modified via enter_drain (enter_interrupt_drain_mode).",
-            },
-        )
-
-    async with get_db_connection(conn) as owned_conn:
-        async with owned_conn.transaction():
-            async with owned_conn.cursor(row_factory=dict_row) as cur:
-                current = await read_effective_interrupt_runtime_config_in_tx(
-                    cur, for_update=True
-                )
-                new_interactive = (
-                    current["db_interactive_actions_enabled"]
-                    if interactive_actions_enabled is None
-                    else bool(interactive_actions_enabled)
-                )
-                if not current["db_interrupt_ledger_enabled"] and new_interactive:
-                    raise HTTPException(
-                        status_code=400,
-                        detail={
-                            "code": "invalid_runtime_config",
-                            "message": "interactive_actions_enabled must be false when interrupt_ledger_enabled is false.",
-                        },
-                    )
-                await cur.execute(
-                    """
-                    UPDATE dalton_channel_interrupt_runtime_config
-                    SET interactive_actions_enabled = %s,
-                        config_revision = config_revision + 1,
-                        updated_at = NOW()
-                    WHERE singleton_id = 1
-                    RETURNING config_revision,
-                              interactive_actions_enabled,
-                              interrupt_ledger_enabled,
-                              bt2_link_recovery_enabled,
-                              updated_at
-                    """,
-                    (new_interactive,),
-                )
-                upd = dict(await cur.fetchone())
-                return {
-                    "ok": True,
-                    "mode": "config_update",
-                    "config_revision": int(upd["config_revision"]),
-                    "interactive_actions_enabled": bool(upd["interactive_actions_enabled"]),
-                    "interrupt_ledger_enabled": bool(upd["interrupt_ledger_enabled"]),
-                    "bt2_link_recovery_enabled": bool(upd["bt2_link_recovery_enabled"]),
-                    "expired_bound_tokens": 0,
-                    "expired_in_flight_tokens": 0,
-                    "updated_at": _iso(upd.get("updated_at")),
-                }
-
-
-async def enter_interrupt_drain_mode(
-    *,
-    conn: Any = None,
-) -> dict[str, Any]:
-    """Path B (Lock Order ⑫ branch 2): three-switch production drain barrier.
-
-    1. Acquires Level 7b-0 ``FOR UPDATE`` on ``dalton_channel_interrupt_runtime_config``
-       (waiting for all cross-worker ``FOR SHARE`` token/resume/I-6 writers to finish)
-       and atomically sets ``interactive_actions_enabled = FALSE``,
-       ``interrupt_ledger_enabled = FALSE``, ``bt2_link_recovery_enabled = FALSE``,
-       incrementing ``config_revision``.
-    2. Acquires Level 7b-3 ``ORDER BY token_hash ASC FOR UPDATE`` on unconsumed
-       persistent tokens (``direct`` / ``gate``):
-       - ``bind_status = 'bound'`` -> ``consumed_via = 'expired', consumed_at = NOW()``,
-         ``late_patch_status = 'pending'`` (or ``'skipped_platform_disabled'``).
-       - ``bind_status IN ('pending_bind', 'send_in_flight', 'send_unknown')`` ->
-         ``consumed_via = 'expired', consumed_at = NOW()`` (preserving ``bind_status``).
-    """
-    enabled_platforms = set(get_enabled_channel_platforms())
-    async with get_db_connection(conn) as owned_conn:
-        async with owned_conn.transaction():
-            async with owned_conn.cursor(row_factory=dict_row) as cur:
-                await read_effective_interrupt_runtime_config_in_tx(cur, for_update=True)
-                await cur.execute(
-                    """
-                    UPDATE dalton_channel_interrupt_runtime_config
-                    SET interactive_actions_enabled = FALSE,
-                        interrupt_ledger_enabled = FALSE,
-                        bt2_link_recovery_enabled = FALSE,
-                        config_revision = config_revision + 1,
-                        updated_at = NOW()
-                    WHERE singleton_id = 1
-                    RETURNING config_revision, updated_at
-                    """
-                )
-                upd = dict(await cur.fetchone())
-
-                await cur.execute(
-                    """
-                    SELECT token_hash, platform, bind_status, card_message_id
-                    FROM dalton_channel_action_tokens
-                    WHERE token_role IN ('direct', 'gate')
-                      AND consumed_at IS NULL
-                      AND bind_status IN ('bound', 'pending_bind', 'send_in_flight', 'send_unknown')
-                    ORDER BY token_hash ASC
-                    FOR UPDATE
-                    """
-                )
-                tokens = [dict(r) for r in await cur.fetchall()]
-                expired_bound = 0
-                expired_pending = 0
-                for tok in tokens:
-                    th = str(tok["token_hash"])
-                    bs = str(tok["bind_status"])
-                    plat = str(tok["platform"]).strip().lower()
-                    if bs == "bound" and tok.get("card_message_id"):
-                        lp_status = (
-                            "pending"
-                            if plat in enabled_platforms
-                            else "skipped_platform_disabled"
-                        )
-                        await cur.execute(
-                            """
-                            UPDATE dalton_channel_action_tokens
-                            SET consumed_via = 'expired',
-                                consumed_at = NOW(),
-                                late_patch_status = COALESCE(late_patch_status, %s),
-                                late_patch_attempts = CASE
-                                    WHEN late_patch_status IS NULL THEN 0
-                                    ELSE late_patch_attempts
-                                END,
-                                late_patch_next_retry_at = CASE
-                                    WHEN late_patch_status IS NULL AND %s = 'pending' THEN NOW()
-                                    ELSE late_patch_next_retry_at
-                                END
-                            WHERE token_hash = %s
-                            """,
-                            (lp_status, lp_status, th),
-                        )
-                        expired_bound += 1
-                    else:
-                        await cur.execute(
-                            """
-                            UPDATE dalton_channel_action_tokens
-                            SET consumed_via = 'expired',
-                                consumed_at = NOW()
-                            WHERE token_hash = %s
-                            """,
-                            (th,),
-                        )
-                        expired_pending += 1
-
-                return {
-                    "ok": True,
-                    "mode": "drain",
-                    "config_revision": int(upd["config_revision"]),
-                    "interactive_actions_enabled": False,
-                    "interrupt_ledger_enabled": False,
-                    "bt2_link_recovery_enabled": False,
-                    "expired_bound_tokens": expired_bound,
-                    "expired_in_flight_tokens": expired_pending,
-                    "updated_at": _iso(upd.get("updated_at")),
-                }
 
 
 # ---------------------------------------------------------------------------
@@ -984,7 +758,7 @@ async def _apply_confirm_bound_in_tx(
 
     Shared by ``bind-card(confirm_bound)``, ``inspect-gate`` self-heal, and
     ``consume`` self-heal. Caller MUST already hold:
-    ``0b-2 -> 7b-0 (FOR SHARE) -> 7b-1 -> 7b-2 (interrupt_resumes FOR UPDATE) -> 7b-3 (action_tokens FOR UPDATE)``.
+    ``0b-2 -> 7b-1 -> 7b-2 (interrupt_resumes FOR UPDATE) -> 7b-3 (action_tokens FOR UPDATE)``.
     """
     token_hash = str(token_row["token_hash"])
     token_role = str(token_row["token_role"])
@@ -1686,7 +1460,7 @@ async def mint_channel_action_token(
                             cur, cleaned_plat, norm_grp_addr
                         )
 
-                # Level 6: lock session_generations FOR UPDATE BEFORE Level 7b-0 (Lock Order ④)
+                # Level 6: lock session_generations FOR UPDATE BEFORE Level 7b-1 (Lock Order ④)
                 cleaned_origin_scope = str(origin_scope_key or "").strip()
                 cleaned_uid = str(dalton_user_id or "").strip()
                 locked_sg_row: dict[str, Any] | None = None
@@ -1717,10 +1491,8 @@ async def mint_channel_action_token(
                         },
                     )
 
-                # Level 7b-0: runtime config FOR SHARE
-                if _before_7b0_lock_hook is not None:
-                    await _before_7b0_lock_hook("mint")
-                rt_cfg = await read_effective_interrupt_runtime_config_in_tx(cur, for_update=False)
+                # Interrupt runtime switches (deployment environment variables)
+                rt_cfg = read_interrupt_runtime_flags()
                 if not rt_cfg["interactive_actions_enabled"] or not rt_cfg["interrupt_ledger_enabled"]:
                     return {
                         "ok": True,
@@ -1728,7 +1500,6 @@ async def mint_channel_action_token(
                         "effective_tier": "text_or_web_fallback",
                         "risk_tier": "L3",
                         "token": None,
-                        "config_revision": rt_cfg["config_revision"],
                     }
 
                 tier, action_type, reason = await classify_interrupt_for_channel(
@@ -1975,10 +1746,8 @@ async def bind_channel_action_card(
                     enforce_post_lease_for_non_weixin=False,
                 )
 
-                # Level 7b-0: runtime config FOR SHARE
-                if _before_7b0_lock_hook is not None:
-                    await _before_7b0_lock_hook(f"bind_card:{cleaned_phase}")
-                rt_cfg = await read_effective_interrupt_runtime_config_in_tx(cur, for_update=False)
+                # Interrupt runtime switches (deployment environment variables)
+                rt_cfg = read_interrupt_runtime_flags()
 
                 # confirm_bound needs 7b-1 -> 7b-2 -> 7b-3; others only need 7b-3
                 resume_row: dict[str, Any] | None = None
@@ -2263,7 +2032,7 @@ async def inspect_discord_gate_token(
                             cur, "discord", norm_grp_addr
                         )
 
-                # Level 6: lock session_generations FOR UPDATE BEFORE Level 7b-0 (Lock Order ④)
+                # Level 6: lock session_generations FOR UPDATE BEFORE Level 7b-1 (Lock Order ④)
                 locked_sg_row: dict[str, Any] | None = None
                 if pre_origin_scope and pre_uid:
                     await cur.execute(
@@ -2281,10 +2050,8 @@ async def inspect_discord_gate_token(
                     if fetched_sg is not None:
                         locked_sg_row = dict(fetched_sg)
 
-                # Level 7b-0: runtime config FOR SHARE
-                if _before_7b0_lock_hook is not None:
-                    await _before_7b0_lock_hook("inspect_gate")
-                rt_cfg = await read_effective_interrupt_runtime_config_in_tx(cur, for_update=False)
+                # Interrupt runtime switches (deployment environment variables)
+                rt_cfg = read_interrupt_runtime_flags()
 
                 await _acquire_hitl_resume_lock_in_tx(
                     cur,
@@ -2798,14 +2565,8 @@ async def consume_channel_action_token(
                         cur, locked_inb_key_list, locked_wx_aids, op_name="consume"
                     )
 
-                    # Level 7b-0: runtime config FOR SHARE
-                    if _before_7b0_lock_hook is not None:
-                        await _before_7b0_lock_hook("consume")
-                    rt_cfg = await read_effective_interrupt_runtime_config_in_tx(
-                        cur, for_update=False
-                    )
-                    if _after_7b0_lock_hook is not None:
-                        await _after_7b0_lock_hook("consume")
+                    # Interrupt runtime switches (deployment environment variables)
+                    rt_cfg = read_interrupt_runtime_flags()
 
                     # Level 7b-1: interrupt advisory lock
                     await _acquire_hitl_resume_lock_in_tx(
@@ -3530,21 +3291,14 @@ async def claim_channel_text_interrupt_resume(
                         cur, norm_tid, locked_wx_aids, op_name="claim_text"
                     )
 
-                    # Level 7b-0: runtime config FOR SHARE
-                    if _before_7b0_lock_hook is not None:
-                        await _before_7b0_lock_hook("claim_text")
-                    rt_cfg = await read_effective_interrupt_runtime_config_in_tx(
-                        cur, for_update=False
-                    )
-                    if _after_7b0_lock_hook is not None:
-                        await _after_7b0_lock_hook("claim_text")
+                    # Interrupt runtime switches (deployment environment variables)
+                    rt_cfg = read_interrupt_runtime_flags()
                     if not rt_cfg["interrupt_ledger_enabled"]:
                         # Rollback implicitly (no writes done) and fall back to legacy_direct
                         return {
                             "ok": True,
                             "ledger_enabled": False,
                             "fallback_direct_dispatch": True,
-                            "config_revision": rt_cfg["config_revision"],
                         }
 
                     # Level 7b-1: interrupt advisory lock
@@ -4369,10 +4123,8 @@ async def ack_channel_interrupt_resume(
                         cur, norm_tid, locked_wx_aids, op_name="ack_origin"
                     )
 
-                    # Level 7b-0: runtime config FOR SHARE
-                    rt_cfg = await read_effective_interrupt_runtime_config_in_tx(
-                        cur, for_update=False
-                    )
+                    # Interrupt runtime switches (deployment environment variables)
+                    rt_cfg = read_interrupt_runtime_flags()
 
                     # Level 7b-1 -> 7b-2
                     await _acquire_hitl_resume_lock_in_tx(
@@ -4860,12 +4612,8 @@ async def claim_web_interrupt_resume(
                     locked_inbounds = await _lock_inbound_events_and_verify_weixin_set_in_tx(
                         cur, locked_inb_key_list, locked_wx_aids, op_name="claim_web"
                     )
-                    # Level 7b-0
-                    if _before_7b0_lock_hook is not None:
-                        await _before_7b0_lock_hook("claim_web")
-                    rt_cfg = await read_effective_interrupt_runtime_config_in_tx(
-                        cur, for_update=False
-                    )
+                    # Interrupt runtime switches (deployment environment variables)
+                    rt_cfg = read_interrupt_runtime_flags()
                     # Level 7b-1 -> 7b-2
                     await _acquire_hitl_resume_lock_in_tx(
                         cur, thread_id=norm_tid, run_id=str(run_id), interrupt_id=str(interrupt_id)
@@ -5303,9 +5051,7 @@ async def release_unadmitted_interrupt_claim(
                     await _lock_thread_watch_and_verify_weixin_set_in_tx(
                         cur, norm_tid, locked_wx, op_name="release_unadmitted"
                     )
-                    rt_cfg = await read_effective_interrupt_runtime_config_in_tx(
-                        cur, for_update=False
-                    )
+                    rt_cfg = read_interrupt_runtime_flags()
                     await _acquire_hitl_resume_lock_in_tx(
                         cur, thread_id=norm_tid, run_id=str(run_id), interrupt_id=str(interrupt_id)
                     )
@@ -5691,9 +5437,7 @@ async def _reconcile_single_interrupt_resume(
                     await _lock_thread_watch_and_verify_weixin_set_in_tx(
                         cur, thread_id, locked_wx, op_name="recovery_scanner"
                     )
-                    rt_cfg = await read_effective_interrupt_runtime_config_in_tx(
-                        cur, for_update=False
-                    )
+                    rt_cfg = read_interrupt_runtime_flags()
                     await _acquire_hitl_resume_lock_in_tx(
                         cur, thread_id=thread_id, run_id=run_id, interrupt_id=interrupt_id
                     )

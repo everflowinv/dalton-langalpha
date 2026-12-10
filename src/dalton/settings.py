@@ -2712,6 +2712,27 @@ def _parse_bool_env_or_channels_yaml(env_var: str, yaml_key: str, default: bool 
     return _parse_bool_env_or_section_yaml(env_var, "channels", yaml_key, default=default)
 
 
+def is_channel_interactive_actions_enabled() -> bool:
+    """Native channel buttons (``DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED``, default on)."""
+    return _parse_bool_env_or_channels_yaml(
+        "DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED", "interactive_actions_enabled", default=True
+    )
+
+
+def is_channel_interrupt_ledger_enabled() -> bool:
+    """Channel interrupt-resume ledger (``DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED``, default on)."""
+    return _parse_bool_env_or_channels_yaml(
+        "DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED", "interrupt_ledger_enabled", default=True
+    )
+
+
+def is_channel_bt2_link_recovery_enabled() -> bool:
+    """Deliverable-link crash recovery enrolment (``DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED``, default on)."""
+    return _parse_bool_env_or_channels_yaml(
+        "DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED", "bt2_link_recovery_enabled", default=True
+    )
+
+
 def is_redis_diagnostics_enabled() -> bool:
     """Runtime switch for Redis write-timeout diagnostics & sampling (``DALTON_REDIS_DIAG_ENABLED``).
 

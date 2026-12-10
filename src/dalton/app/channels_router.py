@@ -502,15 +502,6 @@ class InterruptResumeAckRequest(BaseModel):
     late_card_results: list[dict[str, Any]] | None = None
 
 
-class InterruptRuntimeConfigRequest(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-    mode: str | None = None
-    interactive_actions_enabled: bool | None = None
-    interrupt_ledger_enabled: bool | None = None
-    bt2_link_recovery_enabled: bool | None = None
-
-
 class ContextMenuPrepareRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -2006,38 +1997,6 @@ async def internal_interrupt_resumes_ack_endpoint(
             late_card_results=body.late_card_results,
             gateway_epoch=raw_epoch,
             require_gateway_epoch=True,
-        )
-    except HTTPException as exc:
-        return _handle_structured_http_error(exc)
-
-
-@channels_router.post(
-    "/internal/interrupt-runtime-config",
-    dependencies=[Depends(require_channel_service_token)],
-)
-async def internal_interrupt_runtime_config_endpoint(
-    body: InterruptRuntimeConfigRequest,
-    request: Request,
-) -> Any:
-    """Update single-row 7b-0 runtime barrier config or enter three-switch production drain mode."""
-    await _resolve_optional_internal_user_id(request)
-    try:
-        cleaned_mode = str(body.mode or "").strip().lower()
-        if cleaned_mode == "enter_drain":
-            return await cat_svc.enter_interrupt_drain_mode()
-        if (
-            body.interrupt_ledger_enabled is not None
-            or body.bt2_link_recovery_enabled is not None
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "code": "drain_mode_required",
-                    "message": "Only interactive_actions_enabled may be changed outside mode='enter_drain'.",
-                },
-            )
-        return await cat_svc.set_interrupt_runtime_config(
-            interactive_actions_enabled=body.interactive_actions_enabled,
         )
     except HTTPException as exc:
         return _handle_structured_http_error(exc)
