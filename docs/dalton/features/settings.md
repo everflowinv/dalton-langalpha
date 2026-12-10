@@ -39,4 +39,5 @@
 | `DaltonDataSourceAccessPanel` / `DaltonDeploymentCredentialsPanel` | `dataSourceAccess` / `deploymentCredentials` | **仅 `admin` 可见和操作**；服务器 `.env` 已配置的部署凭据在页面自动标为「由服务器环境变量提供（只读）」，不可在网页覆盖。 |
 | `DaltonOpsNotifyTargetsCard` / `DaltonWeixinBotCard` / `DaltonDiscordChannelsCard` | `teamChannels`（`DaltonTeamOpsPanel`） | **仅 `admin` 可见和操作**，并受对应渠道与网关能力开关门控；`DaltonFeishuGroupsCard` 对 `internal`/`admin` 可见。 |
 | `DaltonCosSharingCard` & `DaltonHomeTeamMemoryCard` | `chat`（`ChatPanel`） | 按后端下发的权限标志与能力开关控制显隐与可编辑态：`!canEdit` 时只显示只读状态，禁用修改开关。 |
+| `DaltonBudgetCard` | `budget`（`DaltonBudgetPanel`） | 成员在这里设置本人的每日预算、单任务默认上限和现金保底上限。「公司自动任务现金上限」和「新成员默认日预算」由管理员在网页登录状态下保存（`PUT /api/v1/dalton/budget` 写这两项时认交互式管理员网页会话，每次实时核对管理员身份）。没单独设每日预算的成员沿用团队的新成员默认日预算，管理员调整后立即跟着变；只改单任务上限或现金上限时，每日预算继续沿用团队默认。成员自己设了每日预算后按本人设置执行。 |
 | `FeishuReadScopesCard` | `teamMembers`（`DaltonTeamMembersPanel`） | 仅 `admin` 且开启 `feishu_docs` 能力时可见并管理飞书知识库/文档读取范围授权。 |
