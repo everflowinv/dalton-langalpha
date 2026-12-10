@@ -9,6 +9,7 @@
  * existing Blob fallback behavior is preserved.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { daltonAuthMock } from '@/test/mocks/daltonAuth'; // DALTON-HOOK(test-isolation)
 import type { Mock } from 'vitest';
 
 vi.mock('@/api/client', async (importOriginal) => {
@@ -28,9 +29,9 @@ vi.mock('@/api/client', async (importOriginal) => {
     },
   };
 });
-vi.mock('@/config/daltonAuth', () => ({
+vi.mock('@/config/daltonAuth', () => daltonAuthMock({
   isDaltonAuth: true,
-}));
+})); // DALTON-HOOK(test-isolation)
 vi.mock('@/lib/supabase', () => ({ supabase: null }));
 vi.mock('@/lib/authToken', () => ({
   authGeneration: vi.fn(() => 0),

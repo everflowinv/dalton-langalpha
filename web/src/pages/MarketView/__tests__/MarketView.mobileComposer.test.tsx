@@ -6,6 +6,8 @@
  * chart, header, side panels and data feeds around them.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { localAuthMock } from '@/test/mocks/auth'; // DALTON-HOOK(test-isolation)
+vi.mock('@/contexts/AuthContext', (importOriginal) => localAuthMock(importOriginal)); // DALTON-HOOK(test-isolation)
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';

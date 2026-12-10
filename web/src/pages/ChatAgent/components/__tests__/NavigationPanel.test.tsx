@@ -10,6 +10,8 @@
  */
 import React from 'react';
 import { beforeAll, describe, it, expect, vi, type Mock } from 'vitest';
+import { localAuthMock } from '@/test/mocks/auth'; // DALTON-HOOK(test-isolation)
+vi.mock('@/contexts/AuthContext', (importOriginal) => localAuthMock(importOriginal)); // DALTON-HOOK(test-isolation)
 import { render as rtlRender, screen, within, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import '@testing-library/jest-dom';

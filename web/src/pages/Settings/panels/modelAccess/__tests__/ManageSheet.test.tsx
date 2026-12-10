@@ -4,6 +4,7 @@
  * removal for it.
  */
 import { describe, expect, it, vi } from 'vitest';
+import { daltonAuthMock } from '@/test/mocks/daltonAuth'; // DALTON-HOOK(test-isolation)
 import { screen } from '@testing-library/react';
 import { renderWithProviders } from '@/test/utils';
 import type { ConfiguredProvider } from '@/hooks/useConfiguredProviders';
@@ -21,9 +22,9 @@ let teamCredsMock = {
   canInvite: false,
 };
 
-vi.mock('@/config/daltonAuth', () => ({
+vi.mock('@/config/daltonAuth', () => daltonAuthMock({
   isDaltonAuth: true,
-}));
+})); // DALTON-HOOK(test-isolation)
 // DALTON-HOOK(team-credentials): export shared fetchTeamCredentialsStatus alongside useTeamCredentials mock
 vi.mock('@/hooks/useTeamCredentials', () => ({
   TEAM_SHARED_CREDENTIALS_HINT: 'team hint',

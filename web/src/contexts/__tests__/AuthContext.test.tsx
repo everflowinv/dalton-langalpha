@@ -1,5 +1,6 @@
 import React, { type ReactElement } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { daltonAuthMock } from '@/test/mocks/daltonAuth'; // DALTON-HOOK(test-isolation)
 import { render, screen, waitFor, act } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { requestsInFlight } from '../../lib/reloadHolds';
@@ -98,7 +99,7 @@ vi.mock('@/components/ui/use-toast', () => ({
 }));
 
 const daltonAuthState = { isDaltonAuth: false };
-vi.mock('@/config/daltonAuth', () => ({
+vi.mock('@/config/daltonAuth', () => daltonAuthMock({
   get isDaltonAuth() {
     return daltonAuthState.isDaltonAuth;
   },
@@ -107,7 +108,7 @@ vi.mock('@/config/daltonAuth', () => ({
   get isDaltonSupabaseAuth() {
     return daltonAuthState.isDaltonAuth;
   },
-}));
+})); // DALTON-HOOK(test-isolation)
 
 // Dynamic import so mocks and env stubs are applied first
 const { AuthProvider, useAuth } = await import('../AuthContext');

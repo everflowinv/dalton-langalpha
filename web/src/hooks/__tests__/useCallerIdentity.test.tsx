@@ -195,6 +195,23 @@ describe('useCallerIdentity', () => {
     }
   });
 
+  it('reads a member tier from the server outside a Dalton UI build when account auth is on', async () => {
+    envState.isDaltonBuild = false;
+    envState.daltonAuthMode = 'local';
+    mockApiGet.mockResolvedValueOnce({
+      data: makeStatus({ auth_mode: 'local', caller_tier: 'internal' }),
+    });
+
+    const client = makeClient();
+    const { result } = renderHook(() => useCallerIdentity(), { wrapper: wrapperOf(client) });
+
+    await waitFor(() => expect(result.current.status).toBe('ready'));
+    expect(mockApiGet).toHaveBeenCalledWith('/api/v1/dalton/credentials/status', expect.anything());
+    expect(result.current.isPlatform).toBe(false);
+    expect(result.current.tier).toBe('internal');
+    expect(result.current.isAdmin).toBe(false);
+  });
+
   it('fails closed to status="error", tier="unknown" when VITE_DALTON_AUTH is missing and core/local returns 401', async () => {
     envState.isDaltonBuild = true;
     envState.daltonAuthMode = '';

@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, onTestFinished } from 'vitest';
+import { daltonBuildMock } from '@/test/mocks/daltonAuth'; // DALTON-HOOK(test-isolation)
+import { localAuthMock } from '@/test/mocks/auth'; // DALTON-HOOK(test-isolation)
+vi.mock('@/contexts/AuthContext', (importOriginal) => localAuthMock(importOriginal)); // DALTON-HOOK(test-isolation)
 import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router';
@@ -33,7 +36,8 @@ vi.mock('@/hooks/useCapabilities', async (importOriginal) => {
   return {
     ...actual,
     useCapabilities: (options?: { enabled?: boolean }) => {
-      const result = actual.useCapabilities(options);
+      // DALTON-HOOK(test-isolation): the brand mock makes this a Dalton build; read only seeded answers.
+      const result = actual.useCapabilities({ ...options, enabled: false });
       return result.isLoaded ? result : { ...result, ...everflow };
     },
   };
@@ -76,6 +80,7 @@ vi.mock('@/components/ui/dropdown-menu', () => ({
 }));
 
 const mockDaltonAuth = vi.hoisted(() => ({ isDaltonAuth: true }));
+vi.mock('@/config/brand', (importOriginal) => daltonBuildMock(importOriginal, () => mockDaltonAuth.isDaltonAuth)); // DALTON-HOOK(test-isolation)
 
 vi.mock('@/config/daltonAuth', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/config/daltonAuth')>();

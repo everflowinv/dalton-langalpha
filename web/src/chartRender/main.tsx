@@ -7,6 +7,8 @@
 import ReactDOM from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
+// DALTON-HOOK(caller-identity): the chart's comment layer reads the caller through useAuth()
+import { AuthContext, _localDevValue } from '@/contexts/AuthContext';
 import { ThemeProvider } from '@/contexts/ThemeContext';
 import { initI18n } from '@/i18n';
 import { applyCardStyle } from '@/lib/cardStyle';
@@ -35,7 +37,10 @@ async function boot(): Promise<void> {
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <QueryClientProvider client={queryClient}>
       <ThemeProvider>
-        <ChartRenderApp payload={payload} />
+        {/* DALTON-HOOK(caller-identity): the chart's comment layer reads the caller through useAuth() */}
+        <AuthContext value={_localDevValue}>
+          <ChartRenderApp payload={payload} />
+        </AuthContext>
       </ThemeProvider>
     </QueryClientProvider>,
   );

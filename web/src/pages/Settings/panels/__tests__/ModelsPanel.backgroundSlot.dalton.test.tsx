@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { daltonAuthMock } from '@/test/mocks/daltonAuth'; // DALTON-HOOK(test-isolation)
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -75,7 +76,7 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock('@/config/hostMode', () => ({ isPlatformMode: false }));
-vi.mock('@/config/daltonAuth', () => ({ isDaltonAuth: false }));
+vi.mock('@/config/daltonAuth', () => daltonAuthMock({ isDaltonAuth: false })); // DALTON-HOOK(test-isolation)
 vi.mock('@/hooks/useTeamCredentials', () => ({
   TEAM_SHARED_CREDENTIALS_HINT: '',
   fetchTeamCredentialsStatus: vi.fn(async () => ({

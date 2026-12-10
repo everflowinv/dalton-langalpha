@@ -1,4 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
+import { localAuthMock } from '@/test/mocks/auth';
+vi.mock('@/contexts/AuthContext', (importOriginal) => localAuthMock(importOriginal));
 import React from 'react';
 import { render, screen } from '@testing-library/react';
 import { QueryClientProvider } from '@tanstack/react-query';

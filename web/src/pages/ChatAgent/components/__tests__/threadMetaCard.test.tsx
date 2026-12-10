@@ -7,7 +7,8 @@
  * one opened the card after the pointer had gone.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, screen } from '@testing-library/react';
+import { renderWithProviders } from '@/test/utils'; // DALTON-HOOK(test-isolation)
 import { ThreadTreeRow } from '../NavigationRows';
 
 vi.mock('react-i18next', () => ({
@@ -26,7 +27,7 @@ afterEach(() => {
 });
 
 function renderRow() {
-  render(
+  renderWithProviders( // DALTON-HOOK(test-isolation)
     <ThreadTreeRow
       wsId="ws-1"
       thread={{ thread_id: 'thread-1', title: 'Test thread' }}

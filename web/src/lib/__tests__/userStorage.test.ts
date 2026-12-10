@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { daltonAuthMock } from '@/test/mocks/daltonAuth'; // DALTON-HOOK(test-isolation)
 
 const mode = vi.hoisted(() => ({ platform: true, authEnv: true, daltonAuth: false }));
 vi.mock('@/config/hostMode', () => ({
@@ -8,9 +9,9 @@ vi.mock('@/config/localUser', () => ({
   LOCAL_USER_ID: 'local-user',
   get hasAuthEnv() { return mode.authEnv; },
 }));
-vi.mock('@/config/daltonAuth', () => ({
+vi.mock('@/config/daltonAuth', () => daltonAuthMock({
   get isDaltonAuth() { return mode.daltonAuth; },
-}));
+})); // DALTON-HOOK(test-isolation)
 
 import { setStorageUser, storageUser, userLocalStorage } from '../userStorage';
 

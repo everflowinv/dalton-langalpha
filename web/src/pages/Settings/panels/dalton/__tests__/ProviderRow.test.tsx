@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { daltonAuthMock } from '@/test/mocks/daltonAuth';
 import { MemoryRouter } from 'react-router';
 import { ProviderRow } from '../ProviderRow';
 import type { DaltonProviderStatusItem } from '@/pages/Settings/utils/daltonApi';
@@ -19,7 +20,7 @@ const h = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('@/config/daltonAuth', () => ({
+vi.mock('@/config/daltonAuth', () => daltonAuthMock({
   get isDaltonAuth() {
     return h.isDaltonAuth;
   },
