@@ -516,8 +516,8 @@ async def _run_check_language_locked(
         return {
             "ok": False,
             "message": (
-                "ERROR: 语言审查未配置模型：请在 设置 → 模型 → 高级 → 语言审查 指定，"
-                "或在 dalton.yaml 的 publish.language_model（留空沿用 publish.audit_model）配置。"
+                "ERROR: 语言审查未配置模型：请联系管理员在部署配置的 publish.language_model"
+                "（文字审校模型）中指定，留空沿用 publish.audit_model（数据核验模型）。"
             ),
         }
     timeout_s = await resolve_dalton_audit_timeout_s(user_id)

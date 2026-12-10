@@ -2331,7 +2331,8 @@ async def test_reference_map_calls_real_sync_collectors(monkeypatch: pytest.Monk
 
 
 @pytest.mark.asyncio
-async def test_user_preference_refs_include_dalton_role_models(monkeypatch):
+async def test_user_preference_refs_skip_unread_dalton_role_models(monkeypatch):
+    """Saved background-task model keys are not read, so they protect no model."""
     import src.dalton.database.openclaw_sync as osync
 
     fake_db, _cur = _query_db_fake(
@@ -2351,8 +2352,8 @@ async def test_user_preference_refs_include_dalton_role_models(monkeypatch):
 
     refs = await osync.find_user_referenced_models()
 
-    assert "user:u1:dalton_audit_model" in refs["gemini-4-neon-medium-oauth"]
-    assert "user:u1:dalton_reviewer_models" in refs["grok-4.7-oauth"]
+    assert "gemini-4-neon-medium-oauth" not in refs
+    assert "grok-4.7-oauth" not in refs
 
 
 # ---------------------------------------------------------------------------

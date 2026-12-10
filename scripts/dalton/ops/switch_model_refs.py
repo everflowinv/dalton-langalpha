@@ -59,16 +59,10 @@ SCALAR_PREF_KEYS: tuple[str, ...] = (
     "compaction_model",
     "summarization_model",
     "fetch_model",
-    "dalton_audit_model",
-    "dalton_language_model",
-    "dalton_assist_model",
 )
 
 LIST_PREF_KEYS: tuple[str, ...] = (
     "fallback_models",
-    "dalton_audit_fallback_models",
-    "dalton_assist_fallback_models",
-    "dalton_reviewer_models",
 )
 
 OTHER_LIST_PREF_KEYS: tuple[str, ...] = (

@@ -61,14 +61,7 @@ export interface ModelPreferences extends AccountTuning {
   /** Absent reads as `ask`. */
   default_model_scope?: DefaultModelScope | null;
   background_follows?: BackgroundFollows | null;
-  // DALTON-HOOK(settings-section): Dalton model settings stored in model_preference
-  dalton_audit_model?: string | null;
-  dalton_language_model?: string | null;
-  dalton_audit_fallback_models?: string[] | null;
-  dalton_audit_timeout_s?: number | null;
-  dalton_assist_model?: string | null;
-  dalton_assist_fallback_models?: string[] | null;
-  dalton_reviewer_models?: string[] | null;
+  // DALTON-HOOK(settings-section): Dalton notify settings stored in model_preference
   dalton_notify_enabled?: boolean | null;
   dalton_notify_targets?: string[] | null;
   dalton_notify_overrides?: Record<string, boolean> | null;
@@ -78,7 +71,6 @@ export interface ModelPreferences extends AccountTuning {
 }
 
 // DALTON-HOOK(settings-section): Zod boundary schema for Dalton model_preference keys
-const daltonStrOrNull = z.catch(z.nullable(z.optional(z.string())), undefined);
 const daltonStrListOrNull = z.catch(
   z.nullable(z.optional(z.array(z.string()))),
   undefined,
@@ -97,23 +89,8 @@ const daltonStrListMapOrNull = z.catch(
   z.nullable(z.optional(z.record(z.string(), z.array(z.string())))),
   undefined,
 );
-const daltonTimeoutOrNull = z.catch(
-  z.nullable(
-    z.optional(
-      z.int().check(z.minimum(60), z.maximum(1800)),
-    ),
-  ),
-  undefined,
-);
 
 export const DaltonModelPrefsSchema = z.object({
-  dalton_audit_model: daltonStrOrNull,
-  dalton_language_model: daltonStrOrNull,
-  dalton_audit_fallback_models: daltonStrListOrNull,
-  dalton_audit_timeout_s: daltonTimeoutOrNull,
-  dalton_assist_model: daltonStrOrNull,
-  dalton_assist_fallback_models: daltonStrListOrNull,
-  dalton_reviewer_models: daltonStrListOrNull,
   dalton_notify_enabled: daltonBoolOrNull,
   dalton_notify_targets: daltonStrListOrNull,
   dalton_notify_overrides: daltonBoolMapOrNull,
@@ -166,14 +143,7 @@ export const MODEL_PREF_KEYS: ReadonlySet<string> = new Set<string>([
   'default_model_scope',
   'background_follows',
   'native_compaction',
-  // DALTON-HOOK(settings-section): route Dalton model settings to model_preference
-  'dalton_audit_model',
-  'dalton_language_model',
-  'dalton_audit_fallback_models',
-  'dalton_audit_timeout_s',
-  'dalton_assist_model',
-  'dalton_assist_fallback_models',
-  'dalton_reviewer_models',
+  // DALTON-HOOK(settings-section): route Dalton notify settings to model_preference
   'dalton_notify_enabled',
   'dalton_notify_targets',
   'dalton_notify_overrides',

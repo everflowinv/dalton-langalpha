@@ -36,19 +36,10 @@ const h = vi.hoisted(() => ({
     anthropic: { models: ['claude-big', 'claude-small'] },
     deepseek: { models: ['deepseek-flash'] },
   } as Record<string, { models?: string[] }>,
-  // DALTON-HOOK(settings-section): Dalton role defaults ride the system_defaults payload
-  systemDefaults: {
-    default_model: 'deepseek-flash',
-    background_model: 'deepseek-flash',
-    fallback_models: [] as string[],
-    dalton_audit_model: 'gemini-4-neon-medium-oauth',
-    dalton_language_model: 'gemini-4-neon-medium-oauth',
-    dalton_audit_fallback_models: ['gpt-6.1-sol-oauth', 'claude-opus-5-5-oauth'],
-    dalton_audit_timeout_s: 300,
-  } as Record<string, unknown>,
   /** What the slots list; null lists the whole catalog. */
   slotModels: null as Record<string, { models?: string[] }> | null,
   metadata: {} as Record<string, { provider?: string; sdk?: string }>,
+  systemDefaults: { default_model: 'deepseek-flash', background_model: 'deepseek-flash', fallback_models: [] as string[] },
   validModelNames: new Set(['gpt-sol', 'gpt-terra', 'gpt-luna', 'claude-big', 'claude-small', 'deepseek-flash']),
   rawModels: {} as Record<string, { models?: string[] }>,
   rawApiResponse: null as Record<string, unknown> | null,
@@ -158,7 +149,6 @@ vi.mock('@/components/model/ModelSelector', () => ({
 // The fallback list moved out of ModelTierConfig into the Advanced section's
 // own picker. It still maps `selected` with no catalog filter, so what renders
 // is exactly the panel's state — which is what the cleanup effect must prune.
-// DALTON-HOOK(settings-section): the picker renders its description so Dalton fallback hints are testable
 vi.mock('@/components/model/FallbackModelsPicker', () => ({
   FallbackModelsPicker: (props: { selected?: string[]; label?: string; description?: string }) => (
     <div data-testid="fallback-picker" aria-label={props.label}>
@@ -261,18 +251,9 @@ beforeEach(() => {
   localStorage.removeItem('settings:modelMode');
   h.preferences = { model_preference: {}, other_preference: {} };
   h.payers = {};
-  // DALTON-HOOK(settings-section): restore Dalton role defaults before each test
-  h.systemDefaults = {
-    default_model: 'deepseek-flash',
-    background_model: 'deepseek-flash',
-    fallback_models: [],
-    dalton_audit_model: 'gemini-4-neon-medium-oauth',
-    dalton_language_model: 'gemini-4-neon-medium-oauth',
-    dalton_audit_fallback_models: ['gpt-6.1-sol-oauth', 'claude-opus-5-5-oauth'],
-    dalton_audit_timeout_s: 300,
-  };
   h.slotModels = null;
   h.metadata = {};
+  h.systemDefaults = { default_model: 'deepseek-flash', background_model: 'deepseek-flash', fallback_models: [] };
   h.mutate.mockClear();
   h.mutateAsync.mockClear();
   h.mutateAsync.mockResolvedValue({});
@@ -358,16 +339,7 @@ describe('Settings: Auto defaults', () => {
       expect(background().selectedOptions[0].textContent).toBe('Auto (deepseek-flash)');
       expect(options(background())).not.toContain('Same as Default model');
     } finally {
-      // DALTON-HOOK(settings-section): restore the Dalton role defaults too
-      h.systemDefaults = {
-        default_model: 'deepseek-flash',
-        background_model: 'deepseek-flash',
-        fallback_models: [],
-        dalton_audit_model: 'gemini-4-neon-medium-oauth',
-        dalton_language_model: 'gemini-4-neon-medium-oauth',
-        dalton_audit_fallback_models: ['gpt-6.1-sol-oauth', 'claude-opus-5-5-oauth'],
-        dalton_audit_timeout_s: 300,
-      };
+      h.systemDefaults = { default_model: 'deepseek-flash', background_model: 'deepseek-flash', fallback_models: [] };
     }
   });
 
@@ -395,114 +367,17 @@ describe('Settings: Auto defaults', () => {
   });
 });
 
-// DALTON-HOOK(settings-reorg): expand the collapsed background-models disclosure before asserting controls
-describe('Settings: Dalton routing controls', () => {
-  it('allows typing 300 digit-by-digit from empty in the audit timeout input and saves on blur or Enter', async () => {
-    localStorage.setItem('settings:modelMode', 'advanced');
-    renderModelTab();
-
-    fireEvent.click(await screen.findByTestId('dalton-routing-toggle'));
-
-    const timeoutInput = (await screen.findByLabelText(/Figure audit timeout/i)) as HTMLInputElement;
-    expect(timeoutInput.value).toBe('');
-    expect(timeoutInput.placeholder).toContain('300');
-
-    const auditSelect = screen.getByRole('combobox', { name: 'Figure audit model' }) as HTMLSelectElement;
-    expect(auditSelect.options[0].textContent).toContain('gemini-4-neon-medium-oauth');
-    expect(
-      screen.getByText(/gpt-6\.1-sol-oauth, claude-opus-5-5-oauth/),
-    ).toBeInTheDocument();
-
-    // Type '3', '30', '300' digit-by-digit without triggering intermediate writes or clamping
-    fireEvent.change(timeoutInput, { target: { value: '3' } });
-    expect(timeoutInput.value).toBe('3');
-    expect(h.mutate).not.toHaveBeenCalled();
-
-    fireEvent.change(timeoutInput, { target: { value: '30' } });
-    expect(timeoutInput.value).toBe('30');
-    expect(h.mutate).not.toHaveBeenCalled();
-
-    fireEvent.change(timeoutInput, { target: { value: '300' } });
-    expect(timeoutInput.value).toBe('300');
-    expect(h.mutate).not.toHaveBeenCalled();
-
-    // Commit on blur -> saves 300
-    fireEvent.blur(timeoutInput);
-    expect(h.mutate).toHaveBeenLastCalledWith({
-      model_preference: { dalton_audit_timeout_s: 300 },
-    });
-
-    // Out-of-range value on Enter shows localized error message and does not save
-    h.mutate.mockClear();
-    fireEvent.change(timeoutInput, { target: { value: '45' } });
-    fireEvent.keyDown(timeoutInput, { key: 'Enter' });
-    expect(h.mutate).not.toHaveBeenCalled();
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      'Enter an integer between 60 and 1800 seconds (1–30 minutes)',
-    );
-  });
-
-  // DALTON-HOOK(settings-section): verify Dalton dropdowns exclude custom_models
-  it('excludes user custom_models from Dalton model selectors while keeping system catalog models', async () => {
-    localStorage.setItem('settings:modelMode', 'advanced');
-    h.catalog = {
-      openai: { models: ['gpt-sol', 'my-custom-model'] },
-      anthropic: { models: ['claude-big'] },
-      deepseek: { models: ['deepseek-flash'] },
-    };
-    h.preferences = {
-      model_preference: {
-        custom_models: [{ name: 'my-custom-model', model_id: 'gpt-x', provider: 'openai' }],
-      },
-      other_preference: {},
-    };
-    try {
-      renderModelTab();
-      fireEvent.click(await screen.findByTestId('dalton-routing-toggle'));
-      const auditSelect = (await screen.findByRole('combobox', { name: 'Figure audit model' })) as HTMLSelectElement;
-      const optionValues = [...auditSelect.options].map((o) => o.value);
-      expect(optionValues).toContain('gpt-sol');
-      expect(optionValues).not.toContain('my-custom-model');
-    } finally {
-      h.catalog = {
-        openai: { models: ['gpt-sol', 'gpt-terra', 'gpt-luna'] },
-        anthropic: { models: ['claude-big', 'claude-small'] },
-        deepseek: { models: ['deepseek-flash'] },
-      };
-    }
-  });
-
-  // DALTON-HOOK(settings-section): the language-review selector defaults from
-  // system_defaults (audit fallback) and writes its own key.
-  it('shows the language review default and saves the choice under dalton_language_model', async () => {
+// DALTON-HOOK(settings-reorg): background-task models follow the deployment for every member,
+// so the advanced group holds account defaults and per-model settings only.
+describe('Settings: advanced group without background-task model pickers', () => {
+  it('shows no background-task model controls once expanded', async () => {
     localStorage.setItem('settings:modelMode', 'advanced');
     renderModelTab();
     fireEvent.click(await screen.findByTestId('dalton-routing-toggle'));
-
-    const langSelect = (await screen.findByRole('combobox', { name: 'Language review model' })) as HTMLSelectElement;
-    // The empty option carries the effective system default (audit fallback).
-    expect(langSelect.options[0].textContent).toContain('gemini-4-neon-medium-oauth');
-
-    fireEvent.change(langSelect, { target: { value: 'gpt-sol' } });
-    expect(h.mutate).toHaveBeenLastCalledWith({
-      model_preference: { dalton_language_model: 'gpt-sol' },
-    });
-  });
-
-  it('reads back a saved dalton_language_model preference', async () => {
-    localStorage.setItem('settings:modelMode', 'advanced');
-    h.preferences = {
-      model_preference: { dalton_language_model: 'claude-big' },
-      other_preference: {},
-    };
-    try {
-      renderModelTab();
-      fireEvent.click(await screen.findByTestId('dalton-routing-toggle'));
-      const langSelect = (await screen.findByRole('combobox', { name: 'Language review model' })) as HTMLSelectElement;
-      expect(langSelect.value).toBe('claude-big');
-    } finally {
-      h.preferences = { model_preference: {}, other_preference: {} };
-    }
+    expect(screen.queryByRole('combobox', { name: 'Figure audit model' })).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'Language review model' })).toBeNull();
+    expect(screen.queryByTestId('dalton-audit-timeout-input')).toBeNull();
+    expect(document.getElementById('dalton-audit-model')).toBeNull();
   });
 });
 
@@ -624,7 +499,6 @@ describe('payers in the default fallbacks and favorites', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
     expect(document.getElementById('account-defaults')).toBeInTheDocument();
     expect(document.getElementById('per-model')).toBeInTheDocument();
-    expect(document.getElementById('dalton-audit-model')).toBeInTheDocument();
   });
 
   // DALTON-HOOK(settings-reorg): ModelAccess on personal Models tab shows skeleton while loading and fails closed to personal-only on error

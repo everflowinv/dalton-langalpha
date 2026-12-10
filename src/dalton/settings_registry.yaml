@@ -326,49 +326,7 @@ settings:
     cos: excluded:涉及自定义供应商端点与 API 凭据，由用户在网页端管理
     profiles: [everflow, core]
 
-  # --- Dalton 专属后台任务模型与推送设置（存储在 model_preference） ---
-  - key: user_preferences.model_preference.dalton_audit_model
-    stored_in: user_preferences.model_preference.dalton_audit_model（默认见 src/dalton/dalton.yaml publish.audit_model）
-    web_entry: 设置 → 模型 → 高级模型设置 → 后台任务使用的模型 → 数据核验模型
-    cos: missing
-    profiles: [everflow, core]
-
-  - key: user_preferences.model_preference.dalton_language_model
-    stored_in: user_preferences.model_preference.dalton_language_model（默认见 src/dalton/dalton.yaml publish.language_model）
-    web_entry: 设置 → 模型 → 高级模型设置 → 后台任务使用的模型 → 文字审校模型
-    cos: missing
-    profiles: [everflow, core]
-
-  - key: user_preferences.model_preference.dalton_audit_fallback_models
-    stored_in: user_preferences.model_preference.dalton_audit_fallback_models（默认见 src/dalton/dalton.yaml publish.audit_fallback_models）
-    web_entry: 设置 → 模型 → 高级模型设置 → 后台任务使用的模型 → 数据核验备用模型
-    cos: missing
-    profiles: [everflow, core]
-
-  - key: user_preferences.model_preference.dalton_audit_timeout_s
-    stored_in: user_preferences.model_preference.dalton_audit_timeout_s（默认见 src/dalton/dalton.yaml publish.audit_timeout_s）
-    web_entry: 设置 → 模型 → 高级模型设置 → 后台任务使用的模型 → 单次核验超时
-    cos: missing
-    profiles: [everflow, core]
-
-  - key: user_preferences.model_preference.dalton_assist_model
-    stored_in: user_preferences.model_preference.dalton_assist_model（默认见 src/dalton/dalton.yaml models.assist_model）
-    web_entry: 设置 → 模型 → 高级模型设置 → 后台任务使用的模型 → 轻量后台任务模型
-    cos: missing
-    profiles: [everflow, core]
-
-  - key: user_preferences.model_preference.dalton_assist_fallback_models
-    stored_in: user_preferences.model_preference.dalton_assist_fallback_models（默认见 src/dalton/dalton.yaml models.assist_fallback_model）
-    web_entry: 设置 → 模型 → 高级模型设置 → 后台任务使用的模型 → 轻量后台任务备用模型
-    cos: missing
-    profiles: [everflow, core]
-
-  - key: user_preferences.model_preference.dalton_reviewer_models
-    stored_in: user_preferences.model_preference.dalton_reviewer_models（默认见 src/dalton/dalton.yaml publish.reviewer_models）
-    web_entry: 设置 → 模型 → 高级模型设置 → 后台任务使用的模型 → 独立复核候选模型
-    cos: missing
-    profiles: [everflow, core]
-
+  # --- Dalton 专属推送设置（存储在 model_preference） ---
   - key: user_preferences.model_preference.dalton_notify_enabled
     stored_in: user_preferences.model_preference.dalton_notify_enabled
     web_entry: 设置 → 消息与渠道 → 自动推送与接收账号 → 自动推送总开关

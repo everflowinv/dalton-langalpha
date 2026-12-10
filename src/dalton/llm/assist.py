@@ -83,7 +83,7 @@ async def resolve_assist_model(
     Priority:
     1. ``explicit_model`` if provided
     2. If ``deployment_only=True``: ``dalton_model_default(<pref_key>)`` (``dalton.yaml`` only, ignoring user/holder prefs)
-    3. Otherwise ``dalton_model_pref(user_id, <pref_key>)`` (user -> team PM holder -> ``dalton.yaml`` default:
+    3. Otherwise ``dalton_model_pref(user_id, <pref_key>)`` (the ``dalton.yaml`` default for every member:
        - ``assist`` -> ``dalton_assist_model`` (default ``models.assist_model``)
        - ``audit`` -> ``dalton_audit_model`` (default ``publish.audit_model``)
        - ``language`` -> ``dalton_language_model`` (default ``publish.language_model`` / ``publish.audit_model``))
@@ -312,9 +312,9 @@ async def assist_json(
         )
         if not resolved_model or not str(resolved_model).strip():
             unconfigured_msg = (
-                "数字核验模型（dalton_audit_model / publish.audit_model）未配置"
+                "数据核验模型（部署配置的 publish.audit_model）未配置"
                 if role == "audit"
-                else "辅助任务模型（dalton_assist_model / models.assist_model）未配置"
+                else "轻量后台任务模型（部署配置的 models.assist_model）未配置"
             )
             return AssistResult(
                 ok=False,
