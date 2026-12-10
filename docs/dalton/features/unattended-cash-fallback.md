@@ -7,7 +7,7 @@
 
 当定时任务、唤醒、通知轮及其子智能体遇到主订阅模型不可用，且白名单内的全部 `$0` 订阅模型均处于冷却或授权失效状态时，系统直接复用现有的运行级预算预留与结算链路，按通用选模规则切到**第一个可用的按量计费 API 模型**完成回合：
 
-1. **直接复用现有预留与防重扣账本（零新建表）**：完整复用 `LocalBudgetPort`（`src/dalton/budget/port.py:56-305`）、`dalton_budget_reservations`（`src/dalton/migrations/versions/d001_budget.py:42-69`）与回合生命周期单次结算（`src/server/database/runs/lifecycle.py:754-989`）。仅在 Dalton Alembic（数据库结构迁移工具）迁移 `d066` 中给现有两张表各补 **1 列**：配置表加 `unattended_cash_daily_cap_usd`，预留表加 `is_unattended_fallback`，并在切向选定的按量模型时把首次租约预留提前到模型调用前同步执行。
+1. **直接复用现有预留与防重扣账本（零新建表）**：完整复用 `LocalBudgetPort`（`src/dalton/budget/port.py:56-305`）、`dalton_budget_reservations`（`src/dalton/migrations/versions/d001_budget.py:42-69`）与回合生命周期单次结算（`src/server/database/runs/lifecycle.py:754-989`）。仅在 Dalton Alembic（数据库结构迁移工具）迁移 `d067` 中给现有两张表各补 **1 列**：配置表加 `unattended_cash_daily_cap_usd`，预留表加 `is_unattended_fallback`，并在切向选定的按量模型时把首次租约预留提前到模型调用前同步执行。
 2. **只设一个上限**：每个归属主体仅设一个**「现金保底每日上限」**——个人用户默认 **`$2.00` / 日**，公司系统主体 `system:dalton-company`（`src/dalton/company_identity.py:18`）默认 **`$10.00` / 日**。当日用满即停止启用现金模型，交由批次 105 失败通知回执（`src/dalton/notify/failure_receipts.py:1458-1595`）告知归属人。
 3. **每日最多 1 次提醒 + 摘要标花费**：直接利用现有渠道投递表 `dalton_channel_deliveries.delivery_key` 主键去重（`src/dalton/migrations/versions/d030_channel_gateway.py:202`），按「主体 + 自然日」每天最多给主管理员发 1 条私信提醒；任务结果摘要首行注明本次选定按量模型的显示名及美元花费。
 4. **范围聚焦运行级回合**：覆盖定时任务首轮、续跑/通知轮、独立唤醒及其子智能体；网页与飞书/微信/Discord 人工对话保持原状；宿主机单次辅助调用（`assist_json`、`/internal/llm/complete`）建议保持纯 `$0` 订阅池，省去非运行级账本改造。
@@ -30,19 +30,19 @@
 
 ### 2.1 现有机制已具备的能力（直接复用）
 
-1. **运行级预留与主子共享租约**：`build_run_credit_gate`（`src/server/services/credit_gate_port.py:432-434`）在本地预算模式下绑定 `LocalBudgetPort`（`src/dalton/budget/port.py:56-305`），以 `run_id`（UUID，通用唯一识别码）为唯一键写入 `dalton_budget_reservations`（按默认 `$1.00` 租约块预留，`src/dalton/dalton.yaml:93`）。子智能体通过 `spawn_child`（`src/ptc_agent/agent/middleware/credit_gate.py:478-505`）共享父回合租约，在途花费通过 `credit_ledger.heartbeat`（`src/server/database/runs/credit_ledger.py:47-76`）单调递增刷新。
+1. **运行级预留与主子共享租约**：`build_run_credit_gate`（`src/server/services/credit_gate_port.py:432-434`）在本地预算模式下绑定 `LocalBudgetPort`（`src/dalton/budget/port.py:56-305`），以 `run_id`（UUID，通用唯一识别码）为唯一键写入 `dalton_budget_reservations`（按默认 `$1.00` 租约块预留，`src/dalton/dalton.yaml:93`）。子智能体通过 `spawn_child`（`src/harness/agent/middleware/credit_gate.py:562-592`）共享父回合租约，在途花费通过 `credit_ledger.heartbeat`（`src/server/database/runs/credit_ledger.py:47-76`）单调递增刷新。
 2. **并发串行与防重复扣费已闭环**：
    - **并发锁**：同一 `(user_id, budget_day)` 的预留与对账统一由 PostgreSQL（关系型数据库）事务咨询锁 `acquire_budget_advisory_lock`（`src/dalton/database/budget.py:29-34`）串行保护；
    - **防重复提交**：`start_run`（`src/server/database/runs/lifecycle.py:376-408,708-711`）由唯一索引 `uq_responses_request_key` 拦截重传的自动化/唤醒/通知请求，确保同一事件只跑一次模型；
    - **单次结算、崩溃过期与迟到回执补差**：`finalize_run`（`src/server/database/runs/lifecycle.py:754-989`）在单次原子事务内写入 `conversation_usages` 并标记 `usage_settled_at`，子智能体由 `settle_task_run` 与 30 分钟超时清扫 `settle_abandoned`（`src/server/database/runs/credit_ledger.py:78-112,174-319`）封口；`reconcile_reservations_sql`（`src/dalton/database/budget.py:495-804`）用 `dalton_cash_usd`（`src/dalton/migrations/versions/d007_llm_call_journal.py:17-35`，自动统计非 OAuth 的按量 Token 分词费用）按实际花费结算并释放差额、对进程崩溃过期的租约转 `expired` 保守记账（`:715-745`）、对迟到的子智能体账单按 `GREATEST` 补差（`:775-803`），且 `fetch_unreserved_usage_today`（`:928-931`）排除已有预留行，天然防重扣。
    - **主体归属**：个人任务 `user_id` 为属主本人；公司级定时任务已由数据库检查约束固定 `user_id = 'system:dalton-company'`（`src/dalton/migrations/versions/d035_company_automations.py:266`），自动落入公司主体账本。
 
-### 2.2 为什么现有机制还差一步，以及最小改动（迁移 `d066` 仅加 2 列）
+### 2.2 为什么现有机制还差一步，以及最小改动（迁移 `d067` 仅加 2 列）
 
 - **仅有的两处缺口**：
   1. `dalton_budget_config.daily_cap_usd`（默认 `$100`，`src/dalton/dalton.yaml:91`）是含人工付费研究在内的账户总日额度，缺少独立的「无人值守现金保底每日小额上限」，且预留行未区分是否为无人值守保底触发；
   2. 现有入口 `enforce_local_admission`（`src/dalton/budget/gate.py:77-142`）只读余额、等流启动后才异步首次调用 `acquire`（`src/server/services/credit_gate_port.py:423-426`），整点并发触发多个无人值守任务时会同时看到未扣减余额。
-- **最小补法（`src/dalton/migrations/versions/d066_unattended_cash_fallback.py`，`down_revision = "d065"`）**：
+- **最小补法（`src/dalton/migrations/versions/d067_unattended_cash_fallback.py`，`down_revision = "d066"`）**：
   ```sql
   ALTER TABLE dalton_budget_config
       ADD COLUMN unattended_cash_daily_cap_usd NUMERIC(12, 6) NULL CHECK (unattended_cash_daily_cap_usd >= 0);
@@ -50,7 +50,7 @@
       ADD COLUMN is_unattended_fallback BOOLEAN NOT NULL DEFAULT FALSE;
   ```
   - **派发前同步预留**：当无人值守主回合（或中途派发的子智能体）切向选定的按量模型时，在首次调模型前同步调用 `LOCAL_PORT.acquire(subject_id, run_id, ..., is_unattended_fallback=True)`。在同一个 `acquire_budget_advisory_lock` 锁内汇总当日 `is_unattended_fallback = TRUE` 的 `charge_usd`，同时校验「现金保底每日上限」与「总日预算」并直接写入 `open` 预留行（授予额取 `min(reserve_chunk_usd, 保底日剩余, 总日剩余)`）。
-  - **超限干净结束**：准入不足返回 `429 dalton_daily_budget`；若运行中途续租触顶，对 `is_unattended_fallback` 回合直接抛 `CreditStopError` 终止（复用子智能体路径 `src/ptc_agent/agent/middleware/credit_gate.py:691-693`，避免 `interrupt()` 把唤醒线程留在待人工确认态），统一触发 105 失败回执。
+  - **超限干净结束**：准入不足返回 `429 dalton_daily_budget`；若运行中途续租触顶，对 `is_unattended_fallback` 回合直接抛 `CreditStopError` 终止（复用子智能体路径 `src/harness/agent/middleware/credit_gate.py:794-800`，避免 `interrupt()` 把唤醒线程留在待人工确认态），统一触发 105 失败回执。
 
 ---
 

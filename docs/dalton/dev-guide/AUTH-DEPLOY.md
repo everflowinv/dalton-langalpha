@@ -16,7 +16,7 @@
 | `SUPABASE_PUBLISHABLE_KEY` | Supabase Publishable Key | 用于异步请求 `${SUPABASE_URL}/auth/v1/settings` 校验项目安全配置 |
 | `INTERNAL_SERVICE_TOKEN` | 至少 32 个字符的高熵随机串 | 内部服务自派发与受控脚本通道令牌（为空或 `< 32` 字符时启动报错且所有服务令牌路径一律拒绝） |
 
-管理员与成员在 **设置 → 团队管理 → 成员** 里管理。全新部署指定首位管理员：在 Supabase 后台拿到用户 ID → 运行 `python -m src.dalton.auth.cli grant-admin --user-id <ID>` → 登录（首登后落成管理员；再运行 `python -m src.dalton.auth.cli set-credential-holder --user-id <ID>` 可指定凭据持有人）。
+管理员与成员在 **设置 → 团队管理 → 成员与权限** 里管理。全新部署指定首位管理员：在 Supabase 后台拿到用户 ID → 运行 `python -m src.dalton.auth.cli grant-admin --user-id <ID>` → 登录（首登后落成管理员；再运行 `python -m src.dalton.auth.cli set-credential-holder --user-id <ID>` 可指定凭据持有人）。
 
 ### 前端构建/运行环境变量
 | 变量名 | 必填要求 | 说明 |
@@ -49,7 +49,7 @@
 
 ## 4. WebSocket `?token=` 网关日志脱敏
 
-- 浏览器端行情 WebSocket（`/ws/v1/market-data/aggregates/{market}`，见 `src/server/app/market_data_ws.py:402`）在握手阶段通过查询参数 `?token=<access_token>` 传递 Supabase JWT。
+- 浏览器端行情 WebSocket（`/ws/v1/market-data/aggregates/{market}`，见 `src/server/app/market_data_ws.py`）在握手阶段通过查询参数 `?token=<access_token>` 传递 Supabase JWT。
 - 公网部署时，**必须在反向代理 / 网关层对 `/ws/v1/market-data/aggregates/{market}`（建议覆盖整个 `/ws/` 握手路径）访问日志（access log）中的 `token` 查询参数做脱敏或关闭查询串记录**（例如在 Nginx `log_format` 中使用 `$uri` 替代 `$request_uri`，或用 `map` 将 `token=[^&]+` 替换为 `token=REDACTED`），防止 JWT 写入明文访问日志。
 
 ---
@@ -67,7 +67,7 @@
 
 ## 6. 邀请注册
 
-管理员与内部成员可在 **设置 → 团队管理 → 成员**（`DaltonInvitesCard`）生成一次性邀请链接（`{DALTON_FRONTEND_URL}/invite#{token}`，前端地址按 `DALTON_FRONTEND_URL` → `PUBLIC_APP_URL` → `FRONTEND_URL` 依次回退，7 天有效，可随时撤销；token 放在 URL 片段中，永不发送至服务器访问日志，前端加载后立即清除 URL 片段并通过 JSON body 调用接口）。受邀人打开链接设置**用户名 + 密码**后，后端通过 Supabase Admin API 创建账户并写入数据库名册与角色表，自动完成首次登录。
+管理员与内部成员可在 **设置 → 团队管理 → 成员与权限**（`DaltonInvitesCard`）生成一次性邀请链接（`{DALTON_FRONTEND_URL}/invite#{token}`，前端地址按 `DALTON_FRONTEND_URL` → `PUBLIC_APP_URL` → `FRONTEND_URL` 依次回退，7 天有效，可随时撤销；token 放在 URL 片段中，永不发送至服务器访问日志，前端加载后立即清除 URL 片段并通过 JSON body 调用接口）。受邀人打开链接设置**用户名 + 密码**后，后端通过 Supabase Admin API 创建账户并写入数据库名册与角色表，自动完成首次登录。
 
 ### 环境变量
 
@@ -82,7 +82,7 @@
 
 - **保持关闭公开注册**：Supabase 控制台必须继续保持 `disable_signup=true`（关闭 Allow new users to sign up）、`mailer_autoconfirm=false`（开启 Confirm email）以及关闭匿名登录（`external.anonymous_users=false`）。
 - 邀请注册通过服务端 `SUPABASE_SECRET_KEY` 调用 Admin API（`email_confirm: true`）创建用户，无需开放公开注册，后端启动与鉴权时的 `/auth/v1/settings` fail-closed 安全检查保持不变。
-- 团队成员与档位由数据库表 `dalton_user_roles`、`dalton_roster_pending` 与 `dalton_members` 统一维护；管理员在 **设置 → 团队管理 → 成员** 中调整成员档位。
+- 团队成员与档位由数据库表 `dalton_user_roles`、`dalton_roster_pending` 与 `dalton_members` 统一维护；管理员在 **设置 → 团队管理 → 成员与权限** 中调整成员档位。
 
 ---
 

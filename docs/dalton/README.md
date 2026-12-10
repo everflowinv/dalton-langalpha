@@ -4,9 +4,9 @@
 
 ## 核心文档
 
-- [ARCHITECTURE.md](./ARCHITECTURE.md)：讲清 Dalton 双形态（Everflow / 独立核心版）与能力注册表、与上游 LangAlpha 的叠加关系、每个 `src/dalton/*` 子包职责、独立研究宿主与连接器拆分后的请求与数据流、Dalton 数据库表与 `d001`–`d074` 迁移链路、宿主机 `launchd` 服务入口和外部依赖。
+- [ARCHITECTURE.md](./ARCHITECTURE.md)：讲清 Dalton 双形态（Everflow / 独立核心版）与能力注册表、与上游 LangAlpha 的叠加关系、每个 `src/dalton/*` 子包职责、独立研究宿主与连接器拆分后的请求与数据流、Dalton 数据库表与 `d001`–`d079` 迁移链路、宿主机 `launchd` 服务入口和外部依赖。
 - [OPERATIONS.md](./OPERATIONS.md)：讲清容器构建启停、生产部署（`deploy_main.sh`，含远程构建、后端有界排空、前端版本目录原子切换、渠道网关发布与部署前增量物理备份）、`.env` 与 `deployment_settings` 凭据生效规则、宿主机 `launchd` 常驻服务运维、异地备份与增量物理备份、Tailscale Funnel 对外入口及故障排查。
-- [DEVELOPMENT.md](./DEVELOPMENT.md)：讲清上游同步流程、双形态与分离原则、`DALTON-HOOK` 叠加层规则、`pr_baseline.sh` 基线测试、前端首屏体积预算（`512 KiB`）与按需文案命名空间、品牌运行期公开配置、迁移编号规则（当前头节点 `d074`）和代码审查红线。
+- [DEVELOPMENT.md](./DEVELOPMENT.md)：讲清上游同步流程、双形态与分离原则、`DALTON-HOOK` 叠加层规则、`pr_baseline.sh` 基线测试、前端首屏体积预算（`515 KiB`）与按需文案命名空间、品牌运行期公开配置、迁移编号规则（当前头节点 `d079`）和代码审查红线。
 - [blueprint.md](./blueprint.md)：2026-10-18 立项产品蓝图，顶部附「现状对照」节，标出各目标的落地、调整和退役状态。
 
 ## 功能专题（`features/`）

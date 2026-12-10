@@ -12,10 +12,10 @@
 | | `preferences` | **投资画像**：投资偏好问答与重置 | 所有登录用户 |
 | | `general` | **通用与外观**：语言、时区、主题、字号、顶部页面标签、卡片样式、使用引导（及桌面端专属选项） | 所有登录用户 |
 | | `chat` | **对话与助手**：对话展示/滚动/工具布局、输出格式、自动交接审批、研究总监协同共享（`DaltonCosSharingCard`，受 `colleague_sharing` 能力控制）与 Home 团队记忆个人开关（`DaltonHomeTeamMemoryCard`，受 `conversation_archive` 能力控制） | 所有登录用户（部分卡片按能力与权限显隐） |
-| | `model` | **模型**：个人默认模型、常用模型、备用列表与高级后台模型路由（`ModelAccessSection`） | 所有登录用户（团队共享模式下凭据读写受限） |
+| | `model` | **模型**：个人默认模型、常用模型、备用列表，以及折叠块「高级：账户默认值与按模型设置」（`ModelAccessSection`）；数据核验、文字审校等后台任务使用系统默认模型 | 所有登录用户（团队共享模式下凭据读写受限） |
 | | `budget` | **用量与预算**：每日美元预算限额与当前消费水位（`DaltonBudgetPanel` / `DaltonBudgetCard`） | 所有登录用户 |
 | | `integrations` | **消息与渠道**：个人日历与邮箱连接（`PersonalIntegrationsCard`，受个人日历/邮箱能力控制）、远程 MCP 授权与个人访问令牌（`DaltonMcpGrantsCard` / `DaltonMcpPatsCard`，受 `mcp_gateway` 控制）、个人推送总开关与目标（`DaltonNotifyTargetsCard`）、飞书/Discord 账号绑定（`DaltonChannelBindingsCard`）、我的微信扫码连接（`DaltonWeixinBindCard`） | 上一级分组在 `channel_gateway`、任一渠道、个人连接器能力开启或存在历史连接时显示（仅单开 `mcp_gateway` 且上述均关闭时该分组隐藏） |
-| | `coverage` | **覆盖结构**：各档监控策略（`DaltonTierPolicyCard`，Everflow 与核心安装均常驻，含核心/跟踪/雷达监控节奏与「加入财报日历」开关）与团队覆盖结构管理（`DaltonCoverageCard`，受 `colleague_sharing` 与 `coverageUnitsEnabled` 控制） | 所有登录用户 |
+| | `coverage` | **覆盖结构**：各档监控策略（`DaltonTierPolicyCard`，Everflow 与核心安装均常驻，含核心/跟踪/雷达监控节奏与「加入财报日历」开关）、赔率门槛（`DaltonMandateCard`，常驻）与团队覆盖结构管理（`DaltonCoverageCard`，受 `colleague_sharing` 与 `coverageUnitsEnabled` 控制） | 所有登录用户 |
 | **团队管理（Team Management）** | `teamModels` | **模型与供应商**：团队模型目录（`TeamModelCatalogCard`，在线新增/编辑/隐藏/退役/回滚及价格来源管理）、团队共享模型接入（`ModelAccessSection`）、供应商状态（`ProviderStatusCard`）、原生模型目录同步（`NativeModelsCard`，受 `native_oauth_sync` 控制） | `minTier: 'admin'` |
 | | `teamMembers` | **成员与权限**：成员与权限档位（`DaltonMembersCard`，仅 `admin` 可见并在线改档）、成员邀请与外部访问（`DaltonInvitesCard`，管理员可发三档邀请）、飞书文档访问范围（`FeishuReadScopesCard`，仅 `admin` 且开启 `feishu_docs` 时可见） | `minTier: 'internal'` 且 `daltonAuthOnly: true`（`external` 和单人 `oss` 不可见） |
 | | `teamChannels` | **团队渠道与运维**：运维通知接收位置（`DaltonOpsNotifyTargetsCard`，`admin`）、团队微信渠道管理（`DaltonWeixinBotCard`，`admin`）、飞书团队群绑定（`DaltonFeishuGroupsCard`）、Discord 频道（`DaltonDiscordChannelsCard`，`admin`）、自动巡检与团队公共任务只读看板（`DaltonSystemJobsCard`） | `minTier: 'internal'` 且至少开启一项渠道或 `data_jobs` 能力 |

@@ -1,6 +1,6 @@
 # AlphaEngine 检索全系统缓存与额度管理
 
-宿主机 `scripts/dalton/researchdata_bridge.py` 为 AlphaEngine 提供独立双额度核算、单家公司一次检索软提醒、团队级 v4 检索缓存、7 天旧缓存兜底与单进程熔断保护：
+研究宿主（`com.dalton.research-host`，`127.0.0.1:8951`）里的 AlphaEngine 连接器（`scripts/dalton/research_runtime/host_connectors/alphaengine.py` 的 `AlphaEngineConnector`，缓存与熔断类在 `scripts/dalton/alphaengine_search_cache.py`）为 AlphaEngine 提供独立双额度核算、单家公司一次检索软提醒、团队级 v4 检索缓存、7 天旧缓存兜底与单进程熔断保护：
 
 - **双独立额度前提**：
   1. **新文档阅读额度**：首次打开一篇新文档（`get_document`）计入一次阅读额度；同一 `doc_id` 再次打开或按 `offset` 续读时直接复用上游已解锁文档，消耗零额外阅读额度。
@@ -36,7 +36,7 @@
 
 ### 3.1 工具说明规则
 
-在 `scripts/dalton/research_runtime/config/data_sources.json`（`alphaengine.rules` / `transcript.rules`）、`plugins/dalton_data/plugin.json` 及 bridge 工具描述中统一写入规则：
+在 `scripts/dalton/research_runtime/config/data_sources.json`（`alphaengine.rules` / `transcript.rules`）、`plugins/dalton_data/plugin.json` 及连接器工具描述中统一写入规则：
 
 > 单家公司检索一次完成：检索一家公司时，把中英文公司名和股票代码用空格隔开写在同一个查询里，从返回列表挑选文档；已有结果时从现有列表筛选，报错时切换备用数据源；不同公司或新主题照常各自检索。AlphaEngine 按实际向上游请求的页数计检索额度，命中短时缓存不计；每页至少请求 20 条（`limit` 超过 20 时按 `limit` 请求，去重或筛选后不足 `limit` 条时会自动翻页，单次最多 5 页）。先用 `limit` 20 以内，不够再翻页，不要一次要 50 条再只看前几条。
 >
@@ -44,7 +44,7 @@
 
 ### 3.2 会话级 30 分钟软提醒（`AlphaEngineCompanySearchTracker`）
 
-- **内存滑动窗口与条目上限**：状态仅保存在单进程 bridge 内存中，按会话（优先取 `thread`，缺省回退 `workspace`）维护 30 分钟滑动窗口（`COMPANY_SEARCH_WINDOW_S = 1800` 秒），每次调用（含失败与无会话请求）均先按时间清理并受条目上限约束：同公司签名记录、同词历史、文档清单三类各自跨会话最多 `COMPANY_SEARCH_MAX_ENTRIES = 5000` 条（三类合计最多 15,000 条），超出时淘汰最旧条目，不落盘。同一 `(会话, 公司)` 下每个查询签名仅保留最近一次时间戳，每个会话仅保留提示所需的最少信息（时间、返回条数、每家公司最多 10 条文档的 `doc_id` / 标题 / 日期）。提示计算与查询日志写入相互独立异常隔离：提示计算异常仅记 warning 并降级为不附提示；查询日志写入异常仅记 warning，有意保留已算出的 `advice` / `advice_previous_docs` 正常返回，二者均不影响检索结果返回和台账记录。
+- **内存滑动窗口与条目上限**：状态仅保存在研究宿主单进程内存中，按会话（优先取 `thread`，缺省回退 `workspace`）维护 30 分钟滑动窗口（`COMPANY_SEARCH_WINDOW_S = 1800` 秒），每次调用（含失败与无会话请求）均先按时间清理并受条目上限约束：同公司签名记录、同词历史、文档清单三类各自跨会话最多 `COMPANY_SEARCH_MAX_ENTRIES = 5000` 条（三类合计最多 15,000 条），超出时淘汰最旧条目，不落盘。同一 `(会话, 公司)` 下每个查询签名仅保留最近一次时间戳，每个会话仅保留提示所需的最少信息（时间、返回条数、每家公司最多 10 条文档的 `doc_id` / 标题 / 日期）。提示计算与查询日志写入相互独立异常隔离：提示计算异常仅记 warning 并降级为不附提示；查询日志写入异常仅记 warning，有意保留已算出的 `advice` / `advice_previous_docs` 正常返回，二者均不影响检索结果返回和台账记录。
 - **公司识别口径**：基于 `plugins/dalton/skills/dalton-daily-filing-alert/watchlist*.txt`、各行业 `universe.json` 与核心中英文别名表（`extract_companies_from_search`）匹配 `query` 与 `ticker`：
   - 纯 ASCII 股票代码严格区分大小写（仅认大写，例如 `NVDA` 命中而 `nvda` 不计入）。
   - 与常见英文词重名的代码（如 `APP`、`AI`、`ON`、`NOW`、`ALL`、`CAN`、`IT`、`META`、`UBER`、`SNOW`、`PATH`、`CARS`、`FAST`、`REAL`、`LOVE`、`OPEN`、`PLAY`、`TEAM`、`BOX`、`LIFE`、`ARM`、`FUN`、`COST`、`SHOP`、`SPOT`、`DASH`、`CART` 等）单独裸写时不触发，仅在查询同时包含该公司其他名称（如 `AppLovin`、`Meta Platforms`）或明确代码写法（`$APP`、`APP US`、`APP.O`）时命中。
@@ -57,7 +57,7 @@
 
 ### 4.1 检索熔断（单进程内状态）
 
-`AlphaEngineSearchCircuitBreaker` 驻留在单进程运行的 `researchdata_bridge.py` 进程内存中（单进程单事件循环架构天然保证状态一致），并在以下规则下工作：
+`AlphaEngineSearchCircuitBreaker` 驻留在单进程运行的研究宿主进程内存中（单进程单事件循环架构天然保证状态一致），并在以下规则下工作：
 
 - **严格触发条件**：优先识别明确参数错误（如 `E_BAD_*` 或 `参数错误` 类别，即使消息带数字 `403` 也不触发）；仅当可缓存的 AlphaEngine 检索返回明确的额度或频率受限信号时才打开熔断——包括原文 `无查看权限或额度已达上限`；带 HTTP 语义的 `429`（`HTTP 429`、`status_code=429`、`Too Many Requests`）；`quota_exceeded`、`rate_limited`；以及明确表示耗尽或限流的中文写法（`额度已达上限`、`额度不足`、`超出额度`、`额度已用完`、`额度用尽`、`频率限制`、`频率过高`、`请求过于频繁`）。业绩会转写（`transcript`）翻页时，后续页返回这类错误也会打开熔断，已取得的部分结果照常返回但不写缓存。`auth_expired`、`paid_source_not_allowed` 以及单纯的 `forbidden` / `401` / `403` 不触发熔断，直接返回原错误；个人会议、`mode=plan`、`cursor` 翻页等不可缓存请求既不触发熔断也不受熔断拦截。
 - **退避时长与复位**：初始时长 **60 秒**；冷却到期后若连续触发则每次翻倍（60s → 120s → 240s → 480s），上限 **10 分钟（600 秒）**；上游检索成功一次后立即复位。
@@ -70,7 +70,7 @@
 
 ### 4.2 失败与超时前使用旧缓存
 
-当出现以下任一情况且缓存存在同键的保留期内旧条目时，bridge 直接返回旧缓存，并在响应与 `_bridge_cache` 中标注 `stale: true`、`stale_reason` 与原条目抓取时间 `cached_at`（UTC ISO-8601）：
+当出现以下任一情况且缓存存在同键的保留期内旧条目时，连接器直接返回旧缓存，并在响应与 `_bridge_cache` 中标注 `stale: true`、`stale_reason` 与原条目抓取时间 `cached_at`（UTC ISO-8601）：
 
 1. **上游失败兜底**：上游返回 **「上游不可用」** 或 **「权限或额度」** 失败时，返回旧缓存，分别标注 `stale_reason: "upstream_unavailable"` 或 `"quota"`。
 2. **调用方截止前兜底**：共享单飞等待期间，若在调用方超时截止前保留余量（如 2 秒）仍未完成且本地存在同键旧缓存，则先向调用方返回旧缓存并标注 `stale_reason: "upstream_timeout"`；共享的上游任务继续在后台完成并在成功时回写最新缓存，其余等待者取消时后台任务继续跑完。读取旧缓存本身也受截止时间限制；`params.fresh` 为真时直接等待上游结果。无可用旧缓存时保持原超时返回行为。
@@ -90,7 +90,7 @@
 
 ### 6.1 并发单飞去重
 
-`ResearchDataBridge._inflight_searches` 对相同 `cache_key`（强制刷新时为 `f"{plan.cache_key}#fresh"`）做单飞合并：
+`AlphaEngineConnector._inflight_searches` 对相同 `cache_key`（强制刷新时为 `f"{plan.cache_key}#fresh"`）做单飞合并：
 
 - 请求在查询 SQLite 前先登记 `_inflight_searches`，将「读缓存 → 调上游 → 写缓存」合并为单次领跑任务。
 - 并发到达的同键请求共享 `asyncio.shield(result_future)`，领跑任务落盘后一起返回；跟随请求记为 `status="coalesced"`，仅消耗一次上游请求。

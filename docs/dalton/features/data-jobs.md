@@ -4,7 +4,8 @@
 
 ## 1. 总开关与架构边界
 
-- **总开关**：`src/dalton/dalton.yaml` 下的 `data_jobs.enabled` 控制调度循环要不要启动，目前是 `true`，最低空闲内存保护阈值 `min_free_mem_mb: 1280`。
+- **是否可用由能力 `CapabilityId.DATA_JOBS` 决定**（`src/dalton/capabilities.py`）：Everflow 形态默认开启，独立核心安装默认关闭。能力开启时调度循环启动，数据任务的接口与「自动化」页里的数据任务条目可用。开关按这个顺序取值：环境变量 `DALTON_CAP_DATA_JOBS=true|false`、`DALTON_DATA_JOBS_ENABLED`、配置文件的 `capabilities.data_jobs`、配置文件的 `data_jobs.enabled`（`src/dalton/dalton.yaml` 里是 `true`）、形态默认值。
+- **内存保护**：最低空闲内存保护阈值 `min_free_mem_mb: 1280`。
 - **单任务默认安全阀**：登记在 `plugins/dalton_data/data_jobs/manifest.yaml` 里的任务（当前共 42 项）默认都以 `enabled: false` 合入。真正在不在生产跑，看数据库 `dalton_data_task_defs` 表的运行期开关，免得合一次代码就把新任务意外拉起来。
 - **表结构**：迁移 `d029_data_tasks` 建了三张表——`dalton_data_task_defs`（任务定义同步）、`dalton_data_task_slot`（调度槽位防重）和 `dalton_data_task_runs`（执行历史与输出摘要）。
 
@@ -17,7 +18,7 @@
 | `task_code` / `job_key` | 唯一编号（如 `T5`、`T85`）与短键名（如 `cn-intraday`） | 关联监控面板绑定与调度台账主键 |
 | `title` | 任务中文说明 | 展示在 Settings / System Jobs 视图 |
 | `batch_no` | 迁移批次号（`1`–`4`） | 记下这条任务属于哪个迁出批次 |
-| `runner` | `"container"` \| `"host"` | 指定走独立临时 Docker 容器还是宿主机桥接 |
+| `runner` | `"container"` \| `"host"` | 指定走独立临时 Docker 容器还是宿主任务守护进程 |
 | `host_mode` | `"mirror"` \| `"run"` \| `null` | `runner="host"` 时的运行模式 |
 | `cron` / `timezone` | Cron 表达式与 IANA 时区 | 比如 `"45 17 * * 1-5"` 和 `"Asia/Shanghai"`；可选 `cutover_cron` / `cutover_timezone` |
 | `timeout_seconds` | 超时秒数 | 没填时用 `DEFAULT_TIMEOUT_SECONDS = 1800`；还支持 `no_output_timeout_seconds`（无输出超时）和 `output_max_bytes` |
@@ -26,11 +27,12 @@
 | `secret_names` / `env` | 要注入的 Vault 密钥名列表与明文环境字典 | URL 等非敏感环境声明在 `env` 里 |
 | `freeze_paths` | 产物冻结路径 glob 列表 | 任务跑完后核对关键数据和 HTML 输出 |
 | `notify_enabled` / `enabled` | 默认通知开关与初始启用状态 | 控制跑完要不要发通知、要不要自动排期 |
+| `final_failure_alert` | 布尔，默认 `true` | 运行以失败结束（当天的重试都用完）后，向部署的运维通知目标发一条失败提醒，每个任务每天一条，与任务自己的推送开关无关。运维通知目标是部署级设置 `DALTON_OPS_NOTIFY_TARGETS`，由管理员在后台维护（`src/dalton/ops_notify_targets.py`）。任务已有自己的失败提醒（例如看板发布失败提醒）时写 `false` |
 | `payload_source` | `"outbox_file"`（默认）\| `"stdout_json"` \| `"stdout_markdown"` \| `"stdout_text"` \| `"none"` | 通知内容从哪取：脚本写的 outbox 文件、标准输出里的 JSON / Markdown / 纯文本；`"none"` 表示不从标准输出取通知内容（脚本自己写出的 outbox 仍会读取；发不发由 `notify_enabled` 等决定） |
 | `text_attachments` | 列表，取值 `".md"`、`".txt"`（默认空） | 通知可附带的非图片文件类型；图片总是可以附带 |
 | `evaluator` | 判定器名 \| `null`（默认） | 退出码 0 之后再做的成败核对。核心提供 `"cn_leverage"`、`"megacap_relative_signal"`、`"sentiment_dashboard"`（`src/dalton/data_jobs/evaluators.py:EVALUATOR_REGISTRY`）；部署在清单旁的 `evaluators.py` 里登记自己的判定器（`EVALUATORS`，如 Everflow 的 `"bbg_data_pull"`），核心按文件路径加载并合并。留空时退出码 0 即成功 |
 | `exit_failure_markers` | 字符串列表（默认空） | 运行以非零退出码结束、输出里又没有 JSON 失败原因时，输出中出现的第一个标记文本就是这次失败的原因和失败码 |
-| `host_command` | `"manifest"`（默认）\| `"bridge"` | `runner="host"` 时由谁定命令：默认把清单的 `command_argv` 和 `cwd` 发给宿主机桥接；`"bridge"` 让桥接跑它内置的命令 |
+| `host_command` | `"manifest"`（默认）\| `"bridge"` | `runner="host"` 时由谁定命令：默认把清单的 `command_argv` 和 `cwd` 发给宿主任务守护进程；`"bridge"` 让宿主任务运行器跑它内置的命令 |
 | `monitor_panels` | 面板列表（默认空），每项含 `slug`、`title`、`category`、`rel_dir` 等 | 任务跑完后发布哪些看板面板，字段见 [monitors.md](./monitors.md) §3 |
 | `monitor_failure_state_dir` | 数据目录下的相对路径 \| `null`（默认） | 面板发布失败时，从这个目录的 `index_meta.json`、`status.json` 读出数据日期与失败原因，补进失败提示 |
 | `message_builder` | 拼装器名 \| `null`（默认） | 把运行输出拼成要发的消息。核心提供 `"plain_text"`、`"announce_stdout"`（`src/dalton/data_jobs/batch3_messages.py:MESSAGE_BUILDERS`）；部署在清单旁的 `builders.py` 里登记自己的拼装器和发送后写回（`MESSAGE_BUILDERS`、`DELIVERY_WRITEBACKS`），核心按文件路径加载并合并。留空时按 `payload_source` 取到的内容原样发送 |
@@ -49,9 +51,9 @@
   - 调度器通过 `aiodocker`（`docker.sock`）为每次运行拉起**独立的临时 Docker 容器**（`dalton-dt-<job_key>-<run_id8>`，镜像默认 `dalton-langalpha-backend`），并加上资源与挂载硬限：内存硬限 `1 GiB`（`Memory = MemorySwap = 1 GiB`）、CPU 限额 `2.0` 核（`NanoCpus`）、进程上限 `PidsLimit = 256`、读写挂载 `var/dalton/openclaw-data` 到解析后的工作区挂载路径（核心默认 `/workspace`，Everflow 由叠加配置指定）、只读挂载 `var/dalton/run-secrets/<run_id>` 和宿主机 `src/`（`/app/src`），再加上 `16 MiB` `tmpfs`（`/run/dalton-outbox`，`src/dalton/data_jobs/runner_wrapper.py:DEFAULT_TMPFS_OUTBOX_DIR`）。排查任务日志和容器资源占用时，直接看对应的临时任务容器。
   - **并发与内存保护**：`src/dalton/data_jobs/scheduler.py` 在派发前检查宿主机或容器可用空闲内存不少于 `min_free_mem_mb`（`1280` MiB），防止多个大内存行情计算或绘图脚本同时拉起来把机器打爆。
 - **宿主机执行器（`src/dalton/data_jobs/host_runner.py`）**：
-  - 用来跑必须在宿主机执行的任务，比如通过 SSH 触发 Windows 端刷新的 `T1`（`bbg-data-pull-asia`）/ `T29`（`bbg-data-pull-us`）BBG 数据拉取、`T34`（`richard-relative-dashboard-refresh`）、`T58`（`gs-pb-weekly-rundown`）、`T60`（`podcast-weekly-pipeline`）、`T61`（`weekly-token-usage`）用量统计、`T87`（`model-availability-watch`）模型可用性监控等。注意 `T22`（`us-top-monitor`）和 `T83`（`semi-bottom-checklist-1030et`）都是容器任务。
-  - 请求走回环 `researchdata_bridge.py`（`/internal/data-tasks/host-run`、`/internal/data-tasks/host-kill`）下发，用 **`DALTON_BRIDGE_ADMIN_TOKEN`** 鉴权（同时通过 `Authorization: Bearer` 和 `X-Dalton-Bridge-Token` 发送，桥接端由 `_require_admin_token` 严格校验，普通 `DALTON_BRIDGE_TOKEN` 会被直接拒成 403）。桥接端只按任务 `secret_names` 从解密通道按需注入指定密钥，其余宿主机凭据一律剥掉。
-  - **宿主机任务通知投递**：宿主机定时任务运行结束后，调度器同样通过 `read_run_artifacts` 读取桥接留在 `.dalton-runs/<run_id>/outbox.json` 中的投递载荷再发通知；无通知产物时正常跳过投递，严格读取或校验运行元数据（`outbox.json`、`frozen_manifest.json`）报出 `SafeFsError` 时（包括符号链接、文件打开失败、内容解析或校验失败），与容器任务一致按 `invalid_run_metadata:<错误码>` 记失败。
+  - 用来跑必须在宿主机执行的任务，比如要通过 SSH 触发另一台机器刷新数据、或要读取宿主机本地文件的任务；清单里 `runner: "host"` 的任务走这里，其余走容器。Everflow 生产当前的宿主机任务清单见 [scripts/dalton/ops/prod/README.md](../../../scripts/dalton/ops/prod/README.md)「宿主机任务」。
+  - 请求发给宿主任务守护进程（`scripts/dalton/ops/prod/host_task_daemon.py`，`launchd` 服务 `com.dalton.host-task-daemon`，`127.0.0.1:8952`，地址由 `DALTON_HOST_RUNNER_URL` 指定）的 `/internal/data-tasks/host-run` 与 `/internal/data-tasks/host-kill`，用 **`DALTON_HOST_TASK_ADMIN_TOKEN`**（未设置时用 `DALTON_BRIDGE_ADMIN_TOKEN`）鉴权，同时通过 `Authorization: Bearer` 和 `X-Dalton-Host-Task-Token` 发送，守护进程由 `_require_admin_token` 校验。Everflow 形态未设置 `DALTON_HOST_RUNNER_URL` 时，请求改发旧研究数据桥 `researchdata_bridge.py` 的同名路由（`DALTON_BRIDGE_ADMIN_TOKEN` + `X-Dalton-Bridge-Token`）；设置后旧桥停用内置宿主任务。执行端只按任务 `secret_names` 从解密通道按需注入指定密钥，其余宿主机凭据一律剥掉。
+  - **宿主机任务通知投递**：宿主机定时任务运行结束后，调度器同样通过 `read_run_artifacts` 读取宿主任务运行器留在 `.dalton-runs/<run_id>/outbox.json` 中的投递载荷再发通知；无通知产物时正常跳过投递，严格读取或校验运行元数据（`outbox.json`、`frozen_manifest.json`）报出 `SafeFsError` 时（包括符号链接、文件打开失败、内容解析或校验失败），与容器任务一致按 `invalid_run_metadata:<错误码>` 记失败。
 
 ## 4. 任务调度与面板自动发布联动
 

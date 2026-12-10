@@ -2,7 +2,7 @@
 
 本文档说明 Dalton 的 PostgreSQL 18 增量物理备份与恢复能力，覆盖 **Everflow 生产环境** 与 **独立核心安装（Standalone Core）** 两种形态。核心实现集中于 `scripts/standalone/pg_incremental_lib.py`，两套形态共用同一套备份、校验、保留清理与恢复演练逻辑。
 
-> **能力定位**：增量物理备份**仅包含 PostgreSQL 数据库**，用于部署前快速还原点与快速数据库恢复；**整机灾难恢复**以现有的「数据库 + 对象存储」一致性备份集为准（Everflow 生产每日 `03:00` 照常运行，独立核心安装以 `scripts/standalone/backup.sh` / `restore.sh` 为准）。恢复脚本输出中也会同步提示该定位。
+> **能力定位**：增量物理备份**仅包含 PostgreSQL 数据库**，用于部署前快速还原点与快速数据库恢复；**整机灾难恢复**以现有的「数据库 + 对象存储」一致性备份集为准（Everflow 生产每周日 `13:00` 运行，独立核心安装以 `scripts/standalone/backup.sh` / `restore.sh` 为准）。恢复脚本输出中也会同步提示该定位。
 
 ---
 
@@ -88,7 +88,7 @@ bash scripts/dalton/ops/prod/pg_incremental_backup.sh --full --tag init
 bash scripts/dalton/ops/prod/pg_incremental_backup.sh --incremental --tag deploy
 ```
 
-生产入口每次运行均强制校验 `/Volumes/EveSSD` 已挂载，且备份根、`.staging` 与恢复根均位于同一外置盘设备。定时调度使用 `scripts/dalton/ops/prod/launchd/com.dalton.pg-basebackup.plist.template`（每天 `04:30` 运行，与 `03:00` 的 `com.dalton.pg-backup` 和 `03:40` 的 `com.dalton.db-offsite` 错开）。完整启用步骤见 [PG_INCREMENTAL_BACKUP_RUNBOOK.md](../../../scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md)。
+生产入口每次运行均强制校验 `/Volumes/EveSSD` 已挂载，且备份根、`.staging` 与恢复根均位于同一外置盘设备。定时调度使用 `scripts/dalton/ops/prod/launchd/com.dalton.pg-basebackup.plist.template`（每天 `12:45` 运行，与周日 `13:00` 的 `com.dalton.pg-backup`、`14:00` 的 `com.dalton.data-backup` 和 `17:30` 的 `com.dalton.db-offsite` 错开）。完整启用步骤见 [PG_INCREMENTAL_BACKUP_RUNBOOK.md](../../../scripts/dalton/ops/prod/PG_INCREMENTAL_BACKUP_RUNBOOK.md)。
 
 ### 3.3 独立核心安装（Standalone Core）用法
 
@@ -180,6 +180,6 @@ bash scripts/standalone/pg_incremental_restore.sh \
 
 ---
 
-## 7. 旧版每日 `pg_dump` 退役节奏
+## 7. 与逻辑备份的分工
 
-当前阶段保留每日 `pg_dump`（`com.dalton.pg-backup`）与新增量物理备份并行运行；在生产完成真实恢复演练且增量物理备份连续 **2 周**运行正常后，可将每日 `pg_dump` 调整为每周一次（作为跨大版本逻辑备份兜底），并将 `deploy_main.sh` 的部署前备份切换至增量物理备份。
+`deploy_main.sh` 的部署前还原点固定使用增量物理备份（`pg_incremental_backup.sh --incremental --tag deploy`）。逻辑备份 `pg_dump`（`com.dalton.pg-backup`）每周日运行一次，作为跨大版本的逻辑备份兜底和一致性备份集的数据库部分。

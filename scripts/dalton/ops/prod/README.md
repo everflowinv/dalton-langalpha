@@ -8,7 +8,7 @@
 - 当需要执行 `seed_openclaw_data.sh --apply` 同步版本化脚本到生产 `var/dalton/openclaw-data/scripts/` 时，请将下表全部必填键写入：
 
 - **`<var_data_root>/config/data_tasks.env`**（默认 `var/dalton/openclaw-data/config/data_tasks.env`，也可在 `<var_data_root>` 挂载目录内通过 `DALTON_DATA_TASKS_CONFIG` 指定自定义文件）——任务容器（通过数据卷挂载）、宿主机桥接（`researchdata_bridge.py`）与 `seed_openclaw_data.sh --apply` 预检统一以此为持久化配置源，重复键统一取最后一条；
-- （可选）后端进程环境 / `.env` 中若同时设置下表键（含 `SEC_USER_AGENT` 别名与 `DALTON_DATA_TASKS_CONFIG`），`container_runner.py` 也会在创建临时任务容器时显式转发给容器内脚本（与 `seed_openclaw_data.sh` 共用 `src/dalton/data_jobs/task_config.py` 中的 `/workspace/` 路径映射函数），但**仅写在 `.env` 或当前 shell 环境、未写入 `<var_data_root>/config/data_tasks.env` 的键会被预检判为缺失**。
+- （可选）后端进程环境 / `.env` 中若同时设置下表键（含 `SEC_USER_AGENT` 与 `DALTON_DATA_TASKS_CONFIG`；解析出的 SEC 身份同时以 `SEC_USER_AGENT` 与 `EDGAR_IDENTITY` 两个键转发），`container_runner.py` 也会在创建临时任务容器时显式转发给容器内脚本（与 `seed_openclaw_data.sh` 共用 `src/dalton/data_jobs/task_config.py` 中的 `/workspace/` 路径映射函数），但**仅写在 `.env` 或当前 shell 环境、未写入 `<var_data_root>/config/data_tasks.env` 的键会被预检判为缺失**。
 
 > **运行时策略**：容器任务与宿主机任务在运行时继续执行工作区 `var/dalton/openclaw-data/scripts/`（及工作区 `skills/.../run.sh`）下的副本。仓库中的 `scripts/dalton/data_assets/scripts/` 作为版本化来源与审查对象，常规 `deploy_main.sh` 不会改写工作区脚本或切换运行路径；需要同步到生产工作区时，由运维显式执行 `bash scripts/dalton/seed_openclaw_data.sh --apply`（内置预检）。
 >
@@ -27,12 +27,12 @@
 | `DALTON_DATA_TASK_FEISHU_ASIA_TARGET` | `DALTON_FEISHU_ASIA_TARGET` | 飞书 Market Alert 投递目标（`chat:<chat_id>`，`pt-watchlist-asia/us`、`china-2c-hk/us` 统一读取） |
 | `DALTON_DATA_TASK_FEISHU_MEGACAP_TARGET` | `DALTON_MEGACAP_FEISHU_TARGET` | 六大科技股相对信号（`megacap_relative_signal_monitor.py`）飞书接收群 `chat_id` |
 | `DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID` | `DALTON_SENTIMENT_DIGEST_CHAT_ID`, `SENTIMENT_DIGEST_CHAT_ID` | 情绪看板每日速览（`sentiment_dashboard_digest.sh`）飞书接收群 `chat_id` |
-| `DALTON_DATA_TASK_FEISHU_A_SHARE_DM_TARGET` | — | A 股底部放量监控（T38，`batch3_messages.py`）飞书私聊目标（`user:<open_id>`） |
-| `DALTON_DATA_TASK_DISCORD_DM_TARGET` | — | Discord 个人私聊目标（`user:<id>`，`e_watch_monitor.py`、`cron_command_tasks.py`、`batch3_messages.py` 统一读取） |
+| `DALTON_DATA_TASK_FEISHU_A_SHARE_DM_TARGET` | — | A 股底部放量监控（T38）飞书私聊目标（`user:<open_id>`），由任务清单的 `message_target.env` 声明 |
+| `DALTON_DATA_TASK_DISCORD_DM_TARGET` | — | Discord 个人私聊目标（`user:<id>`，`e_watch_monitor.py`、`cron_command_tasks.py` 读取；消息类任务由任务清单的 `message_target.env` 声明） |
 | `DALTON_DATA_TASK_DISCORD_DEV_CHANNEL` | — | Discord Dev 频道目标（`channel:<id>`，`ai-chain-daily`、`fde-hiring-weekly-report` 统一读取） |
 | `DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL` | — | Discord 半导体底部清单频道目标（`channel:<id>`，`semi-bottom-checklist-1030et` 使用） |
 | `SEC_USER_AGENT` | — | SEC EDGAR API 请求头 `User-Agent`（供 T16/T36 半导体早晚报查询；后端按 `SEC_USER_AGENT`、`EDGAR_IDENTITY` 解析出的值转发进任务容器，也可写在 `config/data_tasks.env`） |
-| `DALTON_DATA_TASK_GS_PB_PYTHON` | — | 宿主机高盛 PB 周报（T58 `gs-pb-weekly-rundown`）专用 venv Python 绝对路径，由 `researchdata_bridge.py` 展开 |
+| `DALTON_DATA_TASK_GS_PB_PYTHON` | — | 宿主机高盛 PB 周报（T58 `gs-pb-weekly-rundown`）专用 venv Python 绝对路径，由宿主任务运行器（`scripts/dalton/research_runtime/host_runner/`）展开 |
 
 ## 可选配置键
 
@@ -58,3 +58,7 @@
 ```
 
 退出码：`0` 全部一致；`1` 存在漂移或单侧文件（含生产 `var/` 下有而仓库没有的脚本）；`2` 检查根目录缺失或不可读。
+
+## 宿主机任务
+
+清单（`plugins/dalton_data/data_jobs/manifest.yaml`）里 `runner: "host"` 的任务由宿主任务守护进程执行，当前共 7 项：`T1`（`bbg-data-pull-asia`）与 `T29`（`bbg-data-pull-us`）经 SSH 触发 Windows 端拉取 BBG 数据，`T34`（`richard-relative-dashboard-refresh`），`T58`（`gs-pb-weekly-rundown`），`T60`（`podcast-weekly-pipeline`），`T61`（`weekly-token-usage`）用量统计，`T87`（`model-availability-watch`）模型可用性监控。其余任务（例如 `T22` `us-top-monitor`、`T83` `semi-bottom-checklist-1030et`）是容器任务。执行器说明见 [data-jobs.md](../../../../docs/dalton/features/data-jobs.md) §3。

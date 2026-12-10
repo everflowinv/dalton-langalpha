@@ -56,6 +56,6 @@
 
 为避免已有用户的引导进度、草稿与桌面状态丢失，以及保持目录结构兼容，以下键名与路径名刻意保留原值，不做品牌替换：
 - 浏览器 `localStorage` 进度镜像键：`langalpha-onboarding-v${ONBOARDING_PREFS_VERSION}`（`web/src/pages/Onboarding/mirror.ts:18`）
-- 浏览器 `localStorage` 欢迎流草稿键：`langalpha-welcome-draft:`（`web/src/pages/Onboarding/welcome/draft.ts:33`）
-- 浏览器 `localStorage` 跳过向导标记：`ginlix_setup_exited`（`web/src/hooks/useSetupGate.ts`）
+- 浏览器 `localStorage` 欢迎流草稿键：`langalpha-welcome-draft:`（`web/src/packs/finance/welcome/draft.ts:33`）
+- 跳过向导标记：`langalpha_setup_exited`（按账号隔离的会话存储；旧键名 `ginlix_setup_exited` 在首次读取时迁移，`web/src/hooks/useSetupGate.ts`）
 - 远程主机/容器运行时目录文本：`~/.langalpha`（如 `computer.alsoDeleteFilesHint`、`computer.filesRuntimeKept`）

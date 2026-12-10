@@ -4,8 +4,6 @@
 
 服务端已引入覆盖单元表 `dalton_coverage_units`（迁移 `d023`，受 `src/dalton/dalton.yaml` 的 `coverage_units.enabled` 控制）与团队覆盖数据库表 `dalton_coverage`，系统全貌见 [ARCHITECTURE.md](../../docs/dalton/ARCHITECTURE.md) 与 [OpenClaw 退役现状](../../docs/dalton/features/openclaw-retirement.md)。
 
-手工字段覆盖（如有）放置在 `config/dalton/coverage.overrides.yaml` 的 `companies.<TICKER>.<field>` 下，由覆盖同步与初始化流程合并读取。
-
 ## Schema Reference (`schema_version: 1`)
 
 - `as_of`: Source roster date (`2026-10-09`).

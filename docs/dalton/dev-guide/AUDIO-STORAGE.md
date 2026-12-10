@@ -39,19 +39,19 @@
 
 ## 1. 三种网络视角与 Endpoint 职责
 
-在 `docker-compose.dalton.yml` 中，`minio` 服务仅绑定在宿主机回环地址 `127.0.0.1:9000`。**在 Linux 宿主机上，容器内的 `host.docker.internal` 解析为 Docker 网桥网关 IP（如 `172.17.0.1`），与宿主机 `127.0.0.1:9000` 隔离**。因此后端必须通过 Docker Compose 网络以服务名 `http://minio:9000` 通信，浏览器通过 HTTPS 反向代理域名访问（实现见 `src/utils/storage/s3_compatible.py:99-137`）。沙箱分两条路径：**录音转写（A1）的分片上传已改用独立的 `DALTON_ASR_STORAGE_*` 存储并经 `host.docker.internal` 访问 MinIO（生产方案见第 0 节；本节的历史方案曾与浏览器 2 GiB 直传共用 `STORAGE_BROWSER_ENDPOINT_URL` 公网 HTTPS 反代），沙箱保持脱离 Compose 网络**（避免沙箱内的代理代码直连后端的 Postgres / Redis）；仅工作区直传拉取（`workspace_upload_pull.py`）在 `STORAGE_BLOB_TRANSFER=direct` 时才需要加入同一 Compose 网络，该项在生产保持关闭：
+在 `docker-compose.dalton.yml` 中，`minio` 服务仅绑定在宿主机回环地址 `127.0.0.1:9000`。**在 Linux 宿主机上，容器内的 `host.docker.internal` 解析为 Docker 网桥网关 IP（如 `172.17.0.1`），与宿主机 `127.0.0.1:9000` 隔离**。因此后端必须通过 Docker Compose 网络以服务名 `http://minio:9000` 通信，浏览器通过 HTTPS 反向代理域名访问（实现见 `src/utils/storage/s3_client.py` 的 `StorageConfig`）。沙箱分两条路径：**录音转写（A1）的分片上传已改用独立的 `DALTON_ASR_STORAGE_*` 存储并经 `host.docker.internal` 访问 MinIO（生产方案见第 0 节；本节的历史方案曾与浏览器 2 GiB 直传共用 `STORAGE_BROWSER_ENDPOINT_URL` 公网 HTTPS 反代），沙箱保持脱离 Compose 网络**（避免沙箱内的代理代码直连后端的 Postgres / Redis）；仅工作区直传拉取（`workspace_upload_pull.py`）在 `STORAGE_BLOB_TRANSFER=direct` 时才需要加入同一 Compose 网络，该项在生产保持关闭：
 
 | 网络视角 | 使用的环境变量 | 调用阶段与职责 | 必须配置的值 |
 |---|---|---|---|
 | **后端容器**（`backend`） | `STORAGE_ENDPOINT_URL` | `create_multipart_upload`、`complete_multipart_upload`、`abort_multipart_upload`、`head_object`、`delete_object`，以及生成供沙箱拉取的预签名 GET URL（`sign_get_url`） | `http://minio:9000`（Compose 容器内网直连） |
 | **沙箱容器**（录音转写 A1 分片上传，`dalton_asr.py`） | `DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL`（转写独立存储） | 后端 `sign_transcription_upload_part` 用转写独立存储的签名客户端（`src/dalton/transcription_storage.py`）签发预签名 PUT URL，分片字节长度签入 URL；沙箱内的 `dalton_asr.py` 直接向该地址 `PUT` 音频分片，**不需要也不应接入 Compose 网络**（未配置该地址时回退签 `DALTON_ASR_STORAGE_ENDPOINT_URL`） | 生产：`http://host.docker.internal:9000`（见第 0 节） |
 | **沙箱容器**（工作区直传拉取，`workspace_upload_pull.py`；仅 `STORAGE_BLOB_TRANSFER=direct` 时，生产保持关闭） | `STORAGE_ENDPOINT_URL`（使用后端签发的 `get_url`） | `sandbox.pull_direct(url=get_url, ...)`，在沙箱内流式 `GET` 临时对象到 `.wsfiles-upload-<upload_id>` 并原子重命名到目标路径；此路径需要沙箱加入同一 Compose 网络（在 `agent_config.yaml` / `agent_config.dalton.yaml` 中配置 `sandbox.docker.network_mode`） | `http://minio:9000`（Compose 容器内网直连） |
-| **浏览器前端** | `STORAGE_BROWSER_ENDPOINT_URL` | 后端用 `_browser_client` 为每个分片签发预签名 PUT URL（`sign_part_url`）；浏览器直接 `PUT` 分片并读取响应头 `ETag` | 生产：`https://storage.<domain>`（经 Caddy HTTPS 反代到 `127.0.0.1:9000`）；仅本机同机调试可用 `http://127.0.0.1:9000` |
+| **浏览器前端** | `STORAGE_BROWSER_ENDPOINT_URL` | 后端用 `_get_browser_client()` 为每个分片签发预签名 PUT URL（`sign_upload_part(..., for_browser=True)`）；浏览器直接 `PUT` 分片并读取响应头 `ETag` | 生产：`https://storage.<domain>`（经 Caddy HTTPS 反代到 `127.0.0.1:9000`）；仅本机同机调试可用 `http://127.0.0.1:9000` |
 
 ### 关键网络与反代注意事项
 
 1. **Caddy 2.9 反代必须显式保留 `Host` 头（防止 `SignatureDoesNotMatch`）**：
-   - S3 Signature V4 将 `Host` 签入 `X-Amz-SignedHeaders=host`。后端 `_browser_client` 使用 `STORAGE_BROWSER_ENDPOINT_URL` 的 host:port 计算签名。
+   - S3 Signature V4 将 `Host` 签入 `X-Amz-SignedHeaders=host`。后端 `_get_browser_client()` 使用 `STORAGE_BROWSER_ENDPOINT_URL` 的 host:port 计算签名。
    - **Caddy 2.9 在反代时若改写上游 `Host` 头，会导致 MinIO 校验签名与请求 `Host` 不一致而返回 `403 SignatureDoesNotMatch`**。
    - 在 `deploy/dalton/Caddyfile`（或宿主 Caddy 配置）反代 MinIO 时，**必须显式配置 `header_up Host {http.request.host}`**：
      ```caddyfile
@@ -66,7 +66,7 @@
 3. **Docker 沙箱网络配置（`sandbox.docker.network_mode`）**：
    - 仅工作区直传拉取（`workspace_upload_pull.py`）在 `STORAGE_BLOB_TRANSFER=direct` 时需要沙箱加入 Compose 网络：因为后端 `sign_get_url` 使用 `STORAGE_ENDPOINT_URL=http://minio:9000` 签名，Docker 沙箱容器必须与 `backend`、`minio` 处于同一 Compose 网络，才能解析 `minio` 并通过签名校验；该项在生产保持关闭。
    - 录音转写（A1）的沙箱分片上传使用独立的 `DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL`（见第 0 节生产方案），沙箱不需要也不应为此接入 Compose 网络。
-   - 实际配置字段位于 `agent_config.yaml` / `agent_config.dalton.yaml` 的 `sandbox.docker.network_mode`（见 `src/ptc_agent/config/core.py:461`、`src/ptc_agent/core/sandbox/providers/docker.py:704`；Dalton 默认值为 `"bridge"`，见 `agent_config.yaml:125`；**注意不是 `config.dalton.yaml` 的 `sandbox.docker.network`**）。
+   - 实际配置字段位于 `agent_config.yaml` / `agent_config.dalton.yaml` 的 `sandbox.docker.network_mode`（见 `src/harness/config/core.py:1003`、`src/harness/core/sandbox/providers/docker.py:1045`；Dalton 默认值为 `"bridge"`，见 `agent_config.yaml:127`；**注意不是 `config.dalton.yaml` 的 `sandbox.docker.network`**）。
    - **仅非生产方案使用**：工作区直传拉取（`STORAGE_BLOB_TRANSFER=direct` + 沙箱接入 Compose 网络）是非生产方案，生产保持关闭（`STORAGE_BLOB_TRANSFER` 不设置或保持默认，`network_mode` 维持默认 `"bridge"`，沙箱不接入 Compose 网络）；只有启用该方案时，才在 `agent_config.dalton.yaml`（或 `agent_config.yaml`）中将其设为 Compose 网络名（可通过 `docker network ls` 查看，通常为 `<project>_default`，如 `repo_default`）：
      ```yaml
      sandbox:
@@ -79,7 +79,7 @@
 
 ## 2. 全部环境变量清单
 
-以下变量用于启用 MinIO / S3 分片直传（实现见 `src/utils/storage/__init__.py`、`src/utils/storage/s3_compatible.py`）：
+以下变量用于启用 MinIO / S3 分片直传（实现见 `src/utils/storage/__init__.py`、`src/utils/storage/s3_client.py`）：
 
 | 变量名 | 代码默认值 | 直传推荐值 / 示例 | 说明 |
 |---|---|---|---|
@@ -88,7 +88,7 @@
 | `STORAGE_ACCESS_KEY_ID` / `MINIO_ROOT_USER` | 无（必填，**无默认凭据**） | `<随机高强度用户名>` | MinIO 启动必填凭据，未设置时 `minio` 容器拒绝启动 |
 | `STORAGE_SECRET_ACCESS_KEY` / `MINIO_ROOT_PASSWORD` | 无（必填，**无默认凭据**） | `<随机高强度密钥>` | MinIO 启动必填密钥，未设置时 `minio` 容器拒绝启动 |
 | `STORAGE_REGION` | `us-east-1` | `us-east-1` | MinIO 默认区域 |
-| `STORAGE_ADDRESSING_STYLE` | `virtual`（`s3_compatible.py:89`） | **`path`**（必填） | MinIO 必须显式设为 `path`，否则默认 `virtual` 会拼接 `<bucket>.minio:9000` 导致 DNS 失败 |
+| `STORAGE_ADDRESSING_STYLE` | `virtual`（`s3_client.py`） | **`path`**（必填） | MinIO 必须显式设为 `path`，否则默认 `virtual` 会拼接 `<bucket>.minio:9000` 导致 DNS 失败 |
 | `STORAGE_ENDPOINT_URL` | 无（必填） | `http://minio:9000` | 后端容器在 Compose 网络内访问 MinIO 的地址；沙箱仅在非生产的工作区直传拉取方案（`STORAGE_BLOB_TRANSFER=direct`，生产保持关闭）下使用它，A1 转写与浏览器直传都不经过该地址 |
 | `STORAGE_BROWSER_ENDPOINT_URL` | 回退到 `STORAGE_ENDPOINT_URL` | `https://storage.example.com` | 浏览器直传 `PUT` 分片的公网 HTTPS 反代地址 |
 | `STORAGE_BLOB_TRANSFER` | **`auto`**（`__init__.py`） | **生产：不设置（保持默认 `auto`）** | 工作区直传拉取的路径开关：`direct` 要求 Docker 沙箱接入 Compose 网络（见第 1 节），是**非生产方案**，生产不设置或保持默认——`auto` 仅对远程沙箱（Daytona/E2B）启用 `direct`，对 Docker 沙箱回退为 `relay`。生产不开 `direct` 时，文件面板 / 工作区上传全部走后端内存中继（`POST /{workspace_id}/files/upload`），单文件上限即中继上限：`RELAY_MAX_BYTES` = 256 MiB（`src/server/database/blob_keys.py`；生效值为 `min(RELAY_MAX_BYTES, scan_cap)`），超过直接返回 `413`（见第 6 节）。**只有 A1 转写的沙箱分片上传**不依赖本变量也不依赖全局存储——它使用独立的 `DALTON_ASR_STORAGE_*` 存储（第 0 节），由沙箱直接 `PUT` 到 `DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL`（不检查传输模式与 `browser_uploads_enabled`）；但录音需先放进工作区，单个录音文件因此也受中继上限约束（常见 2 小时 mp3 约 115 MB，在 256 MiB 上限内；超大的无损 WAV 需先转码或压缩） |
@@ -107,7 +107,7 @@
 
 ## 3. 配置来源：`agent_config.yaml` 与环境变量的分工
 
-请对照 `src/utils/storage/__init__.py:36-87` 与 `src/utils/storage/s3_compatible.py:99-137` 注意两类配置的不同读取来源：
+请对照 `src/utils/storage/__init__.py:36-87` 与 `src/utils/storage/s3_client.py` 的 `StorageConfig` 注意两类配置的不同读取来源：
 
 1. **由 `_load_storage_setting` 读取的 3 个开关项（`agent_config.yaml` 优先于环境变量）**：
    - `src/utils/storage/__init__.py:36` 中的 `_load_storage_setting(name, env_var, default)` 会先读取 `agent_config.yaml`（及其环境覆盖文件 `agent_config.dalton.yaml`）中的 `storage.<name>`，未设置时才读取环境变量：
@@ -116,7 +116,7 @@
      - `storage.browser_uploads` → `STORAGE_BROWSER_UPLOADS`
    - 注意：这 3 个开关项在 YAML 中的显式值（包括 `false` / `relay` 这类假值）会直接覆盖 `.env` 中的同名环境变量——`_load_storage_setting` 先读 YAML、未设置时才回退环境变量（`__init__.py:36-48`）。生产不开启 `direct`：`STORAGE_BLOB_TRANSFER` 不设置即保持默认 `auto`（Docker 沙箱解析为 `relay`）；浏览器分片直传是否开启以 `STORAGE_BROWSER_UPLOADS` 为准（见第 2 节——仅与非生产的 `direct` 方案一起设置）。
 2. **仅从环境变量读取的 S3 连接与桶参数（不读 YAML）**：
-   - `StorageConfig`（`src/utils/storage/s3_compatible.py:99-137`）与 `src/utils/storage/key_prefix.py` **只从环境变量**读取 `STORAGE_BUCKET_NAME`、`STORAGE_ACCESS_KEY_ID`、`STORAGE_SECRET_ACCESS_KEY`、`STORAGE_REGION`、`STORAGE_ENDPOINT_URL`、`STORAGE_BROWSER_ENDPOINT_URL`、`STORAGE_ADDRESSING_STYLE`、`STORAGE_KEY_PREFIX`、`STORAGE_MAX_UPLOAD_SIZE`，须统一配置在 `.env` 中。
+   - `StorageConfig`（`src/utils/storage/s3_client.py` 的 `StorageConfig`）与 `src/utils/storage/key_prefix.py` **只从环境变量**读取 `STORAGE_BUCKET_NAME`、`STORAGE_ACCESS_KEY_ID`、`STORAGE_SECRET_ACCESS_KEY`、`STORAGE_REGION`、`STORAGE_ENDPOINT_URL`、`STORAGE_BROWSER_ENDPOINT_URL`、`STORAGE_ADDRESSING_STYLE`、`STORAGE_KEY_PREFIX`、`STORAGE_MAX_UPLOAD_SIZE`，须统一配置在 `.env` 中。
 
 ---
 

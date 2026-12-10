@@ -25,7 +25,7 @@
 
 ## 3. 数据任务绑定登记（`MONITOR_DATA_JOB_REGISTRY`）
 
-确定性数据任务生成的静态 HTML 面板，登记在 `src/dalton/monitors/data_job_registry.py:MONITOR_DATA_JOB_REGISTRY`，调度器在任务跑完后调 `src/dalton/data_jobs/scheduler.py:maybe_publish_data_job_monitor` 自动发布更新。核心自带示例绑定 `monitor-live-demo`（`live-demo`，`research-outputs/monitor-demo`，`data_keys=("metrics",)`）；其余面板由任务清单条目的 `monitor_panels` 声明（字段见 [data-jobs.md](./data-jobs.md) §2），加载时逐条生成绑定。Everflow 部署的面板写在 `plugins/dalton_data/data_jobs/manifest.yaml`。
+确定性数据任务生成的静态 HTML 面板，登记在 `src/dalton/monitors/data_job_registry.py:MONITOR_DATA_JOB_REGISTRY`，调度器在任务跑完后调 `src/dalton/monitors/service.py:maybe_publish_data_job_monitor` 自动发布更新。核心自带示例绑定 `monitor-live-demo`（`live-demo`，`research-outputs/monitor-demo`，`data_keys=("metrics",)`）；其余面板由任务清单条目的 `monitor_panels` 声明（字段见 [data-jobs.md](./data-jobs.md) §2），加载时逐条生成绑定。Everflow 部署的面板写在 `plugins/dalton_data/data_jobs/manifest.yaml`。
 
 每个面板可声明：`slug`、`title`、`category`、`visibility`（默认 `company`）、`rel_dir`、`entry_file`（默认 `index.html`）、`data_keys`、`sort_order`、`shared_rel_dir`（几个面板共用的资源目录）、`dependencies_only`（只快照入口文件引用到的文件）、`status_rel_path` 与 `required_status_sources`（发布前按数据源状态文件核对来源是否更新）。slug 与入口路径全局唯一，加载时核对。
 
