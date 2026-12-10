@@ -227,20 +227,6 @@ async def execute_market_target(job: dict) -> None:
         )
         return
 
-    # DALTON-HOOK(stock-move-upgrade): a hit on an idle thread starts a paid
-    # turn of its own; that product call is still open (roadmap §6.1/1b), so
-    # Dalton deployments hold the notice for the thread's next turn instead
-    # of waking it.
-    from src.dalton.settings import is_dalton_enabled
-
-    if is_dalton_enabled():
-        if await outbox_alerts_db.exhaust_alert(job_id, attempts=attempts):
-            logger.info(
-                f"{_LOG} Dalton does not wake idle threads; holding {subject} "
-                f"for the next turn on thread {thread_id}"
-            )
-        return
-
     quote = (
         await last_quote(target, user_id, timeout=_QUOTE_TIMEOUT)
         if notice == "expiring"

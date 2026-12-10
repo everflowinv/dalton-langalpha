@@ -37,17 +37,6 @@ CONV = "src.server.database.conversation"
 WS_DB = "src.server.database.workspace"
 
 
-@pytest.fixture(autouse=True)
-def _dalton_idle_wake_guard_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    # DALTON-HOOK(stock-move-upgrade): Dalton deployments hold a notice for
-    # the thread's next turn instead of waking an idle thread; these tests
-    # pin the upstream wake machinery that guard stands in front of, so the
-    # guard itself is neutralized here (the last test in this file pins it).
-    import src.dalton.settings as dalton_settings
-
-    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: False)
-
-
 def _target(**overrides: Any) -> dict:
     row = {
         "target_id": "tg-1",
@@ -660,23 +649,6 @@ async def test_a_notice_on_a_thread_whose_workspace_was_deleted_is_dropped():
     env.post.assert_not_awaited()
     env.defer.assert_not_awaited()
     env.exhaust.assert_not_awaited()
-    env.mark.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_dalton_holds_a_notice_for_the_next_turn_instead_of_waking():
-    """DALTON-HOOK(stock-move-upgrade): a Dalton deployment never starts a
-    turn for a notice; the claim holds the job for the thread's next turn."""
-    import src.dalton.settings as dalton_settings
-
-    env = Env(target=_target())
-    with _env(env), patch.object(
-        dalton_settings, "is_dalton_enabled", return_value=True
-    ):
-        await execute_market_target(_job())
-
-    env.exhaust.assert_awaited_once()
-    env.post.assert_not_awaited()
     env.mark.assert_not_awaited()
 
 

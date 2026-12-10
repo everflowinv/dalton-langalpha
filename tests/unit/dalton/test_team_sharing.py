@@ -59,6 +59,10 @@ from src.server.services.workspace_file_containment import (
 from harness.core.sandbox import Sandbox
 from harness.core.sandbox.file_version import FileStamp
 
+# DALTON-HOOK(wakeups): listings read the reader's feature flags; no prefs database here
+pytestmark = pytest.mark.usefixtures("deployment_feature_gate")
+
+
 TEAM_EMAILS = (
     "richard.lu@dalton.test,chao.yu@dalton.test,"
     "rex.yuan@dalton.test,mark.xie@dalton.test"

@@ -150,6 +150,20 @@ describe('useSetFeatureOverride', () => {
     expect(queryClient.getQueryState(['features', 'beta_thing', 'status'])?.isInvalidated).toBe(false);
   });
 
+  // DALTON-HOOK(wakeups): a flag can gate a skill, so the skill and plugin lists are read again
+  it('reads the skill and plugin lists again once a flag is toggled', async () => {
+    const queryClient = freshQueryClient();
+    queryClient.setQueryData(queryKeys.skills.all, []);
+    queryClient.setQueryData(queryKeys.plugins.list(), []);
+    mockSetFeatureOverride.mockResolvedValue(FEATURES);
+
+    const { result } = renderHookWithProviders(() => useSetFeatureOverride(), { queryClient });
+    await result.current.mutateAsync({ key: 'wakeups', enabled: true });
+
+    expect(queryClient.getQueryState(queryKeys.skills.all)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(queryKeys.plugins.list())?.isInvalidated).toBe(true);
+  });
+
   it('reads the Claude Code choice again once Claude Code is toggled, which may drop a stored token', async () => {
     const queryClient = freshQueryClient();
     queryClient.setQueryData(queryKeys.user.claudeCodeCustody(), { mode: 'stored' });

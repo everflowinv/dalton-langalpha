@@ -216,3 +216,23 @@ def _dalton_reset_deployment_credential_snapshot(monkeypatch: pytest.MonkeyPatch
     dc_snapshot.reset_active_snapshot_for_test()
     yield
     dc_snapshot.reset_active_snapshot_for_test()
+
+
+# DALTON-HOOK(wakeups): the skill and plugin listings read the reader's own
+# feature flags, which needs the prefs database; a route test that has none
+# lists by the deployment gate instead.
+@pytest.fixture
+def deployment_feature_gate(monkeypatch: pytest.MonkeyPatch):
+    from unittest.mock import create_autospec
+
+    from src.config.features import is_feature_enabled_system
+    import src.dalton.skill_feature_gate as gate
+    import src.server.app.skills as skills_app
+
+    async def _resolver(user_id: str):
+        return is_feature_enabled_system
+
+    stand_in = create_autospec(gate.reader_feature_gate, side_effect=_resolver)
+    monkeypatch.setattr(gate, "reader_feature_gate", stand_in)
+    monkeypatch.setattr(skills_app, "reader_feature_gate", stand_in)
+    return stand_in

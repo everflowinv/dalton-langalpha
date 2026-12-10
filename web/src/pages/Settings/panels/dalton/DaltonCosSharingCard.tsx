@@ -31,6 +31,8 @@ export interface DaltonSettingVisibilityContext {
   capabilities?: ReadonlySet<CapabilityId>;
   capabilitiesLoading?: boolean;
   isSingleUserOss?: boolean;
+  /** The wakeups switch is drawn: the person may set the flag themselves. */
+  wakeupsSettable?: boolean;
 }
 
 export interface UserSharingSettingsResponse {

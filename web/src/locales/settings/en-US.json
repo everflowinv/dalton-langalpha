@@ -860,6 +860,9 @@
     "cosSharingDesc": "Allow teammates' Chief of Staff to assign research tasks or follow-up questions to your workspaces.",
     "homeTeamMemoryLabel": "Shared team research history",
     "homeTeamMemoryDesc": "Allow your Chief of Staff to reference archived public research conclusions from teammates' workspaces.",
+    "wakeupsGroup": "Follow-ups",
+    "wakeupsLabel": "Let the research assistant follow up automatically (wakeups)",
+    "wakeupsDesc": "When on, the research assistant automatically starts a new turn when a timed or price-level reminder triggers while the conversation is idle. Each wakeup is billed as one conversation turn. Turning it off cancels every pending reminder.",
     "membersLabel": "Members & access tiers",
     "membersDesc": "View team members and update admin, internal, or external access tiers.",
     "members": {

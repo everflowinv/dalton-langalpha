@@ -12,6 +12,7 @@ import { canShowDaltonInviteAdminCard } from './DaltonInvitesCard';
 import { canShowDaltonMembersCard } from './DaltonMembersCard';
 import { canShowDaltonFeishuScopesCard } from './FeishuReadScopesCard';
 import { canShowDaltonWeixinBindCard } from './weixinVisibility';
+import { canShowDaltonWakeupsSetting } from './wakeupsVisibility';
 
 /** Discord channels card & search visibility: requires verified admin tier and channel_discord capability. */
 export function canShowDaltonDiscordChannelsCard(
@@ -46,5 +47,6 @@ export {
   canShowDaltonMembersCard,
   canShowDaltonFeishuScopesCard,
   canShowDaltonWeixinBindCard,
+  canShowDaltonWakeupsSetting,
   type DaltonSettingVisibilityContext,
 };

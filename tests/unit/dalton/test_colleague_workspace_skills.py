@@ -9,6 +9,10 @@ import pytest
 
 from src.server.app import skills as skills_app
 
+# DALTON-HOOK(wakeups): listings read the reader's feature flags; no prefs database here
+pytestmark = pytest.mark.usefixtures("deployment_feature_gate")
+
+
 
 @pytest.mark.asyncio
 async def test_colleague_workspace_skills_reads_owner_config_and_filters_audience_by_visitor(
