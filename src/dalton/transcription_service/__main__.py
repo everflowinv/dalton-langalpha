@@ -18,6 +18,7 @@ from pathlib import Path
 
 import uvicorn
 
+from src.dalton.config_env import parse_and_resolve_dotenv
 from src.dalton.uvicorn_runtime import configure_uv_threadpool_size, default_uvicorn_loop
 
 from .app import TranscriptionServiceConfig, create_app
@@ -26,7 +27,7 @@ logger = logging.getLogger("dalton-transcription")
 
 
 def _load_optional_env_file(env_file_path: str) -> None:
-    """Populate unset ``os.environ`` keys from an explicit ``KEY=VALUE`` env file."""
+    """Populate unset ``os.environ`` keys from an explicit env file (shared ``config_env`` rules)."""
     cleaned = str(env_file_path or "").strip()
     if not cleaned:
         return
@@ -34,19 +35,8 @@ def _load_optional_env_file(env_file_path: str) -> None:
     if not path.is_file():
         logger.warning("DALTON_TRANSCRIPTION_ENV_FILE=%s does not exist; continuing with process env", path)
         return
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        if line.startswith("export "):
-            line = line[len("export ") :].strip()
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
-        if key and key not in os.environ:
-            os.environ[key] = val
+    for key, val in parse_and_resolve_dotenv(path, base_env=os.environ, override=False).items():
+        os.environ.setdefault(key, val)
 
 
 def main() -> None:

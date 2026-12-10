@@ -44,6 +44,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.dalton.realrun._common import KNOWN_MIGRATED_WORKSPACES
+from src.dalton.config_env import parse_and_resolve_dotenv
 from src.server.database.home_workspace import (
     HOME_WORKSPACE_NAMESPACE,
     is_home_id,
@@ -246,22 +247,10 @@ MIGRATION_TARGETS: tuple[MigrationTarget, ...] = (
 
 def parse_dotenv_db_vars(env_path: Path) -> dict[str, str]:
     """Read only ``DB_*`` keys from ``.env`` without mutating ``os.environ``."""
-    out: dict[str, str] = {}
     if not env_path.is_file():
-        return out
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        key = key.strip()
-        if not key.startswith("DB_"):
-            continue
-        val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
-        out[key] = val
-    return out
+        return {}
+    values = parse_and_resolve_dotenv(env_path, base_env={}, override=True)
+    return {key: val for key, val in values.items() if key.startswith("DB_")}
 
 
 def resolve_db_params(env_file: Path | None = None) -> dict[str, str]:

@@ -28,7 +28,8 @@ Lifecycle & ownership invariants:
      (or `409 drain_timeout` if runs are still active when timeout elapses).
    - `POST /admin/undrain` (and `/internal/data-tasks/undrain` alias; admin-token
      authenticated): clears the draining flag and resumes accepting new host-run requests.
-4. Pure Python 3.11+ standard library (compatible with host venv and system Python).
+4. Pure Python 3.11+ standard library, except the env file, which is read with
+   ``src.dalton.config_env`` (python-dotenv) from the repository virtualenv.
 """
 
 from __future__ import annotations
@@ -93,31 +94,16 @@ def _resolve_profile_label() -> str:
         return "everflow"
 
 
-def _read_env_file_dict(path: Path) -> dict[str, str]:
-    """Read simple `KEY=VALUE` lines from an env file (matching `researchdata_bridge.py`)."""
-    out: dict[str, str] = {}
+def _read_env_file_dict(path: Path, base_env: Mapping[str, str]) -> dict[str, str]:
+    """Read the daemon env file with the shared ``src.dalton.config_env`` dotenv rules."""
     if not path.is_file():
-        return out
+        return {}
+    from src.dalton.config_env import parse_and_resolve_dotenv
+
     try:
-        raw_lines = path.read_text(encoding="utf-8").splitlines()
+        return parse_and_resolve_dotenv(path, base_env=base_env, override=False)
     except OSError:
-        return out
-    for raw_line in raw_lines:
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[len("export ") :].strip()
-        if "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
-        if key:
-            out[key] = val
-    return out
+        return {}
 
 
 def default_data_tasks_data_root(repo_root: Path | None = None) -> Path:
@@ -180,7 +166,7 @@ class HostTaskDaemonConfig:
             if raw_env_file
             else (eff_home / DEFAULT_ENV_FILE_REL)
         )
-        file_vals = _read_env_file_dict(resolved_env_file) if resolved_env_file.is_file() else {}
+        file_vals = _read_env_file_dict(resolved_env_file, env) if resolved_env_file.is_file() else {}
 
         def _get(key: str, default: str = "") -> str:
             if key in env and str(env.get(key) or "").strip():
