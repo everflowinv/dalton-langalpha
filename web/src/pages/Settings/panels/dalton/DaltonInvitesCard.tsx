@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { Check, Copy, UserPlus } from 'lucide-react';
 import { apiErrorDetail, formatApiErrorDetail, isForbiddenError } from '@/api/errors';
 import { Button } from '@/components/ui/button';
+import { Select } from '@/components/ui/select';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { useLocale } from '@/hooks/useLocale';
 import { isDaltonAuth } from '@/config/daltonAuth';
@@ -197,23 +198,18 @@ export function DaltonInvitesCard({
             />
           )}
           {canPickTier && (
-            <select
+            <Select
               aria-label={t('auth.invites.tierLabel')}
               data-testid="dalton-invites-tier-select"
               value={selectedTier}
               onChange={(e) => setSelectedTier(e.target.value as DaltonInviteTier)}
               disabled={createMutation.isPending || !canWriteInvites}
-              className="h-9 md:h-8 max-w-full rounded-md border px-2 text-xs"
-              style={{
-                backgroundColor: 'var(--color-bg-card)',
-                borderColor: 'var(--color-border-muted)',
-                color: 'var(--color-text-primary)',
-              }}
+              className="max-w-full"
             >
               <option value="external">{t('auth.invites.tierExternal')}</option>
               <option value="internal">{t('auth.invites.tierInternal')}</option>
               <option value="admin">{t('auth.invites.tierAdmin')}</option>
-            </select>
+            </Select>
           )}
           <Button
             type="button"

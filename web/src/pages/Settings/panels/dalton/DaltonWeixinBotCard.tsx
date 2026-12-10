@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { ArrowRight } from 'lucide-react';
 import { isNotFoundError } from '@/api/errors';
 import { Button } from '@/components/ui/button';
+import { Select } from '@/components/ui/select';
 import {
   Dialog,
   DialogContent,
@@ -583,7 +584,7 @@ export function DaltonWeixinBotCard() {
             >
               {t('dalton.weixinBot.reasonLabel')}
             </label>
-            <select
+            <Select
               id="dalton-weixin-admin-unbind-reason"
               data-testid="dalton-weixin-admin-unbind-reason"
               value={selectedReason}
@@ -591,12 +592,6 @@ export function DaltonWeixinBotCard() {
               onChange={(e) =>
                 setSelectedReason(e.target.value as DaltonWeixinAdminUnbindReason | '')
               }
-              className="w-full h-9 rounded-md border px-2.5 text-xs"
-              style={{
-                borderColor: 'var(--color-border-default)',
-                backgroundColor: 'var(--color-bg-card)',
-                color: 'var(--color-text-primary)',
-              }}
             >
               <option value="">{t('dalton.weixinBot.reasonPlaceholder')}</option>
               {DALTON_WEIXIN_ADMIN_UNBIND_REASONS.map((reason) => (
@@ -604,7 +599,7 @@ export function DaltonWeixinBotCard() {
                   {t(REASON_LABEL_KEYS[reason])}
                 </option>
               ))}
-            </select>
+            </Select>
             {dialogError && <DaltonInlineNotice tone="error">{dialogError}</DaltonInlineNotice>}
           </div>
 
