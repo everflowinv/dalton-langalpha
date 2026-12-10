@@ -76,13 +76,19 @@ vi.mock('@/pages/ChatAgent/components/viewers/html/BridgedFrame', () => ({
 
 vi.mock('@/hooks/useCapabilities', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/hooks/useCapabilities')>();
+  // Everflow's usual set: every capability except the opt-in ones.
+  const everflowCapabilities = new Set<import('@/hooks/useCapabilities').CapabilityId>(actual.CAPABILITY_IDS.filter((id) => !['transcription', 'problem_reports', 'upstream_research_skills', 'mcp_gateway'].includes(id)));
   return {
     ...actual,
     useCapabilities: () => ({
       profile: 'everflow' as const,
-      capabilities: actual.EVERFLOW_DEFAULT_CAPABILITY_SET,
+      capabilities: everflowCapabilities,
       hasCapability: (req: Parameters<typeof actual.hasRequiredCapability>[1]) =>
-        actual.hasRequiredCapability(actual.EVERFLOW_DEFAULT_CAPABILITY_SET, req),
+        actual.hasRequiredCapability(everflowCapabilities, req),
+      capabilityState: (id: import('@/hooks/useCapabilities').CapabilityId) =>
+        (everflowCapabilities.has(id) ? 'on' as const : 'off' as const),
+      status: 'ready' as const,
+      retry: () => {},
       brandName: 'Everflow',
       fingerprint: null,
       artifactCommentsEnabled: true,

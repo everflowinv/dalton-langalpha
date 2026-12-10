@@ -222,9 +222,11 @@ describe('ModelAccessSection, MethodStep & SubscriptionSummary native_oauth_sync
       expect(apiGetMock).toHaveBeenCalledWith('/api/v1/dalton/capabilities');
     });
 
-    // OAuth subscription section & button stay hidden in Core
+    // OAuth subscription section & button stay hidden once native_oauth_sync is known off
+    await waitFor(() => {
+      expect(screen.queryByText(/^Subscriptions$|^订阅$/i)).toBeNull();
+    });
     expect(screen.queryByText(/Connect a subscription|连接订阅/i)).toBeNull();
-    expect(screen.queryByText(/^Subscriptions$|^订阅$/i)).toBeNull();
 
     // Configured API-key coding plan (GLM Coding Plan) remains visible in Settings
     expect(screen.getByText('GLM Coding Plan')).toBeInTheDocument();
@@ -252,15 +254,12 @@ describe('ModelAccessSection, MethodStep & SubscriptionSummary native_oauth_sync
     expect(getOAuthStatusSpy).not.toHaveBeenCalled();
   });
 
-  it('keeps Subscriptions group, Connect Subscription button, MethodStep OAuth, and OAuth queries unchanged in Everflow even when native_oauth_sync is false', async () => {
+  it('shows Subscriptions group, Connect Subscription button, MethodStep OAuth and OAuth queries when native_oauth_sync is on', async () => {
     vi.stubEnv('VITE_DALTON_PROFILE', 'everflow');
     // Dalton build: upstream builds send no capabilities request.
     vi.stubEnv('VITE_DALTON_UI', 'true');
     apiGetMock.mockResolvedValue({
-      data: {
-        profile: 'everflow',
-        capabilities: [], // native_oauth_sync=false
-      },
+      data: { profile: 'everflow', capabilities: ['native_oauth_sync'] },
     });
     vi.resetModules();
     const { renderWithProviders } = await import('@/test/utils');
@@ -269,15 +268,14 @@ describe('ModelAccessSection, MethodStep & SubscriptionSummary native_oauth_sync
 
     const { unmount } = renderWithProviders(<ModelAccessSection />);
     await waitFor(() => {
-      expect(apiGetMock).toHaveBeenCalledWith('/api/v1/dalton/capabilities');
+      expect(screen.getByText(/Connect a subscription|连接订阅/i)).toBeInTheDocument();
     });
     expect(screen.getByText(/^Subscriptions$|^订阅$/i)).toBeInTheDocument();
-    expect(screen.getByText(/Connect a subscription|连接订阅/i)).toBeInTheDocument();
     await waitFor(() => {
       expect(getOAuthStatusSpy).toHaveBeenCalled();
     });
 
-    // In Everflow, Add API key keeps coding plans in Subscriptions rather than duplicating into API key picker
+    // With subscriptions on, Add API key keeps coding plans in Subscriptions rather than duplicating into API key picker
     fireEvent.click(screen.getByRole('button', { name: /Add API key|添加 API 密钥/i }));
     expect(screen.getByText('OpenAI')).toBeInTheDocument();
     expect(screen.queryByText('GLM Coding Plan')).toBeNull();
@@ -288,5 +286,55 @@ describe('ModelAccessSection, MethodStep & SubscriptionSummary native_oauth_sync
       expect(screen.getByText(/Use a subscription|使用订阅/i)).toBeInTheDocument();
     });
     expect(container.querySelectorAll('img').length).toBeGreaterThan(0);
+  });
+
+  it('hides subscriptions in an Everflow deployment whose capabilities leave native_oauth_sync off', async () => {
+    vi.stubEnv('VITE_DALTON_PROFILE', 'everflow');
+    vi.stubEnv('VITE_DALTON_UI', 'true');
+    apiGetMock.mockResolvedValue({ data: { profile: 'everflow', capabilities: [] } });
+    vi.resetModules();
+    const { renderWithProviders } = await import('@/test/utils');
+    const { ModelAccessSection } = await import('../ModelAccessSection');
+
+    renderWithProviders(<ModelAccessSection />);
+    await waitFor(() => {
+      expect(apiGetMock).toHaveBeenCalledWith('/api/v1/dalton/capabilities');
+      expect(screen.queryByText(/^Subscriptions$|^订阅$/i)).toBeNull();
+    });
+    expect(screen.queryByText(/Connect a subscription|连接订阅/i)).toBeNull();
+    expect(getOAuthStatusSpy).not.toHaveBeenCalled();
+  });
+
+  it('holds the Subscriptions group as a placeholder and queries no OAuth status while capabilities load', async () => {
+    vi.stubEnv('VITE_DALTON_PROFILE', 'everflow');
+    vi.stubEnv('VITE_DALTON_UI', 'true');
+    apiGetMock.mockImplementation(() => new Promise(() => {}));
+    vi.resetModules();
+    const { renderWithProviders } = await import('@/test/utils');
+    const { ModelAccessSection } = await import('../ModelAccessSection');
+
+    renderWithProviders(<ModelAccessSection />);
+    await waitFor(() => {
+      expect(apiGetMock).toHaveBeenCalledWith('/api/v1/dalton/capabilities');
+    });
+    expect(screen.getByText(/^Subscriptions$|^订阅$/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Connect a subscription|连接订阅/i)).toBeNull();
+    expect(screen.queryByText(/No subscription connected|尚未连接订阅/i)).toBeNull();
+    expect(getOAuthStatusSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps subscriptions in an upstream build without asking for capabilities', async () => {
+    vi.stubEnv('VITE_DALTON_UI', 'false');
+    vi.resetModules();
+    const { renderWithProviders } = await import('@/test/utils');
+    const { ModelAccessSection } = await import('../ModelAccessSection');
+
+    renderWithProviders(<ModelAccessSection />);
+    expect(screen.getByText(/^Subscriptions$|^订阅$/i)).toBeInTheDocument();
+    expect(screen.getByText(/Connect a subscription|连接订阅/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(getOAuthStatusSpy).toHaveBeenCalled();
+    });
+    expect(apiGetMock).not.toHaveBeenCalledWith('/api/v1/dalton/capabilities');
   });
 });

@@ -18,6 +18,34 @@ const h = vi.hoisted(() => ({
   fetchWorkspaceSettings: vi.fn<(wsId: string) => Promise<WorkspaceSettingsResponse>>(),
 }));
 
+// DALTON-HOOK(standalone-core): Everflow capability fallback
+// With no capability answer seeded in the query cache, read the capabilities an
+// Everflow deployment reports (every capability except the opt-in ones): the
+// test build is an upstream one, which turns Dalton-only capabilities off.
+vi.mock('@/hooks/useCapabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useCapabilities')>();
+  const capabilities = new Set<import('@/hooks/useCapabilities').CapabilityId>(
+    actual.CAPABILITY_IDS.filter(
+      (id) => !['transcription', 'problem_reports', 'upstream_research_skills', 'mcp_gateway'].includes(id),
+    ),
+  );
+  const everflow = {
+    capabilities,
+    hasCapability: (req: import('@/hooks/useCapabilities').CapabilityRequirement) =>
+      actual.hasRequiredCapability(capabilities, req),
+    capabilityState: (id: import('@/hooks/useCapabilities').CapabilityId) =>
+      (capabilities.has(id) ? 'on' as const : 'off' as const),
+    status: 'ready' as const,
+  };
+  return {
+    ...actual,
+    useCapabilities: (options?: { enabled?: boolean }) => {
+      const result = actual.useCapabilities(options);
+      return result.isLoaded ? result : { ...result, ...everflow };
+    },
+  };
+});
+
 vi.mock('../../../utils/api/workspaces', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../utils/api/workspaces')>();
   return {

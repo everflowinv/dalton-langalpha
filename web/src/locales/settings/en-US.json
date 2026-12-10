@@ -1572,5 +1572,6 @@
   "portal": {
     "unavailable": "Your account pages could not open here.",
     "openInNewTab": "Open in a new tab"
-  }
+  },
+  "capabilitiesUnread": "Couldn't read this deployment's settings, so some sections are hidden for now."
 }

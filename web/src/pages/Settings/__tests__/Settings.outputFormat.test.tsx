@@ -18,6 +18,40 @@ const h = vi.hoisted(() => ({
 }));
 
 // DALTON-HOOK(team-credentials): export shared fetchTeamCredentialsStatus alongside useTeamCredentials mock
+// DALTON-HOOK(standalone-core): Everflow capability fallback
+// Capabilities as an Everflow deployment reports them (every capability except
+// the opt-in ones): the test build is an upstream one, which turns Dalton-only
+// capabilities off.
+vi.mock('@/hooks/useCapabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useCapabilities')>();
+  const capabilities = new Set<import('@/hooks/useCapabilities').CapabilityId>(
+    actual.CAPABILITY_IDS.filter(
+      (id) => !['transcription', 'problem_reports', 'upstream_research_skills', 'mcp_gateway'].includes(id),
+    ),
+  );
+  return {
+    ...actual,
+    useCapabilities: (): import('@/hooks/useCapabilities').UseCapabilitiesResult => ({
+      profile: 'everflow',
+      capabilities,
+      hasCapability: (req) => actual.hasRequiredCapability(capabilities, req),
+      capabilityState: (id) => (capabilities.has(id) ? 'on' : 'off'),
+      status: 'ready',
+      retry: () => {},
+      brandName: 'Everflow',
+      fingerprint: null,
+      tickerLogosEnabled: true,
+      marketEnabled: true,
+      artifactCommentsEnabled: true,
+      deliveryDismissSupported: true,
+      isLoading: false,
+      isLoaded: true,
+      isCoreBuild: false,
+      isEverflowBuild: true,
+    }),
+  };
+});
+
 vi.mock('@/hooks/useTeamCredentials', () => ({
   TEAM_SHARED_CREDENTIALS_HINT: '',
   fetchTeamCredentialsStatus: vi.fn(async () => ({
@@ -195,6 +229,11 @@ vi.mock('@/pages/Onboarding', () => ({
 import { queryKeys } from '@/lib/queryKeys';
 import Settings from '../Settings';
 import { readSection, searchableSettings, sectionShown } from '../sections';
+import { CAPABILITY_IDS, type CapabilityId } from '@/hooks/useCapabilities';
+// Capabilities as an Everflow deployment reports them (every capability except the opt-in ones).
+const EVERFLOW_CAPS = new Set<CapabilityId>(
+  CAPABILITY_IDS.filter((id) => !['transcription', 'problem_reports', 'upstream_research_skills', 'mcp_gateway'].includes(id)),
+);
 
 function renderPreferencesTab(queryClient?: QueryClient) {
   const client = queryClient ?? new QueryClient({
@@ -447,15 +486,16 @@ describe("Settings: the user's instructions", () => {
   it('opens Feishu and Discord account bindings from the messaging & channels hash', () => {
     for (const platformMode of [false, true]) {
       h.platformMode = platformMode;
-      expect(sectionShown('integrations')).toBe(true);
-      expect(readSection(new URLSearchParams('tab=model'), '#dalton-channel-bindings')).toBe('integrations');
-      expect(readSection(new URLSearchParams('tab=integrations'), '#dalton-channel-bindings')).toBe('integrations');
-      const entry = searchableSettings(true).find((item) => item.anchor === 'dalton-channel-bindings');
+      const ctx = { capabilities: EVERFLOW_CAPS };
+      expect(sectionShown('integrations', ctx)).toBe(true);
+      expect(readSection(new URLSearchParams('tab=model'), '#dalton-channel-bindings', ctx)).toBe('integrations');
+      expect(readSection(new URLSearchParams('tab=integrations'), '#dalton-channel-bindings', ctx)).toBe('integrations');
+      const entry = searchableSettings(true, ctx).find((item) => item.anchor === 'dalton-channel-bindings');
       expect(entry?.section).toBe('integrations');
       expect(entry?.labelKey).toBe('settings:dalton.channelBindingsLabel');
       expect(entry?.advanced).toBeUndefined();
       expect(entry?.visibleWhen).toBeUndefined();
-      expect(searchableSettings(false).some((item) => item.anchor === 'dalton-channel-bindings')).toBe(true);
+      expect(searchableSettings(false, ctx).some((item) => item.anchor === 'dalton-channel-bindings')).toBe(true);
     }
   });
 

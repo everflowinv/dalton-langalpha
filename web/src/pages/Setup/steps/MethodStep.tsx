@@ -21,8 +21,8 @@ import type { AccessType } from '@/components/model/types';
 import type { AccountPolicy } from '@/types/api';
 import { isPlatformMode } from '@/config/hostMode';
 // DALTON-HOOK(dalton-setup): omit Claude Code recommendation and gate skip on live Dalton team-model availability
-// DALTON-HOOK(standalone-core): hide OAuth subscription option & brand marks only in Core builds when native_oauth_sync is disabled
-import { isCoreProfileBuild, isDaltonBuild } from '@/config/brand';
+// DALTON-HOOK(standalone-core): offer OAuth subscription option only once native_oauth_sync is known on
+import { isDaltonBuild } from '@/config/brand';
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { FlowFailure } from '@/components/modelAccess/parts';
 import { RowButton, StepLoadFailed } from '../answers/parts';
@@ -202,9 +202,9 @@ export default function MethodStep() {
   // Ways a rule keeps off are not offered; `OwnAccessNote` says who keeps
   // them off.
   const { policy } = useAccount();
-  // DALTON-HOOK(standalone-core): gate OAuth subscription choice only in Core builds when native_oauth_sync is off
-  const { hasCapability } = useCapabilities();
-  const nativeOAuthEnabled = !(isCoreProfileBuild && !hasCapability('native_oauth_sync'));
+  // DALTON-HOOK(standalone-core): offer OAuth subscription choice only once native_oauth_sync is known on
+  const { capabilityState } = useCapabilities();
+  const nativeOAuthEnabled = capabilityState('native_oauth_sync') === 'on';
 
   // Invitation code state
   const [showInvitation, setShowInvitation] = useState(false);

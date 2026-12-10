@@ -1,7 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { SUBSCRIPTIONS, type SubscriptionProvider } from '@/api/oauth';
-// DALTON-HOOK(standalone-core): gate subscription OAuth sign-in section only in Core builds when native_oauth_sync is disabled
-import { isCoreProfileBuild } from '@/config/brand';
+// DALTON-HOOK(standalone-core): list subscription OAuth sign-ins only once native_oauth_sync is known on
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { useOAuthStatus } from '@/hooks/useConfiguredProviders';
 import { CLAUDE_CODE, CLAUDE_CODE_CONNECTION, type ClaudeCodeChoice } from '@/lib/claudeCode';
@@ -45,9 +44,9 @@ export function SubscriptionChoices({
   allowedSignIns?: ReadonlySet<string>;
 }) {
   const { t } = useTranslation();
-  // DALTON-HOOK(standalone-core): hide all subscription OAuth sign-ins only in Core builds when native_oauth_sync is disabled
-  const { hasCapability } = useCapabilities();
-  const signInsEnabled = signIns && !(isCoreProfileBuild && !hasCapability('native_oauth_sync'));
+  // DALTON-HOOK(standalone-core): list subscription OAuth sign-ins only once native_oauth_sync is known on
+  const { capabilityState } = useCapabilities();
+  const signInsEnabled = signIns && capabilityState('native_oauth_sync') === 'on';
   const { data: claude, isError: claudeUnread } = useOAuthStatus('claude-oauth', {
     enabled: signInsEnabled,
   });

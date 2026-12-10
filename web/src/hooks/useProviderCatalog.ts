@@ -1,8 +1,7 @@
 import { useMemo } from 'react';
 import { useModels } from './useModels';
 import { usePreferences } from './usePreferences';
-// DALTON-HOOK(standalone-core): surface API-key coding plans in Add API key picker when Core hides OAuth subscriptions
-import { isCoreProfileBuild } from '@/config/brand';
+// DALTON-HOOK(standalone-core): surface API-key coding plans in Add API key picker when OAuth subscriptions are off
 import { useCapabilities } from './useCapabilities';
 import { indexCatalog, ownProviderNames } from '@/lib/providerCatalog';
 import { modelPrefs } from '@/lib/modelPreferences';
@@ -40,9 +39,9 @@ export function useProviderCatalog() {
   const catalog = models?.provider_catalog ?? NO_ENTRIES;
   const { preferences } = usePreferences();
   const customProviders = modelPrefs(preferences).custom_providers;
-  // DALTON-HOOK(standalone-core): fold API-key coding plans into keyGroups only when Core hides OAuth subscriptions
-  const { hasCapability } = useCapabilities();
-  const includeCodingPlansInKeys = isCoreProfileBuild && !hasCapability('native_oauth_sync');
+  // DALTON-HOOK(standalone-core): fold API-key coding plans into keyGroups only when native_oauth_sync is known off
+  const { capabilityState } = useCapabilities();
+  const includeCodingPlansInKeys = capabilityState('native_oauth_sync') === 'off';
   return useMemo(() => {
     const apiKeyGroups = groupProviders(catalog.filter((e) => e.access_type === 'api_key' && e.byok_eligible !== false));
     const planGroups = groupProviders(catalog.filter((e) => e.access_type === 'coding_plan' && e.byok_eligible !== false))

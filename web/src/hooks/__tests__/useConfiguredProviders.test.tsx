@@ -3,7 +3,9 @@
  * can remove it, and is never a connection: no model, default or "connected"
  * count may read it as one. A subscription waiting to be signed in again is
  * listed for its reconnect, and does not count as access to models. A status
- * paused offline is pending: not loading, and not read either.
+ * paused offline is pending: not loading, and not read either. Subscriptions
+ * wait on `native_oauth_sync`: pending while capabilities load, unread when
+ * they could not be read.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { waitFor } from '@testing-library/react';
@@ -18,6 +20,17 @@ const KEYS = [
 const h = vi.hoisted(() => ({
   keys: [] as unknown[],
   status: (_provider: string): Record<string, unknown> => ({ connected: false }),
+  // DALTON-HOOK(standalone-core): capability read state the subscriptions wait on
+  capabilities: 'ready' as 'ready' | 'loading' | 'failed',
+}));
+
+// DALTON-HOOK(standalone-core): subscriptions follow native_oauth_sync from useCapabilities
+vi.mock('@/hooks/useCapabilities', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/hooks/useCapabilities')>()),
+  useCapabilities: () => ({
+    status: h.capabilities,
+    capabilityState: () => (h.capabilities === 'ready' ? 'on' : 'unknown'),
+  }),
 }));
 
 vi.mock('@/hooks/useApiKeys', () => ({
@@ -31,6 +44,34 @@ vi.mock('@/api/oauth', async (importOriginal) => ({
 import { useConfiguredProviders } from '../useConfiguredProviders';
 
 describe('useConfiguredProviders', () => {
+  afterEach(() => {
+    h.capabilities = 'ready';
+  });
+
+  // DALTON-HOOK(standalone-core): pending while capabilities load, unread when the read failed
+  it('reports subscriptions as still loading, and queries none, while capabilities load', () => {
+    h.keys = [];
+    h.capabilities = 'loading';
+    const { result } = renderHookWithProviders(() => useConfiguredProviders());
+
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.statusLoading).toBe(true);
+    expect(result.current.statusPending).toBe(true);
+    expect(result.current.unread).toBe(false);
+    expect(result.current.providers).toEqual([]);
+  });
+
+  it('reports subscriptions as unread when capabilities could not be read', () => {
+    h.keys = [];
+    h.capabilities = 'failed';
+    const { result } = renderHookWithProviders(() => useConfiguredProviders());
+
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.statusPending).toBe(false);
+    expect(result.current.statusError).toBe(true);
+    expect(result.current.unread).toBe(true);
+  });
+
   it('lists a withdrawn key apart from the connections', () => {
     h.keys = KEYS;
     const { result } = renderHookWithProviders(() => useConfiguredProviders());

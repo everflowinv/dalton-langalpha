@@ -23,6 +23,7 @@ import { DaltonTeamModelsPanel } from './panels/dalton/DaltonTeamModelsPanel';
 import { DaltonTeamMembersPanel } from './panels/dalton/DaltonTeamMembersPanel';
 import { DaltonTeamOpsPanel } from './panels/dalton/DaltonTeamOpsPanel';
 import { DaltonInlineNotice } from '@/components/dalton/primitives';
+import { CapabilitiesUnread } from '@/components/dalton/CapabilitiesUnread'; // DALTON-HOOK(standalone-core)
 import { SettingsRail, useDaltonSettingsVisibility } from './components/SettingsRail';
 import { usePortalHost, type PortalStatus } from '@/components/AccountPortal/PortalHost';
 import { ExternalRedirect } from '@/components/ExternalRedirect';
@@ -349,6 +350,8 @@ function Settings() {
                 {deniedMessage}
               </DaltonInlineNotice>
             )}
+            {/* DALTON-HOOK(standalone-core): capabilities unread: say why gated sections are missing and offer a retry */}
+            <CapabilitiesUnread ns="settings" className="mb-4" />
             <SwapCell as="div" swapKey={isLoading ? 'loading' : 'ready'}>
               {/* DALTON-HOOK(settings-reorg): guard unauthorized or disabled section body before mount */}
               {isLoading || accessDenied || disabledCoverage ? (

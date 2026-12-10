@@ -500,5 +500,6 @@
   "xaiStep2Desc": "Sign in with your xAI account and approve the code shown here.",
   "xaiStep3Title": "Done",
   "xaiStep3Desc": "This screen detects the approval automatically.",
-  "usageCountsXai": "Requests count against your SuperGrok subscription quota, exactly as they would in the Grok CLI."
+  "usageCountsXai": "Requests count against your SuperGrok subscription quota, exactly as they would in the Grok CLI.",
+  "capabilitiesUnread": "Couldn't read this deployment's settings, so subscription sign-ins are hidden for now."
 }

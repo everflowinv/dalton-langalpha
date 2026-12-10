@@ -2,8 +2,7 @@ import { useMemo } from 'react';
 import { useQueries, useQuery, type UseQueryResult } from '@tanstack/react-query';
 import { queryKeys } from '@/lib/queryKeys';
 import { useApiKeys } from './useApiKeys';
-// DALTON-HOOK(standalone-core): skip subscription OAuth status queries only in Core builds when native_oauth_sync is disabled
-import { isCoreProfileBuild } from '@/config/brand';
+// DALTON-HOOK(standalone-core): query subscription OAuth status only once native_oauth_sync is known on
 import { useCapabilities } from './useCapabilities';
 import {
   getOAuthStatus,
@@ -85,9 +84,12 @@ const combineStatuses = (results: UseQueryResult<OAuthStatus>[]) => ({
  */
 export function useConfiguredProviders({ enabled = true }: { enabled?: boolean } = {}) {
   const { apiKeys, isLoading: keysLoading, isError: keysError } = useApiKeys({ enabled });
-  // DALTON-HOOK(standalone-core): do not query subscription OAuth endpoints in Core builds when native_oauth_sync is off
-  const { hasCapability } = useCapabilities({ enabled });
-  const oauthEnabled = enabled && !(isCoreProfileBuild && !hasCapability('native_oauth_sync'));
+  // DALTON-HOOK(standalone-core): query subscription OAuth endpoints only once native_oauth_sync is known on;
+  // while capabilities load the subscriptions read as pending, and a failed read as unread
+  const { capabilityState, status: capabilitiesStatus } = useCapabilities({ enabled });
+  const oauthEnabled = enabled && capabilityState('native_oauth_sync') === 'on';
+  const capabilitiesPending = enabled && capabilitiesStatus === 'loading';
+  const capabilitiesUnread = enabled && capabilitiesStatus === 'failed';
   const oauth = useQueries({
     queries: SUBSCRIPTIONS.map((s) => ({ ...statusQuery(s.provider), enabled: oauthEnabled })),
     combine: combineStatuses,
@@ -148,15 +150,15 @@ export function useConfiguredProviders({ enabled = true }: { enabled?: boolean }
     /** The account's BYOK switch: off, the server runs no turn on a stored key. */
     byokEnabled: (apiKeys as Record<string, unknown> | null)?.byok_enabled === true,
     // DALTON-HOOK(standalone-core): never surface OAuth loading/error state when native_oauth_sync is off
-    isLoading: keysLoading || (oauthEnabled && oauth.isLoading),
+    isLoading: keysLoading || capabilitiesPending || (oauthEnabled && oauth.isLoading),
     /** The subscriptions' statuses are still being read. */
-    statusLoading: oauthEnabled && oauth.isLoading,
+    statusLoading: capabilitiesPending || (oauthEnabled && oauth.isLoading),
     /** A status not read yet, fetching or paused offline: what it holds is unknown. */
     // DALTON-HOOK(standalone-core): a disabled OAuth query stays pending forever, so it reads as settled
-    statusPending: oauthEnabled && oauth.isPending,
+    statusPending: capabilitiesPending || (oauthEnabled && oauth.isPending),
     /** A status that could not be read; its row shows unknown, not disconnected. */
-    statusError: oauthEnabled && oauth.isError,
+    statusError: capabilitiesUnread || (oauthEnabled && oauth.isError),
     /** The keys, or a subscription's status, never read: what is connected is unknown. */
-    unread: (keysError && !apiKeys) || (oauthEnabled && oauth.unread),
+    unread: (keysError && !apiKeys) || capabilitiesUnread || (oauthEnabled && oauth.unread),
   };
 }

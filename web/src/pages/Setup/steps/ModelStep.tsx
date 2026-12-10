@@ -30,6 +30,7 @@ import { SetupFooter } from '../SetupFooter';
 import { useAnswerFlow, useChangeAnswers } from '../answers/flow';
 import { useSaveConnectedDefault } from '../answers/connectedDefault';
 import { AnswersStrip, RowButton, SetupNote, StepError, StepKicker, StepLoadFailed, StepLoading } from '../answers/parts';
+import { CapabilitiesUnread } from '@/components/dalton/CapabilitiesUnread'; // DALTON-HOOK(standalone-core)
 import { QUIET_LINK, connectedProviders, useProviderPick } from './connectStep/shared';
 
 const S = 'modelAccess.claudeCode.setup';
@@ -352,6 +353,8 @@ function SubscriptionStep({
       {/* DALTON-HOOK(dalton-setup): normalize legacy answer chips in AnswersStrip */}
       {flow.first && flow.answers && <AnswersStrip answers={flow.answers} teamModelsAvailable={teamModelsAvailable} />}
       <WizardStepHeader titleId={headingId} title={t('setup:answers.model.subTitle')} helper={t('setup:answers.model.subLead')} />
+      {/* DALTON-HOOK(standalone-core): capabilities unread: subscription sign-ins stay hidden until a retry reads them */}
+      <CapabilitiesUnread ns="setup" className="mb-4" />
       {/* DALTON-HOOK(dalton-setup): in Dalton, offer only subscriptions that can supply the 5 curated candidates and gate Continue on them */}
       {/* DALTON-HOOK(standalone-core): controls driven by getDaltonModelStepConfig */}
       {/* The legacy Claude sign-in is left to Settings: Claude Code is an answer of its own (in Dalton, Claude Code is hidden so Claude OAuth is offered). */}

@@ -1663,5 +1663,6 @@
   "portal": {
     "unavailable": "账户页面无法在此处打开。",
     "openInNewTab": "在新标签页中打开"
-  }
+  },
+  "capabilitiesUnread": "无法读取部署设置，部分设置项暂时没有显示。"
 }

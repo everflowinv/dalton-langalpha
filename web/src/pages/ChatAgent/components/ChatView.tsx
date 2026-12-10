@@ -262,7 +262,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     ? null
     : (identity.status === 'ready' && !identity.isConfirming ? identity.tier : 'unknown');
   // DALTON-HOOK(workspace-share-entry): capabilities kept for skill gating (workspace sharing entry moved to sidebar menu)
-  const { hasCapability, isLoaded: capabilitiesLoaded } = useCapabilities();
+  const { hasCapability, capabilityState, isLoaded: capabilitiesLoaded } = useCapabilities();
   // DALTON-HOOK(colleague-dispatch): current user for thread ownership check
   const { user: currentUser } = useUser({ enabled: Boolean(workspaceId) });
 
@@ -991,8 +991,10 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     (isDaltonBuild || capabilitiesLoaded) && !hasCapability('upstream_research_skills')
       ? 'dalton-market-watch'
       : 'market-watch';
+  // DALTON-HOOK(skills-registry): while capabilities are unknown neither watch skill is picked, so no turn locks in the wrong one
+  const marketWatchSkillKnown = capabilityState('upstream_research_skills') !== 'unknown';
   const pageSendParts = useStableHandler((marketWatch: boolean | null | undefined, present: Record<string, unknown>[]) =>
-    hostSendParts(!!marketWatch && marketWatchEnabled, present, sendContext.collect(), marketWatchSkillName));
+    hostSendParts(!!marketWatch && marketWatchEnabled && marketWatchSkillKnown, present, sendContext.collect(), marketWatchSkillName));
 
   // Wrapper: converts ChatInput's send into handleSendMessage(message,
   // additionalContext, attachmentMeta), the send itself the draft it gives back.

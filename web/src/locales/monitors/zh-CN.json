@@ -120,5 +120,6 @@
     "dataAsOfPrefix": "数据时间：",
     "requestFailed": "请求失败"
   },
-  "refresh": "刷新"
+  "refresh": "刷新",
+  "capabilitiesUnread": "无法读取部署设置，部分数据任务文档暂时没有显示。"
 }

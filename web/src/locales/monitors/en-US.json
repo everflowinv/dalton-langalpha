@@ -120,5 +120,6 @@
     "dataAsOfPrefix": "Data as of: ",
     "requestFailed": "Request failed"
   },
-  "refresh": "Refresh"
+  "refresh": "Refresh",
+  "capabilitiesUnread": "Couldn't read this deployment's settings, so some data job documents are hidden for now."
 }
