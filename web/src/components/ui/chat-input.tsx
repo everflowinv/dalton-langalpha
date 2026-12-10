@@ -62,12 +62,13 @@ import { useQuoteTokens } from './chat-input.useQuoteTokens';
 import { useSlashCommands } from './chat-input.useSlashCommands';
 import { isSpeechRecognitionSupported, useVoiceInput } from './chat-input.useVoiceInput'; // DALTON-HOOK(mobile-web)
 import { useFileAttachments } from './chat-input.useFileAttachments';
+import { useComposerDraft } from './chat-input.useDraft';
 import { useDeviceTuningLift } from './chat-input.useDeviceTuningLift';
 import { readSubagentsDefault } from '@/lib/subagentsDefault';
 import { readGivenBack, spellOutQuotes } from './chat-input.quoteTokens';
 import { formatContextBlock } from './chat-input.wire';
-// DALTON-HOOK(composer-drafts): persist unsent composer draft text across view/thread switches
-import { useComposerDraft, type DraftParts } from '@/lib/dalton/chatDrafts';
+// DALTON-HOOK(composer-drafts): a send's words are kept until the server takes it (upstream's store keeps the draft)
+import { useComposerDraft as useSendsInFlight, type DraftParts } from '@/lib/dalton/chatDrafts';
 // DALTON-HOOK(automation-effort): draft-content & retry-intent helpers for effort picks and standalone actions
 import { hasComposerDraftContent, invalidateRetryIntent, recordEffortPickRetryIntent } from '@/lib/dalton/composerRetryGuard';
 import { useAccount } from '@/hooks/useAccount';
@@ -234,8 +235,14 @@ export interface ChatInputProps {
    * Only once the label is down to its floor does the status cost a slot.
    */
   toolbarStatus?: React.ReactNode;
-  // DALTON-HOOK(composer-drafts): storage key suffix for persisting unsent composer draft text
-  draftKey?: string;
+  /**
+   * Where what is written here is kept unsent (`lib/composerDrafts`' `draftKeys`),
+   * so leaving and coming back finds it in the box. A host that keeps this
+   * composer mounted out of sight clears it meanwhile, so the draft shows in
+   * one box at a time; a key that changes while set is the same message under
+   * a new name, and the draft moves with it. Unset, nothing is kept.
+   */
+  draftKey?: string | null;
   // DALTON-HOOK(automation-effort): failed reply id currently eligible for Retry (null when no failed reply is retryable)
   retryTargetId?: string | null;
   /** A strip the host draws across the top of the box, ruled off from the
@@ -320,8 +327,7 @@ function ChatInput({
   // Minimum visible rows for the textarea (default 1 = compact; pass 2 for roomier non-ChatView callsites)
   minRows = 1,
   toolbarStatus = null,
-  // DALTON-HOOK(composer-drafts): storage key suffix for persisting unsent composer draft text
-  draftKey,
+  draftKey = null,
   // DALTON-HOOK(automation-effort): failed reply id currently eligible for Retry (null when no failed reply is retryable)
   retryTargetId,
   header = null,
@@ -352,26 +358,23 @@ function ChatInput({
   const rawMetadata = rawApiResponse?.model_metadata ?? modelMetadata;
   const lapsedSignIn = useLapsedSignIn();
   const otherPref = (preferences as Record<string, Record<string, unknown>> | null)?.other_preference;
-  // DALTON-HOOK(composer-drafts): persist unsent composer text in localStorage when draftKey is set
-  const resetRichDraftRef = useRef<() => void>(() => {});
-  // The rich parts of the draft (held quotes, attachment presence) ride the
-  // stored draft. Read through a ref so the hook — called before the mentions
-  // and attachments exist — sees them as they are when a save flushes.
+  // DALTON-HOOK(composer-drafts): the box's text, and each send's copy kept
+  // until the server takes it (`lib/dalton/chatDrafts`); the draft itself is
+  // upstream's (`useComposerDraft` below). The send's rich parts (held quotes,
+  // attachment presence) ride its copy, read through a ref so the hook — called
+  // before the mentions and attachments exist — sees them as they are at send.
   const draftPartsRef = useRef<DraftParts>({});
   // The failure restore needs the mentions machinery, which exists only below
   // the draft hook; the trampoline lets the hook reach it when a settle runs.
   const returnSendRef = useRef<((sentText: string, parts: DraftParts) => void) | null>(null);
-  const handleDraftKeySwitch = useCallback(() => {
-    resetRichDraftRef.current();
-  }, []);
-  // DALTON-HOOK(composer-drafts): give-back and IME composition hold come from useComposerDraft
+  // DALTON-HOOK(composer-drafts): give-back and IME composition hold come from useSendsInFlight
   const {
-    message, setMessage, restoredQuotes, restoredHadAttachments, inFlightCopies, restoreInFlightCopy, discardInFlightCopy, clearCurrentDraft, touchDraft, submitWithDraft,
+    message, setMessage, restoredQuotes, restoredHadAttachments, inFlightCopies, restoreInFlightCopy, discardInFlightCopy, clearCurrentDraft, submitWithDraft, draftHeld,
     giveBack: giveBackDraft, onCompositionStart: holdDraftWrites, onCompositionEnd: releaseDraftWrites,
-  } = useComposerDraft({
-    draftKey,
+  } = useSendsInFlight({
+    draftKey: draftKey ?? undefined,
+    liveDraftStore: 'composerDrafts',
     prefillMessage,
-    onDraftKeySwitch: handleDraftKeySwitch,
     getDraftParts: () => draftPartsRef.current,
     onSendReturned: (sentText, parts) => returnSendRef.current?.(sentText, parts),
   });
@@ -404,7 +407,7 @@ function ChatInput({
   externalSlotsRef.current = externalAttachmentSlots;
   const {
     attachedFiles, uploadingCount, failedCount, isDragging,
-    handleFiles, retryFile, restoreFiles, removeFile, discardFiles, takeFiles, holdsStale, consumeSentFiles,
+    handleFiles, retryFile, restoreFiles, removeFile, discardFiles, takeFiles, holdsStale, consumeSentFiles, forgetFiles,
     onDragEnter, onDragOver, onDragLeave, onDrop, handlePaste,
   } = useFileAttachments({
     disabled,
@@ -621,13 +624,6 @@ function ChatInput({
     close: closeSlash, reset: resetSlash, restore: restoreSlash, handleKeyDown: slashKeyDown,
   } = slash;
 
-  // DALTON-HOOK(composer-drafts): clear transient mention/slash pills when switching draftKey on a mounted input
-  useEffect(() => {
-    resetRichDraftRef.current = () => {
-      resetMentions();
-      resetSlash();
-    };
-  }, [resetMentions, resetSlash]);
   // Pills whose /{command} or @mention text was deleted go with it
   const pruneDraft = useCallback((draft: string) => {
     pruneSlash(draft);
@@ -642,28 +638,44 @@ function ChatInput({
     heldMentions, quotes, chips, addQuote, handleSelect, handleQuotePress, handleKeyDown: tokenKeyDown, keepWhole,
   } = useQuoteTokens({ textareaRef, message, setMessage, mentions, draftTokens, pruneDraft });
 
-  // DALTON-HOOK(composer-drafts): what the stored draft keeps — the quotes its
-  // text still holds, and whether attachments stood beside them (they are not
-  // persisted; a restore says to add them again). A change beside the text —
-  // an attachment added or removed — saves on the same debounce, so the
-  // stored `hadAttachments` tracks the box without a keystroke.
+  // A draft replaces the box's words outright: `giveBack` appends to them,
+  // numbering its quotes after those already there.
+  const fillDraft = useCallback((draft: Pick<ComposerDraft, 'text' | 'mentions' | 'commands'>) => {
+    setMessage(draft.text);
+    setMentionedFiles(draft.mentions);
+    resetSlash();
+    restoreSlash(draft.commands);
+  }, [setMessage, setMentionedFiles, resetSlash, restoreSlash]);
+  // DALTON-HOOK(composer-drafts): a draft's files whose bytes are gone (too
+  // large to keep, or cleared by the browser), named until added again.
+  const [lostDraftFiles, setLostDraftFiles] = useState<{ key: string | null; names: string[] } | null>(null);
+  const onDraftFilesLost = useCallback((names: string[]) => setLostDraftFiles({ key: draftKey, names }), [draftKey]);
+  const lostFileNames = lostDraftFiles && lostDraftFiles.key === draftKey
+    ? lostDraftFiles.names.filter((name) => !attachedFiles.some((f) => f.file.name === name))
+    : [];
+  const { dropDraft, restoringFiles } = useComposerDraft({
+    draftKey,
+    text: message,
+    mentions: heldMentions,
+    commands: slashCommands,
+    files: attachedFiles,
+    fill: fillDraft,
+    restoreFiles,
+    forgetFiles,
+    // DALTON-HOOK(composer-drafts): a send whose copy is not stored keeps the emptied box off its saved draft.
+    holdSave: draftHeld,
+    onFilesLost: onDraftFilesLost,
+  });
+
+  // DALTON-HOOK(composer-drafts): what a send's kept copy carries beside its
+  // text — the quotes it holds, and whether attachments stood beside them
+  // (the copy keeps no files; a restore says to add them again).
   useEffect(() => {
     draftPartsRef.current = { quotes, hadAttachments: attachedFiles.length > 0 };
   }, [quotes, attachedFiles]);
-  // The mount run is no change: a restored draft is not "typed since", so the
-  // first fire is skipped and only later attachment changes save.
-  const attachmentsTouchedRef = useRef(false);
-  useEffect(() => {
-    if (!attachmentsTouchedRef.current) {
-      attachmentsTouchedRef.current = true;
-      return;
-    }
-    touchDraft();
-  }, [attachedFiles.length, touchDraft]);
 
-  // Quotes restored from the stored draft go back into the mentions machine,
-  // once per restore: the hook hands back a fresh array each time, and the
-  // draftKey-switch reset above has already emptied what the old draft held.
+  // Quotes a refused send brought back go back into the mentions machine,
+  // once per restore: the hook hands back a fresh array each time.
   const seededRestoreRef = useRef<readonly unknown[] | null>(null);
   useEffect(() => {
     if (seededRestoreRef.current === restoredQuotes) return;
@@ -827,6 +839,8 @@ function ChatInput({
       const preview = readGivenBack(text, mentions, givenBackBesideRef.current);
       const previewQuotes = preview.mentions.filter((m): m is QuoteMention => m.kind === 'quote');
       giveBackDraft(preview.text, {
+        // DALTON-HOOK(composer-drafts): a send the host took back names its copy by what was sent.
+        returnOf: text,
         parts: {
           quotes: previewQuotes,
           hadAttachments: files.length > 0,
@@ -1094,9 +1108,12 @@ function ChatInput({
   // --- Send ---
   const hasContent = message.trim() || attachedFiles.length > 0 || !!chartImage || chips.length > 0 || widgetSnapshots.length > 0 || hasExternalContext;
   // A file still uploading has nothing to send yet, and a failed one is never
-  // dropped unseen: either holds the send until it is ready or removed.
+  // dropped unseen: either holds the send until it is ready or removed, and
+  // says so. A draft's files still on their way back hold it too, for the
+  // moment that takes.
   // DALTON-HOOK(chat-large-upload): hold send until all selected attachments finish uploading
-  const filesHold = uploadingCount > 0 || failedCount > 0;
+  const uploadsHold = uploadingCount > 0 || failedCount > 0;
+  const filesHold = uploadsHold || restoringFiles;
 
   /** Whether it sent. */
   const handleSend = useCallback((): boolean => {
@@ -1159,6 +1176,10 @@ function ChatInput({
     // not after — a send refused at once is put back (its quote chips
     // included) inside submitWithDraft, and a later reset would drop them.
     resetMentions();
+    // The draft goes as the box is taken, once the send's own copy is stored;
+    // that copy stays until the server takes it (`submitWithDraft`), and a
+    // refusal puts it back in the box.
+    setLostDraftFiles(null);
     submitWithDraft((onAccepted, onHandedOff, onRestore, onHostReturned) =>
       onSend({
         text: message,
@@ -1184,7 +1205,7 @@ function ChatInput({
         }),
       }),
       // DALTON-HOOK(composer-drafts): files still being read go unsent and leave the box
-      { filesWithheld: readyAttachments.length < totalBeforeTake },
+      { filesWithheld: readyAttachments.length < totalBeforeTake, onCopyKept: (kept) => { if (kept) dropDraft(); } },
     );
     // DALTON-HOOK(automation-effort): a normal send consumes any pending retry effort pick
     explicitRetryEffortRef.current = undefined;
@@ -1204,7 +1225,7 @@ function ChatInput({
     // DALTON-HOOK(composer-drafts): include draft helpers in handleSend deps
   }, [hasContent, disabled, sendHeld, filesHold, message, effectiveMarketWatch, draftSubagents, attachedFiles.length, reservedAttachmentSlots, discardFiles, takeFiles, consumeSentFiles, onSend, onAction,
     heldMentions, quotes, chips, resetMentions, slashCommands, resetSlash,
-    sentModel, pillModel, pillSeriesMatch, sentEffort, resolvedFastMode, ownOverrides, widgetSnapshots, t, toast, clearCurrentDraft, submitWithDraft]);
+    sentModel, pillModel, pillSeriesMatch, sentEffort, resolvedFastMode, ownOverrides, widgetSnapshots, t, toast, clearCurrentDraft, submitWithDraft, dropDraft]);
   useEffect(() => {
     holdsRef.current = filesHold;
     sendRef.current = () => {
@@ -1567,13 +1588,14 @@ function ChatInput({
 
           {/* DALTON-HOOK(composer-drafts): attachments are not kept in a stored
               draft — say so on restore until they are beside it again */}
-          {restoredHadAttachments && attachedFiles.length === 0 && (
+          {((restoredHadAttachments && attachedFiles.length === 0) || lostFileNames.length > 0) && (
             <div
               role="status"
               data-testid="attachments-lost-notice"
               className="rounded-lg border border-(--color-warning)/30 bg-(--color-warning-soft) px-2.5 py-1.5 text-xs text-(--color-text-secondary)"
             >
               {t('chat.composer.draftAttachmentsRestored')}
+              {lostFileNames.length > 0 && ` ${lostFileNames.join(', ')}`}
             </div>
           )}
 
@@ -1757,7 +1779,7 @@ function ChatInput({
                 />
               )}
               {/* Also beside Stop: Enter steering a running turn waits on the files too. */}
-              {filesHold && <FilesHoldHint uploading={uploadingCount} failed={failedCount} />}
+              {uploadsHold && <FilesHoldHint uploading={uploadingCount} failed={failedCount} />}
               {/* DALTON-HOOK(chat-large-upload): disable send button while uploads are in flight or failed */}
               <SendStopButton
                 running={isLoading || isCompacting}

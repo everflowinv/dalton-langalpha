@@ -10,6 +10,8 @@ import {
 import * as z from 'zod/mini';
 import { useUser } from '@/hooks/useUser';
 import type { QuoteMention } from '@/components/ui/chat-input.types';
+import { flushDrafts, readDraft, scheduleDraftSave } from '@/lib/composerDrafts';
+import { storageUser } from '@/lib/userStorage';
 
 export const DRAFT_STORAGE_PREFIX = 'dalton.chatDraft.v2:';
 /** Where the pre-quote format (text only) lives; read back as plain text until overwritten. */
@@ -353,10 +355,12 @@ export function appendInFlightCopy(
   const existing = loadInFlightCopies(draftKey, userId) ?? [];
   try {
     storage.setItem(storageKey, JSON.stringify([...existing, copy]));
-    return copy;
   } catch {
     return null;
   }
+  // DALTON-HOOK(composer-drafts): read back, so a send counts its words kept
+  // only once they are in storage.
+  return loadInFlightCopies(draftKey, userId, now).some((c) => c.id === copy.id) ? copy : null;
 }
 
 export function loadInFlightCopies(
@@ -493,7 +497,8 @@ export function pruneExpired(now: number = Date.now()): number {
 export const clearExpired = pruneExpired;
 
 function isNewWorkspaceDraftKey(key?: string): boolean {
-  return typeof key === 'string' && /^ws:[^:]+:new$/.test(key);
+  // `new:<place>` is upstream's name (`lib/composerDrafts` draftKeys).
+  return typeof key === 'string' && /^(ws:[^:]+:new|new:.+)$/.test(key);
 }
 
 function isThreadDraftKey(key?: string): boolean {
@@ -504,8 +509,62 @@ function isThreadDraftKey(key?: string): boolean {
   );
 }
 
+/**
+ * DALTON-HOOK(composer-drafts): where the hook keeps the live draft (the box).
+ * `'dalton'`: its own entries under DRAFT_STORAGE_PREFIX. `'composerDrafts'`:
+ * upstream's store keeps the box (`chat-input.useDraft`) and this hook keeps
+ * only the sends still out; a settle that puts words back where the box is
+ * not showing them writes them into upstream's draft for that place.
+ */
+export type LiveDraftStore = 'dalton' | 'composerDrafts';
+
+interface LiveDraftAccess {
+  load: (draftKey: string, userId: string) => StoredChatDraft | null;
+  /** Whether the words are in storage once it returns. */
+  save: (draftKey: string, text: string, userId: string, parts?: DraftParts) => boolean;
+  clear: (draftKey: string, userId: string) => void;
+}
+
+const daltonLiveDraft: LiveDraftAccess = {
+  load: (draftKey, userId) => loadStoredDraft(draftKey, userId),
+  save: (draftKey, text, userId, parts) => save(draftKey, text, userId, undefined, { parts }),
+  clear: (draftKey, userId) => clearStorageEntry(draftKey, userId),
+};
+
+/** Upstream's draft under the key, read and written as text and quotes; its
+ *  other pills and files stay as they are. Upstream's store is the signed-in
+ *  user's, so the user id is not needed (a settle checks the user first). A
+ *  save is written at once, not on upstream's delay, and read back: a store
+ *  that refuses it leaves the draft out (`flushDrafts`). */
+const sharedLiveDraft: LiveDraftAccess = {
+  load: (draftKey) => {
+    const draft = readDraft(draftKey);
+    if (!draft || !draft.text.trim()) return null;
+    const quotes = draft.mentions.filter((m): m is QuoteMention => m.kind === 'quote');
+    return { text: draft.text, savedAt: Date.now(), ...(quotes.length ? { quotes } : {}) };
+  },
+  save: (draftKey, text, _userId, parts) => {
+    const prev = readDraft(draftKey);
+    const mentions = prev?.mentions ?? [];
+    const quotes = (parts?.quotes ?? []).filter(
+      (q) => !mentions.some((m) => m.kind === 'quote' && m.token === q.token),
+    );
+    scheduleDraftSave(draftKey, {
+      text,
+      mentions: [...mentions, ...quotes],
+      commands: prev?.commands ?? [],
+      files: prev?.files ?? [],
+    });
+    flushDrafts();
+    return readDraft(draftKey)?.text === text;
+  },
+  clear: (draftKey) => scheduleDraftSave(draftKey, { text: '', mentions: [], commands: [], files: [] }),
+};
+
 export interface UseComposerDraftOptions {
   draftKey?: string;
+  /** DALTON-HOOK(composer-drafts): see LiveDraftStore. Defaults to `'dalton'`. */
+  liveDraftStore?: LiveDraftStore;
   prefillMessage?: string;
   onDraftKeySwitch?: () => void;
   /**
@@ -525,6 +584,11 @@ export interface UseComposerDraftOptions {
 }
 
 export interface PendingSendHandle {
+  /**
+   * DALTON-HOOK(composer-drafts): the send's copy is in storage (or there was
+   * nothing to keep) — the live draft may go. Unset counts as kept.
+   */
+  copyKept?: boolean;
   /**
    * The fallback settle: the send's promise resolved. A send that was not
    * handed to an automatic resend and resolves `true` counts as taken (the
@@ -579,6 +643,12 @@ interface InFlightSendState {
   hostReturned?: boolean;
   /** True once the send's copy was deleted (by an acceptance). */
   cleared?: boolean;
+  /** DALTON-HOOK(composer-drafts): its copy could not be stored, so the draft
+   *  in upstream's store is kept until the send settles. */
+  holdsDraft?: boolean;
+  /** DALTON-HOOK(composer-drafts): the storage account at send, whose
+   *  upstream drafts this send may read, write and settle. */
+  storeUser?: string | null;
   /** The draft's rich parts at send: what a restore brings back. */
   parts: DraftParts;
   /** The attachments-again notice the draft carried before this send (files
@@ -633,6 +703,19 @@ export interface GiveBackOptions {
    * text (after any quote-token renumbering) to merge into the box.
    */
   onSeat?: () => string;
+  /** DALTON-HOOK(composer-drafts): the words as the send went out, when this
+   *  hands a send back: a copy kept for it until now goes once they are stored. */
+  returnOf?: string;
+}
+
+export interface SubmitOptions {
+  filesWithheld?: boolean;
+  /**
+   * DALTON-HOOK(composer-drafts): called before the send goes, with whether its
+   * copy is in storage (true when there are no words to keep). Only then may
+   * the composer drop the box's stored draft.
+   */
+  onCopyKept?: (kept: boolean) => void;
 }
 
 export interface UseComposerDraftResult {
@@ -669,8 +752,11 @@ export interface UseComposerDraftResult {
       onRestore: () => void,
       onHostReturned: () => void,
     ) => void | boolean | Promise<void | boolean>,
-    options?: { filesWithheld?: boolean },
+    options?: SubmitOptions,
   ) => void;
+  /** DALTON-HOOK(composer-drafts): a send is out whose copy could not be
+   *  stored; the box's stored draft stays as it was until it settles. */
+  draftHeld: boolean;
   /** Hand text back to the composer beside what is typed (a stopped turn's
    *  unread steers, an edit whose message is gone, or a host's returnedDraft). */
   giveBack: (text: string, options?: GiveBackOptions) => void;
@@ -692,6 +778,7 @@ type ExternalWrite = (currentKey: string | undefined) => void;
  */
 export function useComposerDraft({
   draftKey,
+  liveDraftStore = 'dalton',
   prefillMessage,
   onDraftKeySwitch,
   getDraftParts,
@@ -699,10 +786,13 @@ export function useComposerDraft({
 }: UseComposerDraftOptions): UseComposerDraftResult {
   const { user } = useUser({ enabled: Boolean(draftKey) });
   const userId = normalizeUserId(user?.user_id);
+  // Fixed for the hook's life: a composer keeps one store.
+  const [shared] = useState(() => liveDraftStore === 'composerDrafts');
+  const live = shared ? sharedLiveDraft : daltonLiveDraft;
 
   const [message, setMessageState] = useState<string>(() => {
     if (prefillMessage) return prefillMessage;
-    if (!draftKey) return '';
+    if (!draftKey || shared) return '';
     return load(draftKey, userId);
   });
   // DALTON-HOOK(composer-drafts): the unresolved sends' copies, offered
@@ -711,12 +801,20 @@ export function useComposerDraft({
     if (prefillMessage || !draftKey) return [];
     return loadInFlightCopies(draftKey, userId);
   });
+  // DALTON-HOOK(composer-drafts): sends out whose copy could not be stored.
+  const [heldSends, setHeldSends] = useState(0);
+  // Copies of sends the host took back while the box showed another place (or
+  // none), kept until the host hands the words back and they are stored.
+  const awaitingHostRef = useRef(new Map<string, { draftKey: string; userId: string; storeUser: string | null; sentText: string }>());
+  // The last `new:` place left for no place: a new chat's first send whose
+  // thread is named only after the box let go of its draft.
+  const lastNewKeyRef = useRef<string | undefined>(undefined);
   const [restoredQuotes, setRestoredQuotesState] = useState<QuoteMention[]>(() => {
-    if (prefillMessage || !draftKey) return [];
+    if (prefillMessage || !draftKey || shared) return [];
     return loadStoredDraft(draftKey, userId)?.quotes ?? [];
   });
   const [restoredHadAttachments, setRestoredHadAttachmentsState] = useState<boolean>(() => {
-    if (prefillMessage || !draftKey) return false;
+    if (prefillMessage || !draftKey || shared) return false;
     return loadStoredDraft(draftKey, userId)?.hadAttachments === true;
   });
 
@@ -759,6 +857,14 @@ export function useComposerDraft({
   const composingRef = useRef(false);
   const pendingWritesRef = useRef<ExternalWrite[]>([]);
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // DALTON-HOOK(composer-drafts): under upstream's store the box holds `key`
+  // only while it shows it and is mounted; else that place's stored draft is
+  // what a late write joins.
+  const unmountedRef = useRef(false);
+  const boxHolds = useCallback(
+    (key: string | undefined) => !(shared && unmountedRef.current) && activeDraftKeyRef.current === key,
+    [shared],
+  );
   const runExternal = useCallback((write: ExternalWrite) => {
     // Behind writes still waiting, so they keep their order.
     if (composingRef.current || pendingWritesRef.current.length > 0) {
@@ -769,7 +875,13 @@ export function useComposerDraft({
   }, []);
   // A write captured while the user was still loading belongs to the user who
   // loaded since.
-  const ownerOf = useCallback((uid: string | undefined) => (!uid || uid === 'anon' ? activeUserIdRef.current : uid), []);
+  // DALTON-HOOK(composer-drafts): under upstream's store a send stays with the
+  // account it was made under (see `storeUser`); `anon` is not read as whoever
+  // is signed in now.
+  const ownerOf = useCallback(
+    (uid: string | undefined) => (shared ? (uid || 'anon') : (!uid || uid === 'anon' ? activeUserIdRef.current : uid)),
+    [shared],
+  );
   const flushPendingWrites = useCallback((currentKey: string | undefined) => {
     if (flushTimerRef.current !== null) {
       clearTimeout(flushTimerRef.current);
@@ -917,8 +1029,8 @@ export function useComposerDraft({
           // Typing during the composition may have saved again, under the user
           // it had then or, if that was the loading user, the one that loaded.
           if (key) {
-            clearStorageEntry(key, uid);
-            if (uid === 'anon' && activeUserIdRef.current !== uid) clearStorageEntry(key, activeUserIdRef.current);
+            live.clear(key, uid);
+            if (uid === 'anon' && activeUserIdRef.current !== uid) live.clear(key, activeUserIdRef.current);
           }
           setMessageState('');
         });
@@ -928,7 +1040,7 @@ export function useComposerDraft({
     return () => {
       activeControllers.delete(controller);
     };
-  }, [applyRestored, runExternal]);
+  }, [applyRestored, runExternal, live]);
 
   const scheduleSave = useCallback((nextText: string) => {
     if (timerRef.current !== null) {
@@ -937,7 +1049,8 @@ export function useComposerDraft({
     }
     const key = activeDraftKeyRef.current;
     const uid = activeUserIdRef.current;
-    if (!key) {
+    // DALTON-HOOK(composer-drafts): under upstream's store the box saves itself.
+    if (!key || shared) {
       dirtyRef.current = false;
       return;
     }
@@ -963,7 +1076,7 @@ export function useComposerDraft({
         dirtyRef.current = false;
       }
     }, DRAFT_SAVE_DEBOUNCE_MS);
-  }, [partsForSave]);
+  }, [partsForSave, shared]);
 
   const setMessage: Dispatch<SetStateAction<string>> = useCallback(
     (action) => {
@@ -1000,10 +1113,10 @@ export function useComposerDraft({
     latestMessageRef.current = '';
     applyRestored(null);
     if (activeDraftKeyRef.current) {
-      clearStorageEntry(activeDraftKeyRef.current, activeUserIdRef.current);
+      live.clear(activeDraftKeyRef.current, activeUserIdRef.current);
     }
     setMessageState('');
-  }, [applyRestored]);
+  }, [applyRestored, live]);
 
   /**
    * DALTON-HOOK(composer-drafts): seats the offered unresolved-send copy back
@@ -1014,8 +1127,12 @@ export function useComposerDraft({
   const restoreInFlightCopy = useCallback((id: string) => {
     const key = activeDraftKeyRef.current;
     const uid = activeUserIdRef.current;
+    // DALTON-HOOK(composer-drafts): a restore waiting for a composition runs
+    // only under the storage account it was asked under.
+    const restoreStoreUser = shared ? storageUser() : undefined;
     runExternal((currentKey) => {
       if (currentKey !== key) return;
+      if (shared && storageUser() !== restoreStoreUser) return;
       const owner = ownerOf(uid);
       // Read the copy from the slot where it was offered (the user captured
       // when restore was clicked, which may still be `anon`); write the
@@ -1050,14 +1167,17 @@ export function useComposerDraft({
       // box has picked up — then remove this copy alone: a refresh between the
       // two never finds the words in neither place, and the other offered
       // copies stand.
-      if (merged.trim()) {
-        save(key, merged, owner, undefined, { parts: mergePartsForSave({ quotes: copy.quotes, hadAttachments: copy.hadAttachments }) });
+      const stored = !merged.trim()
+        || live.save(key, merged, owner, mergePartsForSave({ quotes: copy.quotes, hadAttachments: copy.hadAttachments }));
+      // DALTON-HOOK(composer-drafts): a draft the store refused leaves the
+      // copy in storage, for a reload to offer again.
+      if (stored) {
+        removeInFlightCopy(key, id, uid);
+        if (owner !== uid) removeInFlightCopy(key, id, owner);
       }
-      removeInFlightCopy(key, id, uid);
-      if (owner !== uid) removeInFlightCopy(key, id, owner);
       setInFlightCopiesState((prev) => prev.filter((c) => c.id !== id));
     });
-  }, [applyRestored, mergePartsForSave, ownerOf, runExternal]);
+  }, [applyRestored, mergePartsForSave, ownerOf, runExternal, live, shared]);
 
   /** Drops one offered copy: the user says it is gone, sent or unwanted. */
   const discardInFlightCopy = useCallback((id: string) => {
@@ -1098,8 +1218,24 @@ export function useComposerDraft({
       ? appendInFlightCopy(inFlight.draftKey, sentText, inFlight.userId, parts)
       : null;
     inFlight.copyId = stored?.id ?? '';
-    if (inFlight.draftKey) {
-      clearStorageEntry(inFlight.draftKey, inFlight.userId);
+    // DALTON-HOOK(composer-drafts): under upstream's store a copy that did not
+    // reach storage leaves the draft where it is (`draftHeld` keeps the box's
+    // saves off it) until the send settles.
+    // A send with no words (files alone) writes no copy and goes as upstream's
+    // does: its draft with the box.
+    inFlight.holdsDraft = shared && Boolean(inFlight.draftKey && sentText.trim()) && !stored;
+    inFlight.storeUser = shared ? storageUser() : undefined;
+    // Another account in storage now: this send's drafts are not reachable.
+    const accountChanged = () => shared && storageUser() !== inFlight.storeUser;
+    if (inFlight.holdsDraft) setHeldSends((n) => n + 1);
+    let released = false;
+    const release = () => {
+      if (released || !inFlight.holdsDraft) return;
+      released = true;
+      setHeldSends((n) => Math.max(0, n - 1));
+    };
+    if (inFlight.draftKey && !inFlight.holdsDraft) {
+      live.clear(inFlight.draftKey, inFlight.userId);
     }
     dirtyRef.current = false;
     writtenSinceMountOrSendRef.current = false;
@@ -1131,7 +1267,7 @@ export function useComposerDraft({
         // An acceptance deletes the send's OWN copy — by id, safe under
         // supersession too: the newer send's copy and the box are not ours,
         // and a superseded send that was taken must not linger as an offer.
-        if (inFlight.cleared) return;
+        if (inFlight.cleared || accountChanged()) return;
         inFlight.cleared = true;
         if (inFlight.copyId) {
           removeInFlightCopy(inFlight.draftKey, inFlight.copyId, inFlight.userId);
@@ -1164,9 +1300,11 @@ export function useComposerDraft({
       if (succeeded) {
         // The server holds the turn: the copy went above, and nothing else —
         // whatever was typed since is the live draft's business.
+        release();
         return;
       }
       if (!inFlight.draftKey) {
+        release();
         return;
       }
       // Definitely not taken — superseded or not, whatever owns the box: the
@@ -1177,11 +1315,38 @@ export function useComposerDraft({
       runExternal((currentKey) => {
         const sendDraftKey = inFlight.draftKey;
         const sendUserId = inFlight.userId;
-        if (!sendDraftKey) return;
+        if (!sendDraftKey) {
+          release();
+          return;
+        }
         const owner = ownerOf(sendUserId);
+        const dropOffer = () => setInFlightCopiesState((prev) => prev.filter((c) => c.id !== inFlight.copyId));
+        // DALTON-HOOK(composer-drafts): another account signed in since the
+        // send: its words and copy stay the sender's, for their next visit.
+        if (accountChanged()) {
+          dropOffer();
+          release();
+          return;
+        }
+        // DALTON-HOOK(composer-drafts): under upstream's store a send the host
+        // took back while the box shows another place is the host's to seat
+        // in that box; its copy stays until the host's giveBack has stored it.
+        // The box has let go of the send's place when the key it shows is
+        // another, or none (this runs from the cleanup of the key left).
+        const boxGone = shared && !boxHolds(sendDraftKey);
+        if (shared && inFlight.hostReturned && (currentKey !== sendDraftKey || boxGone)) {
+          if (inFlight.copyId) {
+            awaitingHostRef.current.set(inFlight.copyId, {
+              draftKey: sendDraftKey, userId: owner, storeUser: inFlight.storeUser ?? null, sentText,
+            });
+          }
+          dropOffer();
+          release();
+          return;
+        }
         if (!superseded) hasSentOnKeyRef.current = false;
         const onSendKey = currentKey === sendDraftKey;
-        const boxOnSendKey = onSendKey && activeDraftKeyRef.current === sendDraftKey;
+        const boxOnSendKey = onSendKey && boxHolds(sendDraftKey);
         const seatsBox = boxOnSendKey && !inFlight.hostReturned;
         // Only this key's own pending save may be cleared. The pending timer
         // can belong to another draft now (the box switched keys under this
@@ -1202,8 +1367,12 @@ export function useComposerDraft({
         // What the words join with is the send's own key's current draft — the
         // box when this write still runs against the send's key, else what that
         // key last saved (never the box another session now owns, and never its quotes).
-        const savedRecord = onSendKey ? null : loadStoredDraft(sendDraftKey, owner);
-        const beside = onSendKey ? latestMessageRef.current : (savedRecord?.text ?? '');
+        // DALTON-HOOK(composer-drafts): under upstream's store a box that let go
+        // of the send's place was emptied as it did; the place's stored draft
+        // is what the words join.
+        const fromBox = onSendKey && !boxGone;
+        const savedRecord = fromBox ? null : live.load(sendDraftKey, owner);
+        const beside = fromBox ? latestMessageRef.current : (savedRecord?.text ?? '');
         let merged = !sentText.trim()
           ? beside
           : !beside.trim() || beside === sentText || beside.startsWith(`${sentText}\n\n`) || beside.endsWith(`\n\n${sentText}`)
@@ -1225,7 +1394,7 @@ export function useComposerDraft({
           latestMessageRef.current = merged;
           dirtyRef.current = false;
           setMessageState(merged);
-        } else if (onSendKey && !inFlight.hostReturned) {
+        } else if (fromBox && !inFlight.hostReturned) {
           // Flushed by the cleanup of the key being left: keep refs clean so
           // the cleanup's trailing dirty check does not overwrite with pre-merge text.
           latestMessageRef.current = merged;
@@ -1238,8 +1407,9 @@ export function useComposerDraft({
         // so the box's own parts — the quotes added while the send was out —
         // ride along too, or their bodies would be gone from storage before
         // the host's giveBack save lands.
+        let stored = true;
         if (merged.trim()) {
-          const parts = onSendKey
+          const parts = fromBox
             ? mergePartsForSave(inFlight.parts, {
                 filesHandedBack: Boolean(inFlight.hostReturned),
                 priorLostNotice: Boolean(inFlight.priorLostNotice || inFlight.filesWithheld),
@@ -1248,17 +1418,21 @@ export function useComposerDraft({
                 quotes: savedRecord?.quotes ?? [],
                 hadAttachments: savedRecord?.hadAttachments === true,
               });
-          save(sendDraftKey, merged, owner, undefined, { parts });
+          stored = live.save(sendDraftKey, merged, owner, parts);
         }
-        if (inFlight.copyId) {
+        release();
+        // DALTON-HOOK(composer-drafts): the copy goes only once the words are
+        // stored; a refused write leaves it for a reload to offer.
+        if (inFlight.copyId && stored) {
           removeInFlightCopy(sendDraftKey, inFlight.copyId, sendUserId);
           if (owner !== sendUserId) removeInFlightCopy(sendDraftKey, inFlight.copyId, owner);
         }
-        setInFlightCopiesState((prev) => prev.filter((c) => c.id !== inFlight.copyId));
+        dropOffer();
       });
     };
 
     return {
+      copyKept: !inFlight.holdsDraft,
       finalizeSend(succeeded: boolean) {
         settle(succeeded);
       },
@@ -1276,7 +1450,7 @@ export function useComposerDraft({
         inFlight.hostReturned = true;
       },
     };
-  }, [applyRestored, mergeParts, mergePartsForSave, partsForSave, runExternal, ownerOf]);
+  }, [applyRestored, mergeParts, mergePartsForSave, partsForSave, runExternal, ownerOf, live, shared, boxHolds]);
 
   const submitWithDraft = useCallback(
     (
@@ -1286,9 +1460,10 @@ export function useComposerDraft({
         onRestore: () => void,
         onHostReturned: () => void,
       ) => void | boolean | Promise<void | boolean>,
-      options: { filesWithheld?: boolean } = {},
+      options: SubmitOptions = {},
     ) => {
-      const pending = beginSend(options);
+      const pending = beginSend({ filesWithheld: options.filesWithheld });
+      options.onCopyKept?.(pending.copyKept !== false);
       // The send path reports through these: acceptance (a run started, a
       // steer was taken, a duplicate adopted — the only thing that may delete
       // the stored draft), a handoff to the send's own automatic resend (the
@@ -1317,28 +1492,55 @@ export function useComposerDraft({
     const merge = (prev: string, handedBack: string) => (
       handedBack ? withGivenBack(prev, handedBack) : prev
     );
+    // DALTON-HOOK(composer-drafts): copies of sends the host took back while
+    // out of sight go once these words are stored under their place.
+    const returned = options?.returnOf ?? text;
+    // DALTON-HOOK(composer-drafts): under upstream's store the words go to the
+    // storage account they were handed back under, or nowhere.
+    const giveBackStoreUser = shared ? storageUser() : undefined;
+    const dropAwaiting = (stored: boolean) => {
+      if (!stored || !key) return;
+      for (const [id, waiting] of awaitingHostRef.current) {
+        if (waiting.draftKey !== key || waiting.sentText !== returned) continue;
+        if (waiting.storeUser !== storageUser()) continue;
+        awaitingHostRef.current.delete(id);
+        removeInFlightCopy(key, id, waiting.userId);
+      }
+    };
     runExternal((currentKey) => {
+      if (shared && storageUser() !== giveBackStoreUser) return;
       const owner = ownerOf(uid);
       const handBackParts = options?.parts ?? {};
-      if (currentKey !== key) {
+      // Under upstream's store a box that let go of `key` (flushed by the
+      // cleanup of the key left) was emptied as it did: the stored draft is
+      // what the words join.
+      if (currentKey !== key || (shared && !boxHolds(key))) {
         // The composer moved to another draft while this waited: the text goes
         // to the draft it was handed back to.
         if (!key) return;
-        const savedRecord = loadStoredDraft(key, owner);
+        const savedRecord = live.load(key, owner);
         const next = merge(savedRecord?.text ?? '', text);
         if (next.trim()) {
           const parts = mergeParts(handBackParts, {
             quotes: savedRecord?.quotes ?? [],
             hadAttachments: savedRecord?.hadAttachments === true,
           });
-          save(key, next, owner, undefined, { parts });
+          dropAwaiting(live.save(key, next, owner, parts));
         }
         return;
       }
-      if (activeDraftKeyRef.current === key) {
+      if (boxHolds(key)) {
         const seatedText = options?.onSeat ? options.onSeat() : text;
         if (seatedText) {
           setMessage((prev) => merge(prev, seatedText));
+        }
+        // Under upstream's store the box saves itself once it renders: the
+        // copies wait for that save to be in storage.
+        if (shared && key && seatedText && awaitingHostRef.current.size > 0) {
+          setTimeout(() => {
+            flushDrafts();
+            dropAwaiting((readDraft(key)?.text ?? '').includes(seatedText.trim()));
+          }, 0);
         }
         return;
       }
@@ -1348,10 +1550,10 @@ export function useComposerDraft({
       latestMessageRef.current = next;
       dirtyRef.current = false;
       if (key && next.trim()) {
-        save(key, next, owner, undefined, { parts: mergePartsForSave(handBackParts) });
+        dropAwaiting(live.save(key, next, owner, mergePartsForSave(handBackParts)));
       }
     });
-  }, [runExternal, setMessage, ownerOf, mergeParts, mergePartsForSave]);
+  }, [runExternal, setMessage, ownerOf, mergeParts, mergePartsForSave, live, shared, boxHolds]);
 
   const onCompositionStart = useCallback(() => {
     composingRef.current = true;
@@ -1364,9 +1566,15 @@ export function useComposerDraft({
   // Unmounted, no composition will end: a write arriving later (a send that
   // fails after the composer is gone) runs at once against the last key.
   // Declared before the key effect, so on unmount this runs before its save.
-  useEffect(() => () => {
-    composingRef.current = false;
-    flushPendingWrites(activeDraftKeyRef.current);
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      composingRef.current = false;
+      // DALTON-HOOK(composer-drafts): a composer gone has let go of its place,
+      // as a box whose key went null has.
+      unmountedRef.current = true;
+      flushPendingWrites(activeDraftKeyRef.current);
+    };
   }, [flushPendingWrites]);
 
   // Sweep expired drafts once when mounted with a draftKey.
@@ -1399,9 +1607,48 @@ export function useComposerDraft({
       setInFlightCopiesState(
         prefillMessageRef.current || hadPrefillRef.current
           ? []
-          : (draftKey ? loadInFlightCopies(draftKey, userId).filter((c) => c.id !== activeCopyId) : []),
+          : (draftKey
+            ? loadInFlightCopies(draftKey, userId).filter((c) => c.id !== activeCopyId && !awaitingHostRef.current.has(c.id))
+            : []),
       );
 
+      // DALTON-HOOK(composer-drafts): under upstream's store the box, its
+      // restore and its move to the new thread are upstream's
+      // (`chat-input.useDraft`); a send still out moves its copy with it.
+      if (shared) {
+        const inFlight = inFlightSendRef.current;
+        // A new chat's box may let go of its place before the thread is named
+        // (`new:<ws>`, then none, then `thread:<id>`): the last `new:` place
+        // left is remembered across the gap.
+        const fromNew = isNewWorkspaceDraftKey(prev.draftKey)
+          ? prev.draftKey
+          : prev.draftKey === undefined ? lastNewKeyRef.current : undefined;
+        if (draftKeyChanged) lastNewKeyRef.current = draftKey === undefined ? fromNew : undefined;
+        if (
+          draftKeyChanged &&
+          fromNew &&
+          inFlight &&
+          !inFlight.settled &&
+          inFlight.draftKey === fromNew &&
+          isThreadDraftKey(draftKey) &&
+          // The copy moves within the account it was made under, or not at all.
+          storageUser() === inFlight.storeUser
+        ) {
+          migrateInFlightCopies(fromNew, draftKey, inFlight.userId, inFlight.userId);
+          inFlight.draftKey = draftKey;
+          latestSendByKeyRef.current.set(`${inFlight.userId ?? ''}|${draftKey}`, inFlight);
+        }
+        if (draftKeyChanged) hasSentOnKeyRef.current = false;
+      }
+    }
+
+    if (shared) {
+      return () => {
+        if (activeDraftKeyRef.current !== draftKey) flushPendingWrites(draftKey);
+      };
+    }
+
+    if (draftKeyChanged || userIdChanged) {
       // Migrate post-send continuation draft when `ws:<id>:new` resolves to `thread:<id>`
       // only if a send actually occurred on `ws:<id>:new`.
       if (
@@ -1537,7 +1784,7 @@ export function useComposerDraft({
         dirtyRef.current = false;
       }
     };
-  }, [draftKey, userId, applyRestored, partsForSave, flushPendingWrites]);
+  }, [draftKey, userId, applyRestored, partsForSave, flushPendingWrites, shared]);
 
   return {
     message,
@@ -1554,5 +1801,6 @@ export function useComposerDraft({
     giveBack,
     onCompositionStart,
     onCompositionEnd,
+    draftHeld: heldSends > 0,
   };
 }

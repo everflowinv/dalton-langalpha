@@ -18,7 +18,7 @@ import {
   formatUploadErrorMessage,
   uploadChatFile,
 } from '@/lib/dalton/chatUploadClient';
-import type { FileAttachment, ReadyAttachment, TileUpload } from './chat-input.types';
+import type { FileAttachment, HeldFile, ReadyAttachment, TileUpload } from './chat-input.types';
 // DALTON-HOOK(chat-large-upload): keep 30/60 MiB staged budget and route larger files to multipart upload
 import {
   MAX_CHAT_UPLOAD_FILE_SIZE,
@@ -29,6 +29,14 @@ import {
 } from './chat-input.helpers'; // DALTON-HOOK(attachment-native-cap)
 
 const newId = () => Math.random().toString(36).slice(2, 11);
+
+// DALTON-HOOK(chat-large-upload): a file is staged when it and the staged
+// files beside it fit the staged limits; the rest upload in chunks. Adding and
+// restoring a file choose the same way.
+const fitsStaged = (size: number, stagedBytes: number) =>
+  size <= MAX_FILE_SIZE && stagedBytes + size <= MAX_TOTAL_ATTACHMENTS_BYTES;
+const stagedBytesOf = (files: readonly FileAttachment[]) =>
+  files.reduce((sum, f) => (!f.uploadWorkspaceKey && !f.uploadId ? sum + f.file.size : sum), 0);
 
 // A tile still waiting stages its file again before the server lets it go, unseen.
 export { RESTAGE_AFTER_MS };
@@ -124,9 +132,10 @@ export function useFileAttachments({
           discardAttachment(fresh);
           return;
         }
-        setUpload(id, { status: 'ready', attachmentId: fresh });
+        const stagedAt = Date.now();
+        setUpload(id, { status: 'ready', attachmentId: fresh, readyAt: stagedAt });
         discardAttachment(old);
-        keep(id, Date.now());
+        keep(id, stagedAt);
       } catch (err) {
         if (ctrl.signal.aborted) return;
         if (Date.now() + RESTAGE_RETRY_MS < readyAt + STAGED_FOR_MS) {
@@ -155,8 +164,9 @@ export function useFileAttachments({
         onProgress: (p) => setUpload(id, { status: 'uploading', percent: p.phase === 'saving' ? null : p.percent }),
       });
       checkedFor.current.set(attachmentId, target);
-      setUpload(id, { status: 'ready', attachmentId });
-      keepStaged(id, Date.now());
+      const readyAt = Date.now();
+      setUpload(id, { status: 'ready', attachmentId, readyAt });
+      keepStaged(id, readyAt);
     } catch (err) {
       if (!ctrl.signal.aborted) setUpload(id, { status: 'failed', failure: classifyUploadError(err) });
     } finally {
@@ -298,10 +308,7 @@ export function useFileAttachments({
       const existing = filesRef.current;
       const currentCount = existing.length;
       const currentTotalBytes = existing.reduce((sum, f) => sum + f.file.size, 0);
-      const currentSmallBytes = existing.reduce(
-        (sum, f) => (!f.uploadWorkspaceKey && !f.uploadId ? sum + f.file.size : sum),
-        0,
-      );
+      const currentSmallBytes = stagedBytesOf(existing);
       const fileArray = Array.from(newFilesList);
 
       // DALTON-HOOK(chat-large-upload): enforce 0-byte, 200 MiB per-file, 600 MiB total, and 30/60 MiB staged-vs-multipart split
@@ -341,9 +348,7 @@ export function useFileAttachments({
           continue;
         }
 
-        const fitsSmall =
-          file.size <= MAX_FILE_SIZE &&
-          acceptedSmallBytes + file.size <= MAX_TOTAL_ATTACHMENTS_BYTES;
+        const fitsSmall = fitsStaged(file.size, acceptedSmallBytes);
 
         acceptedTotalBytes += file.size;
         if (fitsSmall) {
@@ -408,21 +413,28 @@ export function useFileAttachments({
     void upload(id, tile.file);
   }, [commit, setUpload, upload, startServerUpload, effectiveWorkspace]);
 
-  /** Files a send took that come back to the composer, already on the server.
-   *  What no longer fits is not coming back, so the server forgets it. */
-  const restoreFiles = useCallback((files: ReadyAttachment[]) => {
+  /**
+   * Files coming back to the composer: ones a send took, or a saved draft's
+   * under their own tile ids (one already shown is skipped). One the server
+   * still holds stays ready; the rest upload again. What no longer fits is
+   * not coming back, so the server forgets it.
+   */
+  // DALTON-HOOK(composer-drafts): upstream's draft restore (tile ids, re-upload) beside the chunked-upload restore
+  const restoreFiles = useCallback((files: ReadonlyArray<HeldFile & Pick<ReadyAttachment, 'uploadId'>>) => {
+    const fresh = files.filter((f) => !f.id || !filesRef.current.some((t) => t.id === f.id));
     const room = Math.max(0, MAX_FILES - filesRef.current.length);
-    for (const f of files.slice(room)) {
+    for (const f of fresh.slice(room)) {
       if (f.attachmentId) discardAttachment(f.attachmentId);
       if (f.uploadId) void cancelChatUpload(f.uploadId);
     }
-    const kept = files.slice(0, room);
-    const restored = kept.map((f): FileAttachment => {
+    let stagedBytes = stagedBytesOf(filesRef.current);
+    const restored = fresh.slice(0, room).map((f): FileAttachment => {
+      const id = f.id ?? newId();
       // DALTON-HOOK(chat-large-upload): restore refused/draft chunked uploads without calling stageAttachment
       if (f.uploadId) {
         sentUploadIdsRef.current.delete(f.uploadId);
         return {
-          id: newId(),
+          id,
           file: f.file,
           type: f.type,
           upload: { status: 'ready', attachmentId: '' },
@@ -432,18 +444,32 @@ export function useFileAttachments({
           uploadWorkspaceKey: effectiveWorkspace,
         };
       }
+      if (f.attachmentId) {
+        stagedBytes += f.file.size;
+        return { id, file: f.file, type: f.type, upload: { status: 'ready', attachmentId: f.attachmentId, readyAt: f.readyAt ?? Date.now() } };
+      }
+      // No copy on the server: it uploads again, staged or in chunks as when first added.
+      const staged = fitsStaged(f.file.size, stagedBytes);
+      if (staged) stagedBytes += f.file.size;
       return {
-        id: newId(),
+        id,
         file: f.file,
         type: f.type,
-        upload: { status: 'ready', attachmentId: f.attachmentId },
+        upload: { status: 'uploading', percent: 0 },
+        ...(staged
+          ? {}
+          : { uploadStatus: 'uploading' as const, uploadProgress: 0, uploadWorkspaceKey: effectiveWorkspace }),
       };
     });
-    if (restored.length > 0) commit((prev) => [...prev, ...restored]);
-    restored.forEach((tile, i) => {
-      if (!tile.uploadId) keepStaged(tile.id, kept[i].readyAt ?? Date.now());
-    });
-  }, [commit, keepStaged, effectiveWorkspace]);
+    if (restored.length === 0) return;
+    commit((prev) => [...prev, ...restored]);
+    for (const tile of restored) {
+      if (tile.uploadId) continue;
+      if (tile.upload?.status === 'ready') keepStaged(tile.id, tile.upload.readyAt ?? Date.now());
+      else if (tile.uploadWorkspaceKey) startServerUpload(tile.id, tile.file, tile.uploadWorkspaceKey);
+      else void upload(tile.id, tile.file);
+    }
+  }, [commit, keepStaged, upload, startServerUpload, effectiveWorkspace]);
 
   // DALTON-HOOK(chat-large-upload): abort in-flight upload and delete unsent server state on remove
   const removeFile = useCallback((id: string) => {
@@ -478,6 +504,23 @@ export function useFileAttachments({
   const discardFiles = useCallback(() => {
     for (const f of [...filesRef.current]) removeFile(f.id);
   }, [removeFile]);
+
+  // DALTON-HOOK(composer-drafts): upstream's forgetFiles. A chunked upload is
+  // not a copy a draft can name, so it goes as a removed file does.
+  /** Drops every tile but leaves the server's copies, for a draft that still
+   *  names them: its uploads end and nothing is staged again from here. */
+  const forgetFiles = useCallback(() => {
+    for (const f of [...filesRef.current]) {
+      if (f.uploadId || f.uploadWorkspaceKey) {
+        removeFile(f.id);
+        continue;
+      }
+      uploads.current.get(f.id)?.abort();
+      cancelRestage(f.id);
+      if (f.preview) URL.revokeObjectURL(f.preview);
+    }
+    if (filesRef.current.length > 0) commit(() => []);
+  }, [commit, cancelRestage, removeFile]);
 
   const consumeSentFiles = useCallback(() => {
     // DALTON-HOOK(chat-large-upload): mark chunked uploadIds as sent so unmount/remove cleanup won't cancel them
@@ -696,6 +739,7 @@ export function useFileAttachments({
     discardFiles,
     takeFiles,
     holdsStale,
+    forgetFiles,
     consumeSentFiles,
     clearFiles: discardFiles,
     onDragEnter,

@@ -11,20 +11,64 @@ import { quoteToken } from '@/components/ui/chat-input.quoteTokens';
 import type { QuoteMention } from '@/components/ui/chat-input.types';
 import {
   DRAFT_SAVE_DEBOUNCE_MS,
-  DRAFT_STORAGE_PREFIX_V1,
   DRAFT_TTL_MS,
   MAX_DRAFT_BYTES,
   appendInFlightCopy,
   buildDraftStorageKey,
   clear,
-  load,
+  load as daltonLoad,
   loadInFlightCopies,
   pruneExpired,
-  save,
+  save as daltonSave,
   settleSendResult,
 } from '../chatDrafts';
+import { flushDrafts, readDraft, scheduleDraftSave } from '@/lib/composerDrafts';
+
+// DALTON-HOOK(composer-drafts): the box's draft lives in upstream's store
+// (`lib/composerDrafts`); the composer keeps only the sends still out. These
+// read and seed that store, by place, for the signed-in (local) user.
+const load = (draftKey: string, _userId?: string): string => readDraft(draftKey)?.text ?? '';
+const save = (
+  draftKey: string,
+  text: string,
+  _userId?: string,
+  _now?: number,
+  options?: { parts?: { quotes?: QuoteMention[] } },
+): void => {
+  scheduleDraftSave(draftKey, { text, mentions: options?.parts?.quotes ?? [], commands: [], files: [] });
+  flushDrafts();
+};
+/** Upstream's draft under `draftKey`: its text, its quotes and its files' names. */
+const storedDraft = (draftKey: string) => {
+  const draft = readDraft(draftKey);
+  return {
+    text: draft?.text,
+    quotes: draft?.mentions.filter((m): m is QuoteMention => m.kind === 'quote'),
+    files: draft?.files.map((f) => f.name),
+  };
+};
+/** Empties upstream's store and its parsed copy between tests. */
+const resetSharedDrafts = () => {
+  flushDrafts();
+  localStorage.clear();
+  window.dispatchEvent(new StorageEvent('storage', { key: null }));
+};
 
 const mockGetHomeWorkspace = vi.fn().mockResolvedValue({ workspace_id: 'ws-home' });
+
+// The storage account a test may switch to; null keeps the real one.
+const storageWho = vi.hoisted(() => ({ current: null as string | null }));
+vi.mock('@/lib/userStorage', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/userStorage')>();
+  return {
+    ...actual,
+    storageUser: () => storageWho.current ?? actual.storageUser(),
+    useStorageUser: () => {
+      const real = actual.useStorageUser();
+      return storageWho.current ?? real;
+    },
+  };
+});
 
 // DALTON-HOOK(chat-large-upload): small composer attachments now stage via #782 uploadAttachment rather than FileReader
 const pendingStages = vi.hoisted(
@@ -113,7 +157,7 @@ function renderComposer(
 
 describe('chatDrafts storage module & ChatInput composer drafts', () => {
   beforeEach(() => {
-    localStorage.clear();
+    resetSharedDrafts();
     mockGetHomeWorkspace.mockReset();
     mockGetHomeWorkspace.mockResolvedValue({ workspace_id: 'ws-home' });
     Element.prototype.scrollIntoView = vi.fn();
@@ -122,190 +166,7 @@ describe('chatDrafts storage module & ChatInput composer drafts', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
-    localStorage.clear();
-  });
-
-  it('restores draft content after typing, unmounting, and remounting (with debounce and sync unmount flush)', () => {
-    vi.useFakeTimers();
-
-    // 1. Type and unmount immediately (before 300ms debounce fires) -> sync save on unmount
-    const first = renderComposer({ draftKey: 'thread:t-1' }, { userId: 'u-1' });
-    fireEvent.change(first.getTextarea(), {
-      target: { value: 'half-typed analysis for @report.md ', selectionStart: 35 },
-    });
-    first.unmount();
-
-    const storageKey = buildDraftStorageKey('thread:t-1', 'u-1');
-    // v2 format: quote chips and the attachments-lost hint ride the stored draft.
-    expect(storageKey).toBe('dalton.chatDraft.v2:u-1:thread:t-1');
-    expect(load('thread:t-1', 'u-1')).toBe('half-typed analysis for @report.md ');
-
-    // 2. Remount with the same draftKey -> content is restored
-    const second = renderComposer({ draftKey: 'thread:t-1' }, { userId: 'u-1' });
-    expect(second.getTextarea().value).toBe('half-typed analysis for @report.md ');
-
-    // 3. Edit and wait 300ms -> debounced save updates localStorage while still mounted
-    fireEvent.change(second.getTextarea(), {
-      target: { value: 'updated after debounce', selectionStart: 22 },
-    });
-    act(() => {
-      vi.advanceTimersByTime(DRAFT_SAVE_DEBOUNCE_MS);
-    });
-    expect(load('thread:t-1', 'u-1')).toBe('updated after debounce');
-    second.unmount();
-  });
-
-  it('saves and restores each draftKey independently when switching draftKey on the same mounted instance', () => {
-    const view = renderComposer({ draftKey: 'thread:alpha' }, { userId: 'u-1' });
-
-    // Type in thread:alpha
-    fireEvent.change(view.getTextarea(), {
-      target: { value: 'draft in alpha', selectionStart: 14 },
-    });
-    expect(view.getTextarea().value).toBe('draft in alpha');
-
-    // Switch same instance to thread:beta before debounce timer fires
-    view.rerenderComposer({ draftKey: 'thread:beta' });
-    expect(load('thread:alpha', 'u-1')).toBe('draft in alpha');
-    expect(view.getTextarea().value).toBe('');
-
-    // Type in thread:beta
-    fireEvent.change(view.getTextarea(), {
-      target: { value: 'draft in beta', selectionStart: 13 },
-    });
-    expect(view.getTextarea().value).toBe('draft in beta');
-
-    // Switch back to thread:alpha -> beta is saved, alpha is restored
-    view.rerenderComposer({ draftKey: 'thread:alpha' });
-    expect(load('thread:beta', 'u-1')).toBe('draft in beta');
-    expect(view.getTextarea().value).toBe('draft in alpha');
-
-    // Switch back to thread:beta -> beta is restored
-    view.rerenderComposer({ draftKey: 'thread:beta' });
-    expect(view.getTextarea().value).toBe('draft in beta');
-  });
-
-  it('isolates market panel new-chat drafts by workspace for the same symbol (ws A vs ws B)', () => {
-    const wsAKey = 'market:panel:ws-a:AAPL';
-    const wsBKey = 'market:panel:ws-b:AAPL';
-
-    const panelA = renderComposer({ draftKey: wsAKey }, { userId: 'u-1' });
-    fireEvent.change(panelA.getTextarea(), {
-      target: { value: 'AAPL thesis in workspace A', selectionStart: 26 },
-    });
-    panelA.unmount();
-
-    expect(load(wsAKey, 'u-1')).toBe('AAPL thesis in workspace A');
-    expect(load(wsBKey, 'u-1')).toBe('');
-
-    const panelB = renderComposer({ draftKey: wsBKey }, { userId: 'u-1' });
-    expect(panelB.getTextarea().value).toBe('');
-    panelB.unmount();
-  });
-
-  it('clears the stored draft and cancels pending debounce save on explicit New Chat', () => {
-    const draftKey = 'market:panel:ws-a:AAPL';
-    const view = renderComposer({ draftKey }, { userId: 'u-1' });
-
-    fireEvent.change(view.getTextarea(), {
-      target: { value: 'unsent market draft before clicking New Chat', selectionStart: 44 },
-    });
-
-    // Explicit New Chat calls clear(draftKey) and then remounts the panel body
-    act(() => {
-      clear(draftKey);
-    });
-    view.unmount();
-
-    expect(load(draftKey, 'u-1')).toBe('');
-    const remounted = renderComposer({ draftKey }, { userId: 'u-1' });
-    expect(remounted.getTextarea().value).toBe('');
-    remounted.unmount();
-  });
-
-  it('clears the stored draft on successful send, when emptied by user, and does not migrate sent text from ws:<id>:new to thread:<id>', () => {
-    // A send the server took reports acceptance (the real path fires it at the
-    // run's first frame); only that may delete the stored draft.
-    const onSend = vi.fn<ChatInputProps['onSend']>().mockImplementation((send) => {
-      send.modelOptions.onAccepted?.();
-      return true;
-    });
-    const view = renderComposer({ draftKey: 'ws:ws-1:new', onSend }, { userId: 'u-1' });
-
-    fireEvent.change(view.getTextarea(), {
-      target: { value: 'first question in workspace', selectionStart: 27 },
-    });
-    save('ws:ws-1:new', 'first question in workspace', 'u-1');
-    expect(load('ws:ws-1:new', 'u-1')).toBe('first question in workspace');
-
-    const sendBtn = screen.getByLabelText('Send message');
-    fireEvent.click(sendBtn);
-
-    expect(onSend).toHaveBeenCalledTimes(1);
-    expect(view.getTextarea().value).toBe('');
-    expect(load('ws:ws-1:new', 'u-1')).toBe('');
-
-    // New conversation transitions from ws:ws-1:new to thread:new-thread-id without follow-up typing
-    view.rerenderComposer({ draftKey: 'thread:new-thread-id', onSend });
-    expect(view.getTextarea().value).toBe('');
-    expect(load('ws:ws-1:new', 'u-1')).toBe('');
-    expect(load('thread:new-thread-id', 'u-1')).toBe('');
-
-    // Typing and then deleting to empty also deletes the stored draft
-    fireEvent.change(view.getTextarea(), {
-      target: { value: 'temporary text', selectionStart: 14 },
-    });
-    save('thread:new-thread-id', 'temporary text', 'u-1');
-    expect(load('thread:new-thread-id', 'u-1')).toBe('temporary text');
-
-    fireEvent.change(view.getTextarea(), {
-      target: { value: '', selectionStart: 0 },
-    });
-    expect(load('thread:new-thread-id', 'u-1')).toBe('');
-  });
-
-  it('migrates post-send continuation text from ws:<id>:new to thread:<id> and deletes the old key', () => {
-    const onSend = vi.fn<ChatInputProps['onSend']>().mockImplementation((send) => {
-      send.modelOptions.onAccepted?.();
-      return true;
-    });
-    const view = renderComposer({ draftKey: 'ws:ws-1:new', onSend }, { userId: 'u-1' });
-
-    // Send initial message to start the new conversation
-    fireEvent.change(view.getTextarea(), {
-      target: { value: 'initial prompt', selectionStart: 14 },
-    });
-    fireEvent.click(screen.getByLabelText('Send message'));
-    expect(load('ws:ws-1:new', 'u-1')).toBe('');
-
-    // Before currentThreadId settles, user starts typing a follow-up message
-    fireEvent.change(view.getTextarea(), {
-      target: { value: 'follow-up typed before thread id settled', selectionStart: 40 },
-    });
-
-    // Thread ID settles -> draftKey switches from ws:ws-1:new to thread:t-settled
-    view.rerenderComposer({ draftKey: 'thread:t-settled', onSend });
-
-    expect(view.getTextarea().value).toBe('follow-up typed before thread id settled');
-    expect(load('thread:t-settled', 'u-1')).toBe('follow-up typed before thread id settled');
-    expect(load('ws:ws-1:new', 'u-1')).toBe('');
-  });
-
-  it('does not migrate ws:<id>:new draft or overwrite existing thread draft when switching without sending', () => {
-    save('thread:existing-thread', 'saved draft on existing thread', 'u-1');
-
-    const view = renderComposer({ draftKey: 'ws:ws-1:new' }, { userId: 'u-1' });
-    fireEvent.change(view.getTextarea(), {
-      target: { value: 'unsent new chat draft', selectionStart: 21 },
-    });
-
-    // Switch same instance directly from ws:ws-1:new to thread:existing-thread without sending
-    view.rerenderComposer({ draftKey: 'thread:existing-thread' });
-
-    expect(load('ws:ws-1:new', 'u-1')).toBe('unsent new chat draft');
-    expect(load('thread:existing-thread', 'u-1')).toBe('saved draft on existing thread');
-    expect(view.getTextarea().value).toBe('saved draft on existing thread');
-    view.unmount();
+    resetSharedDrafts();
   });
 
   it('restores original text into the input and preserves the draft when onSend returns false or a rejected Promise', async () => {
@@ -680,7 +541,7 @@ describe('chatDrafts storage module & ChatInput composer drafts', () => {
     await waitFor(() => {
       expect(textarea.value).toBe('dashboard prompt with failing workspace');
     });
-    expect(load('dashboard:new', 'u-1')).toBe('dashboard prompt with failing workspace');
+    expect(load('new:dashboard', 'u-1')).toBe('dashboard prompt with failing workspace');
     unmount();
   });
 
@@ -709,7 +570,7 @@ describe('chatDrafts storage module & ChatInput composer drafts', () => {
     expect(view.getTextarea().value).toBe('Analyze NVDA earnings');
   });
 
-  it('does not restore drafts older than 7 days, validates with Zod, and removes old draft when exceeding 100KB', () => {
+  it('reads no draft older than 7 days, validates with Zod, and removes old draft when exceeding 100KB', () => {
     const now = Date.now();
     const eightDaysAgo = now - DRAFT_TTL_MS - 24 * 60 * 60 * 1000;
     const expiredKey = buildDraftStorageKey('thread:expired', 'anon');
@@ -717,15 +578,13 @@ describe('chatDrafts storage module & ChatInput composer drafts', () => {
       expiredKey,
       JSON.stringify({ text: 'stale draft from 8 days ago', savedAt: eightDaysAgo }),
     );
-
-    const view = renderComposer({ draftKey: 'thread:expired' });
-    expect(view.getTextarea().value).toBe('');
+    expect(daltonLoad('thread:expired', 'anon', now)).toBe('');
     expect(localStorage.getItem(expiredKey)).toBeNull();
 
     // Invalid schema payloads are rejected by Zod and removed from localStorage
     const corruptKey = buildDraftStorageKey('thread:corrupt', 'anon');
     localStorage.setItem(corruptKey, JSON.stringify({ text: 12345, savedAt: 'invalid' }));
-    expect(load('thread:corrupt', 'anon', now)).toBe('');
+    expect(daltonLoad('thread:corrupt', 'anon', now)).toBe('');
     expect(localStorage.getItem(corruptKey)).toBeNull();
 
     // pruneExpired also cleans other expired or invalid keys in localStorage
@@ -741,15 +600,15 @@ describe('chatDrafts storage module & ChatInput composer drafts', () => {
     );
     expect(pruneExpired(now)).toBe(1);
     expect(localStorage.getItem(otherExpiredKey)).toBeNull();
-    expect(load('thread:fresh', 'anon', now)).toBe('still valid');
+    expect(daltonLoad('thread:fresh', 'anon', now)).toBe('still valid');
 
     // Drafts > 100KB are not saved AND delete any previous draft under that key so it cannot resurrect
-    save('thread:oversized', 'earlier short draft', 'anon', now);
-    expect(load('thread:oversized', 'anon', now)).toBe('earlier short draft');
+    daltonSave('thread:oversized', 'earlier short draft', 'anon', now);
+    expect(daltonLoad('thread:oversized', 'anon', now)).toBe('earlier short draft');
 
     const oversized = 'x'.repeat(MAX_DRAFT_BYTES + 10);
-    expect(save('thread:oversized', oversized, 'anon', now)).toBe(false);
-    expect(load('thread:oversized', 'anon', now)).toBe('');
+    expect(daltonSave('thread:oversized', oversized, 'anon', now)).toBe(false);
+    expect(daltonLoad('thread:oversized', 'anon', now)).toBe('');
   });
 
   it('degrades silently without throwing when localStorage throws errors', () => {
@@ -763,10 +622,10 @@ describe('chatDrafts storage module & ChatInput composer drafts', () => {
       throw new DOMException('Blocked', 'SecurityError');
     });
 
-    expect(() => load('thread:err', 'u-1')).not.toThrow();
-    expect(load('thread:err', 'u-1')).toBe('');
-    expect(() => save('thread:err', 'some text', 'u-1')).not.toThrow();
-    expect(save('thread:err', 'some text', 'u-1')).toBe(false);
+    expect(() => daltonLoad('thread:err', 'u-1')).not.toThrow();
+    expect(daltonLoad('thread:err', 'u-1')).toBe('');
+    expect(() => daltonSave('thread:err', 'some text', 'u-1')).not.toThrow();
+    expect(daltonSave('thread:err', 'some text', 'u-1')).toBe(false);
     expect(() => clear('thread:err', 'u-1')).not.toThrow();
     expect(() => pruneExpired()).not.toThrow();
 
@@ -958,193 +817,14 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
         });
       }),
     );
-    localStorage.clear();
+    resetSharedDrafts();
     Element.prototype.scrollIntoView = vi.fn();
   });
 
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
-    localStorage.clear();
-  });
-
-  it('restores a v1 entry as plain text after a reload, and the next save writes v2', () => {
-    vi.useFakeTimers();
-    localStorage.setItem(
-      buildDraftStorageKey('thread:t-v1', 'u-1', DRAFT_STORAGE_PREFIX_V1),
-      JSON.stringify({ text: '从 v1 恢复的文字', savedAt: Date.now() }),
-    );
-
-    const view = renderComposer({ draftKey: 'thread:t-v1' }, { userId: 'u-1' });
-    expect(view.getTextarea().value).toBe('从 v1 恢复的文字');
-    // Plain text only: no quote chips came back, and no notices stand on it.
-    expect(document.querySelectorAll('.draft-token-quote')).toHaveLength(0);
-    expect(screen.queryByTestId('in-flight-draft-notice')).toBeNull();
-    expect(screen.queryByTestId('attachments-lost-notice')).toBeNull();
-
-    // The restored draft is ordinary: editing it re-saves under the v2 key.
-    fireEvent.change(view.getTextarea(), {
-      target: { value: '从 v1 恢复的文字，改过', selectionStart: 12 },
-    });
-    act(() => {
-      vi.advanceTimersByTime(DRAFT_SAVE_DEBOUNCE_MS);
-    });
-    expect(
-      localStorage.getItem(buildDraftStorageKey('thread:t-v1', 'u-1')),
-    ).toContain('从 v1 恢复的文字，改过');
-    view.unmount();
-    vi.useRealTimers();
-  });
-
-  it('prefers the v2 entry over a stale v1 entry under the same draftKey', () => {
-    localStorage.setItem(
-      buildDraftStorageKey('thread:t-both', 'u-1', DRAFT_STORAGE_PREFIX_V1),
-      JSON.stringify({ text: 'v1 的旧文字', savedAt: Date.now() }),
-    );
-    const quote = heldQuote('Revenue grew');
-    save('thread:t-both', `${quote.token} why?`, 'u-1', Date.now(), { parts: { quotes: [quote] } });
-
-    const view = renderComposer({ draftKey: 'thread:t-both' }, { userId: 'u-1' });
-    expect(view.getTextarea().value).toBe(`${quote.token} why?`);
-    expect(document.querySelectorAll('.draft-token-quote')).toHaveLength(1);
-    view.unmount();
-  });
-
-  it('restores a v2 draft with its quote chips after a reload, and a send spells the quote back out', () => {
-    const onSend = vi.fn<ChatInputProps['onSend']>().mockReturnValue(true);
-    const ref = createRef<ChatInputHandle>();
-    const view = renderComposer({ draftKey: 'thread:t-q2', onSend }, { userId: 'u-1', ref });
-
-    // Stage a quote the way a selection does, then words around its token.
-    act(() => {
-      ref.current!.addContext({ kind: 'quote', snippet: 'Revenue grew by a lot', from: ANALYST });
-    });
-    const withToken = view.getTextarea().value;
-    expect(withToken).toContain('\u2060');
-    fireEvent.change(view.getTextarea(), {
-      target: { value: `${withToken}说了什么`, selectionStart: (withToken + '说了什么').length },
-    });
-    view.unmount();
-
-    // The stored entry is v2 and carries the quote with its token.
-    const stored = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-q2', 'u-1')) ?? '{}',
-    ) as { text?: string; quotes?: QuoteMention[] };
-    expect(stored.text).toBe(`${withToken}说了什么`);
-    expect(stored.quotes).toHaveLength(1);
-    expect(stored.quotes![0]).toMatchObject({ kind: 'quote', snippet: 'Revenue grew by a lot' });
-
-    // Reload (remount): the text is back with the chip on its token, and a
-    // send of it carries the quote block the chip stands for.
-    const reopened = renderComposer({ draftKey: 'thread:t-q2', onSend }, { userId: 'u-1' });
-    expect(reopened.getTextarea().value).toBe(`${withToken}说了什么`);
-    expect(document.querySelectorAll('.draft-token-quote')).toHaveLength(1);
-    fireEvent.click(screen.getByLabelText('Send message'));
-    expect(onSend).toHaveBeenCalledTimes(1);
-    expect(onSend.mock.calls[0][0].message).toContain(
-      '<quote source="Analyst">Revenue grew by a lot</quote>',
-    );
-    expect(onSend.mock.calls[0][0].message).toContain('说了什么');
-    reopened.unmount();
-  });
-
-  it('shows the attachments-again notice on a restored draft that had attachments, and hides it once files are beside it again', async () => {
-    const view = renderComposer({ draftKey: 'thread:t-att' }, { userId: 'u-1' });
-    attachFile(view, 'page.txt');
-    fireEvent.change(view.getTextarea(), {
-      target: { value: 'draft that went with a file', selectionStart: 26 },
-    });
-    view.unmount();
-
-    const reopened = renderComposer({ draftKey: 'thread:t-att' }, { userId: 'u-1' });
-    expect(reopened.getTextarea().value).toBe('draft that went with a file');
-    const notice = screen.getByTestId('attachments-lost-notice');
-    expect(notice.textContent).toBe(
-      'Attachments are not kept in drafts — add them again before sending.',
-    );
-    // No placeholder words stand in for the file: the draft is its text alone.
-    expect(reopened.getTextarea().value).not.toContain('page.txt');
-    expect(screen.queryByText('page.txt')).toBeNull();
-
-    // The notice leaves with the file that replaces it.
-    attachFile(reopened, 'page-again.txt');
-    await waitFor(() => {
-      expect(screen.queryByTestId('attachments-lost-notice')).toBeNull();
-    });
-    expect(screen.getByText('page-again.txt')).toBeTruthy();
-    reopened.unmount();
-  });
-
-  it('a successful send clears the attachments-again notice, and the next draft does not inherit it', async () => {
-    const onSend = vi.fn<ChatInputProps['onSend']>().mockReturnValue(true);
-    const view = renderComposer({ draftKey: 'thread:t-att-reset' }, { userId: 'u-1' });
-    attachFile(view, 'page.txt');
-    fireEvent.change(view.getTextarea(), {
-      target: { value: 'went with a file', selectionStart: 16 },
-    });
-    view.unmount();
-
-    const reopened = renderComposer({ draftKey: 'thread:t-att-reset', onSend }, { userId: 'u-1' });
-    expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
-    await attachReadyFile(reopened, 'page-again.txt');
-    fireEvent.click(screen.getByLabelText('Send message'));
-    expect(onSend).toHaveBeenCalledTimes(1);
-
-    // Sent and taken: the notice is gone, and the next plain-text draft is
-    // saved without the attachments flag.
-    await waitFor(() => {
-      expect(screen.queryByTestId('attachments-lost-notice')).toBeNull();
-    });
-    fireEvent.change(reopened.getTextarea(), {
-      target: { value: 'plain follow-up', selectionStart: 15 },
-    });
-    reopened.unmount();
-    const stored = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-att-reset', 'u-1')) ?? '{}',
-    ) as { text?: string; hadAttachments?: boolean };
-    expect(stored.text).toBe('plain follow-up');
-    expect(stored.hadAttachments).not.toBe(true);
-  });
-
-  it('a draft that already owed its attachments keeps the notice when the host takes its send back with no files', async () => {
-    const view = renderComposer({ draftKey: 'thread:t-host-owed' }, { userId: 'u-1' });
-    attachFile(view, 'page.txt');
-    fireEvent.change(view.getTextarea(), { target: { value: 'went with a file', selectionStart: 16 } });
-    view.unmount();
-
-    const resolvers: Array<(v: boolean) => void> = [];
-    const onSend = vi.fn<ChatInputProps['onSend']>().mockImplementation(
-      (send) => new Promise<boolean>((resolve) => {
-        resolvers.push((v: boolean) => {
-          if (v === false) send.modelOptions.onReturnedUnsent?.();
-          resolve(v);
-        });
-      }),
-    );
-    const ref = createRef<ChatInputHandle>();
-    const reopened = renderComposer({ draftKey: 'thread:t-host-owed', onSend }, { userId: 'u-1', ref });
-    expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
-    // Sent without adding the files again; the host takes it back with none.
-    fireEvent.click(screen.getByLabelText('Send message'));
-    const sent = onSend.mock.calls[0][0];
-    expect(sent.files).toHaveLength(0);
-    await act(async () => {
-      resolvers[0](false);
-    });
-    act(() => {
-      ref.current!.giveBack(sent.text, sent.files);
-    });
-    // Shown at once on this page, not only after a reload.
-    expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
-    fireEvent.change(reopened.getTextarea(), { target: { value: 'went with a file, still', selectionStart: 23 } });
-    reopened.unmount();
-
-    const stored = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-host-owed', 'u-1')) ?? '{}',
-    ) as { hadAttachments?: boolean };
-    expect(stored.hadAttachments).toBe(true);
-    renderComposer({ draftKey: 'thread:t-host-owed' }, { userId: 'u-1' });
-    expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
+    resetSharedDrafts();
   });
 
   it('files still being read block sending until read completes, then travel with the send and keep the draft notice after unmount', async () => {
@@ -1183,12 +863,8 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     fireEvent.change(view.getTextarea(), { target: { value: 'sent before the file was read!', selectionStart: 30 } });
     view.unmount();
 
-    const stored = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-host-unread', 'u-1')) ?? '{}',
-    ) as { hadAttachments?: boolean };
-    expect(stored.hadAttachments).toBe(true);
-    renderComposer({ draftKey: 'thread:t-host-unread' }, { userId: 'u-1' });
-    expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
+    // The given-back file rides the draft (upstream keeps files).
+    expect(storedDraft('thread:t-host-unread').files).toEqual(['page.txt']);
   });
 
   it('a send the host takes back with its files leaves no attachments-again notice once the user removes them', async () => {
@@ -1225,11 +901,8 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     fireEvent.change(view.getTextarea(), { target: { value: 'went without it', selectionStart: 15 } });
     view.unmount();
 
-    const stored = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-host-files', 'u-1')) ?? '{}',
-    ) as { text?: string; hadAttachments?: boolean };
+    const stored = storedDraft('thread:t-host-files');
     expect(stored.text).toBe('went without it');
-    expect(stored.hadAttachments).not.toBe(true);
     const reopened = renderComposer({ draftKey: 'thread:t-host-files' }, { userId: 'u-1' });
     expect(screen.queryByTestId('attachments-lost-notice')).toBeNull();
     reopened.unmount();
@@ -1267,12 +940,11 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     );
     expect(onSend.mock.calls[1][0].message).toContain('why?');
 
-    // What a reload restores is the draft as it was sent, chip and notice too.
+    // What a reload restores is the draft as it was sent, chip too.
     view.unmount();
     const reopened = renderComposer({ draftKey: 'thread:t-fail', onSend }, { userId: 'u-1' });
     expect(reopened.getTextarea().value).toBe(`${withToken}why?`);
     expect(document.querySelectorAll('.draft-token-quote')).toHaveLength(1);
-    expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
     reopened.unmount();
   });
 
@@ -1368,37 +1040,6 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     expect(resent.match(/<quote source="Analyst">Margins slipped<\/quote>/g)).toHaveLength(1);
     expect(resent.match(/<quote source="Analyst">Margins held<\/quote>/g)).toHaveLength(1);
     view.unmount();
-  });
-
-  it('saves an attachment added after the text was stored, so a reopen says to add it again', () => {
-    vi.useFakeTimers();
-    const view = renderComposer({ draftKey: 'thread:t-att-late' }, { userId: 'u-1' });
-    fireEvent.change(view.getTextarea(), {
-      target: { value: 'text saved first', selectionStart: 16 },
-    });
-    act(() => {
-      vi.advanceTimersByTime(DRAFT_SAVE_DEBOUNCE_MS);
-    });
-    // Stored by the text alone: no attachments stood beside it yet.
-    const first = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-att-late', 'u-1')) ?? '{}',
-    ) as { hadAttachments?: boolean };
-    expect(first.hadAttachments).toBeUndefined();
-
-    // The attachment lands with no keystroke after it; leaving now must still
-    // carry it into the stored draft.
-    attachFile(view, 'page.txt');
-    view.unmount();
-
-    const stored = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-att-late', 'u-1')) ?? '{}',
-    ) as { hadAttachments?: boolean };
-    expect(stored.hadAttachments).toBe(true);
-
-    const reopened = renderComposer({ draftKey: 'thread:t-att-late' }, { userId: 'u-1' });
-    expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
-    reopened.unmount();
-    vi.useRealTimers();
   });
 
   it('a host that never takes the send back — a stop — leaves the restore to the composer, even docked', async () => {
@@ -1504,24 +1145,18 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     fireEvent.click(screen.getByLabelText('Send message'));
     expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
 
-    // Typing more after the restore saves the merged draft — the notice must
-    // survive that save, in storage and across a reopen.
+    // Typing more after the restore saves the merged draft — the notice
+    // stays through the edit.
     fireEvent.change(view.getTextarea(), {
       target: { value: 'draft with a file, edited', selectionStart: 24 },
     });
     act(() => {
       vi.advanceTimersByTime(DRAFT_SAVE_DEBOUNCE_MS);
     });
-    const stored = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-att-keep', 'u-1')) ?? '{}',
-    ) as { text?: string; hadAttachments?: boolean };
-    expect(stored.text).toBe('draft with a file, edited');
-    expect(stored.hadAttachments).toBe(true);
+    expect(storedDraft('thread:t-att-keep').text).toBe('draft with a file, edited');
+    expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
 
     view.unmount();
-    const reopened = renderComposer({ draftKey: 'thread:t-att-keep' }, { userId: 'u-1' });
-    expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
-    reopened.unmount();
     vi.useRealTimers();
   });
 
@@ -1688,50 +1323,6 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     view.unmount();
   });
 
-  it('a docked not-taken after the box moved to another session writes the old key alone', async () => {
-    vi.useFakeTimers();
-    // The send went out on key one; the composer has since switched to key
-    // two and holds another draft. The not-taken writes the SEND's key with
-    // its own words and touches neither the new box nor the new key's draft.
-    const resolvers: Array<(v: boolean) => void> = [];
-    const onSend = vi.fn<ChatInputProps['onSend']>().mockImplementation(
-      (send) => new Promise<boolean>((resolve) => {
-        resolvers.push((v: boolean) => {
-          if (v === false) send.modelOptions.onReturnedUnsent?.();
-          resolve(v);
-        });
-      }),
-    );
-    const view = renderComposer({ draftKey: 'thread:t-old', onSend }, { userId: 'u-1' });
-    fireEvent.change(view.getTextarea(), { target: { value: 'sent on the old session', selectionStart: 24 } });
-    fireEvent.click(screen.getByLabelText('Send message'));
-
-    // Before the switch, a follow-up was typed AND SAVED on the old key
-    // (round-9 item 5: the merge base is the old key's saved draft).
-    fireEvent.change(view.getTextarea(), { target: { value: 'follow-up on the old session', selectionStart: 30 } });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(DRAFT_SAVE_DEBOUNCE_MS);
-    });
-    expect(load('thread:t-old', 'u-1')).toBe('follow-up on the old session');
-
-    // The box moves to another session's key and something is typed there.
-    view.rerenderComposer({ draftKey: 'thread:t-new', onSend });
-    fireEvent.change(view.getTextarea(), { target: { value: 'typed on the new session', selectionStart: 25 } });
-
-    await act(async () => {
-      resolvers[0](false);
-    });
-    // The send's words joined the old key's SAVED follow-up (not the new
-    // box's content); the copy is gone; the new session's box and draft keep
-    // to themselves (its draft rides its own debounce, completed below).
-    expect(load('thread:t-old', 'u-1')).toBe('sent on the old session\n\nfollow-up on the old session');
-    expect(loadInFlightCopies('thread:t-old', 'u-1')).toHaveLength(0);
-    expect(view.getTextarea().value).toBe('typed on the new session');
-    view.unmount();
-    expect(load('thread:t-new', 'u-1')).toBe('typed on the new session');
-    vi.useRealTimers();
-  });
-
   it('a not-taken keep saves the quotes added while the send was out, beside the sent ones', async () => {
     // Plain-text send A; quote B added while it is out; A is not taken. The
     // synchronous save must carry BOTH — A's own quote (from its parts) and
@@ -1758,9 +1349,7 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     });
 
     // Immediately: the stored draft's quotes carry both bodies.
-    const stored = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-mixed', 'u-1')) ?? '{}',
-    ) as { text?: string; quotes?: Array<{ snippet?: string }> };
+    const stored = storedDraft('thread:t-mixed');
     expect(stored.quotes?.map((q) => q.snippet)).toEqual(
       expect.arrayContaining(['Revenue grew by a lot', 'Margins slipped']),
     );
@@ -1820,94 +1409,6 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     reopened.unmount();
   });
 
-  it('a not-taken on the old key merges its SAVED draft — quote and follow-up — never the new box\'s', async () => {
-    // Round-9 item 5: the send went out with a quote, a follow-up was typed
-    // and saved on that key, then the box switched to another session. The
-    // not-taken writes the old key with quote + follow-up — the quote from
-    // the send's own parts, the follow-up from the old key's saved draft —
-    // and the new session's box and draft are untouched.
-    vi.useFakeTimers();
-    const resolvers: Array<(v: boolean) => void> = [];
-    const onSend = vi.fn<ChatInputProps['onSend']>().mockImplementation(
-      () => new Promise<boolean>((resolve) => { resolvers.push(resolve); }),
-    );
-    const ref = createRef<ChatInputHandle>();
-    const view = renderComposer({ draftKey: 'thread:t-merge', onSend }, { userId: 'u-1', ref });
-
-    act(() => {
-      ref.current!.addContext({ kind: 'quote', snippet: 'Revenue grew by a lot', from: ANALYST });
-    });
-    fireEvent.click(screen.getByLabelText('Send message'));
-    fireEvent.change(view.getTextarea(), { target: { value: 'follow-up kept on the old key', selectionStart: 29 } });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(DRAFT_SAVE_DEBOUNCE_MS);
-    });
-    expect(load('thread:t-merge', 'u-1')).toBe('follow-up kept on the old key');
-
-    view.rerenderComposer({ draftKey: 'thread:t-other', onSend });
-    fireEvent.change(view.getTextarea(), { target: { value: 'other session words', selectionStart: 19 } });
-
-    await act(async () => {
-      resolvers[0](false);
-    });
-
-    // Old key: the token text (the quote's) AHEAD of the saved follow-up,
-    // with the quote's parts — the other session's words and quotes nowhere
-    // in it.
-    const stored = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-merge', 'u-1')) ?? '{}',
-    ) as { text?: string; quotes?: Array<{ snippet?: string }> };
-    // The quote token keeps its words together with non-breaking spaces.
-    const storedText = (stored.text ?? '').replace(/\s/g, ' ');
-    expect(storedText).toContain('Revenue grew by a lot');
-    expect(storedText).toContain('follow-up kept on the old key');
-    expect(storedText.indexOf('Revenue grew by a lot')).toBeLessThan(storedText.indexOf('follow-up kept on the old key'));
-    expect(stored.quotes?.map((q) => q.snippet)).toContain('Revenue grew by a lot');
-    expect(stored.text).not.toContain('other session words');
-    expect(loadInFlightCopies('thread:t-merge', 'u-1')).toHaveLength(0);
-    expect(view.getTextarea().value).toBe('other session words');
-    view.unmount();
-    expect(load('thread:t-other', 'u-1')).toBe('other session words');
-    vi.useRealTimers();
-  });
-
-  it('an old request failing after the switch never cancels the new session\'s pending save', async () => {
-    // Round-10 item 1: the send went out on key A, the box moved to key B and
-    // typed content whose 300ms save is still pending when A fails. The
-    // settle must not kill B's timer: after the debounce, a reload finds B's
-    // content.
-    vi.useFakeTimers();
-    const resolvers: Array<(v: boolean) => void> = [];
-    const onSend = vi.fn<ChatInputProps['onSend']>().mockImplementation(
-      () => new Promise<boolean>((resolve) => { resolvers.push(resolve); }),
-    );
-    const view = renderComposer({ draftKey: 'thread:old-a', onSend }, { userId: 'u-1' });
-    fireEvent.change(view.getTextarea(), { target: { value: 'sent on A', selectionStart: 10 } });
-    fireEvent.click(screen.getByLabelText('Send message'));
-
-    // Switch to session B and type — the save is pending, not fired.
-    view.rerenderComposer({ draftKey: 'thread:new-b', onSend });
-    fireEvent.change(view.getTextarea(), { target: { value: 'typed on B', selectionStart: 10 } });
-    expect(load('thread:new-b', 'u-1')).toBe('');
-
-    // The old request fails while B's debounce is pending.
-    await act(async () => {
-      resolvers[0](false);
-    });
-    expect(load('thread:old-a', 'u-1')).toBe('sent on A');
-
-    // The debounce runs to term: B's content is saved; a reload finds it.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(DRAFT_SAVE_DEBOUNCE_MS);
-    });
-    expect(load('thread:new-b', 'u-1')).toBe('typed on B');
-    view.unmount();
-    const reopened = renderComposer({ draftKey: 'thread:new-b' }, { userId: 'u-1' });
-    expect(reopened.getTextarea().value).toBe('typed on B');
-    reopened.unmount();
-    vi.useRealTimers();
-  });
-
   it('an older send\'s restore keeps the newer send\'s attachments-again notice standing', async () => {
     // Round-10 item 4: send A without attachments, send B with one; B is not
     // taken first (notice on), then A is not taken beside it. A's restore
@@ -1939,18 +1440,7 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     expect(view.getTextarea().value).toContain('send B with file');
     expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
 
-    // What a save keeps carries the notice too.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(DRAFT_SAVE_DEBOUNCE_MS);
-    });
-    const stored = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-notice', 'u-1')) ?? '{}',
-    ) as { hadAttachments?: boolean };
-    expect(stored.hadAttachments).toBe(true);
     view.unmount();
-    const reopened = renderComposer({ draftKey: 'thread:t-notice' }, { userId: 'u-1' });
-    expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
-    reopened.unmount();
     vi.useRealTimers();
   });
 
@@ -1983,9 +1473,7 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     });
     // Immediately — no debounce, no giveBack yet: the stored draft's quotes
     // carry the added quote's body (and the send's words are in the text).
-    const stored = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-hostq', 'u-1')) ?? '{}',
-    ) as { text?: string; quotes?: Array<{ snippet?: string }> };
+    const stored = storedDraft('thread:t-hostq');
     expect(stored.text).toContain('the refused words');
     expect(stored.quotes?.map((q) => q.snippet)).toContain('Margins slipped three percent');
     expect(loadInFlightCopies('thread:t-hostq', 'u-1')).toHaveLength(0);
@@ -2088,58 +1576,6 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
       view.unmount();
     });
 
-    it('text handed back during a composition goes to its own thread\'s draft when the composer moves to another thread', async () => {
-      save('thread:other', 'other thread draft', 'u-1');
-      const ref = React.createRef<ChatInputHandle>();
-      const view = renderComposer({ draftKey: 'thread:first', ref } as Partial<ChatInputProps>, { userId: 'u-1' });
-      fireEvent.change(view.getTextarea(), { target: { value: 'first typed', selectionStart: 11 } });
-      compose(view.getTextarea(), 'first typed x');
-      act(() => { ref.current!.giveBack('returned steer'); });
-
-      view.rerenderComposer({ draftKey: 'thread:other', ref } as Partial<ChatInputProps>);
-      expect(view.getTextarea().value).toBe('other thread draft');
-      expect(load('thread:other', 'u-1')).toBe('other thread draft');
-      expect(load('thread:first', 'u-1')).toBe('first typed x\n\nreturned steer');
-
-      fireEvent.compositionEnd(view.getTextarea());
-      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-      expect(view.getTextarea().value).toBe('other thread draft');
-      view.unmount();
-    });
-
-    it('the user loading mid-composition keeps held writes waiting for the composition', async () => {
-      const queryClient = createQueryClient();
-      queryClient.setQueryDefaults(queryKeys.user.me(), { queryFn: () => new Promise(() => {}) });
-      const ref = React.createRef<ChatInputHandle>();
-      const view = renderComposer({ draftKey: 'thread:ime-user', ref } as Partial<ChatInputProps>, { queryClient });
-      compose(view.getTextarea(), '刚才rw');
-      act(() => { ref.current!.giveBack('returned'); });
-      await act(async () => {
-        queryClient.setQueryData(queryKeys.user.me(), { user_id: 'u-1' });
-        await new Promise((r) => setTimeout(r, 20));
-      });
-      expect(view.getTextarea().value).toBe('刚才rw');
-      await endComposition(view.getTextarea(), '刚才任务');
-      expect(view.getTextarea().value).toBe('刚才任务\n\nreturned');
-      view.unmount();
-    });
-
-    it('text handed back while the user was loading goes to the loaded user when the composer moves on', async () => {
-      const queryClient = createQueryClient();
-      queryClient.setQueryDefaults(queryKeys.user.me(), { queryFn: () => new Promise(() => {}) });
-      const ref = React.createRef<ChatInputHandle>();
-      const view = renderComposer({ draftKey: 'thread:anon-first', ref } as Partial<ChatInputProps>, { queryClient });
-      compose(view.getTextarea(), '刚才rw');
-      act(() => { ref.current!.giveBack('returned'); });
-      await act(async () => {
-        queryClient.setQueryData(queryKeys.user.me(), { user_id: 'u-1' });
-        await new Promise((r) => setTimeout(r, 20));
-      });
-      view.rerenderComposer({ draftKey: 'thread:anon-second', ref } as Partial<ChatInputProps>);
-      expect(load('thread:anon-first', 'u-1')).toBe('刚才rw\n\nreturned');
-      view.unmount();
-    });
-
     it('a write arriving right after the composition ends runs after the ones held during it', async () => {
       const ref = React.createRef<ChatInputHandle>();
       const view = renderComposer({ draftKey: 'thread:ime-order', ref } as Partial<ChatInputProps>, { userId: 'u-1' });
@@ -2170,38 +1606,6 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
       view.unmount();
     });
 
-    it('a clear held while the user loads leaves no copy under the loaded user', async () => {
-      const queryClient = createQueryClient();
-      queryClient.setQueryDefaults(queryKeys.user.me(), { queryFn: () => new Promise(() => {}) });
-      const view = renderComposer({ draftKey: 'thread:ime-clear-user' }, { queryClient });
-      compose(view.getTextarea(), 'abc');
-      act(() => { clear('thread:ime-clear-user'); });
-      await act(async () => {
-        queryClient.setQueryData(queryKeys.user.me(), { user_id: 'u-1' });
-        await new Promise((r) => setTimeout(r, 20));
-      });
-      await endComposition(view.getTextarea(), 'abc');
-      expect(view.getTextarea().value).toBe('');
-      expect(load('thread:ime-clear-user', 'u-1')).toBe('');
-      expect(load('thread:ime-clear-user', 'anon')).toBe('');
-      view.unmount();
-    });
-
-    it('a clear held across a switch between signed-in users leaves the other user\'s draft alone', async () => {
-      const queryClient = createQueryClient('u-a');
-      save('thread:ime-clear-switch', 'u-b draft', 'u-b');
-      const view = renderComposer({ draftKey: 'thread:ime-clear-switch' }, { queryClient });
-      compose(view.getTextarea(), 'abc');
-      act(() => { clear('thread:ime-clear-switch', 'u-a'); });
-      await act(async () => {
-        queryClient.setQueryData(queryKeys.user.me(), { user_id: 'u-b' });
-        await new Promise((r) => setTimeout(r, 20));
-      });
-      await endComposition(view.getTextarea(), 'abc');
-      expect(load('thread:ime-clear-switch', 'u-b')).toBe('u-b draft');
-      view.unmount();
-    });
-
     it('an outside clear of the draft waits for the composition to end', async () => {
       const view = renderComposer({ draftKey: 'thread:ime-clear' }, { userId: 'u-1' });
       compose(view.getTextarea(), 'abc');
@@ -2209,134 +1613,6 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
       expect(view.getTextarea().value).toBe('abc');
       await endComposition(view.getTextarea(), 'abc');
       expect(view.getTextarea().value).toBe('');
-      view.unmount();
-    });
-
-    it('the user loading under the same key leaves typed text alone', async () => {
-      const queryClient = createQueryClient();
-      // The user is still loading: its fetch has not answered.
-      queryClient.setQueryDefaults(queryKeys.user.me(), { queryFn: () => new Promise(() => {}) });
-      save('thread:user-load', 'older stored draft', 'u-1');
-      const view = renderComposer({ draftKey: 'thread:user-load' }, { queryClient });
-      fireEvent.change(view.getTextarea(), { target: { value: 'typed before the user loaded', selectionStart: 28 } });
-      // Past the save debounce, so the typed text is no longer marked unsaved.
-      await act(async () => { await new Promise((r) => setTimeout(r, DRAFT_SAVE_DEBOUNCE_MS + 50)); });
-
-      await act(async () => {
-        queryClient.setQueryData(queryKeys.user.me(), { user_id: 'u-1' });
-        // React Query notifies on a later tick.
-        await new Promise((r) => setTimeout(r, 20));
-      });
-      expect(view.getTextarea().value).toBe('typed before the user loaded');
-      // Kept under the user it now belongs to, so leaving and coming back finds it.
-      expect(load('thread:user-load', 'u-1')).toBe('typed before the user loaded');
-      view.unmount();
-    });
-
-    it('a switch between two signed-in users still shows the new user\'s draft once typing is saved', async () => {
-      const queryClient = createQueryClient('u-1');
-      save('thread:user-switch', 'u-2 draft', 'u-2');
-      const view = renderComposer({ draftKey: 'thread:user-switch' }, { queryClient });
-      fireEvent.change(view.getTextarea(), { target: { value: 'u-1 typing', selectionStart: 10 } });
-      await act(async () => { await new Promise((r) => setTimeout(r, DRAFT_SAVE_DEBOUNCE_MS + 50)); });
-
-      await act(async () => {
-        queryClient.setQueryData(queryKeys.user.me(), { user_id: 'u-2' });
-        await new Promise((r) => setTimeout(r, 20));
-      });
-      expect(view.getTextarea().value).toBe('u-2 draft');
-      expect(load('thread:user-switch', 'u-1')).toBe('u-1 typing');
-      view.unmount();
-    });
-
-    it('an empty composer still takes the stored draft when the user loads', async () => {
-      const queryClient = createQueryClient();
-      queryClient.setQueryDefaults(queryKeys.user.me(), { queryFn: () => new Promise(() => {}) });
-      save('thread:user-load-empty', 'stored draft', 'u-1');
-      const view = renderComposer({ draftKey: 'thread:user-load-empty' }, { queryClient });
-      expect(view.getTextarea().value).toBe('');
-      await act(async () => { queryClient.setQueryData(queryKeys.user.me(), { user_id: 'u-1' }); });
-      await waitFor(() => expect(view.getTextarea().value).toBe('stored draft'));
-      view.unmount();
-    });
-
-    it('two sends returned during a composition (plain A and quoted B) keep both texts, the quote chip, and the attachment notice when switching draftKey before compositionend', async () => {
-      const resolvers: Array<(v: boolean) => void> = [];
-      const onSend = vi.fn<ChatInputProps['onSend']>().mockImplementation(
-        () => new Promise<boolean>((resolve) => { resolvers.push(resolve); }),
-      );
-      const ref = createRef<ChatInputHandle>();
-      const view = renderComposer({ draftKey: 'thread:ime-batch-settle', onSend }, { userId: 'u-1', ref });
-
-      fireEvent.change(view.getTextarea(), { target: { value: 'plain send A', selectionStart: 12 } });
-      fireEvent.click(screen.getByLabelText('Send message'));
-
-      act(() => {
-        ref.current!.addContext({ kind: 'quote', snippet: 'Revenue grew by a lot', from: ANALYST });
-      });
-      const tokenB = view.getTextarea().value;
-      fireEvent.change(view.getTextarea(), {
-        target: { value: `${tokenB}quoted send B`, selectionStart: (tokenB + 'quoted send B').length },
-      });
-      await attachReadyFile(view, 'exhibit.txt');
-      fireEvent.click(screen.getByLabelText('Send message'));
-
-      // Settled newest-first while composing, matching settleQueued(false)
-      compose(view.getTextarea(), '正在输入');
-      await act(async () => {
-        resolvers[1](false);
-        resolvers[0](false);
-      });
-      expect(view.getTextarea().value).toBe('正在输入');
-
-      view.rerenderComposer({ draftKey: 'thread:other', onSend });
-      fireEvent.compositionEnd(view.getTextarea());
-      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-      expect(loadInFlightCopies('thread:ime-batch-settle', 'u-1')).toHaveLength(0);
-
-      view.rerenderComposer({ draftKey: 'thread:ime-batch-settle', onSend });
-      expect(view.getTextarea().value).toBe(`plain send A\n\n${tokenB}quoted send B\n\n正在输入`);
-      expect(document.querySelectorAll('.draft-token-quote')).toHaveLength(1);
-      expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
-
-      fireEvent.click(screen.getByLabelText('Send message'));
-      const resent = onSend.mock.calls[2][0].message;
-      expect(resent).toContain('plain send A');
-      expect(resent).toContain('quoted send B');
-      expect(resent).toContain('<quote source="Analyst">Revenue grew by a lot</quote>');
-      view.unmount();
-    });
-
-    it('two quoted giveBack calls queued during a composition keep both texts and both quote chips when switching draftKey before compositionend', async () => {
-      const onSend = vi.fn<ChatInputProps['onSend']>().mockReturnValue(true);
-      const ref = createRef<ChatInputHandle>();
-      const view = renderComposer({ draftKey: 'thread:ime-batch-giveback', onSend }, { userId: 'u-1', ref });
-
-      const quoteA = heldQuote('Revenue grew by a lot');
-      const quoteB = heldQuote('Margins slipped three percent');
-      compose(view.getTextarea(), '正在输入');
-      act(() => {
-        ref.current!.giveBack(`${quoteA.token}first handed back`, [], { mentions: [quoteA] });
-        ref.current!.giveBack(`${quoteB.token}second handed back`, [], { mentions: [quoteB] });
-      });
-      expect(view.getTextarea().value).toBe('正在输入');
-
-      view.rerenderComposer({ draftKey: 'thread:other', onSend });
-      fireEvent.compositionEnd(view.getTextarea());
-      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-
-      view.rerenderComposer({ draftKey: 'thread:ime-batch-giveback', onSend });
-      expect(view.getTextarea().value).toBe(
-        `正在输入\n\n${quoteA.token}first handed back\n\n${quoteB.token}second handed back`,
-      );
-      expect(document.querySelectorAll('.draft-token-quote')).toHaveLength(2);
-
-      fireEvent.click(screen.getByLabelText('Send message'));
-      const sent = onSend.mock.calls[0][0].message;
-      expect(sent).toContain('first handed back');
-      expect(sent).toContain('second handed back');
-      expect(sent).toContain('<quote source="Analyst">Revenue grew by a lot</quote>');
-      expect(sent).toContain('<quote source="Analyst">Margins slipped three percent</quote>');
       view.unmount();
     });
 
@@ -2457,11 +1733,8 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(DRAFT_SAVE_DEBOUNCE_MS);
     });
-    const stored = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-live-att', 'u-1')) ?? '{}',
-    ) as { text?: string; hadAttachments?: boolean };
+    const stored = storedDraft('thread:t-live-att');
     expect(stored.text).toBe('plain send without files');
-    expect(stored.hadAttachments).toBeUndefined();
 
     view.unmount();
     const reopened = renderComposer({ draftKey: 'thread:t-live-att' }, { userId: 'u-1' });
@@ -2470,36 +1743,387 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     vi.useRealTimers();
   });
 
-  it('deleting a restored quote token and saving does not write the deleted quote back to storage', () => {
-    vi.useFakeTimers();
-    const quote = heldQuote('Revenue grew by a lot');
-    save('thread:t-del-quote', `${quote.token} keep this text`, 'u-1', Date.now(), {
-      parts: { quotes: [quote] },
-    });
+});
 
-    const view = renderComposer({ draftKey: 'thread:t-del-quote' }, { userId: 'u-1' });
-    expect(document.querySelectorAll('.draft-token-quote')).toHaveLength(1);
+// DALTON-HOOK(composer-drafts): upstream's store keeps the box; the composer
+// keeps each send's copy until the server takes it. A send drops the draft at
+// once, so the words live in exactly one place at a time: the copy while the
+// send is out, then the box (and its draft) if it comes back.
+describe('upstream drafts beside the sends still out', () => {
+  const KEY = 'thread:t-shared';
+  const copies = () => loadInFlightCopies(KEY, 'u-1').map((c) => c.text);
 
-    // User deletes the quote token and keeps only plain text.
-    fireEvent.change(view.getTextarea(), {
-      target: { value: 'keep this text', selectionStart: 14 },
-    });
-    expect(document.querySelectorAll('.draft-token-quote')).toHaveLength(0);
+  beforeEach(() => {
+    resetSharedDrafts();
+    Element.prototype.scrollIntoView = vi.fn();
+  });
 
-    act(() => {
-      vi.advanceTimersByTime(DRAFT_SAVE_DEBOUNCE_MS);
-    });
-    const stored = JSON.parse(
-      localStorage.getItem(buildDraftStorageKey('thread:t-del-quote', 'u-1')) ?? '{}',
-    ) as { text?: string; quotes?: QuoteMention[] };
-    expect(stored.text).toBe('keep this text');
-    expect(stored.quotes).toBeUndefined();
-
-    view.unmount();
-    const reopened = renderComposer({ draftKey: 'thread:t-del-quote' }, { userId: 'u-1' });
-    expect(reopened.getTextarea().value).toBe('keep this text');
-    expect(document.querySelectorAll('.draft-token-quote')).toHaveLength(0);
-    reopened.unmount();
+  afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
+    resetSharedDrafts();
+  });
+
+  /** Types `text` and sends it through `onSend`, returning the send it made. */
+  const typeAndSend = (view: ReturnType<typeof renderComposer>, text: string) => {
+    fireEvent.change(view.getTextarea(), { target: { value: text, selectionStart: text.length } });
+    fireEvent.click(screen.getByLabelText('Send message'));
+  };
+
+  it('keeps the box in upstream\'s store, and a send moves the words from the draft to its copy', () => {
+    const first = renderComposer({ draftKey: KEY }, { userId: 'u-1' });
+    fireEvent.change(first.getTextarea(), { target: { value: 'half a question', selectionStart: 15 } });
+    first.unmount();
+    expect(load(KEY)).toBe('half a question');
+
+    const onSend = vi.fn<ChatInputProps['onSend']>().mockReturnValue(new Promise<boolean>(() => {}));
+    const second = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
+    expect(second.getTextarea().value).toBe('half a question');
+    fireEvent.click(screen.getByLabelText('Send message'));
+
+    expect(second.getTextarea().value).toBe('');
+    expect(load(KEY)).toBe('');
+    expect(copies()).toEqual(['half a question']);
+    second.unmount();
+  });
+
+  it('a failed send comes back into the box and its draft once, and its copy goes', async () => {
+    const onSend = vi.fn<ChatInputProps['onSend']>().mockResolvedValue(false);
+    const view = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
+    typeAndSend(view, 'refused question');
+    await act(async () => {});
+
+    expect(view.getTextarea().value).toBe('refused question');
+    expect(load(KEY)).toBe('refused question');
+    expect(copies()).toEqual([]);
+    view.unmount();
+
+    const reopened = renderComposer({ draftKey: KEY }, { userId: 'u-1' });
+    expect(reopened.getTextarea().value).toBe('refused question');
+    expect(screen.queryByTestId('in-flight-draft-notice')).toBeNull();
+    reopened.unmount();
+  });
+
+  it('a reload mid-send offers the copy beside an empty box, and putting it back seats it once', () => {
+    const onSend = vi.fn<ChatInputProps['onSend']>().mockReturnValue(new Promise<boolean>(() => {}));
+    const sent = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
+    typeAndSend(sent, 'question before reload');
+    sent.unmount();
+
+    const reloaded = renderComposer({ draftKey: KEY }, { userId: 'u-1' });
+    expect(reloaded.getTextarea().value).toBe('');
+    expect(screen.getAllByTestId('in-flight-draft-text').map((el) => el.textContent)).toEqual(['question before reload']);
+
+    fireEvent.click(screen.getByTestId('in-flight-draft-restore'));
+    expect(reloaded.getTextarea().value).toBe('question before reload');
+    expect(screen.queryByTestId('in-flight-draft-notice')).toBeNull();
+    expect(copies()).toEqual([]);
+    reloaded.unmount();
+
+    expect(load(KEY)).toBe('question before reload');
+    const again = renderComposer({ draftKey: KEY }, { userId: 'u-1' });
+    expect(again.getTextarea().value).toBe('question before reload');
+    expect(screen.queryByTestId('in-flight-draft-notice')).toBeNull();
+    again.unmount();
+  });
+
+  it('an automatic resend that is taken leaves nothing behind; one that gives up puts the words back once', async () => {
+    const sends: Array<Parameters<ChatInputProps['onSend']>[0]> = [];
+    const onSend = vi.fn<ChatInputProps['onSend']>().mockImplementation((send) => {
+      sends.push(send);
+      // The drop hands the send to its own resend: the first promise settles nothing.
+      send.modelOptions.onHandedOff?.();
+      return Promise.resolve(true);
+    });
+    const view = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
+
+    typeAndSend(view, 'resent and taken');
+    await act(async () => {});
+    expect(copies()).toEqual(['resent and taken']);
+    act(() => sends[0].modelOptions.onAccepted?.());
+    expect(copies()).toEqual([]);
+    expect(view.getTextarea().value).toBe('');
+    expect(load(KEY)).toBe('');
+
+    typeAndSend(view, 'resent and given up');
+    await act(async () => {});
+    act(() => sends[1].modelOptions.onNotTaken?.());
+    expect(view.getTextarea().value).toBe('resent and given up');
+    expect(load(KEY)).toBe('resent and given up');
+    expect(copies()).toEqual([]);
+    view.unmount();
+  });
+
+  /** A send the test settles by hand; `returned` has the host take a refusal back. */
+  const heldSends = (returned = false) => {
+    const resolvers: Array<(v: boolean) => void> = [];
+    const onSend = vi.fn<ChatInputProps['onSend']>().mockImplementation(
+      (send) => new Promise<boolean>((resolve) => {
+        resolvers.push((v: boolean) => {
+          if (v === false && returned) send.modelOptions.onReturnedUnsent?.();
+          resolve(v);
+        });
+      }),
+    );
+    return { onSend, resolvers };
+  };
+  const QUOTER = { kind: 'message', speaker: 'Analyst' } as const;
+
+  it('a send from a session left behind that fails goes back to that session\'s draft, once', async () => {
+    const A = 'thread:t-left';
+    const { onSend, resolvers } = heldSends();
+    const view = renderComposer({ draftKey: A, onSend }, { userId: 'u-1' });
+    typeAndSend(view, 'asked in A');
+    view.rerenderComposer({ draftKey: null });
+    view.rerenderComposer({ draftKey: 'thread:t-other' });
+
+    await act(async () => { resolvers[0](false); });
+    expect(view.getTextarea().value).toBe('');
+    expect(load(A)).toBe('asked in A');
+    expect(loadInFlightCopies(A, 'u-1')).toEqual([]);
+
+    view.rerenderComposer({ draftKey: null });
+    view.rerenderComposer({ draftKey: A });
+    expect(view.getTextarea().value).toBe('asked in A');
+    expect(screen.queryByTestId('in-flight-draft-notice')).toBeNull();
+    view.unmount();
+  });
+
+  it('a late failure keeps the draft written since, quote included, beside the sent words', async () => {
+    const A = 'thread:t-late';
+    const { onSend, resolvers } = heldSends();
+    const ref = createRef<ChatInputHandle>();
+    const view = renderComposer({ draftKey: A, onSend }, { userId: 'u-1', ref });
+    typeAndSend(view, 'first words');
+    act(() => {
+      ref.current!.addContext({ kind: 'quote', snippet: 'Revenue held up', from: QUOTER });
+    });
+    fireEvent.change(view.getTextarea(), {
+      target: { value: `${view.getTextarea().value} follow-up`, selectionStart: view.getTextarea().value.length + 10 },
+    });
+    view.rerenderComposer({ draftKey: null });
+
+    await act(async () => { resolvers[0](false); });
+    const stored = storedDraft(A);
+    expect(stored.text?.startsWith('first words\n\n')).toBe(true);
+    expect(stored.text).toContain('follow-up');
+    expect(stored.quotes?.map((q) => q.snippet)).toEqual(['Revenue held up']);
+    expect(loadInFlightCopies(A, 'u-1')).toEqual([]);
+    view.unmount();
+  });
+
+  it('several sends refused during a composition come back after it ends, each once', async () => {
+    const { onSend, resolvers } = heldSends();
+    const view = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
+    typeAndSend(view, 'one');
+    typeAndSend(view, 'two');
+    expect(copies()).toEqual(['one', 'two']);
+
+    fireEvent.compositionStart(view.getTextarea());
+    fireEvent.change(view.getTextarea(), { target: { value: 'ni', selectionStart: 2 } });
+    await act(async () => { resolvers[0](false); });
+    await act(async () => { resolvers[1](false); });
+    expect(view.getTextarea().value).toBe('ni');
+
+    fireEvent.change(view.getTextarea(), { target: { value: '你', selectionStart: 1 } });
+    fireEvent.compositionEnd(view.getTextarea());
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    const box = view.getTextarea().value;
+    expect(box.split('one').length - 1).toBe(1);
+    expect(box.split('two').length - 1).toBe(1);
+    expect(box.split('你').length - 1).toBe(1);
+    expect(load(KEY)).toBe(box);
+    expect(copies()).toEqual([]);
+    view.unmount();
+  });
+
+  it('keeps the draft while the send\'s own copy cannot be stored, until the send settles', async () => {
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key.startsWith('dalton.chatInFlight')) throw new DOMException('full', 'QuotaExceededError');
+      setItem.call(this, key, value);
+    });
+    const { onSend, resolvers } = heldSends();
+    const view = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
+    typeAndSend(view, 'nowhere to keep it');
+    expect(view.getTextarea().value).toBe('');
+    expect(copies()).toEqual([]);
+    expect(load(KEY)).toBe('nowhere to keep it');
+
+    await act(async () => { resolvers[0](true); });
+    expect(load(KEY)).toBe('');
+    view.unmount();
+  });
+
+  it('keeps the send\'s copy when the refused words cannot be stored in the draft', async () => {
+    const { onSend, resolvers } = heldSends();
+    const view = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
+    typeAndSend(view, 'store refuses this');
+    expect(copies()).toEqual(['store refuses this']);
+
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      // Upstream's store sits under the signed-in user's prefix.
+      if (key.endsWith('composerDrafts')) throw new DOMException('full', 'QuotaExceededError');
+      setItem.call(this, key, value);
+    });
+    await act(async () => { resolvers[0](false); });
+    expect(view.getTextarea().value).toBe('store refuses this');
+    expect(copies()).toEqual(['store refuses this']);
+    view.unmount();
+  });
+
+  it('a send the host takes back while its view is hidden keeps its copy until the host hands it back', async () => {
+    const { onSend, resolvers } = heldSends(true);
+    const ref = createRef<ChatInputHandle>();
+    const view = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1', ref });
+    typeAndSend(view, 'taken back hidden');
+    const sent = onSend.mock.calls[0][0];
+    view.rerenderComposer({ draftKey: null });
+
+    await act(async () => { resolvers[0](false); });
+    expect(copies()).toEqual(['taken back hidden']);
+
+    view.rerenderComposer({ draftKey: KEY });
+    expect(screen.queryByTestId('in-flight-draft-notice')).toBeNull();
+    act(() => { ref.current!.giveBack(sent.text, sent.files); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(view.getTextarea().value).toBe('taken back hidden');
+    expect(load(KEY)).toBe('taken back hidden');
+    expect(copies()).toEqual([]);
+    view.unmount();
+  });
+
+  it('a new chat\'s first send keeps its copy under the thread named after the box let go', () => {
+    const NEW = 'new:ws-gap';
+    const THREAD = 'thread:t-gap';
+    const onSend = vi.fn<ChatInputProps['onSend']>().mockReturnValue(new Promise<boolean>(() => {}));
+    const view = renderComposer({ draftKey: NEW, onSend }, { userId: 'u-1' });
+    typeAndSend(view, 'first message');
+    view.rerenderComposer({ draftKey: null });
+    view.rerenderComposer({ draftKey: THREAD });
+    expect(loadInFlightCopies(NEW, 'u-1')).toEqual([]);
+    expect(loadInFlightCopies(THREAD, 'u-1').map((c) => c.text)).toEqual(['first message']);
+    view.unmount();
+  });
+
+  it('a send settled after another storage account signs in stays the sender\'s', async () => {
+    const { onSend, resolvers } = heldSends();
+    const view = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
+    typeAndSend(view, 'belongs to u-1');
+    typeAndSend(view, 'also u-1');
+    storageWho.current = 'someone-else';
+    try {
+      await act(async () => { resolvers[0](false); });
+      expect(view.getTextarea().value).not.toContain('belongs to u-1');
+      // An acceptance arriving now deletes nothing either.
+      act(() => onSend.mock.calls[1][0].modelOptions.onAccepted?.());
+      expect(copies()).toEqual(['belongs to u-1', 'also u-1']);
+    } finally {
+      storageWho.current = null;
+    }
+    view.unmount();
+  });
+
+  it('a send of files alone clears its draft as it goes, as upstream does', async () => {
+    mockUploadAttachment.mockResolvedValue('att-only');
+    const onSend = vi.fn<ChatInputProps['onSend']>().mockReturnValue(new Promise<boolean>(() => {}));
+    const view = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
+    const input = view.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    fireEvent.change(input, { target: { files: [new File(['x'], 'only.txt', { type: 'text/plain' })] } });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await waitFor(() => expect(storedDraft(KEY).files).toEqual(['only.txt']));
+
+    fireEvent.click(screen.getByLabelText('Send message'));
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(readDraft(KEY)).toBeNull();
+    expect(copies()).toEqual([]);
+    view.unmount();
+  });
+
+  it('a late failure from a composer since unmounted joins the draft written in its place, not its old box', async () => {
+    // The market panel's way: each conversation mounts its own composer.
+    const A = 'thread:t-remount-a';
+    const { onSend, resolvers } = heldSends();
+    const first = renderComposer({ draftKey: A, onSend }, { userId: 'u-1' });
+    typeAndSend(first, 'sent from A');
+    fireEvent.change(first.getTextarea(), { target: { value: 'old box text', selectionStart: 12 } });
+    first.unmount();
+
+    const other = renderComposer({ draftKey: 'thread:t-remount-b' }, { userId: 'u-1' });
+    other.unmount();
+
+    const back = renderComposer({ draftKey: A }, { userId: 'u-1' });
+    fireEvent.change(back.getTextarea(), { target: { value: 'new draft in A', selectionStart: 14 } });
+
+    await act(async () => { resolvers[0](false); });
+    expect(load(A)).toBe('sent from A\n\nnew draft in A');
+    expect(loadInFlightCopies(A, 'u-1')).toEqual([]);
+    back.unmount();
+  });
+
+  it('writes made while a send\'s copy cannot be stored still save', async () => {
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key.startsWith('dalton.chatInFlight')) throw new DOMException('full', 'QuotaExceededError');
+      setItem.call(this, key, value);
+    });
+    const onSend = vi.fn<ChatInputProps['onSend']>().mockReturnValue(new Promise<boolean>(() => {}));
+    const view = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
+    typeAndSend(view, 'held words');
+    expect(load(KEY)).toBe('held words');
+    fireEvent.change(view.getTextarea(), { target: { value: 'next one', selectionStart: 8 } });
+    expect(load(KEY)).toBe('next one');
+    view.unmount();
+  });
+
+  describe('a composition open as the view is hidden', () => {
+    const compose = (el: HTMLTextAreaElement, value: string) => {
+      fireEvent.compositionStart(el);
+      fireEvent.change(el, { target: { value, selectionStart: value.length } });
+    };
+
+    it('text handed back during it joins the draft the view left, not an emptied box', () => {
+      const A = 'thread:ime-hidden-give';
+      const ref = createRef<ChatInputHandle>();
+      const view = renderComposer({ draftKey: A }, { userId: 'u-1', ref });
+      fireEvent.change(view.getTextarea(), { target: { value: 'typed so far', selectionStart: 12 } });
+      compose(view.getTextarea(), 'typed so far x');
+      act(() => { ref.current!.giveBack('returned steer'); });
+
+      view.rerenderComposer({ draftKey: null });
+      expect(load(A)).toBe('typed so far x\n\nreturned steer');
+      view.unmount();
+    });
+
+    it('a send refused during it joins the draft the view left, not an emptied box', async () => {
+      const A = 'thread:ime-hidden-send';
+      const { onSend, resolvers } = heldSends();
+      const view = renderComposer({ draftKey: A, onSend }, { userId: 'u-1' });
+      typeAndSend(view, 'sent words');
+      compose(view.getTextarea(), '正在输入');
+      await act(async () => { resolvers[0](false); });
+      expect(view.getTextarea().value).toBe('正在输入');
+
+      view.rerenderComposer({ draftKey: null });
+      expect(load(A)).toBe('sent words\n\n正在输入');
+      expect(loadInFlightCopies(A, 'u-1')).toEqual([]);
+      view.unmount();
+    });
+  });
+
+  it('names the draft\'s files whose bytes did not come back', async () => {
+    scheduleDraftSave(KEY, {
+      text: 'see the deck',
+      mentions: [],
+      commands: [],
+      files: [{ id: 'gone-1', name: 'big-deck.pdf', type: 'application/pdf', mime: 'application/pdf', size: 80 * 1024 * 1024, lastModified: 1 }],
+    });
+    flushDrafts();
+    const view = renderComposer({ draftKey: KEY }, { userId: 'u-1' });
+    expect(view.getTextarea().value).toBe('see the deck');
+    const notice = await screen.findByTestId('attachments-lost-notice');
+    expect(notice.textContent).toContain('big-deck.pdf');
+    view.unmount();
   });
 });

@@ -20,6 +20,7 @@ import { ConversationConfigSchema } from '../framework/configSchemas';
 import type { WidgetRenderProps } from '../types';
 import './ConversationWidget.css';
 import { STAGGER } from '@/lib/motion';
+import { draftKeys } from '@/lib/composerDrafts';
 
 type ConversationConfig = Record<string, never>;
 
@@ -156,8 +157,7 @@ function ConversationWidget({ instance }: WidgetRenderProps<ConversationConfig>)
           }}
         >
           <ChatInput
-            // DALTON-HOOK(composer-drafts): persist dashboard conversation widget draft per workspace or fallback key
-            draftKey={selectedWorkspaceId ? `ws:${selectedWorkspaceId}:new` : 'dashboard:new'}
+            draftKey={draftKeys.dashboard}
             onSend={({ message, files, commands, modelOptions }) => handleSend(message, files, commands, modelOptions)}
             disabled={isLoading}
             scope={scope}

@@ -116,7 +116,7 @@ describe('useFileAttachments', () => {
     expect(result.current.attachedFiles[0].upload).toEqual({ status: 'uploading', percent: null });
 
     await act(async () => { sends[0].resolve(ready('att-1')); });
-    expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-1' });
+    expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-1', readyAt: expect.any(Number) });
     expect(result.current.uploadingCount).toBe(0);
     expect(reloadHeld()).toBe(false);
     expect(discard).not.toHaveBeenCalled();
@@ -145,7 +145,7 @@ describe('useFileAttachments', () => {
     expect(result.current.attachedFiles[0].upload).toEqual({ status: 'uploading', percent: 0 });
     await flush();
     await act(async () => { sends[1].resolve(ready('att-2')); });
-    expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-2' });
+    expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-2', readyAt: expect.any(Number) });
     expect(result.current.failedCount).toBe(0);
   });
 
@@ -205,8 +205,8 @@ describe('useFileAttachments', () => {
     act(() => result.current.restoreFiles(back));
     expect(result.current.attachedFiles).toHaveLength(MAX_FILES);
     expect(result.current.attachedFiles.slice(MAX_FILES - 2).map((f) => f.upload)).toEqual([
-      { status: 'ready', attachmentId: 'att-x' },
-      { status: 'ready', attachmentId: 'att-y' },
+      { status: 'ready', attachmentId: 'att-x', readyAt: expect.any(Number) },
+      { status: 'ready', attachmentId: 'att-y', readyAt: expect.any(Number) },
     ]);
     expect(discard).toHaveBeenCalledExactlyOnceWith('att-z');
   });
@@ -226,7 +226,7 @@ describe('useFileAttachments', () => {
 
     begin.mockClear();
     act(() => result.current.restoreFiles(taken));
-    expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-1' });
+    expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-1', readyAt: expect.any(Number) });
     expect(begin).not.toHaveBeenCalled();
   });
 
@@ -245,11 +245,11 @@ describe('useFileAttachments', () => {
       await flush();
       expect(sends).toHaveLength(2);
       // Still ready on the copy the server holds, while the new one goes.
-      expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-1' });
+      expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-1', readyAt: expect.any(Number) });
       expect(result.current.uploadingCount).toBe(0);
 
       await act(async () => { sends[1].resolve(ready('att-2')); });
-      expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-2' });
+      expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-2', readyAt: expect.any(Number) });
       expect(discard).toHaveBeenCalledExactlyOnceWith('att-1');
     } finally {
       vi.useRealTimers();
@@ -324,7 +324,7 @@ describe('useFileAttachments', () => {
       await act(() => vi.advanceTimersByTimeAsync(1000));
       await flush();
       expect(sends).toHaveLength(1);
-      expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-x' });
+      expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-x', readyAt: expect.any(Number) });
     } finally {
       vi.useRealTimers();
     }
@@ -360,7 +360,7 @@ describe('useFileAttachments', () => {
     // Only the large file is checked; the small one the server copies anywhere.
     expect(check).toHaveBeenCalledTimes(1);
     expect(check).toHaveBeenCalledWith('att-big', 'ws-home');
-    expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-1' });
+    expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-1', readyAt: expect.any(Number) });
     expect(discard).toHaveBeenCalledWith('att-big');
     expect(result.current.attachedFiles[1].upload).toEqual({
       status: 'failed',
@@ -387,8 +387,21 @@ describe('useFileAttachments', () => {
     rerender({ workspaceId: 'ws-b' });
     await flush();
     expect(check).toHaveBeenLastCalledWith('att-1', 'ws-b');
-    expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-1' });
+    expect(result.current.attachedFiles[0].upload).toEqual({ status: 'ready', attachmentId: 'att-1', readyAt: expect.any(Number) });
     expect(discard).not.toHaveBeenCalled();
+  });
+
+  // DALTON-HOOK(composer-drafts): a restored file uploads staged or in chunks by the same budget as when first added
+  it('restores files without a server copy staged while they fit the staged budget, the rest in chunks', () => {
+    heldRelay();
+    const sized = (name: string) => {
+      const f = csv(name);
+      Object.defineProperty(f, 'size', { value: 25 * 1024 * 1024 });
+      return f;
+    };
+    const { result } = renderHook(() => useFileAttachments({ workspaceId: 'ws-a' }));
+    act(() => result.current.restoreFiles(['a.csv', 'b.csv', 'c.csv'].map((name) => ({ file: sized(name), type: 'text/csv' }))));
+    expect(result.current.attachedFiles.map((f) => Boolean(f.uploadWorkspaceKey))).toEqual([false, false, true]);
   });
 
   it('takes no files while disabled', () => {

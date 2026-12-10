@@ -823,10 +823,10 @@ function MarketViewInner() {
             )}
             <ChatInput
               ref={mobileChatInputRef}
-              // DALTON-HOOK(composer-drafts): persist draft for main market view mobile
-              // composer and keep it open while the send's outcome is unknown —
-              // upstream closes unconditionally, a refused send restores the text.
-              draftKey="market:main"
+              draftKey={draftKeys.market}
+              // DALTON-HOOK(composer-drafts): keep the composer open while the
+              // send's outcome is unknown — upstream closes unconditionally, a
+              // refused send restores the text.
               onSend={async (send: ComposerSend) => {
                 const sent = await handleSendMessage(
                   send.message,

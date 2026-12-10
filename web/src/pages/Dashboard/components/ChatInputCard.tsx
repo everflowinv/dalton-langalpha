@@ -6,6 +6,7 @@ import { useChatInput } from '../hooks/useChatInput';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { MobileFabChat } from '@/components/ui/mobile-fab-chat';
 import { staggerDelay } from '@/lib/motion';
+import { draftKeys } from '@/lib/composerDrafts';
 
 /**
  * Floating chat input wrapper for dashboard.
@@ -56,9 +57,6 @@ function ChatInputCard() {
     return result;
   };
 
-  // DALTON-HOOK(composer-drafts): persist dashboard composer draft per selected workspace or fallback key
-  const draftKey = selectedWorkspaceId ? `ws:${selectedWorkspaceId}:new` : 'dashboard:new';
-
   if (isMobile) {
     return (
       <MobileFabChat
@@ -71,8 +69,7 @@ function ChatInputCard() {
         <div className="dashboard-floating-chat">
           <ChatInput
             ref={chatInputRef}
-            // DALTON-HOOK(composer-drafts): persist dashboard mobile composer draft
-            draftKey={draftKey}
+            draftKey={draftKeys.dashboard}
             onSend={handleMobileSend}
             disabled={isLoading}
             scope={scope}
@@ -125,8 +122,7 @@ function ChatInputCard() {
         >
           <ChatInput
             ref={chatInputRef}
-            // DALTON-HOOK(composer-drafts): persist dashboard desktop composer draft
-            draftKey={draftKey}
+            draftKey={draftKeys.dashboard}
             onSend={sendComposer}
             disabled={isLoading}
             scope={scope}
