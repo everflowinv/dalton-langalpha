@@ -2150,20 +2150,12 @@ async def ensure_team_catalog_loaded_for_deployment_credentials() -> Any | None:
       rather than falling back to the factory catalog and re-exposing delisted providers.
     """
     from src.dalton.database.team_model_catalog import is_conversation_db_pool_open
-    from src.dalton.llm.overlay import (
-        _has_disk_overlay_test_override,
-        _in_upstream_raw_manifest_test,
-    )
     from src.dalton.services.team_model_catalog.compiled import (
         confirmed_catalog,
     )
     from src.llms.llm import LLM
 
-    if (
-        _is_llm_get_model_config_overridden(LLM)
-        or _in_upstream_raw_manifest_test()
-        or _has_disk_overlay_test_override()
-    ):
+    if _is_llm_get_model_config_overridden(LLM):
         return None
     if not is_conversation_db_pool_open():
         return None

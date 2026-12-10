@@ -287,12 +287,10 @@ def find_model_pricing(  # DALTON-HOOK(llm-overlay)
 
     # DALTON-HOOK(team-model-catalog): unified subscription billing check before searching cash cards
     # so provider-level AND model-level dalton_meta.billing="subscription" agree between live & snapshot
-    # pricing (preserving z-ai-cn-coding explicit $0.0 manifest cards, upstream raw-manifest tests,
-    # and upstream OAuth parent list-rate inheritance when called without model_key).
-    from src.dalton.llm.overlay import _in_upstream_raw_manifest_test
+    # pricing (preserving z-ai-cn-coding explicit $0.0 manifest cards and upstream OAuth parent
+    # list-rate inheritance when called without model_key).
     from src.dalton.services.team_model_catalog.billing import resolve_model_billing
 
-    in_raw_manifest_test = _in_upstream_raw_manifest_test()
     resolved_prov_for_billing = provider
     if not resolved_prov_for_billing and model_config is not None:
         exact_cfg = (getattr(model_config, "llm_config", None) or {}).get(model_key or model_name)
@@ -305,7 +303,7 @@ def find_model_pricing(  # DALTON-HOOK(llm-overlay)
         "grok-oauth",
     )
     is_zai_coding = resolved_prov_for_billing == "z-ai-cn-coding"
-    if not in_raw_manifest_test and not is_upstream_oauth_parent_lookup:
+    if not is_upstream_oauth_parent_lookup:
         is_sub_route = (
             resolve_model_billing(
                 model_key=model_key,
@@ -448,10 +446,6 @@ def find_model_pricing(  # DALTON-HOOK(llm-overlay)
             f"Subscription model {safe_name} (provider: {resolved_prov_for_billing!r}) has no per-token "
             "pricing card; billed by subscription."
         )
-        from src.dalton.llm.overlay import _in_upstream_raw_manifest_test
-
-        if _in_upstream_raw_manifest_test():
-            return None
         return {"pricing_type": "subscription"}
 
     # STEP 4: Not found - log comprehensive warning once per (model, provider) per process.

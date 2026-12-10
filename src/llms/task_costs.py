@@ -190,14 +190,11 @@ def _active_task_costs() -> Optional[TaskCosts]:
     if TASK_COSTS_PATH != _DEFAULT_TASK_COSTS_PATH or _read_json is not _DEFAULT_READ_JSON:
         return _shipped()
     try:
-        from src.dalton.llm.overlay import _in_upstream_raw_manifest_test
+        from src.dalton.services.team_model_catalog.compiled import current_catalog
 
-        if not _in_upstream_raw_manifest_test():
-            from src.dalton.services.team_model_catalog.compiled import current_catalog
-
-            compiled = current_catalog()
-            if compiled is not None and compiled.task_costs is not None:
-                return compiled.task_costs
+        compiled = current_catalog()
+        if compiled is not None and compiled.task_costs is not None:
+            return compiled.task_costs
     except Exception:
         pass
     return _shipped()

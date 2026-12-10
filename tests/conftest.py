@@ -406,3 +406,21 @@ def sample_thread_dict():
         return data
 
     return _make
+
+
+# DALTON-HOOK(llm-overlay): upstream manifest tests declare they want the raw
+# models.json / providers.json, without the Dalton overlay merged into
+# ``ModelConfig()``. Module scope, so a module-scoped fixture can depend on it.
+@pytest.fixture(scope="module")
+def upstream_manifest_only():
+    from unittest.mock import create_autospec
+
+    from src.dalton.llm import overlay as overlay_mod
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            overlay_mod,
+            "apply_model_overlay",
+            create_autospec(overlay_mod.apply_model_overlay, return_value=None),
+        )
+        yield
