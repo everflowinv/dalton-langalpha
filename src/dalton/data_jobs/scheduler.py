@@ -5907,7 +5907,7 @@ async def _complete_confirmed_delivery_writeback(
 ) -> str:
     """Write this run's snapshotted state. Never sends the original notification.
 
-    An ETF Discord mirror is a separate gateway send to the snapshotted targets.
+    A Discord mirror is a separate gateway send to the snapshotted targets.
     File failures and mirror failures return ``failed`` so the scan can retry.
     A superseded ai-chain file is ``done`` inside ``apply`` and is not retried.
     """
@@ -5930,7 +5930,7 @@ async def _complete_confirmed_delivery_writeback(
                 or str(posted.get("status") or "") != "sent"
             ):
                 detail = posted.get("error") if isinstance(posted, Mapping) else posted
-                raise RuntimeError(f"etf discord mirror failed: {detail}")
+                raise RuntimeError(f"discord mirror send failed: {detail}")
         return "done"
     except Exception as writeback_exc:
         logger.warning(

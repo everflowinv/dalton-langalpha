@@ -35,7 +35,7 @@
 | `monitor_failure_state_dir` | 数据目录下的相对路径 \| `null`（默认） | 面板发布失败时，从这个目录的 `index_meta.json`、`status.json` 读出数据日期与失败原因，补进失败提示 |
 | `message_builder` | 拼装器名 \| `null`（默认） | 把运行输出拼成要发的消息。核心提供 `"plain_text"`、`"announce_stdout"`（`src/dalton/data_jobs/batch3_messages.py:MESSAGE_BUILDERS`）；部署在清单旁的 `builders.py` 里登记自己的拼装器和发送后写回（`MESSAGE_BUILDERS`、`DELIVERY_WRITEBACKS`），核心按文件路径加载并合并。留空时按 `payload_source` 取到的内容原样发送 |
 | `message_target` | `{channel: "discord" \| "feishu", env: <设置名>}` \| `null` | 拼好的消息发到哪：`env` 写保存目标编号的设置名，取值依次读环境变量、工作区 `config/data_tasks.env`、部署默认值 `everflow_defaults.yaml` |
-| `discord_mirror` | 布尔（默认 `false`） | 主消息发出后，再把本次运行快照里的 Discord 副本（`writeback/etf_mirror.json`）发到快照记录的目标 |
+| `discord_mirror` | 运行目录下的相对路径 \| `null`（默认） | 写上部署写回（`DELIVERY_WRITEBACKS`）记下的 Discord 副本快照路径（如 `writeback/<名字>.json`）后，主消息发出时再把这份副本发到快照记录的目标；留空时只发主消息 |
 
 清单顶层还有三个字段：
 
