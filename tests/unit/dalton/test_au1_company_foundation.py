@@ -66,6 +66,7 @@ from src.server.models.automation import (
 from src.server.services import cli_tokens
 from src.server.services.automations import lifecycle as lifecycle_mod
 from src.server.utils import api as api_utils
+from tests.fakes.db_conn import install_fake_pool_connection
 
 D035_PATH = (
     Path(__file__).resolve().parents[3]
@@ -876,6 +877,7 @@ def test_classify_automation_scope_positive_and_negative_matrix() -> None:
 async def test_creation_entrypoints_refuse_company_smuggling_and_compute_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    install_fake_pool_connection(monkeypatch)
     # Model-level refusal of client-supplied scope="company" or system user_id
     with pytest.raises( ValueError, match="company scope" ):
         AutomationCreate.model_validate(

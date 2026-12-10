@@ -8,7 +8,15 @@ import pytest
 
 from src.config import env
 from src.tools.messaging import tools as messaging
+from tests.fakes.db_conn import install_fake_pool_connection
 from tests.unit.server.services.automations._check_target import FakeCheckTarget
+
+
+# DALTON-HOOK(team-model-catalog): create / update open their own transaction for the
+# catalog lock when no connection is passed; give them a fake pool connection.
+@pytest.fixture(autouse=True)
+def _fake_pool_connection(monkeypatch) -> None:
+    install_fake_pool_connection(monkeypatch)
 
 
 @pytest.fixture(autouse=True)

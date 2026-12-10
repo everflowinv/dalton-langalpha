@@ -28,7 +28,6 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional
-from unittest.mock import NonCallableMock
 from uuid import uuid4
 
 from psycopg.errors import UndefinedTable
@@ -123,12 +122,6 @@ def _is_undefined_table(exc: BaseException) -> bool:
 
 def _is_pool_unopened_error(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and "pool" in str(exc).lower()
-
-
-def _is_real_db_conn(conn: Any) -> bool:
-    if conn is None or isinstance(conn, NonCallableMock):
-        return False
-    return hasattr(conn, "info") or hasattr(conn, "pgconn")
 
 
 @asynccontextmanager
@@ -247,7 +240,6 @@ async def is_draining_in_txn(
     conn: Any,
     *,
     target: Optional[str] = None,
-    force_check: bool = False,
 ) -> bool:
     """Acquire shared xact advisory lock and check drain state inside caller's open transaction.
 
@@ -258,9 +250,6 @@ async def is_draining_in_txn(
     in a ``SAVEPOINT`` so a missing table (42P01 during first rollout before
     ``d066``) returns ``False`` without aborting the caller's transaction.
     """
-    if not force_check and not _is_real_db_conn(conn):
-        return False
-
     targets = _effective_targets(target)
     async with conn.cursor() as cur:
         for t in targets:
@@ -685,8 +674,6 @@ async def is_backend_draining(
     targets = _effective_targets(target)
     try:
         async with _borrow_conn(conn) as active_conn:
-            if conn is None and not _is_real_db_conn(active_conn):
-                return False
             try:
                 async with active_conn.cursor() as cur:
                     if now is not None:
