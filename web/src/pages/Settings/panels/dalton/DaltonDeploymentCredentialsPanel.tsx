@@ -203,31 +203,6 @@ const GATEWAY_HINT_KEYS: ReadonlySet<string> = new Set([
   DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY,
 ]);
 
-const SEARCH_ENGINE_ITEMS: ReadonlyArray<{ key: string; target: ProbeTarget }> = [
-  { key: TAVILY_API_KEY, target: 'tavily' },
-  { key: SERPER_API_KEY, target: 'serper' },
-  { key: EXA_API_KEY, target: 'exa' },
-  { key: BOCHA_API_KEY, target: 'bocha' },
-  { key: PARALLEL_API_KEY, target: 'parallel' },
-];
-
-const CLOUD_SANDBOX_ITEMS: ReadonlyArray<{
-  provider: CloudSandboxProvider;
-  key: string;
-  target: ProbeTarget;
-}> = [
-  { provider: 'daytona', key: DAYTONA_API_KEY, target: 'daytona' },
-  { provider: 'e2b', key: E2B_API_KEY, target: 'e2b' },
-];
-
-const GENERAL_POLICY_TEXT_KEYS: readonly string[] = [
-  BRAND_NAME_KEY,
-  DALTON_TIMEZONE_KEY,
-  DALTON_INVITE_EMAIL_DOMAIN_KEY,
-  DALTON_DISABLED_PROVIDERS_KEY,
-  DALTON_ASSIST_FALLBACK_MODEL_KEY,
-];
-
 const GENERAL_POLICY_TOGGLE_KEYS: readonly string[] = [
   DALTON_BUDGET_GATE_KEY,
   DALTON_ARTIFACT_PUBLISHING_ENABLED_KEY,
@@ -375,16 +350,273 @@ const GROUP_TO_PROBE_TARGET: Partial<Record<StaticEditableGroup, StaticProbeTarg
   whisper_asr: 'whisper_asr',
 };
 
-const SINGLE_KEY_PROBE_KEY: Partial<Record<StaticProbeTarget, string>> = {
-  fmp: FMP_API_KEY,
-  tavily: TAVILY_API_KEY,
-  serper: SERPER_API_KEY,
-  exa: EXA_API_KEY,
-  bocha: BOCHA_API_KEY,
-  parallel: PARALLEL_API_KEY,
-  daytona: DAYTONA_API_KEY,
-  e2b: E2B_API_KEY,
+/**
+ * How a key's draft goes into a save or a connectivity test (keys not listed are secrets):
+ * - `secret`: the trimmed draft once one is typed; a blank input sends nothing, so the
+ *   stored value stays.
+ * - `pairedId`: the trimmed draft, or null while nothing is stored, so an incomplete pair
+ *   gets a clear verdict.
+ * - `current`: the trimmed draft or stored value, or null while nothing is stored.
+ * - `touched`: once edited, the trimmed draft, or null when emptied.
+ * - `touchedFlag`: once edited, `'true'` or `'false'`.
+ * - `setting`: always sent, the trimmed draft or stored value, or null to restore the default.
+ */
+type DraftRule = 'secret' | 'pairedId' | 'current' | 'touched' | 'touchedFlag' | 'setting';
+
+const DRAFT_RULES: Readonly<Record<string, DraftRule>> = {
+  [GOOGLE_ID_KEY]: 'pairedId',
+  [FEISHU_APP_ID_KEY]: 'pairedId',
+  [SEC_USER_AGENT_KEY]: 'setting',
+  [SANDBOX_PROVIDER_KEY]: 'setting',
+  [BRAND_NAME_KEY]: 'setting',
+  [DALTON_TIMEZONE_KEY]: 'setting',
+  [DALTON_INVITE_EMAIL_DOMAIN_KEY]: 'setting',
+  [DALTON_DISABLED_PROVIDERS_KEY]: 'setting',
+  [DALTON_ASSIST_FALLBACK_MODEL_KEY]: 'setting',
+  [FEISHU_SEND_CARD_TIMEOUT_S_KEY]: 'setting',
+  [DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY]: 'setting',
+  [WEB_BASE_URL_KEY]: 'setting',
+  [APNS_KEY_ID_KEY]: 'current',
+  [APNS_TEAM_ID_KEY]: 'current',
+  [APNS_BUNDLE_IDS_KEY]: 'current',
+  [DALTON_DISCORD_APPLICATION_ID_KEY]: 'touched',
+  [DALTON_EMBEDDING_PROVIDER_KEY]: 'touched',
+  [DALTON_EMBEDDING_MODEL_KEY]: 'touched',
+  [DALTON_EMBEDDING_API_MODEL_KEY]: 'touched',
+  [DALTON_EMBEDDING_DIMENSIONS_KEY]: 'touched',
+  [DALTON_EMBEDDING_TASK_TYPE_DOC_KEY]: 'touched',
+  [DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY]: 'touched',
+  [DALTON_EMBED_MAX_CONCURRENCY_KEY]: 'touched',
+  [DALTON_WHISPER_MODEL_KEY]: 'touched',
+  [DALTON_WHISPER_RESPONSE_FORMAT_KEY]: 'touched',
+  [DALTON_WHISPER_ALLOW_NO_AUTH_KEY]: 'touchedFlag',
 };
+
+/** One single-key row: a secret (save, test, clear) or a setting (save, restore default). */
+interface FieldRow {
+  key: string;
+  kind: 'secret' | 'setting';
+  group: EditableGroup;
+  /** Probe target of a secret row when it differs from its group. */
+  probe?: ProbeTarget;
+  layout: RowLayout;
+  testId: string;
+  /** Suffix of the input id after the panel's base id; the key when absent. */
+  inputId?: string;
+  /** Test id of the dot source badge; setting rows always show one. */
+  sourceBadge?: string;
+  envHint?: string;
+  /** Name the env alias that locks the field, in the badge and the hint. */
+  namesEnvAlias?: boolean;
+  /** Show where web search routes this provider. */
+  routeBadge?: boolean;
+  /** A cloud sandbox key: confirm before rotating under live computers, keep while required. */
+  cloudProvider?: CloudSandboxProvider;
+  inputType?: 'text' | 'url';
+  inputWidth?: string;
+  placeholder?: string;
+  /** Catalog key of the line under the row. */
+  noteKey?: string;
+  hintTestId?: boolean;
+  /** Shown only while this channel is on; the row falls back to these labels when the
+   *  server left the field out because the channel was off when it read. */
+  channel?: {
+    on: 'gateway' | 'feishu' | 'weixin';
+    labelZh: string;
+    labelEn: string;
+    inputKind: DeploymentSettingField['input_kind'];
+    requiresRestart?: DeploymentSettingField['requires_restart'];
+  };
+}
+
+type RowLayout = 'stacked' | 'boxed' | 'plain' | 'compact';
+
+const ROW_HEADER = 'flex flex-wrap items-center justify-between';
+const ROW_LABEL_PRIMARY = 'text-xs font-medium text-[var(--color-text-primary)]';
+
+const ROW_LAYOUTS: Record<RowLayout, { wrapper: string; header: string; label: string }> = {
+  stacked: { wrapper: 'space-y-2.5', header: `${ROW_HEADER} gap-2`, label: ROW_LABEL_PRIMARY },
+  boxed: {
+    wrapper: 'space-y-2 rounded-md border border-[var(--color-border-muted)] p-3',
+    header: `${ROW_HEADER} gap-2`,
+    label: ROW_LABEL_PRIMARY,
+  },
+  plain: { wrapper: 'space-y-2', header: `${ROW_HEADER} gap-2`, label: ROW_LABEL_PRIMARY },
+  compact: {
+    wrapper: 'space-y-1.5',
+    header: `${ROW_HEADER} gap-1.5`,
+    label: 'text-xs font-medium text-[var(--color-text-secondary)]',
+  },
+};
+
+const SEC_ROW: FieldRow = {
+  key: SEC_USER_AGENT_KEY,
+  kind: 'setting',
+  group: 'sec_identity',
+  layout: 'stacked',
+  testId: 'sec-identity-section',
+  inputId: 'sec-ua',
+  sourceBadge: 'sec-identity-source-badge',
+  envHint: 'sec-identity-env-locked-notice',
+  namesEnvAlias: true,
+  placeholder: 'DaltonResearch sec-contact@example.com',
+  noteKey: 'settings:dalton.deploymentCredentials.secUserAgentHint',
+};
+
+const FMP_ROW: FieldRow = {
+  key: FMP_API_KEY,
+  kind: 'secret',
+  group: 'fmp',
+  layout: 'stacked',
+  testId: 'fmp-key-section',
+  inputId: 'fmp-key',
+  sourceBadge: 'fmp-source-badge',
+  envHint: 'fmp-env-locked-notice',
+};
+
+const searchRow = (key: string, group: StaticEditableGroup): FieldRow => ({
+  key,
+  kind: 'secret',
+  group,
+  layout: 'boxed',
+  testId: `search-provider-row-${key}`,
+  routeBadge: true,
+});
+
+const SEARCH_ROWS: readonly FieldRow[] = [
+  searchRow(TAVILY_API_KEY, 'tavily'),
+  searchRow(SERPER_API_KEY, 'serper'),
+  searchRow(EXA_API_KEY, 'exa'),
+  searchRow(BOCHA_API_KEY, 'bocha'),
+  searchRow(PARALLEL_API_KEY, 'parallel'),
+];
+
+const cloudRow = (key: string, provider: CloudSandboxProvider): FieldRow => ({
+  key,
+  kind: 'secret',
+  group: provider,
+  layout: 'boxed',
+  testId: `cloud-sandbox-row-${provider}`,
+  cloudProvider: provider,
+});
+
+const CLOUD_ROWS: readonly FieldRow[] = [
+  cloudRow(DAYTONA_API_KEY, 'daytona'),
+  cloudRow(E2B_API_KEY, 'e2b'),
+];
+
+const policyRow = (row: {
+  key: string;
+  group: StaticEditableGroup;
+  noteKey: string;
+}): FieldRow => ({
+  ...row,
+  kind: 'setting',
+  layout: 'plain',
+  testId: `general-policy-field-${row.key}`,
+  hintTestId: true,
+});
+
+const POLICY_ROWS: readonly FieldRow[] = [
+  policyRow({
+    key: BRAND_NAME_KEY,
+    group: 'brand_name',
+    noteKey: 'settings:dalton.deploymentCredentials.brandNameHint',
+  }),
+  policyRow({
+    key: DALTON_TIMEZONE_KEY,
+    group: 'timezone',
+    noteKey: 'settings:dalton.deploymentCredentials.timezoneHint',
+  }),
+  policyRow({
+    key: DALTON_INVITE_EMAIL_DOMAIN_KEY,
+    group: 'invite_domain',
+    noteKey: 'settings:dalton.deploymentCredentials.inviteEmailDomainHint',
+  }),
+  policyRow({
+    key: DALTON_DISABLED_PROVIDERS_KEY,
+    group: 'disabled_providers',
+    noteKey: 'settings:dalton.deploymentCredentials.disabledProvidersHint',
+  }),
+  policyRow({
+    key: DALTON_ASSIST_FALLBACK_MODEL_KEY,
+    group: 'assist_fallback',
+    noteKey: 'settings:dalton.deploymentCredentials.assistFallbackHint',
+  }),
+];
+
+/** Channel settings the backend reads at once (Card F, sub-section 2). */
+const CHANNEL_BACKEND_ROWS: readonly FieldRow[] = [
+  {
+    key: FEISHU_SEND_CARD_TIMEOUT_S_KEY,
+    kind: 'setting',
+    group: 'feishu_send_card_timeout',
+    layout: 'compact',
+    testId: `row-${FEISHU_SEND_CARD_TIMEOUT_S_KEY}`,
+    inputWidth: 'flex-1 min-w-[120px]',
+    placeholder: '15',
+    noteKey: 'settings:dalton.deploymentCredentials.feishuSendCardTimeoutHint',
+    channel: {
+      on: 'feishu',
+      labelZh: '飞书卡片发送超时（秒）',
+      labelEn: 'Feishu Send Card Timeout (seconds)',
+      inputKind: 'text',
+    },
+  },
+  {
+    key: DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY,
+    kind: 'setting',
+    group: 'weixin_max_accounts',
+    layout: 'compact',
+    testId: `row-${DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY}`,
+    inputWidth: 'flex-1 min-w-[120px]',
+    placeholder: '50',
+    noteKey: 'settings:dalton.deploymentCredentials.weixinMaxConcurrentAccountsHint',
+    channel: {
+      on: 'weixin',
+      labelZh: '微信最大并发账号数',
+      labelEn: 'Weixin Max Concurrent Accounts',
+      inputKind: 'text',
+    },
+  },
+];
+
+/** Gateway runtime settings (Card F, sub-section 4). */
+const CHANNEL_GATEWAY_ROWS: readonly FieldRow[] = [
+  {
+    key: WEB_BASE_URL_KEY,
+    kind: 'setting',
+    group: 'web_base_url',
+    layout: 'compact',
+    testId: `row-${WEB_BASE_URL_KEY}`,
+    inputType: 'url',
+    placeholder: 'https://app.example.com',
+    noteKey: 'settings:dalton.deploymentCredentials.webBaseUrlHint',
+    channel: {
+      on: 'gateway',
+      labelZh: '网关卡片跳转前端基址',
+      labelEn: 'Gateway Web Base URL',
+      inputKind: 'url',
+      requiresRestart: 'gateway_hint',
+    },
+  },
+];
+
+/** A dynamic fallback LLM key row (Card G, sub-section 1). */
+function llmRow(field: DeploymentSettingField): FieldRow {
+  const group = (field.credential_group ??
+    `${field.name.toLowerCase()}_llm`) as `${string}_llm`;
+  return {
+    key: field.name,
+    kind: 'secret',
+    group,
+    probe: (field.test_kind ?? group) as ProbeTarget,
+    layout: 'boxed',
+    testId: `llm-provider-row-${field.name}`,
+    sourceBadge: `source-badge-${field.name}`,
+    namesEnvAlias: true,
+  };
+}
 
 /**
  * Explicit registry of capability switch keys gated on Google redirect URI eligibility,
@@ -527,39 +759,6 @@ function resolveFieldPlaceholder(
   return emptyPlaceholder;
 }
 
-/**
- * Shared draft-to-payload resolver for both Save (`PUT`) and Connectivity Test (`POST /test`).
- *
- * - Non-empty drafts submit the trimmed replacement value.
- * - Blank secret inputs always omit the secret key (never sending `null`) so the backend
- *   validates against any stored ciphertext without clearing it.
- * - Blank non-secret ID inputs on unconfigured fields emit `null` so incomplete pairs
- *   surface clear validation verdicts.
- */
-function buildPairedGroupPayload(
-  idKey: string,
-  secretKey: string,
-  idField: DeploymentSettingField | undefined,
-  _secretField: DeploymentSettingField | undefined,
-  drafts: Readonly<Record<string, string>>,
-): Record<string, string | null> {
-  const values: Record<string, string | null> = {};
-  const idVal = (drafts[idKey] ?? '').trim();
-  const secretVal = (drafts[secretKey] ?? '').trim();
-
-  if (idVal) {
-    values[idKey] = idVal;
-  } else if (!idField?.configured) {
-    values[idKey] = null;
-  }
-
-  if (secretVal) {
-    values[secretKey] = secretVal;
-  }
-
-  return values;
-}
-
 function redirectReasonMessage(
   reason: string | null,
   t: (key: string) => string,
@@ -574,6 +773,159 @@ function redirectReasonMessage(
       return t('settings:dalton.deploymentCredentials.googleReasonHttpsRequired');
   }
 }
+
+/** Words for a refused save (422), by the first reason listed here that the refusal carries. */
+const SAVE_REFUSAL_WORDS: ReadonlyArray<{ reason: string; messageKey: string }> = [
+  {
+    reason: 'owner_disabled',
+    messageKey: 'settings:dalton.deploymentCredentials.errOwnerDisabled',
+  },
+  {
+    reason: 'transcription_prerequisites_missing',
+    messageKey: 'settings:dalton.deploymentCredentials.errTranscriptionPrereqMissing',
+  },
+  {
+    reason: 'invalid_embedding_provider',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidEmbeddingProvider',
+  },
+  {
+    reason: 'invalid_embedding_task_type',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidEmbeddingTaskType',
+  },
+  {
+    reason: 'invalid_embedding_config',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidEmbeddingConfig',
+  },
+  {
+    reason: 'gemini_custom_embedding_base_url_unsupported',
+    messageKey: 'settings:dalton.deploymentCredentials.errGeminiCustomEmbeddingBaseUrl',
+  },
+  {
+    reason: 'api_key_required_on_endpoint_change',
+    messageKey: 'settings:dalton.deploymentCredentials.errApiKeyRequiredOnEndpointChange',
+  },
+  {
+    reason: 'embedding_dimension_mismatch',
+    messageKey: 'settings:dalton.deploymentCredentials.errEmbeddingDimensionMismatch',
+  },
+  {
+    reason: 'embedding_metadata_mismatch',
+    messageKey: 'settings:dalton.deploymentCredentials.errEmbeddingMetadataMismatch',
+  },
+  {
+    reason: 'whisper_base_url_required_for_no_auth',
+    messageKey: 'settings:dalton.deploymentCredentials.errWhisperBaseUrlRequiredForNoAuth',
+  },
+  {
+    reason: 'whisper_api_key_required_for_custom_endpoint',
+    messageKey: 'settings:dalton.deploymentCredentials.errWhisperApiKeyRequiredForCustomEndpoint',
+  },
+  {
+    reason: 'invalid_discord_bot_token',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidDiscordBotToken',
+  },
+  {
+    reason: 'invalid_discord_application_id',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidDiscordAppId',
+  },
+  {
+    reason: 'invalid_number_range',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidNumberRange',
+  },
+  {
+    reason: 'invalid_web_base_url',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidWebBaseUrl',
+  },
+  {
+    reason: 'channel_credentials_required',
+    messageKey: 'settings:dalton.deploymentCredentials.errChannelCredentialsRequired',
+  },
+  {
+    reason: 'active_sandbox_provider_key_required',
+    messageKey: 'settings:dalton.deploymentCredentials.errActiveSandboxKeyRequired',
+  },
+  {
+    reason: 'token_reentry_required_on_url_change',
+    messageKey: 'settings:dalton.deploymentCredentials.errMarketplaceTokenReentry',
+  },
+  {
+    reason: 'url_contains_userinfo',
+    messageKey: 'settings:dalton.deploymentCredentials.errMarketplaceUserinfo',
+  },
+  {
+    reason: 'invalid_marketplace_url',
+    messageKey: 'settings:dalton.deploymentCredentials.errMarketplaceInvalidUrl',
+  },
+  {
+    reason: 'token_requires_github_repo',
+    messageKey: 'settings:dalton.deploymentCredentials.errMarketplaceTokenGithubOnly',
+  },
+  {
+    reason: 'invalid_sec_user_agent',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidSecUserAgent',
+  },
+  {
+    reason: 'invalid_sandbox_provider',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidSandboxProvider',
+  },
+  {
+    reason: 'invalid_timezone',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidTimezone',
+  },
+  {
+    reason: 'invalid_domain',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidDomain',
+  },
+  {
+    reason: 'invalid_provider_id',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidProviderId',
+  },
+  {
+    reason: 'forbidden_model_variant',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidAssistModel',
+  },
+  {
+    reason: 'unknown_model',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidAssistModel',
+  },
+  {
+    reason: 'invalid_apns_id',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidApnsId',
+  },
+  {
+    reason: 'invalid_apns_private_key',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidApnsPrivateKey',
+  },
+  {
+    reason: 'invalid_bundle_id',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidBundleId',
+  },
+  {
+    reason: 'prerequisite_capability_disabled',
+    messageKey: 'settings:dalton.deploymentCredentials.errPrerequisiteCapability',
+  },
+  {
+    reason: 'pool_size_exceeded',
+    messageKey: 'settings:dalton.deploymentCredentials.errPoolSizeExceeded',
+  },
+  {
+    reason: 'invalid_slot_reference',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidSlotReference',
+  },
+  {
+    reason: 'use_key_pools_field',
+    messageKey: 'settings:dalton.deploymentCredentials.errUseKeyPoolsField',
+  },
+  {
+    reason: 'incomplete_credential_group',
+    messageKey: 'settings:dalton.deploymentCredentials.errIncompleteGroup',
+  },
+  { reason: 'value_too_long', messageKey: 'settings:dalton.deploymentCredentials.errValueTooLong' },
+  {
+    reason: 'unknown_setting',
+    messageKey: 'settings:dalton.deploymentCredentials.errUnknownSetting',
+  },
+];
 
 function formatSaveErrorMessage(
   parsed: ParsedDeploymentSettingsError,
@@ -597,126 +949,15 @@ function formatSaveErrorMessage(
     }
   }
   if (parsed.status === 422) {
-    if (parsed.reasons.includes('owner_disabled')) {
-      return t('settings:dalton.deploymentCredentials.errOwnerDisabled');
-    }
-    if (parsed.reasons.includes('transcription_prerequisites_missing')) {
-      return t('settings:dalton.deploymentCredentials.errTranscriptionPrereqMissing');
-    }
-    if (parsed.reasons.includes('invalid_embedding_provider')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidEmbeddingProvider');
-    }
-    if (parsed.reasons.includes('invalid_embedding_task_type')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidEmbeddingTaskType');
-    }
-    if (parsed.reasons.includes('invalid_embedding_config')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidEmbeddingConfig');
-    }
-    if (parsed.reasons.includes('gemini_custom_embedding_base_url_unsupported')) {
-      return t('settings:dalton.deploymentCredentials.errGeminiCustomEmbeddingBaseUrl');
-    }
-    if (parsed.reasons.includes('api_key_required_on_endpoint_change')) {
-      return t('settings:dalton.deploymentCredentials.errApiKeyRequiredOnEndpointChange');
-    }
-    if (parsed.reasons.includes('embedding_dimension_mismatch')) {
-      return t('settings:dalton.deploymentCredentials.errEmbeddingDimensionMismatch');
-    }
-    if (parsed.reasons.includes('embedding_metadata_mismatch')) {
-      return t('settings:dalton.deploymentCredentials.errEmbeddingMetadataMismatch');
-    }
-    if (parsed.reasons.includes('whisper_base_url_required_for_no_auth')) {
-      return t('settings:dalton.deploymentCredentials.errWhisperBaseUrlRequiredForNoAuth');
-    }
-    if (parsed.reasons.includes('whisper_api_key_required_for_custom_endpoint')) {
-      return t('settings:dalton.deploymentCredentials.errWhisperApiKeyRequiredForCustomEndpoint');
-    }
-    if (parsed.reasons.includes('invalid_discord_bot_token')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidDiscordBotToken');
-    }
-    if (parsed.reasons.includes('invalid_discord_application_id')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidDiscordAppId');
-    }
-    if (parsed.reasons.includes('invalid_number_range')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidNumberRange');
-    }
-    if (parsed.reasons.includes('invalid_web_base_url')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidWebBaseUrl');
-    }
-    if (parsed.reasons.includes('channel_credentials_required')) {
-      return t('settings:dalton.deploymentCredentials.errChannelCredentialsRequired');
-    }
-    if (parsed.reasons.includes('active_sandbox_provider_key_required')) {
-      return t('settings:dalton.deploymentCredentials.errActiveSandboxKeyRequired');
-    }
-    if (parsed.reasons.includes('token_reentry_required_on_url_change')) {
-      return t('settings:dalton.deploymentCredentials.errMarketplaceTokenReentry');
-    }
-    if (parsed.reasons.includes('url_contains_userinfo')) {
-      return t('settings:dalton.deploymentCredentials.errMarketplaceUserinfo');
-    }
-    if (parsed.reasons.includes('invalid_marketplace_url')) {
-      return t('settings:dalton.deploymentCredentials.errMarketplaceInvalidUrl');
-    }
-    if (parsed.reasons.includes('token_requires_github_repo')) {
-      return t('settings:dalton.deploymentCredentials.errMarketplaceTokenGithubOnly');
-    }
-    if (parsed.reasons.includes('invalid_sec_user_agent')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidSecUserAgent');
-    }
-    if (parsed.reasons.includes('invalid_sandbox_provider')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidSandboxProvider');
-    }
-    if (parsed.reasons.includes('invalid_timezone')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidTimezone');
-    }
-    if (parsed.reasons.includes('invalid_domain')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidDomain');
-    }
-    if (parsed.reasons.includes('invalid_provider_id')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidProviderId');
-    }
+    const hit = SAVE_REFUSAL_WORDS.find(({ reason }) => parsed.reasons.includes(reason));
+    if (!hit) return t('settings:dalton.deploymentCredentials.errInvalidFormat');
     if (
-      parsed.reasons.includes('forbidden_model_variant') ||
-      parsed.reasons.includes('unknown_model')
+      hit.reason === 'prerequisite_capability_disabled' &&
+      parsed.errors.some((item) => item.setting_name.startsWith('DALTON_CAP_CHANNEL_'))
     ) {
-      return t('settings:dalton.deploymentCredentials.errInvalidAssistModel');
+      return t('settings:dalton.deploymentCredentials.errChannelGatewayPrereq');
     }
-    if (parsed.reasons.includes('invalid_apns_id')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidApnsId');
-    }
-    if (parsed.reasons.includes('invalid_apns_private_key')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidApnsPrivateKey');
-    }
-    if (parsed.reasons.includes('invalid_bundle_id')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidBundleId');
-    }
-    if (parsed.reasons.includes('prerequisite_capability_disabled')) {
-      const isChannelPrereq = parsed.errors.some((item) =>
-        item.setting_name.startsWith('DALTON_CAP_CHANNEL_'),
-      );
-      return isChannelPrereq
-        ? t('settings:dalton.deploymentCredentials.errChannelGatewayPrereq')
-        : t('settings:dalton.deploymentCredentials.errPrerequisiteCapability');
-    }
-    if (parsed.reasons.includes('pool_size_exceeded')) {
-      return t('settings:dalton.deploymentCredentials.errPoolSizeExceeded');
-    }
-    if (parsed.reasons.includes('invalid_slot_reference')) {
-      return t('settings:dalton.deploymentCredentials.errInvalidSlotReference');
-    }
-    if (parsed.reasons.includes('use_key_pools_field')) {
-      return t('settings:dalton.deploymentCredentials.errUseKeyPoolsField');
-    }
-    if (parsed.reasons.includes('incomplete_credential_group')) {
-      return t('settings:dalton.deploymentCredentials.errIncompleteGroup');
-    }
-    if (parsed.reasons.includes('value_too_long')) {
-      return t('settings:dalton.deploymentCredentials.errValueTooLong');
-    }
-    if (parsed.reasons.includes('unknown_setting')) {
-      return t('settings:dalton.deploymentCredentials.errUnknownSetting');
-    }
-    return t('settings:dalton.deploymentCredentials.errInvalidFormat');
+    return t(hit.messageKey);
   }
   if (parsed.status === 503 && parsed.code === 'encryption_key_unconfigured') {
     return t('settings:dalton.deploymentCredentials.errEncryptionUnconfigured');
@@ -759,10 +1000,110 @@ function formatProbeErrorMessage(
   return t('settings:dalton.deploymentCredentials.errProbeGeneric');
 }
 
+type ProbeTone = 'success' | 'error' | 'warning';
+
+/** Words for a `format_invalid` verdict, by `detail_code`. */
+const PROBE_FORMAT_WORDS: Readonly<Record<string, { tone: ProbeTone; messageKey: string }>> = {
+  invalid_embedding_provider: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidEmbeddingProvider',
+  },
+  invalid_embedding_task_type: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidEmbeddingTaskType',
+  },
+  invalid_embedding_config: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidEmbeddingConfig',
+  },
+  gemini_custom_embedding_base_url_unsupported: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.errGeminiCustomEmbeddingBaseUrl',
+  },
+  api_key_required_on_endpoint_change: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.errApiKeyRequiredOnEndpointChange',
+  },
+  whisper_base_url_required_for_no_auth: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.errWhisperBaseUrlRequiredForNoAuth',
+  },
+  whisper_api_key_required_for_custom_endpoint: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.errWhisperApiKeyRequiredForCustomEndpoint',
+  },
+  embedding_dimension_mismatch: {
+    tone: 'error',
+    messageKey: 'settings:dalton.deploymentCredentials.probeEmbeddingDimensionMismatch',
+  },
+  embedding_invalid_response: {
+    tone: 'error',
+    messageKey: 'settings:dalton.deploymentCredentials.probeEmbeddingInvalidResponse',
+  },
+  invalid_discord_bot_token: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.probeInvalidDiscordBotToken',
+  },
+  invalid_discord_application_id: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.probeInvalidDiscordAppId',
+  },
+  incomplete_credential_group: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.probeIncomplete',
+  },
+  url_contains_userinfo: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.errMarketplaceUserinfo',
+  },
+  invalid_marketplace_url: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.errMarketplaceInvalidUrl',
+  },
+  token_requires_github_repo: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.errMarketplaceTokenGithubOnly',
+  },
+  token_reentry_required_on_url_change: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.errMarketplaceTokenReentry',
+  },
+  egress_blocked: {
+    tone: 'error',
+    messageKey: 'settings:dalton.deploymentCredentials.probeEgressBlocked',
+  },
+  invalid_slot_reference: {
+    tone: 'warning',
+    messageKey: 'settings:dalton.deploymentCredentials.errInvalidSlotReference',
+  },
+};
+
+/** Words for an `invalid_credentials` verdict, by `detail_code`. */
+const PROBE_CREDENTIAL_WORDS: Readonly<Record<string, { messageKey: string }>> = {
+  feishu_invalid_param: {
+    messageKey: 'settings:dalton.deploymentCredentials.probeFeishuInvalidParam',
+  },
+  feishu_app_unavailable: {
+    messageKey: 'settings:dalton.deploymentCredentials.probeFeishuAppUnavailable',
+  },
+  feishu_invalid_secret: {
+    messageKey: 'settings:dalton.deploymentCredentials.probeFeishuInvalidSecret',
+  },
+  discord_invalid_token: {
+    messageKey: 'settings:dalton.deploymentCredentials.probeDiscordInvalidToken',
+  },
+  discord_app_id_mismatch: {
+    messageKey: 'settings:dalton.deploymentCredentials.probeDiscordAppIdMismatch',
+  },
+  marketplace_access_denied: {
+    messageKey: 'settings:dalton.deploymentCredentials.probeMarketplaceAccessDenied',
+  },
+};
+
 function formatProbeMessage(
   result: DeploymentCredentialProbeResponse,
   t: (key: string) => string,
-): { tone: 'success' | 'error' | 'warning'; text: string } {
+): { tone: ProbeTone; text: string } {
   if (result.ok && result.verdict === 'valid') {
     return {
       tone: 'success',
@@ -788,159 +1129,15 @@ function formatProbeMessage(
     };
   }
   if (result.verdict === 'format_invalid') {
-    if (result.detail_code === 'invalid_embedding_provider') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.errInvalidEmbeddingProvider'),
-      };
-    }
-    if (result.detail_code === 'invalid_embedding_task_type') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.errInvalidEmbeddingTaskType'),
-      };
-    }
-    if (result.detail_code === 'invalid_embedding_config') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.errInvalidEmbeddingConfig'),
-      };
-    }
-    if (result.detail_code === 'gemini_custom_embedding_base_url_unsupported') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.errGeminiCustomEmbeddingBaseUrl'),
-      };
-    }
-    if (result.detail_code === 'api_key_required_on_endpoint_change') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.errApiKeyRequiredOnEndpointChange'),
-      };
-    }
-    if (result.detail_code === 'whisper_base_url_required_for_no_auth') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.errWhisperBaseUrlRequiredForNoAuth'),
-      };
-    }
-    if (result.detail_code === 'whisper_api_key_required_for_custom_endpoint') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.errWhisperApiKeyRequiredForCustomEndpoint'),
-      };
-    }
-    if (result.detail_code === 'embedding_dimension_mismatch') {
-      return {
-        tone: 'error',
-        text: t('settings:dalton.deploymentCredentials.probeEmbeddingDimensionMismatch'),
-      };
-    }
-    if (result.detail_code === 'embedding_invalid_response') {
-      return {
-        tone: 'error',
-        text: t('settings:dalton.deploymentCredentials.probeEmbeddingInvalidResponse'),
-      };
-    }
-    if (result.detail_code === 'invalid_discord_bot_token') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.probeInvalidDiscordBotToken'),
-      };
-    }
-    if (result.detail_code === 'invalid_discord_application_id') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.probeInvalidDiscordAppId'),
-      };
-    }
-    if (result.detail_code === 'incomplete_credential_group') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.probeIncomplete'),
-      };
-    }
-    if (result.detail_code === 'url_contains_userinfo') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.errMarketplaceUserinfo'),
-      };
-    }
-    if (result.detail_code === 'invalid_marketplace_url') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.errMarketplaceInvalidUrl'),
-      };
-    }
-    if (result.detail_code === 'token_requires_github_repo') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.errMarketplaceTokenGithubOnly'),
-      };
-    }
-    if (result.detail_code === 'token_reentry_required_on_url_change') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.errMarketplaceTokenReentry'),
-      };
-    }
-    if (result.detail_code === 'egress_blocked') {
-      return {
-        tone: 'error',
-        text: t('settings:dalton.deploymentCredentials.probeEgressBlocked'),
-      };
-    }
-    if (result.detail_code === 'invalid_slot_reference') {
-      return {
-        tone: 'warning',
-        text: t('settings:dalton.deploymentCredentials.errInvalidSlotReference'),
-      };
-    }
-    return {
-      tone: 'warning',
-      text: t('settings:dalton.deploymentCredentials.probeFormatInvalid'),
-    };
+    const words = PROBE_FORMAT_WORDS[result.detail_code];
+    return words
+      ? { tone: words.tone, text: t(words.messageKey) }
+      : { tone: 'warning', text: t('settings:dalton.deploymentCredentials.probeFormatInvalid') };
   }
-  // invalid_credentials
-  if (result.detail_code === 'feishu_invalid_param') {
-    return {
-      tone: 'error',
-      text: t('settings:dalton.deploymentCredentials.probeFeishuInvalidParam'),
-    };
-  }
-  if (result.detail_code === 'feishu_app_unavailable') {
-    return {
-      tone: 'error',
-      text: t('settings:dalton.deploymentCredentials.probeFeishuAppUnavailable'),
-    };
-  }
-  if (result.detail_code === 'feishu_invalid_secret') {
-    return {
-      tone: 'error',
-      text: t('settings:dalton.deploymentCredentials.probeFeishuInvalidSecret'),
-    };
-  }
-  if (result.detail_code === 'discord_invalid_token') {
-    return {
-      tone: 'error',
-      text: t('settings:dalton.deploymentCredentials.probeDiscordInvalidToken'),
-    };
-  }
-  if (result.detail_code === 'discord_app_id_mismatch') {
-    return {
-      tone: 'error',
-      text: t('settings:dalton.deploymentCredentials.probeDiscordAppIdMismatch'),
-    };
-  }
-  if (result.detail_code === 'marketplace_access_denied') {
-    return {
-      tone: 'error',
-      text: t('settings:dalton.deploymentCredentials.probeMarketplaceAccessDenied'),
-    };
-  }
+  const words = PROBE_CREDENTIAL_WORDS[result.detail_code];
   return {
     tone: 'error',
-    text: t('settings:dalton.deploymentCredentials.probeInvalidCredentials'),
+    text: t(words?.messageKey ?? 'settings:dalton.deploymentCredentials.probeInvalidCredentials'),
   };
 }
 
@@ -1679,35 +1876,6 @@ export default function DaltonDeploymentCredentialsPanel() {
       section === 'channels' ? resolveChannelSubordinateSavedState(name, false) : false,
     );
 
-  const effectiveFeishuSendCardTimeoutField = channelFeishuEffectiveEnabled
-    ? resolveSubordinateField(
-        FEISHU_SEND_CARD_TIMEOUT_S_KEY,
-        'channels',
-        '飞书卡片发送超时（秒）',
-        'Feishu Send Card Timeout (seconds)',
-        'text',
-      )
-    : undefined;
-  const effectiveWeixinMaxAccountsField = channelWeixinEffectiveEnabled
-    ? resolveSubordinateField(
-        DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY,
-        'channels',
-        '微信最大并发账号数',
-        'Weixin Max Concurrent Accounts',
-        'text',
-      )
-    : undefined;
-  const effectiveWebBaseUrlField = channelGatewayReady
-    ? resolveSubordinateField(
-        WEB_BASE_URL_KEY,
-        'channels',
-        '网关卡片跳转前端基址',
-        'Gateway Web Base URL',
-        'url',
-        'gateway_hint',
-      )
-    : undefined;
-
   // Batch 4 Card G fields (`llm_embedding_asr`: dynamic LLM keys + embedding + Whisper ASR)
   const llmFallbackFields = fields.filter(
     (f) => f.section === 'llm_embedding_asr' && Boolean(f.credential_group?.endsWith('_llm')),
@@ -1957,50 +2125,124 @@ export default function DaltonDeploymentCredentialsPanel() {
     }
   };
 
+  // ── Save, clear and test: one path for every field ──────────────────────────
+  /** The values a save or a connectivity test sends for these keys (see `DRAFT_RULES`). */
+  const draftValues = (keys: readonly string[]): Record<string, string | null> => {
+    const values: Record<string, string | null> = {};
+    for (const key of keys) {
+      const field = findField(fields, key);
+      const draft = getDraftValue(key).trim();
+      const current = getTextOrCurrentValue(key, field).trim();
+      switch (DRAFT_RULES[key] ?? 'secret') {
+        case 'secret':
+          if (draft) values[key] = draft;
+          break;
+        case 'pairedId':
+          if (draft) values[key] = draft;
+          else if (!field?.configured) values[key] = null;
+          break;
+        case 'current':
+          if (current) values[key] = current;
+          else if (!field?.configured) values[key] = null;
+          break;
+        case 'touched':
+          if (key in drafts) values[key] = draft || null;
+          break;
+        case 'touchedFlag':
+          if (key in drafts) values[key] = draft === 'true' ? 'true' : 'false';
+          break;
+        case 'setting':
+          values[key] = current || null;
+          break;
+      }
+    }
+    return values;
+  };
+
+  /** A write fenced by the revision the group's draft started from (the current one when
+   *  the write has no group). */
+  const savePayload = (
+    group: EditableGroup | null,
+    values: Record<string, string | null>,
+  ): DeploymentSettingsUpdatePayload => ({
+    expected_revision:
+      group === null ? data.revision : (draftBaseRevisions[group] ?? data.revision),
+    values,
+  });
+
+  const saveValues = (
+    group: EditableGroup | null,
+    values: Record<string, string | null>,
+    { skipEmpty = false }: { skipEmpty?: boolean } = {},
+  ) => {
+    setStatusNotice(null);
+    if (skipEmpty && Object.keys(values).length === 0) return;
+    saveMutation.mutate(savePayload(group, values));
+  };
+
+  const clearKeys = (
+    group: EditableGroup,
+    keys: readonly string[] = resolveFieldsForGroup(group),
+  ) => {
+    invalidateProbeForGroup(group);
+    saveValues(group, Object.fromEntries(keys.map((key) => [key, null])));
+  };
+
+  /** A cloud sandbox key write; with cloud computers already running it waits for the
+   *  rotation confirmation. */
+  const saveCloudValues = (
+    provider: CloudSandboxProvider,
+    values: Record<string, string | null>,
+  ) => {
+    setStatusNotice(null);
+    if (Object.keys(values).length === 0) return;
+    const payload = savePayload(provider, values);
+    const count = data.existing_cloud_computer_counts?.[provider] ?? 0;
+    if (count > 0) {
+      setPendingCloudRotation({
+        provider,
+        count,
+        payload: { ...payload, confirm_cloud_key_rotation: true },
+      });
+      return;
+    }
+    saveMutation.mutate(payload);
+  };
+
+  const saveRow = (row: FieldRow) => {
+    const values = draftValues([row.key]);
+    if (row.cloudProvider) {
+      saveCloudValues(row.cloudProvider, values);
+    } else if (row.kind === 'secret') {
+      saveValues(row.group, values, { skipEmpty: true });
+    } else {
+      saveValues(row.group, { ...enablingParentCapsForField(row.key), ...values });
+    }
+  };
+
+  const clearRow = (row: FieldRow) => {
+    const provider = row.cloudProvider;
+    if (!provider) {
+      clearKeys(row.group, [row.key]);
+      return;
+    }
+    if (isCloudProviderRequired(provider)) return;
+    invalidateProbeForGroup(provider);
+    saveCloudValues(provider, { [row.key]: null });
+  };
+
+  const probeKeys = async (target: ProbeTarget, keys: readonly string[]) => {
+    await executeProbe(target, draftValues(keys), { expectedRevision: data.revision });
+  };
+
   // ── Batch 1 handlers ──────────────────────────────────────────────────────
   const googleDraftStale = isGroupDraftStale('google_oauth');
   const feishuAppDraftStale = isGroupDraftStale('feishu_app');
   const feishuEventDraftStale = isGroupDraftStale('feishu_event');
 
-  const handleSaveGoogle = () => {
-    setStatusNotice(null);
-    const values = buildPairedGroupPayload(
-      GOOGLE_ID_KEY,
-      GOOGLE_SECRET_KEY,
-      googleIdField,
-      googleSecretField,
-      drafts,
-    );
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.google_oauth ?? data.revision,
-      values,
-    });
-  };
-
-  const handleClearGoogle = () => {
-    setStatusNotice(null);
-    invalidateProbeForGroup('google_oauth');
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.google_oauth ?? data.revision,
-      values: { [GOOGLE_ID_KEY]: null, [GOOGLE_SECRET_KEY]: null },
-    });
-  };
-
   const handleSaveFeishuApp = () => {
-    setStatusNotice(null);
-    const values = buildPairedGroupPayload(
-      FEISHU_APP_ID_KEY,
-      FEISHU_APP_SECRET_KEY,
-      feishuIdField,
-      feishuSecretField,
-      drafts,
-    );
-    const payload: DeploymentSettingsUpdatePayload = {
-      expected_revision: draftBaseRevisions.feishu_app ?? data.revision,
-      values,
-    };
-    const nextAppId =
-      typeof values[FEISHU_APP_ID_KEY] === 'string' ? values[FEISHU_APP_ID_KEY] : '';
+    const values = draftValues(GROUP_FIELDS.feishu_app);
+    const nextAppId = values[FEISHU_APP_ID_KEY] ?? '';
     const existingSavedAppId = (feishuIdField?.value ?? '').trim();
     const isChangingSavedAppId = Boolean(
       feishuIdField?.configured &&
@@ -2009,109 +2251,15 @@ export default function DaltonDeploymentCredentialsPanel() {
         (!existingSavedAppId || nextAppId !== existingSavedAppId),
     );
     if (isChangingSavedAppId) {
-      setPendingFeishuAppIdChange({ payload });
+      setStatusNotice(null);
+      setPendingFeishuAppIdChange({ payload: savePayload('feishu_app', values) });
       return;
     }
-    saveMutation.mutate(payload);
-  };
-
-  const handleClearFeishuApp = () => {
-    setStatusNotice(null);
-    invalidateProbeForGroup('feishu_app');
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.feishu_app ?? data.revision,
-      values: { [FEISHU_APP_ID_KEY]: null, [FEISHU_APP_SECRET_KEY]: null },
-    });
-  };
-
-  const handleSaveFeishuEvent = () => {
-    setStatusNotice(null);
-    const values: Record<string, string | null> = {};
-    const encVal = getDraftValue(FEISHU_ENCRYPT_KEY).trim();
-    const verifyVal = getDraftValue(FEISHU_VERIFY_TOKEN_KEY).trim();
-    if (encVal) values[FEISHU_ENCRYPT_KEY] = encVal;
-    if (verifyVal) values[FEISHU_VERIFY_TOKEN_KEY] = verifyVal;
-    if (Object.keys(values).length === 0) return;
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.feishu_event ?? data.revision,
-      values,
-    });
-  };
-
-  const handleClearFeishuEvent = () => {
-    setStatusNotice(null);
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.feishu_event ?? data.revision,
-      values: { [FEISHU_ENCRYPT_KEY]: null, [FEISHU_VERIFY_TOKEN_KEY]: null },
-    });
+    saveValues('feishu_app', values);
   };
 
   const handleRunBatch1Probe = async (target: 'google_oauth' | 'feishu_app') => {
-    const probePayload =
-      target === 'google_oauth'
-        ? buildPairedGroupPayload(
-            GOOGLE_ID_KEY,
-            GOOGLE_SECRET_KEY,
-            googleIdField,
-            googleSecretField,
-            drafts,
-          )
-        : buildPairedGroupPayload(
-            FEISHU_APP_ID_KEY,
-            FEISHU_APP_SECRET_KEY,
-            feishuIdField,
-            feishuSecretField,
-            drafts,
-          );
-    await executeProbe(target, probePayload);
-  };
-
-  // ── Batch 2 single-field & probe handlers ─────────────────────────────────
-  const handleSaveSingleSecret = (key: string, group: EditableGroup) => {
-    setStatusNotice(null);
-    const trimmed = getDraftValue(key).trim();
-    if (!trimmed) return;
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions[group] ?? data.revision,
-      values: { [key]: trimmed },
-    });
-  };
-
-  const handleClearSingleKey = (key: string, group: EditableGroup) => {
-    setStatusNotice(null);
-    invalidateProbeForGroup(group);
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions[group] ?? data.revision,
-      values: { [key]: null },
-    });
-  };
-
-  const handleSaveSingleText = (
-    key: string,
-    group: EditableGroup,
-    field: DeploymentSettingField | undefined,
-  ) => {
-    setStatusNotice(null);
-    const raw = getTextOrCurrentValue(key, field).trim();
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions[group] ?? data.revision,
-      values: {
-        ...enablingParentCapsForField(key),
-        [key]: raw || null,
-      },
-    });
-  };
-
-  const handleRunSingleKeyProbe = async (target: ProbeTarget, explicitKeyName?: string) => {
-    const keyName =
-      explicitKeyName ??
-      (target in SINGLE_KEY_PROBE_KEY
-        ? SINGLE_KEY_PROBE_KEY[target as StaticProbeTarget]
-        : undefined);
-    if (!keyName) return;
-    const trimmed = getDraftValue(keyName).trim();
-    const probePayload: Record<string, string | null> = trimmed ? { [keyName]: trimmed } : {};
-    await executeProbe(target, probePayload, { expectedRevision: data.revision });
+    await executeProbe(target, draftValues(GROUP_FIELDS[target]));
   };
 
   // ── Card B: Firecrawl key pool save ───────────────────────────────────────
@@ -2125,47 +2273,6 @@ export default function DaltonDeploymentCredentialsPanel() {
       values: {},
       key_pools: { firecrawl_keys: items },
     });
-  };
-
-  // ── Card C: Cloud sandbox key save / clear with rotation confirmation ─────
-  const handleSaveCloudKey = (provider: CloudSandboxProvider, key: string) => {
-    setStatusNotice(null);
-    const trimmed = getDraftValue(key).trim();
-    if (!trimmed) return;
-    const existingCount = data.existing_cloud_computer_counts?.[provider] ?? 0;
-    const payload: DeploymentSettingsUpdatePayload = {
-      expected_revision: draftBaseRevisions[provider] ?? data.revision,
-      values: { [key]: trimmed },
-    };
-    if (existingCount > 0) {
-      setPendingCloudRotation({
-        provider,
-        count: existingCount,
-        payload: { ...payload, confirm_cloud_key_rotation: true },
-      });
-      return;
-    }
-    saveMutation.mutate(payload);
-  };
-
-  const handleClearCloudKey = (provider: CloudSandboxProvider, key: string) => {
-    if (isCloudProviderRequired(provider)) return;
-    setStatusNotice(null);
-    invalidateProbeForGroup(provider);
-    const existingCount = data.existing_cloud_computer_counts?.[provider] ?? 0;
-    const payload: DeploymentSettingsUpdatePayload = {
-      expected_revision: draftBaseRevisions[provider] ?? data.revision,
-      values: { [key]: null },
-    };
-    if (existingCount > 0) {
-      setPendingCloudRotation({
-        provider,
-        count: existingCount,
-        payload: { ...payload, confirm_cloud_key_rotation: true },
-      });
-      return;
-    }
-    saveMutation.mutate(payload);
   };
 
   // ── Card E: Plugin Marketplace URL rebind + token re-entry confirmation ───
@@ -2184,7 +2291,6 @@ export default function DaltonDeploymentCredentialsPanel() {
 
   const handleSaveMarketplace = () => {
     setStatusNotice(null);
-    const expectedRevision = draftBaseRevisions.plugin_marketplace ?? data.revision;
     if (marketplaceUrlChangedWithSavedToken) {
       if (!marketplaceTokenDraft && !marketplaceClearTokenOnRebind) {
         setStatusNotice({
@@ -2193,22 +2299,18 @@ export default function DaltonDeploymentCredentialsPanel() {
         });
         return;
       }
-      const values: Record<string, string | null> = {
+      const payload = savePayload('plugin_marketplace', {
         [PLUGIN_MARKETPLACE_URL_KEY]: currentMarketplaceUrl,
         [PLUGIN_MARKETPLACE_TOKEN_KEY]: marketplaceClearTokenOnRebind
           ? null
           : marketplaceTokenDraft,
-      };
+      });
       setPendingMarketplaceRebind({
         mode: 'save',
         targetUrl: currentMarketplaceUrl,
         clearingToken: marketplaceClearTokenOnRebind,
-        payload: {
-          expected_revision: expectedRevision,
-          values,
-          confirm_url_rebind: true,
-        },
-        expectedRevision,
+        payload: { ...payload, confirm_url_rebind: true },
+        expectedRevision: payload.expected_revision,
       });
       return;
     }
@@ -2220,24 +2322,12 @@ export default function DaltonDeploymentCredentialsPanel() {
     if (marketplaceTokenDraft) {
       values[PLUGIN_MARKETPLACE_TOKEN_KEY] = marketplaceTokenDraft;
     }
-    if (Object.keys(values).length === 0) return;
-    saveMutation.mutate({
-      expected_revision: expectedRevision,
-      values,
-    });
+    saveValues('plugin_marketplace', values, { skipEmpty: true });
   };
 
   const handleClearMarketplace = () => {
-    setStatusNotice(null);
-    invalidateProbeForGroup('plugin_marketplace');
     setMarketplaceClearTokenOnRebind(false);
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.plugin_marketplace ?? data.revision,
-      values: {
-        [PLUGIN_MARKETPLACE_URL_KEY]: null,
-        [PLUGIN_MARKETPLACE_TOKEN_KEY]: null,
-      },
-    });
+    clearKeys('plugin_marketplace');
   };
 
   const handleProbeMarketplace = async () => {
@@ -2280,95 +2370,20 @@ export default function DaltonDeploymentCredentialsPanel() {
     });
   };
 
-  // ── Card E: APNs 4-key group save / clear ─────────────────────────────────
-  const handleSaveApns = () => {
-    setStatusNotice(null);
-    const values: Record<string, string | null> = {};
-    const keyId = getTextOrCurrentValue(APNS_KEY_ID_KEY, apnsKeyIdField).trim();
-    const teamId = getTextOrCurrentValue(APNS_TEAM_ID_KEY, apnsTeamIdField).trim();
-    const privateKey = getDraftValue(APNS_PRIVATE_KEY_KEY).trim();
-    const bundleIds = getTextOrCurrentValue(APNS_BUNDLE_IDS_KEY, apnsBundleIdsField).trim();
-
-    if (keyId) values[APNS_KEY_ID_KEY] = keyId;
-    else if (!apnsKeyIdField?.configured) values[APNS_KEY_ID_KEY] = null;
-
-    if (teamId) values[APNS_TEAM_ID_KEY] = teamId;
-    else if (!apnsTeamIdField?.configured) values[APNS_TEAM_ID_KEY] = null;
-
-    if (privateKey) values[APNS_PRIVATE_KEY_KEY] = privateKey;
-
-    if (bundleIds) values[APNS_BUNDLE_IDS_KEY] = bundleIds;
-    else if (!apnsBundleIdsField?.configured) values[APNS_BUNDLE_IDS_KEY] = null;
-
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.apns ?? data.revision,
-      values,
-    });
-  };
-
-  const handleClearApns = () => {
-    setStatusNotice(null);
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.apns ?? data.revision,
-      values: {
-        [APNS_KEY_ID_KEY]: null,
-        [APNS_TEAM_ID_KEY]: null,
-        [APNS_PRIVATE_KEY_KEY]: null,
-        [APNS_BUNDLE_IDS_KEY]: null,
-      },
-    });
-  };
-
-  // ── Card F: Discord Bot credential group handlers ─────────────────────────
+  // ── Card F: Discord Bot credential group ──────────────────────────────────
   const handleSaveDiscordBot = () => {
-    setStatusNotice(null);
-    const values: Record<string, string | null> = {};
+    const caps: Record<string, string> = {};
     if (channelGatewayCapDraftDirty && channelGatewayReady) {
-      values[DALTON_CAP_CHANNEL_GATEWAY_KEY] = 'true';
+      caps[DALTON_CAP_CHANNEL_GATEWAY_KEY] = 'true';
     }
     if (channelDiscordDraftEnabled) {
-      values[DALTON_CAP_CHANNEL_DISCORD_KEY] = 'true';
+      caps[DALTON_CAP_CHANNEL_DISCORD_KEY] = 'true';
     }
-    const tokenDraft = getDraftValue(DALTON_DISCORD_BOT_TOKEN_KEY).trim();
-    const appIdTouched = DALTON_DISCORD_APPLICATION_ID_KEY in drafts;
-    const appIdDraft = getDraftValue(DALTON_DISCORD_APPLICATION_ID_KEY).trim();
-    if (tokenDraft) {
-      values[DALTON_DISCORD_BOT_TOKEN_KEY] = tokenDraft;
-    }
-    if (appIdTouched) {
-      values[DALTON_DISCORD_APPLICATION_ID_KEY] = appIdDraft || null;
-    }
-    if (Object.keys(values).length === 0) return;
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.discord_bot ?? data.revision,
-      values,
-    });
-  };
-
-  const handleClearDiscordBot = () => {
-    setStatusNotice(null);
-    invalidateProbeForGroup('discord_bot');
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.discord_bot ?? data.revision,
-      values: {
-        [DALTON_DISCORD_BOT_TOKEN_KEY]: null,
-        [DALTON_DISCORD_APPLICATION_ID_KEY]: null,
-      },
-    });
-  };
-
-  const handleProbeDiscordBot = async () => {
-    const tokenDraft = getDraftValue(DALTON_DISCORD_BOT_TOKEN_KEY).trim();
-    const appIdTouched = DALTON_DISCORD_APPLICATION_ID_KEY in drafts;
-    const appIdDraft = getDraftValue(DALTON_DISCORD_APPLICATION_ID_KEY).trim();
-    const probePayload: Record<string, string | null> = {};
-    if (tokenDraft) {
-      probePayload[DALTON_DISCORD_BOT_TOKEN_KEY] = tokenDraft;
-    }
-    if (appIdTouched) {
-      probePayload[DALTON_DISCORD_APPLICATION_ID_KEY] = appIdDraft || null;
-    }
-    await executeProbe('discord_bot', probePayload, { expectedRevision: data.revision });
+    saveValues(
+      'discord_bot',
+      { ...caps, ...draftValues(GROUP_FIELDS.discord_bot) },
+      { skipEmpty: true },
+    );
   };
 
   // ── Card G: Embedding & Whisper ASR handlers (Batch 4) ───────────────────
@@ -2395,7 +2410,6 @@ export default function DaltonDeploymentCredentialsPanel() {
     ) {
       return;
     }
-    setStatusNotice(null);
     const values: Record<string, string> = {
       [capKey]: capDrafts[capKey] ? 'true' : 'false',
     };
@@ -2406,10 +2420,7 @@ export default function DaltonDeploymentCredentialsPanel() {
     ) {
       values[DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY] = 'false';
     }
-    saveMutation.mutate({
-      expected_revision: data.revision,
-      values,
-    });
+    saveValues(null, values);
   };
 
   const handleCancelCapDraft = (capKey: string) => {
@@ -2421,100 +2432,18 @@ export default function DaltonDeploymentCredentialsPanel() {
     });
   };
 
-  const buildEmbeddingPayload = (includeCapDraft: boolean): Record<string, string | null> => {
-    const values: Record<string, string | null> = {};
-    if (includeCapDraft && archiveCapDraftDirty && capDrafts[DALTON_CAP_CONVERSATION_ARCHIVE_KEY]) {
-      values[DALTON_CAP_CONVERSATION_ARCHIVE_KEY] = 'true';
-    }
-    for (const key of EMBEDDING_FIELD_KEYS) {
-      if (!(key in drafts)) continue;
-      const trimmed = drafts[key].trim();
-      if (key === DALTON_EMBEDDING_API_KEY) {
-        if (trimmed) values[key] = trimmed;
-      } else {
-        values[key] = trimmed || null;
-      }
-    }
-    return values;
-  };
-
-  const handleSaveEmbedding = () => {
-    setStatusNotice(null);
-    const values = buildEmbeddingPayload(true);
-    if (Object.keys(values).length === 0) return;
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.embedding ?? data.revision,
-      values,
-    });
-  };
-
-  const handleClearEmbedding = () => {
-    setStatusNotice(null);
-    invalidateProbeForGroup('embedding');
-    const values: Record<string, string | null> = {};
-    for (const key of EMBEDDING_FIELD_KEYS) {
-      values[key] = null;
-    }
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.embedding ?? data.revision,
-      values,
-    });
-  };
-
-  const handleProbeEmbedding = async () => {
-    const probePayload = buildEmbeddingPayload(false);
-    await executeProbe('embedding', probePayload, { expectedRevision: data.revision });
-  };
-
-  const buildWhisperPayload = (includeCapDraft: boolean): Record<string, string | null> => {
-    const values: Record<string, string | null> = {};
-    if (includeCapDraft && transcriptionCapDraftDirty && capDrafts[DALTON_CAP_TRANSCRIPTION_KEY]) {
-      values[DALTON_CAP_TRANSCRIPTION_KEY] = 'true';
-    }
-    for (const key of WHISPER_FIELD_KEYS) {
-      if (!(key in drafts)) continue;
-      const trimmed = drafts[key].trim();
-      if (key === DALTON_WHISPER_API_KEY) {
-        if (trimmed) values[key] = trimmed;
-      } else if (key === DALTON_WHISPER_ALLOW_NO_AUTH_KEY) {
-        values[key] = trimmed === 'true' ? 'true' : 'false';
-      } else {
-        values[key] = trimmed || null;
-      }
-    }
-    return values;
-  };
-
-  const handleSaveWhisper = () => {
-    setStatusNotice(null);
-    const values = buildWhisperPayload(true);
-    if (Object.keys(values).length === 0) return;
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.whisper_asr ?? data.revision,
-      values,
-    });
-  };
-
-  const handleClearWhisper = () => {
-    setStatusNotice(null);
-    invalidateProbeForGroup('whisper_asr');
-    const values: Record<string, string | null> = {};
-    for (const key of WHISPER_FIELD_KEYS) {
-      values[key] = null;
-    }
-    saveMutation.mutate({
-      expected_revision: draftBaseRevisions.whisper_asr ?? data.revision,
-      values,
-    });
-  };
-
-  const handleProbeWhisper = async () => {
-    const probePayload = buildWhisperPayload(false);
-    await executeProbe('whisper_asr', probePayload, { expectedRevision: data.revision });
+  /** Saving a group whose capability is switched on in draft turns that capability on too. */
+  const saveWithCapDraft = (
+    group: 'embedding' | 'whisper_asr',
+    capKey: string,
+    capDraftDirty: boolean,
+  ) => {
+    const cap: Record<string, string> =
+      capDraftDirty && capDrafts[capKey] ? { [capKey]: 'true' } : {};
+    saveValues(group, { ...cap, ...draftValues(GROUP_FIELDS[group]) }, { skipEmpty: true });
   };
 
   const handleSaveChannelCapDrafts = () => {
-    setStatusNotice(null);
     const values: Record<string, string | null> = {};
     if (channelGatewayCapDraftDirty) {
       values[DALTON_CAP_CHANNEL_GATEWAY_KEY] = channelGatewayReady ? 'true' : 'false';
@@ -2536,11 +2465,7 @@ export default function DaltonDeploymentCredentialsPanel() {
           : 'false';
       }
     }
-    if (Object.keys(values).length === 0) return;
-    saveMutation.mutate({
-      expected_revision: data.revision,
-      values,
-    });
+    saveValues(null, values, { skipEmpty: true });
   };
 
   const handleCancelChannelCapDrafts = () => {
@@ -2610,7 +2535,6 @@ export default function DaltonDeploymentCredentialsPanel() {
 
   // ── Boolean toggle handlers ───────────────────────────────────────────────
   const handleToggleBoolean = (field: DeploymentSettingField, nextChecked: boolean) => {
-    setStatusNotice(null);
     const encoded =
       field.input_kind === 'boolean_one'
         ? nextChecked
@@ -2619,21 +2543,11 @@ export default function DaltonDeploymentCredentialsPanel() {
         : nextChecked
           ? 'true'
           : 'false';
-    saveMutation.mutate({
-      expected_revision: data.revision,
-      values: {
-        ...enablingParentCapsForField(field.name),
-        [field.name]: encoded,
-      },
-    });
+    saveValues(null, { ...enablingParentCapsForField(field.name), [field.name]: encoded });
   };
 
   const handleResetBoolean = (field: DeploymentSettingField) => {
-    setStatusNotice(null);
-    saveMutation.mutate({
-      expected_revision: data.revision,
-      values: { [field.name]: null },
-    });
+    saveValues(null, { [field.name]: null });
   };
 
   const isZh = i18n.language.startsWith('zh');
@@ -2645,8 +2559,6 @@ export default function DaltonDeploymentCredentialsPanel() {
   const googleProbeError = getProbeError('google_oauth');
   const feishuProbe = getProbeResult('feishu_app');
   const feishuProbeError = getProbeError('feishu_app');
-  const fmpProbe = getProbeResult('fmp');
-  const fmpProbeError = getProbeError('fmp');
   const marketplaceProbe = getProbeResult('plugin_marketplace');
   const marketplaceProbeError = getProbeError('plugin_marketplace');
   const discordBotProbe = getProbeResult('discord_bot');
@@ -2706,23 +2618,6 @@ export default function DaltonDeploymentCredentialsPanel() {
     );
   };
 
-  const generalPolicyTextHint = (key: string): string | null => {
-    switch (key) {
-      case BRAND_NAME_KEY:
-        return t('settings:dalton.deploymentCredentials.brandNameHint');
-      case DALTON_TIMEZONE_KEY:
-        return t('settings:dalton.deploymentCredentials.timezoneHint');
-      case DALTON_INVITE_EMAIL_DOMAIN_KEY:
-        return t('settings:dalton.deploymentCredentials.inviteEmailDomainHint');
-      case DALTON_DISABLED_PROVIDERS_KEY:
-        return t('settings:dalton.deploymentCredentials.disabledProvidersHint');
-      case DALTON_ASSIST_FALLBACK_MODEL_KEY:
-        return t('settings:dalton.deploymentCredentials.assistFallbackHint');
-      default:
-        return null;
-    }
-  };
-
   const generalPolicyPlaceholder = (key: string): string => {
     switch (key) {
       case BRAND_NAME_KEY:
@@ -2738,6 +2633,237 @@ export default function DaltonDeploymentCredentialsPanel() {
       default:
         return '';
     }
+  };
+
+  const channelOn = {
+    gateway: channelGatewayReady,
+    feishu: channelFeishuEffectiveEnabled,
+    weixin: channelWeixinEffectiveEnabled,
+  };
+
+  /** The row's field, or undefined when the row is hidden. */
+  const rowField = (row: FieldRow): DeploymentSettingField | undefined => {
+    const channel = row.channel;
+    if (!channel) return findField(fields, row.key);
+    if (!channelOn[channel.on]) return undefined;
+    return resolveSubordinateField(
+      row.key,
+      'channels',
+      channel.labelZh,
+      channel.labelEn,
+      channel.inputKind,
+      channel.requiresRestart,
+    );
+  };
+
+  const searchRouteBadge = (row: FieldRow) => {
+    const status: SearchProviderRouteStatus =
+      searchRouting?.providers?.[row.group]?.status ?? 'standby';
+    return (
+      <DaltonStatusBadge
+        tone={status === 'primary' ? 'success' : status === 'selectable' ? 'accent' : 'neutral'}
+        label={t(
+          status === 'primary'
+            ? 'settings:dalton.deploymentCredentials.searchRouteDefaultPrimary'
+            : status === 'selectable'
+              ? 'settings:dalton.deploymentCredentials.searchRouteSelectable'
+              : 'settings:dalton.deploymentCredentials.searchRouteStandby',
+        )}
+        testId={`search-route-badge-${row.key}`}
+      />
+    );
+  };
+
+  /** One single-key row, drawn from its `FieldRow` entry. */
+  const renderFieldRow = (row: FieldRow) => {
+    const field = rowField(row);
+    if (!field) return null;
+    const { key, group } = row;
+    const secret = row.kind === 'secret';
+    const layout = ROW_LAYOUTS[row.layout];
+    const inputId = `${baseId}-${row.inputId ?? key}`;
+    const target = row.probe ?? (group as ProbeTarget);
+    const isProbing = secret && probingTarget === target;
+    const stale = isGroupDraftStale(group);
+    const busy = saveMutation.isPending;
+    const draft = getDraftValue(key);
+    const envAlias = row.namesEnvAlias ? field.locked_by_env_key : undefined;
+    const provider = row.cloudProvider;
+    const clearBlocked = provider ? isCloudProviderRequired(provider) : false;
+    const existingCount = provider ? (data.existing_cloud_computer_counts?.[provider] ?? 0) : 0;
+    const probeRes = secret ? getProbeResult(target) : undefined;
+    const probeErr = secret ? getProbeError(target) : undefined;
+
+    const sourceBadge = (testId: string) => (
+      <DaltonStatusBadge
+        tone={SOURCE_TONE[field.source]}
+        dot
+        label={sourceBadgeLabel(field.source, t, envAlias, key)}
+        testId={testId}
+      />
+    );
+
+    const input = (
+      <Input
+        id={inputId}
+        type={secret ? 'password' : (row.inputType ?? 'text')}
+        value={secret ? draft : getTextOrCurrentValue(key, field)}
+        disabled={field.readonly || isProbing || busy}
+        onChange={(e) => setDraft(key, e.target.value)}
+        placeholder={
+          secret
+            ? resolveFieldPlaceholder(field, {
+                readonly: field.readonly,
+                secret: true,
+                emptyPlaceholder: t('settings:dalton.deploymentCredentials.secretEmptyPlaceholder'),
+                t,
+              })
+            : (row.placeholder ?? generalPolicyPlaceholder(key))
+        }
+        autoComplete={secret ? 'new-password' : 'off'}
+        className={
+          row.layout === 'stacked' ? undefined : (row.inputWidth ?? 'flex-1 min-w-[200px]')
+        }
+        data-testid={`input-${key}`}
+      />
+    );
+
+    const buttons = (
+      <>
+        <Button
+          type="button"
+          size="sm"
+          disabled={
+            field.readonly ||
+            stale ||
+            isProbing ||
+            busy ||
+            (secret ? !draft.trim() : !(key in drafts))
+          }
+          onClick={() => saveRow(row)}
+          data-testid={`save-${key}-btn`}
+        >
+          {t(
+            secret
+              ? 'settings:dalton.deploymentCredentials.saveKey'
+              : 'settings:dalton.deploymentCredentials.saveSetting',
+          )}
+        </Button>
+        {secret && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={probingTarget !== null || busy || (!field.configured && !draft.trim())}
+            onClick={() => {
+              void probeKeys(target, [key]);
+            }}
+            data-testid={`test-${key}-btn`}
+            className="gap-1.5"
+          >
+            {isProbing ? (
+              <Loader size={12} label={t('settings:dalton.deploymentCredentials.testing')} />
+            ) : (
+              <FlaskConical className="h-3.5 w-3.5" />
+            )}
+            <span>{t('settings:dalton.deploymentCredentials.testConnectivity')}</span>
+          </Button>
+        )}
+        {field.source === 'saved' && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={clearBlocked || stale || isProbing || busy}
+            onClick={() => clearRow(row)}
+            data-testid={`clear-${key}-btn`}
+          >
+            {t(
+              secret
+                ? 'settings:dalton.deploymentCredentials.clearKey'
+                : 'settings:dalton.deploymentCredentials.restoreDefault',
+            )}
+          </Button>
+        )}
+      </>
+    );
+
+    const hint = row.noteKey && (
+      <p
+        className="text-xs text-[var(--color-text-tertiary)]"
+        data-testid={row.hintTestId ? `hint-${key}` : undefined}
+      >
+        {t(row.noteKey)}
+      </p>
+    );
+
+    return (
+      <div key={key} className={layout.wrapper} data-testid={row.testId}>
+        <div className={layout.header}>
+          <label htmlFor={inputId} className={layout.label}>
+            {isZh ? field.label_zh : field.label_en}
+          </label>
+          {secret ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {existingCount > 0 && (
+                <DaltonStatusBadge
+                  tone="neutral"
+                  label={t('settings:dalton.deploymentCredentials.cloudExistingCount', {
+                    count: existingCount,
+                  })}
+                  testId={`cloud-existing-count-${provider}`}
+                />
+              )}
+              <FieldStatusBadge field={field} testId={`field-status-${key}`} />
+              {row.routeBadge && searchRouteBadge(row)}
+              {row.sourceBadge && sourceBadge(row.sourceBadge)}
+            </div>
+          ) : (
+            sourceBadge(row.sourceBadge ?? `source-badge-${key}`)
+          )}
+        </div>
+        {field.source === 'env' && (
+          <EnvLockedHint envKey={envAlias} testId={row.envHint ?? `env-locked-notice-${key}`} />
+        )}
+        {renderStaleDraftBanner(group)}
+        {row.layout === 'stacked' ? (
+          <>
+            {input}
+            {hint}
+            <div className="flex flex-wrap items-center gap-2">{buttons}</div>
+          </>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center gap-2">
+              {input}
+              {buttons}
+            </div>
+            {hint}
+          </>
+        )}
+        {provider && field.source === 'saved' && clearBlocked && (
+          <p
+            className="text-xs text-[var(--color-text-tertiary)]"
+            data-testid={`cloud-clear-blocked-${provider}`}
+          >
+            {t('settings:dalton.deploymentCredentials.cloudClearBlockedHint')}
+          </p>
+        )}
+        {probeRes && (
+          <DaltonInlineNotice
+            tone={formatProbeMessage(probeRes, t).tone}
+            testId={`${target}-probe-result`}
+          >
+            {formatProbeMessage(probeRes, t).text}
+          </DaltonInlineNotice>
+        )}
+        {probeErr && (
+          <DaltonInlineNotice tone="error" testId={`${target}-probe-error`}>
+            {probeErr}
+          </DaltonInlineNotice>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -3041,7 +3167,7 @@ export default function DaltonDeploymentCredentialsPanel() {
               type="button"
               size="sm"
               disabled={googleReadonly || googleDraftStale || googleProbing || saveMutation.isPending}
-              onClick={handleSaveGoogle}
+              onClick={() => saveValues('google_oauth', draftValues(GROUP_FIELDS.google_oauth))}
               data-testid="save-google-oauth-btn"
             >
               {t('settings:dalton.deploymentCredentials.saveGroup')}
@@ -3070,7 +3196,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                 variant="ghost"
                 size="sm"
                 disabled={googleDraftStale || googleProbing || saveMutation.isPending}
-                onClick={handleClearGoogle}
+                onClick={() => clearKeys('google_oauth')}
                 data-testid="clear-google-oauth-btn"
               >
                 {t('settings:dalton.deploymentCredentials.clearGroup')}
@@ -3238,7 +3364,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                   variant="ghost"
                   size="sm"
                   disabled={feishuAppDraftStale || feishuAppProbing || saveMutation.isPending}
-                  onClick={handleClearFeishuApp}
+                  onClick={() => clearKeys('feishu_app')}
                   data-testid="clear-feishu-app-btn"
                 >
                   {t('settings:dalton.deploymentCredentials.clearGroup')}
@@ -3365,7 +3491,11 @@ export default function DaltonDeploymentCredentialsPanel() {
                   (!getDraftValue(FEISHU_ENCRYPT_KEY).trim() &&
                     !getDraftValue(FEISHU_VERIFY_TOKEN_KEY).trim())
                 }
-                onClick={handleSaveFeishuEvent}
+                onClick={() =>
+                  saveValues('feishu_event', draftValues(GROUP_FIELDS.feishu_event), {
+                    skipEmpty: true,
+                  })
+                }
                 data-testid="save-feishu-event-btn"
               >
                 {t('settings:dalton.deploymentCredentials.saveEventKeys')}
@@ -3376,7 +3506,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                   variant="ghost"
                   size="sm"
                   disabled={feishuEventDraftStale || saveMutation.isPending}
-                  onClick={handleClearFeishuEvent}
+                  onClick={() => clearKeys('feishu_event')}
                   data-testid="clear-feishu-event-btn"
                 >
                   {t('settings:dalton.deploymentCredentials.clearGroup')}
@@ -3471,196 +3601,11 @@ export default function DaltonDeploymentCredentialsPanel() {
           description={t('settings:dalton.deploymentCredentials.cardADesc')}
         >
           <div className="space-y-5">
-            {/* SEC_USER_AGENT */}
-            {secField && (
-              <div className="space-y-2.5" data-testid="sec-identity-section">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label
-                    htmlFor={`${baseId}-sec-ua`}
-                    className="text-xs font-medium text-[var(--color-text-primary)]"
-                  >
-                    {isZh ? secField.label_zh : secField.label_en}
-                  </label>
-                  <DaltonStatusBadge
-                    tone={SOURCE_TONE[secField.source]}
-                    dot
-                    label={sourceBadgeLabel(
-                      secField.source,
-                      t,
-                      secField.locked_by_env_key,
-                      SEC_USER_AGENT_KEY,
-                    )}
-                    testId="sec-identity-source-badge"
-                  />
-                </div>
-                {secField.source === 'env' && (
-                  <EnvLockedHint
-                    envKey={secField.locked_by_env_key}
-                    testId="sec-identity-env-locked-notice"
-                  />
-                )}
-                {renderStaleDraftBanner('sec_identity')}
-                <Input
-                  id={`${baseId}-sec-ua`}
-                  type="text"
-                  value={getTextOrCurrentValue(SEC_USER_AGENT_KEY, secField)}
-                  disabled={secField.readonly || saveMutation.isPending}
-                  onChange={(e) => setDraft(SEC_USER_AGENT_KEY, e.target.value)}
-                  placeholder="DaltonResearch sec-contact@example.com"
-                  autoComplete="off"
-                  data-testid="input-SEC_USER_AGENT"
-                />
-                <p className="text-xs text-[var(--color-text-tertiary)]">
-                  {t('settings:dalton.deploymentCredentials.secUserAgentHint')}
-                </p>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={
-                      secField.readonly ||
-                      isGroupDraftStale('sec_identity') ||
-                      saveMutation.isPending ||
-                      !(SEC_USER_AGENT_KEY in drafts)
-                    }
-                    onClick={() =>
-                      handleSaveSingleText(SEC_USER_AGENT_KEY, 'sec_identity', secField)
-                    }
-                    data-testid="save-SEC_USER_AGENT-btn"
-                  >
-                    {t('settings:dalton.deploymentCredentials.saveSetting')}
-                  </Button>
-                  {secField.source === 'saved' && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      disabled={isGroupDraftStale('sec_identity') || saveMutation.isPending}
-                      onClick={() =>
-                        handleClearSingleKey(SEC_USER_AGENT_KEY, 'sec_identity')
-                      }
-                      data-testid="clear-SEC_USER_AGENT-btn"
-                    >
-                      {t('settings:dalton.deploymentCredentials.restoreDefault')}
-                    </Button>
-                  )}
-                </div>
-              </div>
-            )}
+            {renderFieldRow(SEC_ROW)}
 
             {secField && fmpField && <hr className="border-[var(--color-border-muted)]" />}
 
-            {/* FMP_API_KEY */}
-            {fmpField && (
-              <div className="space-y-2.5" data-testid="fmp-key-section">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label
-                    htmlFor={`${baseId}-fmp-key`}
-                    className="text-xs font-medium text-[var(--color-text-primary)]"
-                  >
-                    {isZh ? fmpField.label_zh : fmpField.label_en}
-                  </label>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <FieldStatusBadge field={fmpField} testId={`field-status-${FMP_API_KEY}`} />
-                    <DaltonStatusBadge
-                      tone={SOURCE_TONE[fmpField.source]}
-                      dot
-                      label={sourceBadgeLabel(fmpField.source, t)}
-                      testId="fmp-source-badge"
-                    />
-                  </div>
-                </div>
-                {fmpField.source === 'env' && (
-                  <EnvLockedHint testId="fmp-env-locked-notice" />
-                )}
-                {renderStaleDraftBanner('fmp')}
-                <Input
-                  id={`${baseId}-fmp-key`}
-                  type="password"
-                  value={getDraftValue(FMP_API_KEY)}
-                  disabled={
-                    fmpField.readonly || probingTarget === 'fmp' || saveMutation.isPending
-                  }
-                  onChange={(e) => setDraft(FMP_API_KEY, e.target.value)}
-                  placeholder={resolveFieldPlaceholder(fmpField, {
-                    readonly: fmpField.readonly,
-                    secret: true,
-                    emptyPlaceholder: t('settings:dalton.deploymentCredentials.secretEmptyPlaceholder'),
-                    t,
-                  })}
-                  autoComplete="new-password"
-                  data-testid="input-FMP_API_KEY"
-                />
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={
-                      fmpField.readonly ||
-                      isGroupDraftStale('fmp') ||
-                      probingTarget === 'fmp' ||
-                      saveMutation.isPending ||
-                      !getDraftValue(FMP_API_KEY).trim()
-                    }
-                    onClick={() => handleSaveSingleSecret(FMP_API_KEY, 'fmp')}
-                    data-testid="save-FMP_API_KEY-btn"
-                  >
-                    {t('settings:dalton.deploymentCredentials.saveKey')}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={
-                      probingTarget !== null ||
-                      saveMutation.isPending ||
-                      (!fmpField.configured && !getDraftValue(FMP_API_KEY).trim())
-                    }
-                    onClick={() => {
-                      void handleRunSingleKeyProbe('fmp');
-                    }}
-                    data-testid="test-FMP_API_KEY-btn"
-                    className="gap-1.5"
-                  >
-                    {probingTarget === 'fmp' ? (
-                      <Loader size={12} label={t('settings:dalton.deploymentCredentials.testing')} />
-                    ) : (
-                      <FlaskConical className="h-3.5 w-3.5" />
-                    )}
-                    <span>{t('settings:dalton.deploymentCredentials.testConnectivity')}</span>
-                  </Button>
-                  {fmpField.source === 'saved' && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      disabled={
-                        isGroupDraftStale('fmp') ||
-                        probingTarget === 'fmp' ||
-                        saveMutation.isPending
-                      }
-                      onClick={() => handleClearSingleKey(FMP_API_KEY, 'fmp')}
-                      data-testid="clear-FMP_API_KEY-btn"
-                    >
-                      {t('settings:dalton.deploymentCredentials.clearKey')}
-                    </Button>
-                  )}
-                </div>
-                {fmpProbe && (
-                  <DaltonInlineNotice
-                    tone={formatProbeMessage(fmpProbe, t).tone}
-                    testId="fmp-probe-result"
-                  >
-                    {formatProbeMessage(fmpProbe, t).text}
-                  </DaltonInlineNotice>
-                )}
-                {fmpProbeError && (
-                  <DaltonInlineNotice tone="error" testId="fmp-probe-error">
-                    {fmpProbeError}
-                  </DaltonInlineNotice>
-                )}
-              </div>
-            )}
+            {renderFieldRow(FMP_ROW)}
 
             {/* Effective scope notice + Manage Computers action entry (§2.2, §2.4.2) */}
             <DaltonInlineNotice
@@ -3712,148 +3657,7 @@ export default function DaltonDeploymentCredentialsPanel() {
             </DaltonInlineNotice>
 
             <div className="space-y-4">
-              {SEARCH_ENGINE_ITEMS.map(({ key, target }) => {
-                const field = findField(fields, key);
-                if (!field) return null;
-                const group = target as EditableGroup;
-                const isProbing = probingTarget === target;
-                const probeRes = getProbeResult(target);
-                const probeErr = getProbeError(target);
-                const routeStatus: SearchProviderRouteStatus =
-                  searchRouting?.providers?.[target]?.status ?? 'standby';
-                const routeTone: DaltonStatusTone =
-                  routeStatus === 'primary'
-                    ? 'success'
-                    : routeStatus === 'selectable'
-                      ? 'accent'
-                      : 'neutral';
-                const routeLabel =
-                  routeStatus === 'primary'
-                    ? t('settings:dalton.deploymentCredentials.searchRouteDefaultPrimary')
-                    : routeStatus === 'selectable'
-                      ? t('settings:dalton.deploymentCredentials.searchRouteSelectable')
-                      : t('settings:dalton.deploymentCredentials.searchRouteStandby');
-
-                return (
-                  <div
-                    key={key}
-                    className="space-y-2 rounded-md border border-[var(--color-border-muted)] p-3"
-                    data-testid={`search-provider-row-${key}`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label
-                        htmlFor={`${baseId}-${key}`}
-                        className="text-xs font-medium text-[var(--color-text-primary)]"
-                      >
-                        {isZh ? field.label_zh : field.label_en}
-                      </label>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <FieldStatusBadge field={field} testId={`field-status-${key}`} />
-                        <DaltonStatusBadge
-                          tone={routeTone}
-                          label={routeLabel}
-                          testId={`search-route-badge-${key}`}
-                        />
-                      </div>
-                    </div>
-
-                    {field.source === 'env' && (
-                      <EnvLockedHint testId={`env-locked-notice-${key}`} />
-                    )}
-
-                    {renderStaleDraftBanner(group)}
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Input
-                        id={`${baseId}-${key}`}
-                        type="password"
-                        value={getDraftValue(key)}
-                        disabled={field.readonly || isProbing || saveMutation.isPending}
-                        onChange={(e) => setDraft(key, e.target.value)}
-                        placeholder={resolveFieldPlaceholder(field, {
-                          readonly: field.readonly,
-                          secret: true,
-                          emptyPlaceholder: t(
-                            'settings:dalton.deploymentCredentials.secretEmptyPlaceholder',
-                          ),
-                          t,
-                        })}
-                        autoComplete="new-password"
-                        className="flex-1 min-w-[200px]"
-                        data-testid={`input-${key}`}
-                      />
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={
-                          field.readonly ||
-                          isGroupDraftStale(group) ||
-                          isProbing ||
-                          saveMutation.isPending ||
-                          !getDraftValue(key).trim()
-                        }
-                        onClick={() => handleSaveSingleSecret(key, group)}
-                        data-testid={`save-${key}-btn`}
-                      >
-                        {t('settings:dalton.deploymentCredentials.saveKey')}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={
-                          probingTarget !== null ||
-                          saveMutation.isPending ||
-                          (!field.configured && !getDraftValue(key).trim())
-                        }
-                        onClick={() => {
-                          void handleRunSingleKeyProbe(target);
-                        }}
-                        data-testid={`test-${key}-btn`}
-                        className="gap-1.5"
-                      >
-                        {isProbing ? (
-                          <Loader
-                            size={12}
-                            label={t('settings:dalton.deploymentCredentials.testing')}
-                          />
-                        ) : (
-                          <FlaskConical className="h-3.5 w-3.5" />
-                        )}
-                        <span>{t('settings:dalton.deploymentCredentials.testConnectivity')}</span>
-                      </Button>
-                      {field.source === 'saved' && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          disabled={
-                            isGroupDraftStale(group) || isProbing || saveMutation.isPending
-                          }
-                          onClick={() => handleClearSingleKey(key, group)}
-                          data-testid={`clear-${key}-btn`}
-                        >
-                          {t('settings:dalton.deploymentCredentials.clearKey')}
-                        </Button>
-                      )}
-                    </div>
-
-                    {probeRes && (
-                      <DaltonInlineNotice
-                        tone={formatProbeMessage(probeRes, t).tone}
-                        testId={`${target}-probe-result`}
-                      >
-                        {formatProbeMessage(probeRes, t).text}
-                      </DaltonInlineNotice>
-                    )}
-                    {probeErr && (
-                      <DaltonInlineNotice tone="error" testId={`${target}-probe-error`}>
-                        {probeErr}
-                      </DaltonInlineNotice>
-                    )}
-                  </div>
-                );
-              })}
+              {SEARCH_ROWS.map(renderFieldRow)}
             </div>
 
             {firecrawlField && (
@@ -3932,11 +3736,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                       !(SANDBOX_PROVIDER_KEY in drafts)
                     }
                     onClick={() =>
-                      handleSaveSingleText(
-                        SANDBOX_PROVIDER_KEY,
-                        'sandbox_provider',
-                        sandboxProviderField,
-                      )
+                      saveValues('sandbox_provider', draftValues([SANDBOX_PROVIDER_KEY]))
                     }
                     data-testid="save-SANDBOX_PROVIDER-btn"
                   >
@@ -3950,9 +3750,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                       disabled={
                         isGroupDraftStale('sandbox_provider') || saveMutation.isPending
                       }
-                      onClick={() =>
-                        handleClearSingleKey(SANDBOX_PROVIDER_KEY, 'sandbox_provider')
-                      }
+                      onClick={() => clearKeys('sandbox_provider')}
                       data-testid="clear-SANDBOX_PROVIDER-btn"
                     >
                       {t('settings:dalton.deploymentCredentials.restoreDefault')}
@@ -3966,151 +3764,7 @@ export default function DaltonDeploymentCredentialsPanel() {
 
             {/* Cloud provider API keys (DAYTONA_API_KEY, E2B_API_KEY) */}
             <div className="space-y-4">
-              {CLOUD_SANDBOX_ITEMS.map(({ provider, key, target }) => {
-                const field = findField(fields, key);
-                if (!field) return null;
-                const isProbing = probingTarget === target;
-                const probeRes = getProbeResult(target);
-                const probeErr = getProbeError(target);
-                const clearBlocked = isCloudProviderRequired(provider);
-                const existingCount = data.existing_cloud_computer_counts?.[provider] ?? 0;
-
-                return (
-                  <div
-                    key={key}
-                    className="space-y-2 rounded-md border border-[var(--color-border-muted)] p-3"
-                    data-testid={`cloud-sandbox-row-${provider}`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label
-                        htmlFor={`${baseId}-${key}`}
-                        className="text-xs font-medium text-[var(--color-text-primary)]"
-                      >
-                        {isZh ? field.label_zh : field.label_en}
-                      </label>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {existingCount > 0 && (
-                          <DaltonStatusBadge
-                            tone="neutral"
-                            label={t('settings:dalton.deploymentCredentials.cloudExistingCount', {
-                              count: existingCount,
-                            })}
-                            testId={`cloud-existing-count-${provider}`}
-                          />
-                        )}
-                        <FieldStatusBadge field={field} testId={`field-status-${key}`} />
-                      </div>
-                    </div>
-
-                    {field.source === 'env' && (
-                      <EnvLockedHint testId={`env-locked-notice-${key}`} />
-                    )}
-
-                    {renderStaleDraftBanner(provider)}
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Input
-                        id={`${baseId}-${key}`}
-                        type="password"
-                        value={getDraftValue(key)}
-                        disabled={field.readonly || isProbing || saveMutation.isPending}
-                        onChange={(e) => setDraft(key, e.target.value)}
-                        placeholder={resolveFieldPlaceholder(field, {
-                          readonly: field.readonly,
-                          secret: true,
-                          emptyPlaceholder: t(
-                            'settings:dalton.deploymentCredentials.secretEmptyPlaceholder',
-                          ),
-                          t,
-                        })}
-                        autoComplete="new-password"
-                        className="flex-1 min-w-[200px]"
-                        data-testid={`input-${key}`}
-                      />
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={
-                          field.readonly ||
-                          isGroupDraftStale(provider) ||
-                          isProbing ||
-                          saveMutation.isPending ||
-                          !getDraftValue(key).trim()
-                        }
-                        onClick={() => handleSaveCloudKey(provider, key)}
-                        data-testid={`save-${key}-btn`}
-                      >
-                        {t('settings:dalton.deploymentCredentials.saveKey')}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={
-                          probingTarget !== null ||
-                          saveMutation.isPending ||
-                          (!field.configured && !getDraftValue(key).trim())
-                        }
-                        onClick={() => {
-                          void handleRunSingleKeyProbe(target);
-                        }}
-                        data-testid={`test-${key}-btn`}
-                        className="gap-1.5"
-                      >
-                        {isProbing ? (
-                          <Loader
-                            size={12}
-                            label={t('settings:dalton.deploymentCredentials.testing')}
-                          />
-                        ) : (
-                          <FlaskConical className="h-3.5 w-3.5" />
-                        )}
-                        <span>{t('settings:dalton.deploymentCredentials.testConnectivity')}</span>
-                      </Button>
-                      {field.source === 'saved' && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          disabled={
-                            clearBlocked ||
-                            isGroupDraftStale(provider) ||
-                            isProbing ||
-                            saveMutation.isPending
-                          }
-                          onClick={() => handleClearCloudKey(provider, key)}
-                          data-testid={`clear-${key}-btn`}
-                        >
-                          {t('settings:dalton.deploymentCredentials.clearKey')}
-                        </Button>
-                      )}
-                    </div>
-
-                    {field.source === 'saved' && clearBlocked && (
-                      <p
-                        className="text-xs text-[var(--color-text-tertiary)]"
-                        data-testid={`cloud-clear-blocked-${provider}`}
-                      >
-                        {t('settings:dalton.deploymentCredentials.cloudClearBlockedHint')}
-                      </p>
-                    )}
-
-                    {probeRes && (
-                      <DaltonInlineNotice
-                        tone={formatProbeMessage(probeRes, t).tone}
-                        testId={`${target}-probe-result`}
-                      >
-                        {formatProbeMessage(probeRes, t).text}
-                      </DaltonInlineNotice>
-                    )}
-                    {probeErr && (
-                      <DaltonInlineNotice tone="error" testId={`${target}-probe-error`}>
-                        {probeErr}
-                      </DaltonInlineNotice>
-                    )}
-                  </div>
-                );
-              })}
+              {CLOUD_ROWS.map(renderFieldRow)}
             </div>
           </div>
         </DaltonSettingsCard>
@@ -4127,87 +3781,7 @@ export default function DaltonDeploymentCredentialsPanel() {
           <div className="space-y-5">
             {/* Text settings */}
             <div className="space-y-4">
-              {GENERAL_POLICY_TEXT_KEYS.map((key) => {
-                const field = findField(fields, key);
-                if (!field) return null;
-                const group = FIELD_TO_GROUP[key];
-                const hint = generalPolicyTextHint(key);
-                return (
-                  <div
-                    key={key}
-                    className="space-y-2"
-                    data-testid={`general-policy-field-${key}`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label
-                        htmlFor={`${baseId}-${key}`}
-                        className="text-xs font-medium text-[var(--color-text-primary)]"
-                      >
-                        {isZh ? field.label_zh : field.label_en}
-                      </label>
-                      <DaltonStatusBadge
-                        tone={SOURCE_TONE[field.source]}
-                        dot
-                        label={sourceBadgeLabel(field.source, t)}
-                        testId={`source-badge-${key}`}
-                      />
-                    </div>
-                    {field.source === 'env' && (
-                      <EnvLockedHint testId={`env-locked-notice-${key}`} />
-                    )}
-                    {group && renderStaleDraftBanner(group)}
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Input
-                        id={`${baseId}-${key}`}
-                        type="text"
-                        value={getTextOrCurrentValue(key, field)}
-                        disabled={field.readonly || saveMutation.isPending}
-                        onChange={(e) => setDraft(key, e.target.value)}
-                        placeholder={generalPolicyPlaceholder(key)}
-                        autoComplete="off"
-                        className="flex-1 min-w-[200px]"
-                        data-testid={`input-${key}`}
-                      />
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={
-                          field.readonly ||
-                          (group ? isGroupDraftStale(group) : false) ||
-                          saveMutation.isPending ||
-                          !(key in drafts)
-                        }
-                        onClick={() => group && handleSaveSingleText(key, group, field)}
-                        data-testid={`save-${key}-btn`}
-                      >
-                        {t('settings:dalton.deploymentCredentials.saveSetting')}
-                      </Button>
-                      {field.source === 'saved' && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          disabled={
-                            (group ? isGroupDraftStale(group) : false) || saveMutation.isPending
-                          }
-                          onClick={() => group && handleClearSingleKey(key, group)}
-                          data-testid={`clear-${key}-btn`}
-                        >
-                          {t('settings:dalton.deploymentCredentials.restoreDefault')}
-                        </Button>
-                      )}
-                    </div>
-                    {hint && (
-                      <p
-                        className="text-xs text-[var(--color-text-tertiary)]"
-                        data-testid={`hint-${key}`}
-                      >
-                        {hint}
-                      </p>
-                    )}
-                  </div>
-                );
-              })}
+              {POLICY_ROWS.map(renderFieldRow)}
             </div>
 
             <hr className="border-[var(--color-border-muted)]" />
@@ -4810,7 +4384,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                         disabled={
                           apnsReadonly || isGroupDraftStale('apns') || saveMutation.isPending
                         }
-                        onClick={handleSaveApns}
+                        onClick={() => saveValues('apns', draftValues(GROUP_FIELDS.apns))}
                         data-testid="save-apns-btn"
                       >
                         {t('settings:dalton.deploymentCredentials.saveGroup')}
@@ -4821,7 +4395,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                           variant="ghost"
                           size="sm"
                           disabled={isGroupDraftStale('apns') || saveMutation.isPending}
-                          onClick={handleClearApns}
+                          onClick={() => clearKeys('apns')}
                           data-testid="clear-apns-btn"
                         >
                           {t('settings:dalton.deploymentCredentials.clearGroup')}
@@ -5001,190 +4575,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                   </div>
 
                   <div className="grid gap-4 sm:grid-cols-2">
-                    {effectiveFeishuSendCardTimeoutField && (
-                      <div
-                        className="space-y-1.5"
-                        data-testid={`row-${FEISHU_SEND_CARD_TIMEOUT_S_KEY}`}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-1.5">
-                          <label
-                            htmlFor={`${baseId}-${FEISHU_SEND_CARD_TIMEOUT_S_KEY}`}
-                            className="text-xs font-medium text-[var(--color-text-secondary)]"
-                          >
-                            {isZh
-                              ? effectiveFeishuSendCardTimeoutField.label_zh
-                              : effectiveFeishuSendCardTimeoutField.label_en}
-                          </label>
-                          <DaltonStatusBadge
-                            tone={SOURCE_TONE[effectiveFeishuSendCardTimeoutField.source]}
-                            dot
-                            label={sourceBadgeLabel(effectiveFeishuSendCardTimeoutField.source, t)}
-                            testId={`source-badge-${FEISHU_SEND_CARD_TIMEOUT_S_KEY}`}
-                          />
-                        </div>
-                        {effectiveFeishuSendCardTimeoutField.source === 'env' && (
-                          <EnvLockedHint
-                            testId={`env-locked-notice-${FEISHU_SEND_CARD_TIMEOUT_S_KEY}`}
-                          />
-                        )}
-                        {renderStaleDraftBanner('feishu_send_card_timeout')}
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Input
-                            id={`${baseId}-${FEISHU_SEND_CARD_TIMEOUT_S_KEY}`}
-                            type="text"
-                            value={getTextOrCurrentValue(
-                              FEISHU_SEND_CARD_TIMEOUT_S_KEY,
-                              effectiveFeishuSendCardTimeoutField,
-                            )}
-                            disabled={
-                              effectiveFeishuSendCardTimeoutField.readonly || saveMutation.isPending
-                            }
-                            onChange={(e) =>
-                              setDraft(FEISHU_SEND_CARD_TIMEOUT_S_KEY, e.target.value)
-                            }
-                            placeholder="15"
-                            autoComplete="off"
-                            className="flex-1 min-w-[120px]"
-                            data-testid={`input-${FEISHU_SEND_CARD_TIMEOUT_S_KEY}`}
-                          />
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={
-                              effectiveFeishuSendCardTimeoutField.readonly ||
-                              isGroupDraftStale('feishu_send_card_timeout') ||
-                              saveMutation.isPending ||
-                              !(FEISHU_SEND_CARD_TIMEOUT_S_KEY in drafts)
-                            }
-                            onClick={() =>
-                              handleSaveSingleText(
-                                FEISHU_SEND_CARD_TIMEOUT_S_KEY,
-                                'feishu_send_card_timeout',
-                                effectiveFeishuSendCardTimeoutField,
-                              )
-                            }
-                            data-testid={`save-${FEISHU_SEND_CARD_TIMEOUT_S_KEY}-btn`}
-                          >
-                            {t('settings:dalton.deploymentCredentials.saveSetting')}
-                          </Button>
-                          {effectiveFeishuSendCardTimeoutField.source === 'saved' && (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              disabled={
-                                isGroupDraftStale('feishu_send_card_timeout') ||
-                                saveMutation.isPending
-                              }
-                              onClick={() =>
-                                handleClearSingleKey(
-                                  FEISHU_SEND_CARD_TIMEOUT_S_KEY,
-                                  'feishu_send_card_timeout',
-                                )
-                              }
-                              data-testid={`clear-${FEISHU_SEND_CARD_TIMEOUT_S_KEY}-btn`}
-                            >
-                              {t('settings:dalton.deploymentCredentials.restoreDefault')}
-                            </Button>
-                          )}
-                        </div>
-                        <p className="text-xs text-[var(--color-text-tertiary)]">
-                          {t('settings:dalton.deploymentCredentials.feishuSendCardTimeoutHint')}
-                        </p>
-                      </div>
-                    )}
-
-                    {effectiveWeixinMaxAccountsField && (
-                      <div
-                        className="space-y-1.5"
-                        data-testid={`row-${DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY}`}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-1.5">
-                          <label
-                            htmlFor={`${baseId}-${DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY}`}
-                            className="text-xs font-medium text-[var(--color-text-secondary)]"
-                          >
-                            {isZh
-                              ? effectiveWeixinMaxAccountsField.label_zh
-                              : effectiveWeixinMaxAccountsField.label_en}
-                          </label>
-                          <DaltonStatusBadge
-                            tone={SOURCE_TONE[effectiveWeixinMaxAccountsField.source]}
-                            dot
-                            label={sourceBadgeLabel(effectiveWeixinMaxAccountsField.source, t)}
-                            testId={`source-badge-${DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY}`}
-                          />
-                        </div>
-                        {effectiveWeixinMaxAccountsField.source === 'env' && (
-                          <EnvLockedHint
-                            testId={`env-locked-notice-${DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY}`}
-                          />
-                        )}
-                        {renderStaleDraftBanner('weixin_max_accounts')}
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Input
-                            id={`${baseId}-${DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY}`}
-                            type="text"
-                            value={getTextOrCurrentValue(
-                              DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY,
-                              effectiveWeixinMaxAccountsField,
-                            )}
-                            disabled={
-                              effectiveWeixinMaxAccountsField.readonly || saveMutation.isPending
-                            }
-                            onChange={(e) =>
-                              setDraft(DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY, e.target.value)
-                            }
-                            placeholder="50"
-                            autoComplete="off"
-                            className="flex-1 min-w-[120px]"
-                            data-testid={`input-${DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY}`}
-                          />
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={
-                              effectiveWeixinMaxAccountsField.readonly ||
-                              isGroupDraftStale('weixin_max_accounts') ||
-                              saveMutation.isPending ||
-                              !(DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY in drafts)
-                            }
-                            onClick={() =>
-                              handleSaveSingleText(
-                                DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY,
-                                'weixin_max_accounts',
-                                effectiveWeixinMaxAccountsField,
-                              )
-                            }
-                            data-testid={`save-${DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY}-btn`}
-                          >
-                            {t('settings:dalton.deploymentCredentials.saveSetting')}
-                          </Button>
-                          {effectiveWeixinMaxAccountsField.source === 'saved' && (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              disabled={
-                                isGroupDraftStale('weixin_max_accounts') || saveMutation.isPending
-                              }
-                              onClick={() =>
-                                handleClearSingleKey(
-                                  DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY,
-                                  'weixin_max_accounts',
-                                )
-                              }
-                              data-testid={`clear-${DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY}-btn`}
-                            >
-                              {t('settings:dalton.deploymentCredentials.restoreDefault')}
-                            </Button>
-                          )}
-                        </div>
-                        <p className="text-xs text-[var(--color-text-tertiary)]">
-                          {t('settings:dalton.deploymentCredentials.weixinMaxConcurrentAccountsHint')}
-                        </p>
-                      </div>
-                    )}
+                    {CHANNEL_BACKEND_ROWS.map(renderFieldRow)}
                   </div>
                 </div>
 
@@ -5309,7 +4700,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                     size="sm"
                     disabled={probingTarget !== null || saveMutation.isPending}
                     onClick={() => {
-                      void handleProbeDiscordBot();
+                      void probeKeys('discord_bot', GROUP_FIELDS.discord_bot);
                     }}
                     data-testid="test-discord-bot-btn"
                     className="gap-1.5"
@@ -5334,7 +4725,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                         discordBotProbing ||
                         saveMutation.isPending
                       }
-                      onClick={handleClearDiscordBot}
+                      onClick={() => clearKeys('discord_bot')}
                       data-testid="clear-discord-bot-btn"
                     >
                       {t('settings:dalton.deploymentCredentials.clearGroup')}
@@ -5373,78 +4764,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                     </p>
                   </div>
 
-                  {effectiveWebBaseUrlField && (
-                    <div className="space-y-1.5" data-testid={`row-${WEB_BASE_URL_KEY}`}>
-                      <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <label
-                          htmlFor={`${baseId}-${WEB_BASE_URL_KEY}`}
-                          className="text-xs font-medium text-[var(--color-text-secondary)]"
-                        >
-                          {isZh
-                            ? effectiveWebBaseUrlField.label_zh
-                            : effectiveWebBaseUrlField.label_en}
-                        </label>
-                        <DaltonStatusBadge
-                          tone={SOURCE_TONE[effectiveWebBaseUrlField.source]}
-                          dot
-                          label={sourceBadgeLabel(effectiveWebBaseUrlField.source, t)}
-                          testId={`source-badge-${WEB_BASE_URL_KEY}`}
-                        />
-                      </div>
-                      {effectiveWebBaseUrlField.source === 'env' && (
-                        <EnvLockedHint testId={`env-locked-notice-${WEB_BASE_URL_KEY}`} />
-                      )}
-                      {renderStaleDraftBanner('web_base_url')}
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Input
-                          id={`${baseId}-${WEB_BASE_URL_KEY}`}
-                          type="url"
-                          value={getTextOrCurrentValue(WEB_BASE_URL_KEY, effectiveWebBaseUrlField)}
-                          disabled={effectiveWebBaseUrlField.readonly || saveMutation.isPending}
-                          onChange={(e) => setDraft(WEB_BASE_URL_KEY, e.target.value)}
-                          placeholder="https://app.example.com"
-                          autoComplete="off"
-                          className="flex-1 min-w-[200px]"
-                          data-testid={`input-${WEB_BASE_URL_KEY}`}
-                        />
-                        <Button
-                          type="button"
-                          size="sm"
-                          disabled={
-                            effectiveWebBaseUrlField.readonly ||
-                            isGroupDraftStale('web_base_url') ||
-                            saveMutation.isPending ||
-                            !(WEB_BASE_URL_KEY in drafts)
-                          }
-                          onClick={() =>
-                            handleSaveSingleText(
-                              WEB_BASE_URL_KEY,
-                              'web_base_url',
-                              effectiveWebBaseUrlField,
-                            )
-                          }
-                          data-testid={`save-${WEB_BASE_URL_KEY}-btn`}
-                        >
-                          {t('settings:dalton.deploymentCredentials.saveSetting')}
-                        </Button>
-                        {effectiveWebBaseUrlField.source === 'saved' && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            disabled={isGroupDraftStale('web_base_url') || saveMutation.isPending}
-                            onClick={() => handleClearSingleKey(WEB_BASE_URL_KEY, 'web_base_url')}
-                            data-testid={`clear-${WEB_BASE_URL_KEY}-btn`}
-                          >
-                            {t('settings:dalton.deploymentCredentials.restoreDefault')}
-                          </Button>
-                        )}
-                      </div>
-                      <p className="text-xs text-[var(--color-text-tertiary)]">
-                        {t('settings:dalton.deploymentCredentials.webBaseUrlHint')}
-                      </p>
-                    </div>
-                  )}
+                  {CHANNEL_GATEWAY_ROWS.map(renderFieldRow)}
 
                   {(channelFeishuEffectiveEnabled ||
                     channelDiscordEffectiveEnabled ||
@@ -5691,147 +5011,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                         </p>
                       ) : (
                         <div className="space-y-3">
-                      {llmFallbackFields.map((field) => {
-                        const group = (field.credential_group ??
-                          `${field.name.toLowerCase()}_llm`) as `${string}_llm`;
-                        const target = (field.test_kind ?? group) as ProbeTarget;
-                        const isProbing = probingTarget === target;
-                        const probeRes = getProbeResult(target);
-                        const probeErr = getProbeError(target);
-                        return (
-                          <div
-                            key={field.name}
-                            className="space-y-2 rounded-md border border-[var(--color-border-muted)] p-3"
-                            data-testid={`llm-provider-row-${field.name}`}
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <label
-                                htmlFor={`${baseId}-${field.name}`}
-                                className="text-xs font-medium text-[var(--color-text-primary)]"
-                              >
-                                {isZh ? field.label_zh : field.label_en}
-                              </label>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <FieldStatusBadge
-                                  field={field}
-                                  testId={`field-status-${field.name}`}
-                                />
-                                <DaltonStatusBadge
-                                  tone={SOURCE_TONE[field.source]}
-                                  dot
-                                  label={sourceBadgeLabel(
-                                    field.source,
-                                    t,
-                                    field.locked_by_env_key,
-                                    field.name,
-                                  )}
-                                  testId={`source-badge-${field.name}`}
-                                />
-                              </div>
-                            </div>
-
-                            {field.source === 'env' && (
-                              <EnvLockedHint
-                                envKey={field.locked_by_env_key}
-                                testId={`env-locked-notice-${field.name}`}
-                              />
-                            )}
-
-                            {renderStaleDraftBanner(group)}
-
-                            <div className="flex flex-wrap items-center gap-2">
-                              <Input
-                                id={`${baseId}-${field.name}`}
-                                type="password"
-                                value={getDraftValue(field.name)}
-                                disabled={field.readonly || isProbing || saveMutation.isPending}
-                                onChange={(e) => setDraft(field.name, e.target.value)}
-                                placeholder={resolveFieldPlaceholder(field, {
-                                  readonly: field.readonly,
-                                  secret: true,
-                                  emptyPlaceholder: t(
-                                    'settings:dalton.deploymentCredentials.secretEmptyPlaceholder',
-                                  ),
-                                  t,
-                                })}
-                                autoComplete="new-password"
-                                className="flex-1 min-w-[200px]"
-                                data-testid={`input-${field.name}`}
-                              />
-                              <Button
-                                type="button"
-                                size="sm"
-                                disabled={
-                                  field.readonly ||
-                                  isGroupDraftStale(group) ||
-                                  isProbing ||
-                                  saveMutation.isPending ||
-                                  !getDraftValue(field.name).trim()
-                                }
-                                onClick={() => handleSaveSingleSecret(field.name, group)}
-                                data-testid={`save-${field.name}-btn`}
-                              >
-                                {t('settings:dalton.deploymentCredentials.saveKey')}
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                disabled={
-                                  probingTarget !== null ||
-                                  saveMutation.isPending ||
-                                  (!field.configured && !getDraftValue(field.name).trim())
-                                }
-                                onClick={() => {
-                                  void handleRunSingleKeyProbe(target, field.name);
-                                }}
-                                data-testid={`test-${field.name}-btn`}
-                                className="gap-1.5"
-                              >
-                                {isProbing ? (
-                                  <Loader
-                                    size={12}
-                                    label={t('settings:dalton.deploymentCredentials.testing')}
-                                  />
-                                ) : (
-                                  <FlaskConical className="h-3.5 w-3.5" />
-                                )}
-                                <span>
-                                  {t('settings:dalton.deploymentCredentials.testConnectivity')}
-                                </span>
-                              </Button>
-                              {field.source === 'saved' && (
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="sm"
-                                  disabled={
-                                    isGroupDraftStale(group) || isProbing || saveMutation.isPending
-                                  }
-                                  onClick={() => handleClearSingleKey(field.name, group)}
-                                  data-testid={`clear-${field.name}-btn`}
-                                >
-                                  {t('settings:dalton.deploymentCredentials.clearKey')}
-                                </Button>
-                              )}
-                            </div>
-
-                            {probeRes && (
-                              <DaltonInlineNotice
-                                tone={formatProbeMessage(probeRes, t).tone}
-                                testId={`${target}-probe-result`}
-                              >
-                                {formatProbeMessage(probeRes, t).text}
-                              </DaltonInlineNotice>
-                            )}
-                            {probeErr && (
-                              <DaltonInlineNotice tone="error" testId={`${target}-probe-error`}>
-                                {probeErr}
-                              </DaltonInlineNotice>
-                            )}
-                          </div>
-                        );
-                      })}
+                      {llmFallbackFields.map((field) => renderFieldRow(llmRow(field)))}
                     </div>
                   )}
                     </>
@@ -6308,7 +5488,13 @@ export default function DaltonDeploymentCredentialsPanel() {
                               (!archiveCapDraftDirty &&
                                 !EMBEDDING_FIELD_KEYS.some((k) => k in drafts))
                             }
-                            onClick={handleSaveEmbedding}
+                            onClick={() =>
+                              saveWithCapDraft(
+                                'embedding',
+                                DALTON_CAP_CONVERSATION_ARCHIVE_KEY,
+                                archiveCapDraftDirty,
+                              )
+                            }
                             data-testid="save-embedding-btn"
                           >
                             {archiveCapDraftDirty && archiveEffectiveEnabled
@@ -6321,7 +5507,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                             size="sm"
                             disabled={probingTarget !== null || saveMutation.isPending}
                             onClick={() => {
-                              void handleProbeEmbedding();
+                              void probeKeys('embedding', EMBEDDING_FIELD_KEYS);
                             }}
                             data-testid="test-embedding-btn"
                             className="gap-1.5"
@@ -6348,7 +5534,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                                 probingTarget === 'embedding' ||
                                 saveMutation.isPending
                               }
-                              onClick={handleClearEmbedding}
+                              onClick={() => clearKeys('embedding')}
                               data-testid="clear-embedding-btn"
                             >
                               {t('settings:dalton.deploymentCredentials.clearGroup')}
@@ -6703,7 +5889,13 @@ export default function DaltonDeploymentCredentialsPanel() {
                               (!transcriptionCapDraftDirty &&
                                 !WHISPER_FIELD_KEYS.some((k) => k in drafts))
                             }
-                            onClick={handleSaveWhisper}
+                            onClick={() =>
+                              saveWithCapDraft(
+                                'whisper_asr',
+                                DALTON_CAP_TRANSCRIPTION_KEY,
+                                transcriptionCapDraftDirty,
+                              )
+                            }
                             data-testid="save-whisper-asr-btn"
                           >
                             {transcriptionCapDraftDirty && transcriptionEffectiveEnabled
@@ -6716,7 +5908,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                             size="sm"
                             disabled={probingTarget !== null || saveMutation.isPending}
                             onClick={() => {
-                              void handleProbeWhisper();
+                              void probeKeys('whisper_asr', WHISPER_FIELD_KEYS);
                             }}
                             data-testid="test-whisper-asr-btn"
                             className="gap-1.5"
@@ -6743,7 +5935,7 @@ export default function DaltonDeploymentCredentialsPanel() {
                                 probingTarget === 'whisper_asr' ||
                                 saveMutation.isPending
                               }
-                              onClick={handleClearWhisper}
+                              onClick={() => clearKeys('whisper_asr')}
                               data-testid="clear-whisper-asr-btn"
                             >
                               {t('settings:dalton.deploymentCredentials.clearGroup')}
