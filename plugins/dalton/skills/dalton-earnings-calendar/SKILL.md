@@ -1,6 +1,9 @@
 ---
 name: dalton-earnings-calendar
 description: "逐家核实覆盖名单下一次财报的公司官方披露日期，维护三态台账并为已确认标的自动排程财报前瞻、快讯与次日深度链任务。定期巡检或需要确认覆盖公司财报日期并排定跟踪计划时使用；几分钟内可完成。"
+command: dalton-earnings-calendar
+depends_on_skills: [dalton-conventions]
+supersedes_upstream: [catalyst-calendar]
 ---
 
 # Dalton 财报日历维护（`dalton-earnings-calendar`）

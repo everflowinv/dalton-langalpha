@@ -1,6 +1,9 @@
 ---
 name: dalton-earnings-preview
 description: "产出财报前瞻报告与可对账的结构化预测清单：厘清五类预期门槛（含买方 bogey）与高频数据、EPS 质量与指引隐含门槛、核心分歧及三情景反应框架。公司临近发榜、用户想明确预期门槛与看点时使用；需多源检索，几分钟内可完成。"
+command: dalton-earnings-preview
+depends_on_skills: [dalton-conventions]
+supersedes_upstream: [earnings-preview]
 ---
 
 # Dalton 财报前瞻（`dalton-earnings-preview`）

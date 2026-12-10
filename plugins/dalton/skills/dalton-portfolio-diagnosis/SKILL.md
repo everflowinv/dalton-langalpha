@@ -1,6 +1,8 @@
 ---
 name: dalton-portfolio-diagnosis
 description: "对照用户投资画像体检个人持仓组合：诊断集中度、行业/地区/资产敞口、现金与币种结构、波动率/贝塔/回撤匹配度，并给出后续建议。"
+command: dalton-portfolio-diagnosis
+depends_on_skills: [dalton-conventions]
 ---
 
 # Portfolio Diagnosis

@@ -1,6 +1,8 @@
 ---
 name: dalton-filing-review
 description: "审阅公司最新监管公告（SEC 10-Q/10-K/8-K 及港股/A 股定期报告、重大事项、融资与股权变动），比对数字与风险措辞变化，给出五词结论并更新知识层。公司披露新公告、需核查细节与判断投资影响时使用；几分钟内可完成。"
+command: dalton-filing-review
+depends_on_skills: [dalton-conventions]
 ---
 
 # Dalton 公司公告审阅（`dalton-filing-review`）

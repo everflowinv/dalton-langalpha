@@ -1,6 +1,9 @@
 ---
 name: dalton-market-watch
 description: "跟踪当前研究核心标的的实时行情：登记代码以接收最新报价，并在引用价格前复核数据新鲜度。需持续盯盘或跟踪报价变动时使用。"
+command: dalton-market-watch
+depends_on_skills: [dalton-conventions]
+feature: market_watch
 ---
 
 # Market Watch

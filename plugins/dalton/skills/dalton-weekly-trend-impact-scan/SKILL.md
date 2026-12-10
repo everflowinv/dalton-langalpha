@@ -2,6 +2,7 @@
 name: dalton-weekly-trend-impact-scan
 description: "无人值守的趋势影响周扫：找出过去一周三到五项趋势，判断谁承压、谁受益，并用 automation_report 提交纯文本。"
 report_profiles: [weekly-trend-impact-scan]
+requires_capabilities: [fund_automations]
 ---
 
 # 趋势影响周扫

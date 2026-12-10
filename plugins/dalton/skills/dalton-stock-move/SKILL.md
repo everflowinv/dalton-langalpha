@@ -1,6 +1,8 @@
 ---
 name: dalton-stock-move
 description: "解释某只股票一段时间内的大幅涨跌：先量化分解、读 thesis / debate 并冻结竞争解释，再查一手公告、新闻、同业与卖方，最后查社媒，给出对投资逻辑的含义与五词结论。用户想知道股票为什么涨跌时使用，不要求先有覆盖工作区。"
+command: dalton-stock-move
+depends_on_skills: [dalton-conventions]
 ---
 
 # Dalton 股价异动归因（`dalton-stock-move`）

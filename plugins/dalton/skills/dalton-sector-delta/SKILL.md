@@ -1,6 +1,7 @@
 ---
 name: dalton-sector-delta
 description: "行业覆盖单元的每周资料增量扫描：以行业名与成员公司名检索内部研究库，对照行业知识层判断是否构成实质性变化；无实质变化时记 `NO_CHANGE` 直接收尾。由行业自动任务每周唤醒，或手动检查行业边际变化时使用。"
+depends_on_skills: [dalton-conventions, dalton-knowledge, dalton-agenda]
 ---
 
 # Dalton 行业资料增量跟踪（`dalton-sector-delta`）

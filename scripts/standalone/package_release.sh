@@ -310,6 +310,10 @@ for deny in "${DENY_PATHS[@]}"; do
   fi
 done
 
+# Name the built-in skills the deny list trims, so the skill registry keeps
+# them out of a sandbox that a restored backup still carries them in.
+python3 "${SCRIPT_DIR}/release_exclusions.py" --write-trimmed-skills "$EXPORT_ROOT"
+
 # Customer release artifacts exclude frontend test fixtures unless --include-ci is set.
 if [[ "$INCLUDE_CI" -eq 0 ]]; then
   rm -rf "${EXPORT_ROOT}/web/e2e"

@@ -1,6 +1,8 @@
 ---
 name: dalton-earnings-deep
 description: "财报后并行产出八节深度点评报告与更新后的 Excel 财务模型，逐条对账财报前瞻预测、校准核心论点支柱并更新管理层指引兑现记录。卖方点评与电话会到齐后需要完整复盘季报并滚动模型与认知时使用；属于完整深度研究工作流。"
+command: dalton-earnings-deep
+depends_on_skills: [dalton-conventions, dalton-model, run-workflow]
 ---
 
 # Dalton 财报深度链与八节点评（`dalton-earnings-deep`）
