@@ -219,7 +219,7 @@ def _wait_for_execution(
 
 
 def _fetch_sec_submissions(cik10: str) -> dict[str, Any]:
-    ua = os.environ.get("DALTON_SEC_USER_AGENT", "DaltonResearch research@dalton.local")
+    ua = os.environ.get("SEC_USER_AGENT", "DaltonResearch research@dalton.local")
     url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
     with httpx.Client(timeout=20.0, headers={"User-Agent": ua}) as http_client:
         resp = http_client.get(url)

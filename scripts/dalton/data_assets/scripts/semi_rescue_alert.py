@@ -60,7 +60,7 @@ def _read_data_task_config_file(config_path: Path) -> dict[str, str]:
 
 
 def _resolve_sec_user_agent(cfg: dict) -> str:
-    keys = ("DALTON_SEC_USER_AGENT", "DALTON_DATA_TASK_SEC_USER_AGENT", "SEC_USER_AGENT")
+    keys = ("SEC_USER_AGENT",)
     for key in keys:
         env_val = (os.environ.get(key) or "").strip()
         if env_val:
@@ -341,7 +341,7 @@ def sec_latest(cfg):
     sec_ua = _resolve_sec_user_agent(cfg)
     if not sec_ua:
         raise RuntimeError(
-            "未配置 DALTON_SEC_USER_AGENT（请设置环境变量或在 config/data_tasks.env 中配置）"
+            "未配置 SEC_USER_AGENT（请设置环境变量或在 config/data_tasks.env 中配置）"
         )
     for w in watch:
         try:

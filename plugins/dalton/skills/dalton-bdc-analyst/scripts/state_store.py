@@ -18,8 +18,6 @@ DEFAULT_EDGAR_IDENTITY = "DaltonResearch sec-contact@example.com"
 SEC_IDENTITY_ENV_KEYS: tuple[str, ...] = (
     "SEC_USER_AGENT",
     "EDGAR_IDENTITY",
-    "DALTON_SEC_USER_AGENT",
-    "DALTON_DATA_TASK_SEC_USER_AGENT",
 )
 
 

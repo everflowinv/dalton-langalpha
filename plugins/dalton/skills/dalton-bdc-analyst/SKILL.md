@@ -24,7 +24,7 @@ report_radar: industry_weekly
 - **`--workspace-dir` 规则**：
   - `harvest.py` **必须传入 `--workspace-dir <workspace>`**；未传时直接报错退出，不写入任何文件。
   - `compare.py` 对比分析：传入 `--workspace-dir <workspace>` 时会先将缺失的种子文件初始化到工作区状态目录 `<workspace>/state/dalton-bdc-analyst/`，再从工作区状态读取；未传 `--workspace-dir` 时仅在内存中只读读取内置种子 `data/seed.tar.gz`，不写磁盘。
-- **SEC 请求身份**：部署配置的 SEC 联系邮箱通过环境变量注入，按 `SEC_USER_AGENT` → `EDGAR_IDENTITY` → `DALTON_SEC_USER_AGENT` → `DALTON_DATA_TASK_SEC_USER_AGENT` → 默认中性占位 `DaltonResearch sec-contact@example.com` 的顺序解析，并保持 SEC EDGAR 限速与指数退避重试。
+- **SEC 请求身份**：部署配置的 SEC 联系邮箱通过环境变量注入，按 `SEC_USER_AGENT` → `EDGAR_IDENTITY` → 默认中性占位 `DaltonResearch sec-contact@example.com` 的顺序解析，并保持 SEC EDGAR 限速与指数退避重试。
 - **依赖**：依赖沙箱预装的 `requests`、`pandas`、`numpy`、`beautifulsoup4`、`lxml`、`tabulate`（如缺包，直接告知管理员，不要擅自修改系统环境）。
 
 ---

@@ -306,7 +306,7 @@ def test_t26_manifest_and_seed_overlay_contract(tmp_path: Path) -> None:
                 "DALTON_DATA_TASK_DISCORD_DM_TARGET=user:100000000000000001",
                 "DALTON_DATA_TASK_DISCORD_DEV_CHANNEL=channel:100000000000000002",
                 "DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL=channel:100000000000000003",
-                "DALTON_SEC_USER_AGENT=TestBot test@example.com",
+                "SEC_USER_AGENT=TestBot test@example.com",
                 "DALTON_DATA_TASK_GS_PB_PYTHON=/opt/test/gs-pb/bin/python",
             ]
         )

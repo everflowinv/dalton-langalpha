@@ -119,13 +119,13 @@ _CASES: dict[str, tuple[dict[str, str], dict[str, str]]] = {
         {"FIRECRAWL_API_KEY": "   "},
         {"FIRECRAWL_API_KEY": " fc-saved-1 ", "FIRECRAWL_API_KEY_2": ""},
     ),
-    # SEC: four-alias lock, invalid env header locks to the default.
+    # SEC: two-key lock, invalid env header locks to the default.
     "sec_alias_env": (
         {"EDGAR_IDENTITY": "Env Co ops@example.com"},
         {SEC_USER_AGENT_KEY: "Saved Co saved@example.com"},
     ),
     "sec_invalid_env_header": (
-        {"DALTON_SEC_USER_AGENT": "bad\theader"},
+        {"SEC_USER_AGENT": "bad\theader"},
         {SEC_USER_AGENT_KEY: "Saved Co saved@example.com"},
     ),
     "sec_saved_valid": ({}, {SEC_USER_AGENT_KEY: "  Saved Co saved@example.com "}),

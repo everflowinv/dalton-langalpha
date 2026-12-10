@@ -37,23 +37,17 @@ def _clean_sec_state(monkeypatch: pytest.MonkeyPatch) -> None:
             os.environ[key] = prev
 
 
-def test_sec_identity_four_alias_precedence_and_neutral_default(
+def test_sec_identity_precedence_and_neutral_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert sec_identity.SEC_IDENTITY_ENV_KEYS == ("SEC_USER_AGENT", "EDGAR_IDENTITY")
+
     # No env set -> neutral placeholder, configured=False
     identity, configured = sec_identity.resolve_sec_user_agent()
     assert identity == sec_identity.DEFAULT_SEC_USER_AGENT
     assert configured is False
 
-    # Lowest precedence: DALTON_DATA_TASK_SEC_USER_AGENT
-    monkeypatch.setenv("DALTON_DATA_TASK_SEC_USER_AGENT", "TaskOrg task@example.com")
-    assert sec_identity.resolve_sec_user_agent() == ("TaskOrg task@example.com", True)
-
-    # DALTON_SEC_USER_AGENT beats DALTON_DATA_TASK_SEC_USER_AGENT
-    monkeypatch.setenv("DALTON_SEC_USER_AGENT", "DaltonOrg dalton@example.com")
-    assert sec_identity.resolve_sec_user_agent() == ("DaltonOrg dalton@example.com", True)
-
-    # EDGAR_IDENTITY beats DALTON_SEC_USER_AGENT
+    # EDGAR_IDENTITY alone is used
     monkeypatch.setenv("EDGAR_IDENTITY", "EdgarOrg edgar@example.com")
     assert sec_identity.resolve_sec_user_agent() == ("EdgarOrg edgar@example.com", True)
 
@@ -166,7 +160,7 @@ def test_edgar_ensure_syncs_lazily_and_consumers_read_unified_identity(
     )
     assert proxy_headers == ["UnifiedCo sec@unified-research.dev"]
 
-    # task_config unifies all 4 container SEC env vars
+    # task_config forwards one identity under both SEC env vars
     forwarded = task_config.collect_container_data_task_env()
     for key in sec_identity.SEC_IDENTITY_ENV_KEYS:
         assert forwarded[key] == "UnifiedCo sec@unified-research.dev"

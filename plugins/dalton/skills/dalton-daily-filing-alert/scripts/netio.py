@@ -17,7 +17,7 @@ def sec_user_agent() -> str:
     The fallback matches ``DEFAULT_SEC_USER_AGENT`` in
     ``src/dalton/sec_identity.py``. This script cannot import that module.
     """
-    for key in ("EDGAR_IDENTITY", "SEC_USER_AGENT", "DALTON_SEC_USER_AGENT"):
+    for key in ("EDGAR_IDENTITY", "SEC_USER_AGENT"):
         value = os.environ.get(key, "").strip()
         if value:
             return value

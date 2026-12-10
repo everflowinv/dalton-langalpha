@@ -72,7 +72,7 @@ Everflow 环境的飞书应用双键（`DALTON_FEISHU_APP_ID` 与 `DALTON_FEISHU
 
 ### 1. 公开金融市场与 SEC 合规身份
 
-- **`SEC_USER_AGENT`（SEC EDGAR 合规身份）**：填入机构名称与有效联系邮箱（例如 `AcmeResearch research@example.com`），保存时遵循与直连 `sec.gov` 一致的合规身份校验（保留示例域名或非 ASCII 字符视为未设置），保存后在后端与数据任务立即生效，并同步派生 `EDGAR_IDENTITY`（沙箱可按需使用独立的 `EDGAR_SANDBOX_IDENTITY`）。当服务器 `.env` 通过 `EDGAR_IDENTITY`、`DALTON_SEC_USER_AGENT` 等兼容变量锁定时，徽标会直接标明命中的环境变量名。
+- **`SEC_USER_AGENT`（SEC EDGAR 合规身份）**：填入机构名称与有效联系邮箱（例如 `AcmeResearch research@example.com`），保存时遵循与直连 `sec.gov` 一致的合规身份校验（保留示例域名或非 ASCII 字符视为未设置），保存后在后端与数据任务立即生效，并同步派生 `EDGAR_IDENTITY`（沙箱可按需使用独立的 `EDGAR_SANDBOX_IDENTITY`）。当服务器 `.env` 通过 `SEC_USER_AGENT` 或 `EDGAR_IDENTITY` 锁定时，徽标会直接标明命中的环境变量名；两个键同时设置时以 `SEC_USER_AGENT` 为准。
 - **`FMP_API_KEY`（FMP 金融行情与财务密钥）**：支持点击 **「测试连通性」** 直连官方行情端点核验；保存或换钥后后端立即启用独立缓存与配额桶。
 - **工作区电脑生效方式与「管理计算机」入口**：保存后在后端立即生效；新建或重新创建的工作区电脑会使用新密钥。存量 Docker 与云端电脑保留创建时的环境配置，普通停止再启动仍沿用原实例——如需让存量工作区切换至新密钥，可直接点击卡片内的 **「管理计算机」** 按钮新建计算机，或选择目标电脑执行 **「更改规格（备份并更改规格）」** 重新创建电脑；本机与受信任 SSH 电脑会在下一次重连或启动时自动同步更新。
 
