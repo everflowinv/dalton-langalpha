@@ -17,6 +17,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { MobileBottomSheet } from '@/components/ui/mobile-bottom-sheet';
 import { ModalShell } from '@/components/ui/ModalShell';
+import { Select } from '@/components/ui/select';
 import {
   DaltonInlineNotice,
   DaltonLoadingRow,
@@ -157,7 +158,7 @@ export function TeamModelCatalogCard() {
     [allModels, curatedCandidateSet],
   );
 
-  const isLastVisibleCuratedEverflow = (modelKey: string): boolean =>
+  const isLastVisibleCuratedModel = (modelKey: string): boolean =>
     !isCoreProfile && visibleCuratedKeys.length === 1 && visibleCuratedKeys[0] === modelKey;
 
   // Build unified provider options for filter dropdown and EditSheet
@@ -267,7 +268,7 @@ export function TeamModelCatalogCard() {
 
   const handleToggleVisibility = (model: TeamCatalogModelItem) => {
     const nextVisible = !model.visible;
-    if (!nextVisible && isLastVisibleCuratedEverflow(model.model_key)) {
+    if (!nextVisible && isLastVisibleCuratedModel(model.model_key)) {
       setConfirmHideLastCurated(model);
       return;
     }
@@ -545,16 +546,11 @@ export function TeamModelCatalogCard() {
                     data-testid="team-catalog-search-input"
                   />
                 </div>
-                <select
+                <Select
                   value={providerFilter}
                   onChange={(e) => setProviderFilter(e.target.value)}
                   aria-label={t('settings:dalton.teamCatalog.providerFilterLabel')}
-                  className="rounded-md border px-3 py-2 text-base md:text-sm sm:w-52 shrink-0"
-                  style={{
-                    backgroundColor: 'var(--color-bg-input)',
-                    borderColor: 'var(--color-border-muted)',
-                    color: 'var(--color-text-primary)',
-                  }}
+                  className="sm:w-52 shrink-0"
                   data-testid="team-catalog-provider-filter"
                 >
                   <option value="all">{t('settings:dalton.teamCatalog.allProvidersOption')}</option>
@@ -563,7 +559,7 @@ export function TeamModelCatalogCard() {
                       {opt.displayName}
                     </option>
                   ))}
-                </select>
+                </Select>
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5" role="tablist">
@@ -973,7 +969,7 @@ export function TeamModelCatalogCard() {
         )}
       </MobileBottomSheet>
 
-      {/* Risk confirmation modal before hiding the last visible curated model in Everflow */}
+      {/* Risk confirmation modal before hiding the last visible curated model */}
       {confirmHideLastCurated && (
         <ModalShell
           labelId="hide-last-curated-title"
@@ -1055,8 +1051,8 @@ export function TeamModelCatalogCard() {
         model={retireTarget}
         revision={revision}
         activeModels={allModels}
-        isLastVisibleCuratedEverflow={
-          retireTarget ? isLastVisibleCuratedEverflow(retireTarget.model_key) : false
+        isLastVisibleCuratedModel={
+          retireTarget ? isLastVisibleCuratedModel(retireTarget.model_key) : false
         }
         onRetired={(modelKey, replacedCount) =>
           setNotice({

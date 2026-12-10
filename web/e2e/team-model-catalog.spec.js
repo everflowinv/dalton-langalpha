@@ -407,6 +407,7 @@ test.describe('Team Model Catalog Batch 2 E2E', () => {
       await page.getByTestId('edit-model-key-input').fill('gpt-5-research-preview');
       await page.getByTestId('edit-model-display-name-input').fill('GPT-5 Research Preview');
       await page.getByTestId('edit-model-id-input').fill('gpt-5-research-preview');
+      await page.getByTestId('edit-sheet-advanced-toggle').click();
       await page.getByTestId('edit-model-cash-input').fill('2.0');
       await page.getByTestId('edit-model-cash-output').fill('8.0');
       await page.getByTestId('edit-sheet-save-btn').click();

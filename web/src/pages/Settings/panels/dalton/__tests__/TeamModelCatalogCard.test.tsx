@@ -369,6 +369,12 @@ afterEach(() => {
   resetCatalogRevisionTracker({ clearClients: true });
 });
 
+// The edit sheet folds everything past the common fields under "Advanced".
+async function openAdvanced() {
+  const toggle = await screen.findByTestId('edit-sheet-advanced-toggle');
+  if (toggle.getAttribute('aria-expanded') !== 'true') fireEvent.click(toggle);
+}
+
 describe('TeamModelCatalogCard', () => {
   it('renders models, filters by status, and hides all *-oauth entries in Core profile', async () => {
     h.profile = 'core';
@@ -484,6 +490,7 @@ describe('TeamModelCatalogCard', () => {
     fireEvent.change(screen.getByTestId('edit-model-key-input'), { target: { value: 'gpt-5-turbo' } });
     fireEvent.change(screen.getByTestId('edit-model-display-name-input'), { target: { value: 'GPT-5 Turbo' } });
     fireEvent.change(screen.getByTestId('edit-model-id-input'), { target: { value: 'gpt-5-turbo' } });
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-cash-input'), { target: { value: '1.5' } });
     fireEvent.change(screen.getByTestId('edit-model-cash-output'), { target: { value: '6' } });
 
@@ -514,6 +521,7 @@ describe('TeamModelCatalogCard', () => {
     fireEvent.change(screen.getByTestId('edit-model-key-input'), { target: { value: 'gpt-5-mini' } });
     fireEvent.change(screen.getByTestId('edit-model-id-input'), { target: { value: 'gpt-5-mini' } });
     fireEvent.change(screen.getByTestId('edit-model-display-name-input'), { target: { value: '   ' } });
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-cash-input'), { target: { value: '0.5' } });
     fireEvent.change(screen.getByTestId('edit-model-cash-output'), { target: { value: '2' } });
 
@@ -735,6 +743,7 @@ describe('TeamModelCatalogCard', () => {
     // Edit gpt-5 -> verify edit-mode echo fields returned by GET /api/v1/dalton/team-models
     fireEvent.click(screen.getByTestId('edit-model-gpt-5-btn'));
     expect(await screen.findByTestId('team-model-edit-sheet')).toBeInTheDocument();
+    await openAdvanced();
     expect((screen.getByTestId('edit-model-prompt-guidance-select') as HTMLSelectElement).value).toBe('detailed');
     expect((screen.getByTestId('edit-model-max-tokens-input') as HTMLInputElement).value).toBe('16384');
     expect((screen.getByTestId('edit-model-task-cost-ref-input') as HTMLInputElement).value).toBe('claude-sonnet-5-5');
@@ -997,6 +1006,7 @@ describe('TeamModelCatalogCard', () => {
     await screen.findByTestId('team-model-edit-sheet');
 
     // 1. Update max output on Antigravity model -> writes max_output_tokens directly
+    await openAdvanced();
     expect((screen.getByTestId('edit-model-max-tokens-input') as HTMLInputElement).value).toBe('65536');
     fireEvent.change(screen.getByTestId('edit-model-max-tokens-input'), { target: { value: '131072' } });
     // 2. Clear ONLY notional cached_input -> sends explicit cached_input: null while keeping input & output
@@ -1030,6 +1040,7 @@ describe('TeamModelCatalogCard', () => {
 
     // 1. Edit only display_name on unprobed model -> tool_calling MUST NOT be submitted
     fireEvent.click(screen.getByTestId('edit-model-gpt-5-btn'));
+    await openAdvanced();
     const tcSelect = (await screen.findByTestId('edit-model-tool-calling-select')) as HTMLSelectElement;
     expect(tcSelect.value).toBe('unknown');
 
@@ -1047,6 +1058,7 @@ describe('TeamModelCatalogCard', () => {
     // 2. Clear prompt_guidance, compaction_profile, max_tokens, task_costs_bound, and disable reasoning
     fireEvent.click(screen.getByTestId('edit-model-gpt-5-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-prompt-guidance-select'), { target: { value: '' } });
     fireEvent.change(screen.getByTestId('edit-model-compaction-select'), { target: { value: '' } });
     fireEvent.change(screen.getByTestId('edit-model-max-tokens-input'), { target: { value: '' } });
@@ -1070,6 +1082,7 @@ describe('TeamModelCatalogCard', () => {
     // 3. Keep reasoning enabled but clear reasoning.write -> submits ONLY reasoning.write: null
     fireEvent.click(screen.getByTestId('edit-model-gpt-5-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-reasoning-write-input'), { target: { value: '' } });
     fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
     await waitFor(() => expect(h.updateTeamCatalogModel).toHaveBeenCalledTimes(3));
@@ -1081,6 +1094,7 @@ describe('TeamModelCatalogCard', () => {
     // 4. Clear individual subscription notional pricing rates -> submits per-field nulls (preserving sibling fields)
     fireEvent.click(screen.getByTestId('edit-model-gemini-4-neon-high-oauth-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-notional-input'), { target: { value: '' } });
     fireEvent.change(screen.getByTestId('edit-model-notional-cached'), { target: { value: '' } });
     fireEvent.change(screen.getByTestId('edit-model-notional-output'), { target: { value: '' } });
@@ -1104,6 +1118,7 @@ describe('TeamModelCatalogCard', () => {
     await screen.findByTestId('team-model-edit-sheet');
 
     // Toggle curated off on the sole visible curated model in Everflow
+    await openAdvanced();
     fireEvent.click(screen.getByTestId('edit-model-curated-toggle'));
     fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
 
@@ -1312,6 +1327,7 @@ describe('TeamModelCatalogCard', () => {
     // 1. Cash model: edit ONLY output rate and reasoning.default; Bob changed input rate, verified_at, and reasoning.write
     fireEvent.click(screen.getByTestId('edit-model-gpt-5-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-cash-output'), { target: { value: '12' } });
     fireEvent.change(screen.getByTestId('edit-model-reasoning-default-select'), { target: { value: 'high' } });
     currentOverview = afterBobCashEdit;
@@ -1333,6 +1349,7 @@ describe('TeamModelCatalogCard', () => {
     // 2. Clear ONLY pricing_meta.verified_at -> sends ONLY pricing_meta: { verified_at: null } with no pricing object
     fireEvent.click(screen.getByTestId('edit-model-gpt-5-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-price-verified-at'), { target: { value: '' } });
     fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
 
@@ -1347,6 +1364,7 @@ describe('TeamModelCatalogCard', () => {
     // 3. Subscription model: edit ONLY notional output and clear notional cached_input while Bob changed notional input & note
     fireEvent.click(screen.getByTestId('edit-model-gemini-4-neon-high-oauth-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-notional-output'), { target: { value: '7.5' } });
     fireEvent.change(screen.getByTestId('edit-model-notional-cached'), { target: { value: '' } });
     currentOverview = afterBobNotionalEdit;
@@ -1617,6 +1635,7 @@ describe('TeamModelCatalogCard', () => {
 
     fireEvent.click(screen.getByTestId('edit-model-gemini-4-neon-high-oauth-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.click(screen.getByTestId('edit-model-curated-toggle'));
     fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
     fireEvent.click(await screen.findByTestId('edit-sheet-last-curated-confirm-btn'));
@@ -1667,6 +1686,7 @@ describe('TeamModelCatalogCard', () => {
     await waitFor(() => expect(screen.getByTestId('edit-model-gemini-4-neon-high-oauth-btn')).toBeInTheDocument());
     fireEvent.click(screen.getByTestId('edit-model-gemini-4-neon-high-oauth-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.click(screen.getByTestId('edit-model-curated-toggle'));
     fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
 
@@ -1804,6 +1824,7 @@ describe('TeamModelCatalogCard', () => {
 
     fireEvent.click(screen.getByTestId('edit-model-google-proxy-chat-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-max-tokens-input'), { target: { value: '16384' } });
     fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
 
@@ -1852,6 +1873,7 @@ describe('TeamModelCatalogCard', () => {
     // 1. Alice edits ONLY task_costs_bound.times while Bob changed task_costs_bound.model -> retry sends ONLY { times }
     fireEvent.click(screen.getByTestId('edit-model-gpt-5-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-task-cost-times-input'), {
       target: { value: '1.25' },
     });
@@ -1873,6 +1895,7 @@ describe('TeamModelCatalogCard', () => {
     // 2. Edit ONLY task_costs_bound.model -> sends ONLY { model }
     fireEvent.click(screen.getByTestId('edit-model-gpt-5-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-task-cost-ref-input'), {
       target: { value: 'gpt-6-astra' },
     });
@@ -1948,6 +1971,7 @@ describe('TeamModelCatalogCard', () => {
     // 1. Alice clears input & output inputs while Bob added cached_input and note -> retry sends per-field nulls only
     fireEvent.click(screen.getByTestId('edit-model-gemini-4-neon-high-oauth-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-notional-input'), { target: { value: '' } });
     fireEvent.change(screen.getByTestId('edit-model-notional-output'), { target: { value: '' } });
     currentOverview = bobAddedCachedAndNote;
@@ -1973,6 +1997,7 @@ describe('TeamModelCatalogCard', () => {
     // 2. Explicitly clicking delete-whole-table submits notional_pricing: null
     fireEvent.click(screen.getByTestId('edit-model-gemini-4-neon-high-oauth-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.click(screen.getByTestId('edit-model-delete-notional-table-btn'));
     expect(screen.getByTestId('edit-model-delete-notional-table-notice')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
@@ -2037,6 +2062,7 @@ describe('TeamModelCatalogCard', () => {
     // 1. Clearing factory cache_read rate sends both cached_input: null and cache_read: null
     fireEvent.click(screen.getByTestId('edit-model-muse-spark-1.3-oauth-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     expect((screen.getByTestId('edit-model-notional-cached') as HTMLInputElement).value).toBe('0.5');
 
     fireEvent.change(screen.getByTestId('edit-model-notional-cached'), { target: { value: '' } });
@@ -2058,6 +2084,7 @@ describe('TeamModelCatalogCard', () => {
     // 2. Updating factory cache_read rate to a new number sends only cached_input
     fireEvent.click(screen.getByTestId('edit-model-muse-spark-1.3-oauth-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-notional-cached'), { target: { value: '0.25' } });
     fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
 
@@ -2121,6 +2148,7 @@ describe('TeamModelCatalogCard', () => {
     // 1. Price-source-only edit saves pricing_meta without dropping the change or emitting pricing
     fireEvent.click(screen.getByTestId('edit-model-grok-4.7-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-price-source-select'), {
       target: { value: 'third_party' },
     });
@@ -2143,6 +2171,7 @@ describe('TeamModelCatalogCard', () => {
     // 2. Output-only edit submits ONLY { pricing: { output: 14 } } with no input: 0 and no pricing_meta
     fireEvent.click(screen.getByTestId('edit-model-grok-4.7-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.change(screen.getByTestId('edit-model-cash-output'), { target: { value: '14' } });
     fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
 
@@ -2207,6 +2236,7 @@ describe('TeamModelCatalogCard', () => {
 
     fireEvent.click(screen.getByTestId('edit-model-gemini-4-neon-high-oauth-btn'));
     await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
     fireEvent.click(screen.getByTestId('edit-model-curated-toggle'));
     fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
     fireEvent.click(await screen.findByTestId('edit-sheet-last-curated-confirm-btn'));
@@ -2308,5 +2338,108 @@ describe('TeamModelCatalogCard', () => {
       expected_revision: 9,
       comment: undefined,
     });
+  });
+
+  it('opens the edit sheet with the common fields only and still saves fields edited under a folded Advanced section', async () => {
+    renderCard();
+    await waitFor(() => expect(screen.getByTestId('edit-model-gpt-5-btn')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('edit-model-gpt-5-btn'));
+    await screen.findByTestId('team-model-edit-sheet');
+
+    // First screen: provider, model key, display name, model id, billing, context window, reasoning
+    for (const id of [
+      'edit-model-provider-select',
+      'edit-model-key-input',
+      'edit-model-display-name-input',
+      'edit-model-id-input',
+      'edit-model-billing-select',
+      'edit-model-context-input',
+      'edit-model-reasoning-toggle',
+    ]) {
+      expect(screen.getByTestId(id)).toBeInTheDocument();
+    }
+    const toggle = screen.getByTestId('edit-sheet-advanced-toggle');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('edit-model-max-tokens-input')).toBeNull();
+    expect(screen.queryByTestId('edit-model-cash-input')).toBeNull();
+
+    // Edit an advanced field, fold the section again, then save
+    await openAdvanced();
+    fireEvent.change(screen.getByTestId('edit-model-max-tokens-input'), { target: { value: '32768' } });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
+
+    await waitFor(() => expect(h.updateTeamCatalogModel).toHaveBeenCalledTimes(1));
+    expect(h.updateTeamCatalogModel.mock.calls[0][1]).toEqual({
+      parameters: { max_tokens: 32768 },
+      expected_revision: 7,
+      comment: undefined,
+    });
+  });
+
+  it('uses the upstream Select for edit sheet dropdowns and submits the chosen value', async () => {
+    renderCard();
+    await waitFor(() => expect(screen.getByTestId('edit-model-gpt-5-btn')).toBeInTheDocument());
+
+    const filter = screen.getByTestId('team-catalog-provider-filter') as HTMLSelectElement;
+    expect(filter).toHaveAttribute('data-slot', 'input');
+    expect(filter.parentElement?.querySelector('svg')).not.toBeNull();
+
+    fireEvent.click(screen.getByTestId('edit-model-gpt-5-btn'));
+    await openAdvanced();
+    const intel = screen.getByTestId('edit-model-intelligence-select') as HTMLSelectElement;
+    expect(intel).toHaveAttribute('data-slot', 'input');
+    expect(intel.parentElement?.querySelector('svg')).not.toBeNull();
+    expect(intel.value).toBe('5');
+
+    fireEvent.change(intel, { target: { value: '3' } });
+    expect(intel.value).toBe('3');
+    fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
+
+    await waitFor(() => expect(h.updateTeamCatalogModel).toHaveBeenCalledTimes(1));
+    expect(h.updateTeamCatalogModel.mock.calls[0][1]).toEqual({
+      intelligence: 3,
+      expected_revision: 7,
+      comment: undefined,
+    });
+  });
+
+  it('stacks the three-column price and rating grids into one column on phones', async () => {
+    h.isMobile = true;
+    renderCard();
+
+    fireEvent.click(await screen.findByTestId('mobile-more-gpt-5-btn'));
+    fireEvent.click(await screen.findByTestId('mobile-action-clone'));
+    await screen.findByTestId('team-model-edit-sheet');
+    await openAdvanced();
+
+    const expectOneColumn = (id: string) => {
+      const grid = screen.getByTestId(id);
+      expect(grid).toHaveClass('grid-cols-1');
+      expect(grid.className).not.toMatch(/grid-cols-[23]/);
+    };
+    expectOneColumn('edit-model-cash-grid');
+    expectOneColumn('edit-model-ratings-grid');
+    fireEvent.change(screen.getByTestId('edit-model-billing-select'), { target: { value: 'subscription' } });
+    expectOneColumn('edit-model-notional-grid');
+  });
+
+  it('opens Advanced and focuses the first missing price when creating a cash model without rates', async () => {
+    renderCard();
+    await waitFor(() => expect(screen.getByTestId('catalog-model-row-gpt-5')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('team-catalog-add-model-btn'));
+    await screen.findByTestId('team-model-edit-sheet');
+
+    fireEvent.change(screen.getByTestId('edit-model-provider-select'), { target: { value: 'openai' } });
+    fireEvent.change(screen.getByTestId('edit-model-key-input'), { target: { value: 'gpt-5-nano' } });
+    fireEvent.change(screen.getByTestId('edit-model-id-input'), { target: { value: 'gpt-5-nano' } });
+    expect(screen.getByTestId('edit-sheet-advanced-toggle')).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(screen.getByTestId('edit-sheet-save-btn'));
+
+    expect(await screen.findByTestId('edit-sheet-error')).toBeInTheDocument();
+    expect(screen.getByTestId('edit-sheet-advanced-toggle')).toHaveAttribute('aria-expanded', 'true');
+    await waitFor(() => expect(screen.getByTestId('edit-model-cash-input')).toHaveFocus());
+    expect(h.createTeamCatalogModel).not.toHaveBeenCalled();
   });
 });

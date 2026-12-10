@@ -1,8 +1,10 @@
 import { useEffect, useId, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, FlaskConical, RotateCcw, X } from 'lucide-react';
+import { ChevronDown, FlaskConical, RotateCcw, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
+import { Disclosure } from '@/components/ui/Disclosure';
 import { Input } from '@/components/ui/input';
+import { Select } from '@/components/ui/select';
 import { ToggleSwitch } from '@/components/ui/switch';
 import { DaltonInlineNotice, DaltonStatusBadge } from '@/components/dalton/primitives';
 import { useCapabilities } from '@/hooks/useCapabilities';
@@ -80,7 +82,7 @@ const COMPACTION_PROFILES = [
 ] as const;
 const RATING_VALUES = ['', '1', '2', '3', '4', '5'] as const;
 
-type GroupId = 'identity' | 'pricing' | 'window' | 'reasoning' | 'ratings';
+type GroupId = 'basic' | 'identity' | 'pricing' | 'window' | 'reasoning' | 'ratings';
 type ConflictOperation = 'save_model' | 'restore_default' | 'save_variant';
 
 interface RevisionConflictState {
@@ -320,14 +322,16 @@ export function TeamModelEditSheet({
 
   const dialogRef = useDialogA11y<HTMLDivElement>(busy ? () => {} : onClose);
 
-  // Accordion open state (on mobile only group 1 starts open; desktop keeps all 5 open)
-  const [openGroups, setOpenGroups] = useState<Record<GroupId, boolean>>({
-    identity: true,
-    pricing: !isMobile,
-    window: !isMobile,
-    reasoning: !isMobile,
-    ratings: !isMobile,
-  });
+  // Advanced fields start folded; their values stay in state and are saved either way.
+  const advancedId = useId();
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  // A field to focus once it has rendered (it may sit inside Advanced, mounted only when open).
+  const [focusFieldId, setFocusFieldId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focusFieldId) return;
+    document.getElementById(focusFieldId)?.focus();
+    setFocusFieldId(null);
+  }, [focusFieldId]);
 
   // Group 1: Identity & Provider
   const [modelKey, setModelKey] = useState('');
@@ -445,13 +449,7 @@ export function TeamModelEditSheet({
     setClearNotionalTable(false);
     setBaseRevision(snapRevision);
     setAcknowledgedRevision(null);
-    setOpenGroups({
-      identity: true,
-      pricing: !isMobile,
-      window: !isMobile,
-      reasoning: !isMobile,
-      ratings: !isMobile,
-    });
+    setAdvancedOpen(false);
 
     if (mode === 'create_variant') {
       setVariantSlug('');
@@ -712,17 +710,6 @@ export function TeamModelEditSheet({
     populateFromSnapshot(model, variant, revision);
   }, [open, mode, model, variant, revision]);
 
-  // Layout breakpoint changes update accordion display state only, preserving draft, revision, and conflict state
-  useEffect(() => {
-    setOpenGroups({
-      identity: true,
-      pricing: !isMobile,
-      window: !isMobile,
-      reasoning: !isMobile,
-      ratings: !isMobile,
-    });
-  }, [isMobile]);
-
   useEffect(() => {
     if (!open || mode !== 'create_variant') return;
     if (!variantParent && visibleParentGroups.length > 0) {
@@ -779,9 +766,6 @@ export function TeamModelEditSheet({
 
   if (!open) return null;
 
-  const toggleGroup = (id: GroupId) => {
-    setOpenGroups((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
 
   const toggleModality = (mod: string) => {
     setModalities((prev) => {
@@ -1002,8 +986,8 @@ export function TeamModelEditSheet({
       options?.overrideExpectedRevision ??
       (conflictCatalogSynced ? resolvedLatestRevision : (acknowledgedRevision ?? baseRevision));
 
-    // Everflow last visible curated model risk confirmation (covers hiding OR un-curating from the EditSheet)
-    const removesLastVisibleCuratedEverflow =
+    // Last visible curated model risk confirmation (covers hiding OR un-curating from the EditSheet)
+    const removesLastVisibleCuratedModel =
       !isCoreProfile &&
       mode === 'edit' &&
       model !== null &&
@@ -1011,7 +995,7 @@ export function TeamModelEditSheet({
       effectiveCuratedCandidates.filter((k) => k !== cleanKey).length === 0 &&
       (!visible || !inCuratedSetup);
 
-    if (removesLastVisibleCuratedEverflow && !options?.confirmedLastCurated) {
+    if (removesLastVisibleCuratedModel && !options?.confirmedLastCurated) {
       setConfirmLastCurated({ expectedRevision: targetExpectedRev });
       return;
     }
@@ -1286,6 +1270,8 @@ export function TeamModelEditSheet({
         const cache1hRate = parseOptionalNumber(cashCache1h);
         if (!isEdit && (inRate === null || outRate === null)) {
           setErrorMsg(t('settings:dalton.teamCatalog.cashPricingRequired'));
+          setAdvancedOpen(true);
+          setFocusFieldId(inRate === null ? 'price-input' : 'price-output');
           return;
         }
         const creatingCashPricingCard =
@@ -1459,51 +1445,30 @@ export function TeamModelEditSheet({
             : t('settings:dalton.teamCatalog.addModelTitle');
 
   const inputCls = 'text-base md:text-sm';
-  const selectCls =
-    'w-full rounded-md border px-3 py-2 text-base md:text-sm';
-  const selectStyle = {
-    backgroundColor: 'var(--color-bg-input)',
-    borderColor: 'var(--color-border-muted)',
-    color: 'var(--color-text-primary)',
-  };
 
-  const renderGroupSection = (id: GroupId, title: string, children: React.ReactNode) => {
-    const expanded = !isMobile || openGroups[id];
-    return (
-      <section
-        className="rounded-lg border overflow-hidden"
-        style={{
-          borderColor: 'var(--color-border-muted)',
-          backgroundColor: 'var(--color-bg-card)',
-        }}
-        data-testid={`edit-sheet-group-${id}`}
+  const renderGroupSection = (id: GroupId, title: string, children: React.ReactNode) => (
+    <section
+      className="rounded-lg border overflow-hidden"
+      style={{
+        borderColor: 'var(--color-border-muted)',
+        backgroundColor: 'var(--color-bg-card)',
+      }}
+      data-testid={`edit-sheet-group-${id}`}
+    >
+      <h3
+        className="px-4 py-3 text-xs font-semibold"
+        style={{ color: 'var(--color-text-primary)' }}
       >
-        <button
-          type="button"
-          className={cn(
-            'flex w-full items-center justify-between gap-2 px-4 py-3 text-left text-xs font-semibold',
-            isMobile && 'tap-target',
-          )}
-          style={{ color: 'var(--color-text-primary)' }}
-          onClick={() => isMobile && toggleGroup(id)}
-          aria-expanded={expanded}
-        >
-          <span>{title}</span>
-          {isMobile && (
-            expanded ? <ChevronDown className="h-4 w-4 shrink-0" /> : <ChevronRight className="h-4 w-4 shrink-0" />
-          )}
-        </button>
-        {expanded && (
-          <div
-            className="border-t px-4 py-3.5 space-y-3"
-            style={{ borderColor: 'var(--color-border-muted)' }}
-          >
-            {children}
-          </div>
-        )}
-      </section>
-    );
-  };
+        {title}
+      </h3>
+      <div
+        className="border-t px-4 py-3.5 space-y-3"
+        style={{ borderColor: 'var(--color-border-muted)' }}
+      >
+        {children}
+      </div>
+    </section>
+  );
 
   const conflictedFields: ConflictFieldItem[] = (() => {
     if (!revisionConflict || !conflictCatalogSynced) return [];
@@ -2085,13 +2050,11 @@ export function TeamModelEditSheet({
                   <label htmlFor="variant-parent" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
                     {t('settings:dalton.teamCatalog.variantParentLabel')}
                   </label>
-                  <select
+                  <Select
                     id="variant-parent"
                     value={variantParent}
                     onChange={(e) => setVariantParent(e.target.value)}
                     disabled={busy}
-                    className={selectCls}
-                    style={selectStyle}
                     data-testid="variant-parent-select"
                   >
                     {visibleParentGroups.map((g) => (
@@ -2099,19 +2062,17 @@ export function TeamModelEditSheet({
                         {g}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="variant-sdk" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
                     {t('settings:dalton.teamCatalog.variantSdkLabel')}
                   </label>
-                  <select
+                  <Select
                     id="variant-sdk"
                     value={variantSdk}
                     onChange={(e) => setVariantSdk(e.target.value)}
                     disabled={busy}
-                    className={selectCls}
-                    style={selectStyle}
                     data-testid="variant-sdk-select"
                   >
                     {variantSdkOptions.map((s) => (
@@ -2119,23 +2080,21 @@ export function TeamModelEditSheet({
                         {s}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="variant-billing" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
                     {t('settings:dalton.teamCatalog.billingModeLabel')}
                   </label>
-                  <select
+                  <Select
                     id="variant-billing"
                     value={variantBilling}
                     onChange={(e) => setVariantBilling(e.target.value as TeamCatalogBillingMode)}
                     disabled={busy}
-                    className={selectCls}
-                    style={selectStyle}
                   >
                     <option value="cash">{t('settings:dalton.teamCatalog.billingCash')}</option>
                     <option value="subscription">{t('settings:dalton.teamCatalog.billingSubscription')}</option>
-                  </select>
+                  </Select>
                 </div>
               </div>
 
@@ -2143,17 +2102,15 @@ export function TeamModelEditSheet({
                 <label htmlFor="variant-access-type" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
                   {t('settings:dalton.teamCatalog.variantAccessTypeLabel')}
                 </label>
-                <select
+                <Select
                   id="variant-access-type"
                   value={variantAccessType}
                   onChange={(e) => setVariantAccessType(e.target.value as 'api_key' | 'coding_plan')}
                   disabled={busy}
-                  className={selectCls}
-                  style={selectStyle}
                 >
                   <option value="api_key">API Key</option>
                   <option value="coding_plan">Coding Plan</option>
-                </select>
+                </Select>
               </div>
 
               <div className="space-y-1">
@@ -2228,23 +2185,21 @@ export function TeamModelEditSheet({
             </div>
           ) : (
             <>
-              {/* Group 1: Identity & Provider */}
+              {/* The fields most edits touch; everything else waits under Advanced, still saved. */}
               {renderGroupSection(
-                'identity',
-                t('settings:dalton.teamCatalog.group1Title'),
+                'basic',
+                t('settings:dalton.teamCatalog.basicGroupTitle'),
                 <>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <div className="space-y-1">
                       <label htmlFor="catalog-provider" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
                         {t('settings:dalton.teamCatalog.providerLabel')}
                       </label>
-                      <select
+                      <Select
                         id="catalog-provider"
                         value={provider}
                         onChange={(e) => applySiblingDefaultsForProvider(e.target.value)}
                         disabled={busy}
-                        className={selectCls}
-                        style={selectStyle}
                         data-testid="edit-model-provider-select"
                       >
                         {visibleProviderOptions.map((opt) => (
@@ -2252,7 +2207,7 @@ export function TeamModelEditSheet({
                             {opt.displayName} ({opt.provider})
                           </option>
                         ))}
-                      </select>
+                      </Select>
                     </div>
                     <div className="space-y-1">
                       <label htmlFor="catalog-model-key" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
@@ -2305,42 +2260,6 @@ export function TeamModelEditSheet({
                         placeholder="glm-99-preview"
                         className={inputCls}
                         data-testid="edit-model-id-input"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-center">
-                    <div className="space-y-1">
-                      <label htmlFor="catalog-prompt-guidance" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                        {t('settings:dalton.teamCatalog.promptGuidanceLabel')}
-                      </label>
-                      <select
-                        id="catalog-prompt-guidance"
-                        value={promptGuidance}
-                        onChange={(e) => setPromptGuidance(e.target.value)}
-                        disabled={busy}
-                        className={selectCls}
-                        style={selectStyle}
-                        data-testid="edit-model-prompt-guidance-select"
-                      >
-                        <option value="">{t('settings:dalton.teamCatalog.promptGuidanceDefault')}</option>
-                        <option value="lean">lean</option>
-                        <option value="detailed">detailed</option>
-                      </select>
-                    </div>
-                    <div className="flex items-center justify-between gap-3 pt-4">
-                      <span className="text-xs font-medium" style={{ color: 'var(--color-text-primary)' }}>
-                        {t('settings:dalton.teamCatalog.visibleInPickerLabel')}
-                      </span>
-                      <ToggleSwitch
-                        checked={visible}
-                        onChange={() => {
-                          setVisible((v) => !v);
-                          setConfirmLastCurated(null);
-                        }}
-                        disabled={busy}
-                        ariaLabel={t('settings:dalton.teamCatalog.visibleInPickerLabel')}
-                        testId="edit-model-visible-toggle"
                       />
                     </div>
                   </div>
@@ -2406,20 +2325,13 @@ export function TeamModelEditSheet({
                       </div>
                     </div>
                   )}
-                </>,
-              )}
 
-              {/* Group 2: Pricing, Source & Task Cost */}
-              {renderGroupSection(
-                'pricing',
-                t('settings:dalton.teamCatalog.group2Title'),
-                <>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <div className="space-y-1">
                       <label htmlFor="catalog-billing" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
                         {t('settings:dalton.teamCatalog.billingModeLabel')}
                       </label>
-                      <select
+                      <Select
                         id="catalog-billing"
                         value={billingMode}
                         onChange={(e) => {
@@ -2427,320 +2339,12 @@ export function TeamModelEditSheet({
                           setClearNotionalTable(false);
                         }}
                         disabled={busy || selectedProviderMeta?.billing === 'subscription'}
-                        className={selectCls}
-                        style={selectStyle}
                         data-testid="edit-model-billing-select"
                       >
                         <option value="cash">{t('settings:dalton.teamCatalog.billingCash')}</option>
                         <option value="subscription">{t('settings:dalton.teamCatalog.billingSubscription')}</option>
-                      </select>
+                      </Select>
                     </div>
-                    <div className="space-y-1">
-                      <label htmlFor="catalog-price-source" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                        {t('settings:dalton.teamCatalog.priceSourceLabel')}
-                      </label>
-                      <select
-                        id="catalog-price-source"
-                        value={priceSourceKind}
-                        onChange={(e) => {
-                          const next = e.target.value as TeamCatalogPriceSourceKind;
-                          setPriceSourceKind(next);
-                          setPriceEstimated(next === 'estimated');
-                          setClearNotionalTable(false);
-                        }}
-                        disabled={busy}
-                        className={selectCls}
-                        style={selectStyle}
-                        data-testid="edit-model-price-source-select"
-                      >
-                        <option value="official">{t('settings:dalton.teamCatalog.priceSourceOfficial')}</option>
-                        <option value="estimated">{t('settings:dalton.teamCatalog.priceSourceEstimated')}</option>
-                        <option value="third_party">{t('settings:dalton.teamCatalog.priceSourceThirdParty')}</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  {billingMode === 'cash' ? (
-                    <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5">
-                      <div className="space-y-1">
-                        <label htmlFor="price-input" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                          {t('settings:dalton.teamCatalog.rateInputLabel')}
-                        </label>
-                        <Input
-                          id="price-input"
-                          type="number"
-                          step="any"
-                          min="0"
-                          value={cashInput}
-                          onChange={(e) => setCashInput(e.target.value)}
-                          className={inputCls}
-                          data-testid="edit-model-cash-input"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label htmlFor="price-cached" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                          {t('settings:dalton.teamCatalog.rateCachedLabel')}
-                        </label>
-                        <Input
-                          id="price-cached"
-                          type="number"
-                          step="any"
-                          min="0"
-                          value={cashCachedInput}
-                          onChange={(e) => setCashCachedInput(e.target.value)}
-                          className={inputCls}
-                          data-testid="edit-model-cash-cached"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label htmlFor="price-output" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                          {t('settings:dalton.teamCatalog.rateOutputLabel')}
-                        </label>
-                        <Input
-                          id="price-output"
-                          type="number"
-                          step="any"
-                          min="0"
-                          value={cashOutput}
-                          onChange={(e) => setCashOutput(e.target.value)}
-                          className={inputCls}
-                          data-testid="edit-model-cash-output"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label htmlFor="price-cache5m" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                          cache_5m
-                        </label>
-                        <Input
-                          id="price-cache5m"
-                          type="number"
-                          step="any"
-                          min="0"
-                          value={cashCache5m}
-                          onChange={(e) => setCashCache5m(e.target.value)}
-                          className={inputCls}
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <label htmlFor="price-cache1h" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                          cache_1h
-                        </label>
-                        <Input
-                          id="price-cache1h"
-                          type="number"
-                          step="any"
-                          min="0"
-                          value={cashCache1h}
-                          onChange={(e) => setCashCache1h(e.target.value)}
-                          className={inputCls}
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5">
-                      <div className="grid grid-cols-3 gap-2.5">
-                        <div className="space-y-1">
-                          <label htmlFor="notional-input" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                            {t('settings:dalton.teamCatalog.notionalInputLabel')}
-                          </label>
-                          <Input
-                            id="notional-input"
-                            type="number"
-                            step="any"
-                            min="0"
-                            value={notionalInput}
-                            onChange={(e) => {
-                              setNotionalInput(e.target.value);
-                              setClearNotionalTable(false);
-                            }}
-                            className={inputCls}
-                            data-testid="edit-model-notional-input"
-                          />
-                        </div>
-                        <div className="space-y-1">
-                          <label htmlFor="notional-cached" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                            {t('settings:dalton.teamCatalog.notionalCachedLabel')}
-                          </label>
-                          <Input
-                            id="notional-cached"
-                            type="number"
-                            step="any"
-                            min="0"
-                            value={notionalCachedInput}
-                            onChange={(e) => {
-                              setNotionalCachedInput(e.target.value);
-                              setClearNotionalTable(false);
-                            }}
-                            className={inputCls}
-                            data-testid="edit-model-notional-cached"
-                          />
-                        </div>
-                        <div className="space-y-1">
-                          <label htmlFor="notional-output" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                            {t('settings:dalton.teamCatalog.notionalOutputLabel')}
-                          </label>
-                          <Input
-                            id="notional-output"
-                            type="number"
-                            step="any"
-                            min="0"
-                            value={notionalOutput}
-                            onChange={(e) => {
-                              setNotionalOutput(e.target.value);
-                              setClearNotionalTable(false);
-                            }}
-                            className={inputCls}
-                            data-testid="edit-model-notional-output"
-                          />
-                        </div>
-                      </div>
-                      {mode === 'edit' && baseline.hasNotionalPricing && (
-                        clearNotionalTable ? (
-                          <DaltonInlineNotice tone="warning" testId="edit-model-delete-notional-table-notice">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span>{t('settings:dalton.teamCatalog.deleteNotionalPricingTablePending')}</span>
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                disabled={busy}
-                                onClick={() => {
-                                  setClearNotionalTable(false);
-                                  setNotionalInput(baseline.notionalInput);
-                                  setNotionalCachedInput(baseline.notionalCachedInput);
-                                  setNotionalOutput(baseline.notionalOutput);
-                                }}
-                                data-testid="edit-model-undo-delete-notional-table-btn"
-                              >
-                                {t('settings:dalton.teamCatalog.undoDeleteNotionalPricingTable')}
-                              </Button>
-                            </div>
-                          </DaltonInlineNotice>
-                        ) : (
-                          <div className="flex justify-end">
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              disabled={busy}
-                              onClick={() => {
-                                setClearNotionalTable(true);
-                                setNotionalInput('');
-                                setNotionalCachedInput('');
-                                setNotionalOutput('');
-                              }}
-                              data-testid="edit-model-delete-notional-table-btn"
-                            >
-                              {t('settings:dalton.teamCatalog.deleteNotionalPricingTable')}
-                            </Button>
-                          </div>
-                        )
-                      )}
-                      <div className="space-y-1">
-                        <label htmlFor="notional-ref" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                          {t('settings:dalton.teamCatalog.notionalRefLabel')}
-                        </label>
-                        <Input
-                          id="notional-ref"
-                          value={notionalRef}
-                          onChange={(e) => setNotionalRef(e.target.value)}
-                          placeholder="glm-5.3"
-                          className={inputCls}
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                    <div className="space-y-1">
-                      <label htmlFor="price-verified-at" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                        {t('settings:dalton.teamCatalog.priceVerifiedAtLabel')}
-                      </label>
-                      <Input
-                        id="price-verified-at"
-                        value={priceVerifiedAt}
-                        onChange={(e) => {
-                          setPriceVerifiedAt(e.target.value);
-                          setClearNotionalTable(false);
-                        }}
-                        placeholder="2026-11-25"
-                        className={inputCls}
-                        data-testid="edit-model-price-verified-at"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label htmlFor="price-source-url" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                        {t('settings:dalton.teamCatalog.priceSourceUrlLabel')}
-                      </label>
-                      <Input
-                        id="price-source-url"
-                        value={priceSourceUrl}
-                        onChange={(e) => {
-                          setPriceSourceUrl(e.target.value);
-                          setClearNotionalTable(false);
-                        }}
-                        placeholder="https://..."
-                        className={inputCls}
-                        data-testid="edit-model-price-source-url"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label htmlFor="price-note" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                        {t('settings:dalton.teamCatalog.priceNoteLabel')}
-                      </label>
-                      <Input
-                        id="price-note"
-                        value={priceNote}
-                        onChange={(e) => {
-                          setPriceNote(e.target.value);
-                          setClearNotionalTable(false);
-                        }}
-                        className={inputCls}
-                        data-testid="edit-model-price-note"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                    <div className="space-y-1">
-                      <label htmlFor="task-cost-ref" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                        {t('settings:dalton.teamCatalog.taskCostRefLabel')}
-                      </label>
-                      <Input
-                        id="task-cost-ref"
-                        value={taskCostRefModel}
-                        onChange={(e) => setTaskCostRefModel(e.target.value)}
-                        placeholder="claude-sonnet-5-5"
-                        className={inputCls}
-                        data-testid="edit-model-task-cost-ref-input"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label htmlFor="task-cost-times" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                        {t('settings:dalton.teamCatalog.taskCostTimesLabel')}
-                      </label>
-                      <Input
-                        id="task-cost-times"
-                        type="number"
-                        step="any"
-                        min="0"
-                        value={taskCostTimes}
-                        onChange={(e) => setTaskCostTimes(e.target.value)}
-                        placeholder="1.0"
-                        className={inputCls}
-                        data-testid="edit-model-task-cost-times-input"
-                      />
-                    </div>
-                  </div>
-                </>,
-              )}
-
-              {/* Group 3: Context Window & Modalities */}
-              {renderGroupSection(
-                'window',
-                t('settings:dalton.teamCatalog.group3Title'),
-                <>
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                     <div className="space-y-1">
                       <label htmlFor="catalog-context" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
                         {t('settings:dalton.teamCatalog.contextWindowLabel')}
@@ -2755,81 +2359,8 @@ export function TeamModelEditSheet({
                         data-testid="edit-model-context-input"
                       />
                     </div>
-                    <div className="space-y-1">
-                      <label htmlFor="catalog-max-tokens" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                        {t('settings:dalton.teamCatalog.maxOutputLabel')}
-                      </label>
-                      <Input
-                        id="catalog-max-tokens"
-                        type="number"
-                        min="1"
-                        value={maxTokens}
-                        onChange={(e) => setMaxTokens(e.target.value)}
-                        className={inputCls}
-                        data-testid="edit-model-max-tokens-input"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label htmlFor="catalog-compaction" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                        {t('settings:dalton.teamCatalog.compactionProfileLabel')}
-                      </label>
-                      <select
-                        id="catalog-compaction"
-                        value={compactionProfile}
-                        onChange={(e) => setCompactionProfile(e.target.value)}
-                        className={selectCls}
-                        style={selectStyle}
-                        data-testid="edit-model-compaction-select"
-                      >
-                        {COMPACTION_PROFILES.map((cp) => (
-                          <option key={cp || 'auto'} value={cp}>
-                            {cp || t('settings:dalton.teamCatalog.compactionAuto')}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
                   </div>
-                  <div className="space-y-1.5">
-                    <div className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                      {t('settings:dalton.teamCatalog.modalitiesLabel')}
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      {MODALITIES.map((mod) => {
-                        const active = modalities.includes(mod);
-                        return (
-                          <button
-                            key={mod}
-                            type="button"
-                            onClick={() => toggleModality(mod)}
-                            className="tap-target rounded-full border px-3 py-1 text-xs font-medium transition-colors"
-                            style={{
-                              borderColor: active
-                                ? 'var(--color-accent-primary)'
-                                : 'var(--color-border-muted)',
-                              backgroundColor: active
-                                ? 'color-mix(in srgb, var(--color-accent-primary) 14%, transparent)'
-                                : 'var(--color-bg-elevated)',
-                              color: active
-                                ? 'var(--color-accent-primary)'
-                                : 'var(--color-text-secondary)',
-                            }}
-                            aria-pressed={active}
-                            data-testid={`modality-chip-${mod}`}
-                          >
-                            {mod}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </>,
-              )}
 
-              {/* Group 4: Reasoning Effort & Protocol */}
-              {renderGroupSection(
-                'reasoning',
-                t('settings:dalton.teamCatalog.group4Title'),
-                <>
                   <div className="flex items-center justify-between gap-3">
                     <span className="text-xs font-medium" style={{ color: 'var(--color-text-primary)' }}>
                       {t('settings:dalton.teamCatalog.reasoningEnabledLabel')}
@@ -2842,21 +2373,422 @@ export function TeamModelEditSheet({
                       testId="edit-model-reasoning-toggle"
                     />
                   </div>
-                  {reasoningEnabled && (
-                    <div className="space-y-3">
+                </>,
+              )}
+
+              <div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="tap-target h-auto w-full justify-start gap-1.5 px-1.5 py-2 text-left"
+                  onClick={() => setAdvancedOpen((v) => !v)}
+                  aria-expanded={advancedOpen}
+                  aria-controls={advancedId}
+                  data-testid="edit-sheet-advanced-toggle"
+                >
+                  <ChevronDown
+                    className={cn('h-4 w-4 shrink-0 transition-transform', advancedOpen && 'rotate-180')}
+                  />
+                  <span className="text-xs font-semibold" style={{ color: 'var(--color-text-primary)' }}>
+                    {t('settings:dalton.teamCatalog.advancedToggle')}
+                  </span>
+                  <span className="min-w-0 truncate text-xs font-normal" style={{ color: 'var(--color-text-tertiary)' }}>
+                    {t('settings:dalton.teamCatalog.advancedHint')}
+                  </span>
+                </Button>
+                <Disclosure open={advancedOpen} id={advancedId} className="space-y-4 pt-3" data-testid="edit-sheet-advanced">
+                  {renderGroupSection(
+                    'identity',
+                    t('settings:dalton.teamCatalog.group1Title'),
+                    <>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-center">
+                        <div className="space-y-1">
+                          <label htmlFor="catalog-prompt-guidance" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+                            {t('settings:dalton.teamCatalog.promptGuidanceLabel')}
+                          </label>
+                          <Select
+                            id="catalog-prompt-guidance"
+                            value={promptGuidance}
+                            onChange={(e) => setPromptGuidance(e.target.value)}
+                            disabled={busy}
+                            data-testid="edit-model-prompt-guidance-select"
+                          >
+                            <option value="">{t('settings:dalton.teamCatalog.promptGuidanceDefault')}</option>
+                            <option value="lean">lean</option>
+                            <option value="detailed">detailed</option>
+                          </Select>
+                        </div>
+                        <div className="flex items-center justify-between gap-3 pt-4">
+                          <span className="text-xs font-medium" style={{ color: 'var(--color-text-primary)' }}>
+                            {t('settings:dalton.teamCatalog.visibleInPickerLabel')}
+                          </span>
+                          <ToggleSwitch
+                            checked={visible}
+                            onChange={() => {
+                              setVisible((v) => !v);
+                              setConfirmLastCurated(null);
+                            }}
+                            disabled={busy}
+                            ariaLabel={t('settings:dalton.teamCatalog.visibleInPickerLabel')}
+                            testId="edit-model-visible-toggle"
+                          />
+                        </div>
+                      </div>
+                    </>,
+                  )}
+
+                  {renderGroupSection(
+                    'pricing',
+                    t('settings:dalton.teamCatalog.group2Title'),
+                    <>
+                      <div className="space-y-1">
+                        <label htmlFor="catalog-price-source" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+                          {t('settings:dalton.teamCatalog.priceSourceLabel')}
+                        </label>
+                        <Select
+                          id="catalog-price-source"
+                          value={priceSourceKind}
+                          onChange={(e) => {
+                            const next = e.target.value as TeamCatalogPriceSourceKind;
+                            setPriceSourceKind(next);
+                            setPriceEstimated(next === 'estimated');
+                            setClearNotionalTable(false);
+                          }}
+                          disabled={busy}
+                          data-testid="edit-model-price-source-select"
+                        >
+                          <option value="official">{t('settings:dalton.teamCatalog.priceSourceOfficial')}</option>
+                          <option value="estimated">{t('settings:dalton.teamCatalog.priceSourceEstimated')}</option>
+                          <option value="third_party">{t('settings:dalton.teamCatalog.priceSourceThirdParty')}</option>
+                        </Select>
+                      </div>
+
+                      {billingMode === 'cash' ? (
+                        <div className={cn('grid gap-2.5', isMobile ? 'grid-cols-1' : 'grid-cols-2 md:grid-cols-3')} data-testid="edit-model-cash-grid">
+                          <div className="space-y-1">
+                            <label htmlFor="price-input" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                              {t('settings:dalton.teamCatalog.rateInputLabel')}
+                            </label>
+                            <Input
+                              id="price-input"
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={cashInput}
+                              onChange={(e) => setCashInput(e.target.value)}
+                              className={inputCls}
+                              data-testid="edit-model-cash-input"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label htmlFor="price-cached" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                              {t('settings:dalton.teamCatalog.rateCachedLabel')}
+                            </label>
+                            <Input
+                              id="price-cached"
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={cashCachedInput}
+                              onChange={(e) => setCashCachedInput(e.target.value)}
+                              className={inputCls}
+                              data-testid="edit-model-cash-cached"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label htmlFor="price-output" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                              {t('settings:dalton.teamCatalog.rateOutputLabel')}
+                            </label>
+                            <Input
+                              id="price-output"
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={cashOutput}
+                              onChange={(e) => setCashOutput(e.target.value)}
+                              className={inputCls}
+                              data-testid="edit-model-cash-output"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label htmlFor="price-cache5m" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                              cache_5m
+                            </label>
+                            <Input
+                              id="price-cache5m"
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={cashCache5m}
+                              onChange={(e) => setCashCache5m(e.target.value)}
+                              className={inputCls}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label htmlFor="price-cache1h" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                              cache_1h
+                            </label>
+                            <Input
+                              id="price-cache1h"
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={cashCache1h}
+                              onChange={(e) => setCashCache1h(e.target.value)}
+                              className={inputCls}
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          <div className={cn('grid gap-2.5', isMobile ? 'grid-cols-1' : 'grid-cols-3')} data-testid="edit-model-notional-grid">
+                            <div className="space-y-1">
+                              <label htmlFor="notional-input" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                                {t('settings:dalton.teamCatalog.notionalInputLabel')}
+                              </label>
+                              <Input
+                                id="notional-input"
+                                type="number"
+                                step="any"
+                                min="0"
+                                value={notionalInput}
+                                onChange={(e) => {
+                                  setNotionalInput(e.target.value);
+                                  setClearNotionalTable(false);
+                                }}
+                                className={inputCls}
+                                data-testid="edit-model-notional-input"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label htmlFor="notional-cached" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                                {t('settings:dalton.teamCatalog.notionalCachedLabel')}
+                              </label>
+                              <Input
+                                id="notional-cached"
+                                type="number"
+                                step="any"
+                                min="0"
+                                value={notionalCachedInput}
+                                onChange={(e) => {
+                                  setNotionalCachedInput(e.target.value);
+                                  setClearNotionalTable(false);
+                                }}
+                                className={inputCls}
+                                data-testid="edit-model-notional-cached"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label htmlFor="notional-output" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                                {t('settings:dalton.teamCatalog.notionalOutputLabel')}
+                              </label>
+                              <Input
+                                id="notional-output"
+                                type="number"
+                                step="any"
+                                min="0"
+                                value={notionalOutput}
+                                onChange={(e) => {
+                                  setNotionalOutput(e.target.value);
+                                  setClearNotionalTable(false);
+                                }}
+                                className={inputCls}
+                                data-testid="edit-model-notional-output"
+                              />
+                            </div>
+                          </div>
+                          {mode === 'edit' && baseline.hasNotionalPricing && (
+                            clearNotionalTable ? (
+                              <DaltonInlineNotice tone="warning" testId="edit-model-delete-notional-table-notice">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span>{t('settings:dalton.teamCatalog.deleteNotionalPricingTablePending')}</span>
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setClearNotionalTable(false);
+                                      setNotionalInput(baseline.notionalInput);
+                                      setNotionalCachedInput(baseline.notionalCachedInput);
+                                      setNotionalOutput(baseline.notionalOutput);
+                                    }}
+                                    data-testid="edit-model-undo-delete-notional-table-btn"
+                                  >
+                                    {t('settings:dalton.teamCatalog.undoDeleteNotionalPricingTable')}
+                                  </Button>
+                                </div>
+                              </DaltonInlineNotice>
+                            ) : (
+                              <div className="flex justify-end">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setClearNotionalTable(true);
+                                    setNotionalInput('');
+                                    setNotionalCachedInput('');
+                                    setNotionalOutput('');
+                                  }}
+                                  data-testid="edit-model-delete-notional-table-btn"
+                                >
+                                  {t('settings:dalton.teamCatalog.deleteNotionalPricingTable')}
+                                </Button>
+                              </div>
+                            )
+                          )}
+                          <div className="space-y-1">
+                            <label htmlFor="notional-ref" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                              {t('settings:dalton.teamCatalog.notionalRefLabel')}
+                            </label>
+                            <Input
+                              id="notional-ref"
+                              value={notionalRef}
+                              onChange={(e) => setNotionalRef(e.target.value)}
+                              placeholder="glm-5.3"
+                              className={inputCls}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                        <div className="space-y-1">
+                          <label htmlFor="price-verified-at" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                            {t('settings:dalton.teamCatalog.priceVerifiedAtLabel')}
+                          </label>
+                          <Input
+                            id="price-verified-at"
+                            value={priceVerifiedAt}
+                            onChange={(e) => {
+                              setPriceVerifiedAt(e.target.value);
+                              setClearNotionalTable(false);
+                            }}
+                            placeholder="2026-11-25"
+                            className={inputCls}
+                            data-testid="edit-model-price-verified-at"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label htmlFor="price-source-url" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                            {t('settings:dalton.teamCatalog.priceSourceUrlLabel')}
+                          </label>
+                          <Input
+                            id="price-source-url"
+                            value={priceSourceUrl}
+                            onChange={(e) => {
+                              setPriceSourceUrl(e.target.value);
+                              setClearNotionalTable(false);
+                            }}
+                            placeholder="https://..."
+                            className={inputCls}
+                            data-testid="edit-model-price-source-url"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label htmlFor="price-note" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                            {t('settings:dalton.teamCatalog.priceNoteLabel')}
+                          </label>
+                          <Input
+                            id="price-note"
+                            value={priceNote}
+                            onChange={(e) => {
+                              setPriceNote(e.target.value);
+                              setClearNotionalTable(false);
+                            }}
+                            className={inputCls}
+                            data-testid="edit-model-price-note"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <label htmlFor="task-cost-ref" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                            {t('settings:dalton.teamCatalog.taskCostRefLabel')}
+                          </label>
+                          <Input
+                            id="task-cost-ref"
+                            value={taskCostRefModel}
+                            onChange={(e) => setTaskCostRefModel(e.target.value)}
+                            placeholder="claude-sonnet-5-5"
+                            className={inputCls}
+                            data-testid="edit-model-task-cost-ref-input"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label htmlFor="task-cost-times" className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                            {t('settings:dalton.teamCatalog.taskCostTimesLabel')}
+                          </label>
+                          <Input
+                            id="task-cost-times"
+                            type="number"
+                            step="any"
+                            min="0"
+                            value={taskCostTimes}
+                            onChange={(e) => setTaskCostTimes(e.target.value)}
+                            placeholder="1.0"
+                            className={inputCls}
+                            data-testid="edit-model-task-cost-times-input"
+                          />
+                        </div>
+                      </div>
+                    </>,
+                  )}
+
+                  {renderGroupSection(
+                    'window',
+                    t('settings:dalton.teamCatalog.group3Title'),
+                    <>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <label htmlFor="catalog-max-tokens" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+                            {t('settings:dalton.teamCatalog.maxOutputLabel')}
+                          </label>
+                          <Input
+                            id="catalog-max-tokens"
+                            type="number"
+                            min="1"
+                            value={maxTokens}
+                            onChange={(e) => setMaxTokens(e.target.value)}
+                            className={inputCls}
+                            data-testid="edit-model-max-tokens-input"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label htmlFor="catalog-compaction" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+                            {t('settings:dalton.teamCatalog.compactionProfileLabel')}
+                          </label>
+                          <Select
+                            id="catalog-compaction"
+                            value={compactionProfile}
+                            onChange={(e) => setCompactionProfile(e.target.value)}
+                            data-testid="edit-model-compaction-select"
+                          >
+                            {COMPACTION_PROFILES.map((cp) => (
+                              <option key={cp || 'auto'} value={cp}>
+                                {cp || t('settings:dalton.teamCatalog.compactionAuto')}
+                              </option>
+                            ))}
+                          </Select>
+                        </div>
+                      </div>
                       <div className="space-y-1.5">
                         <div className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                          {t('settings:dalton.teamCatalog.reasoningEffortsLabel')}
+                          {t('settings:dalton.teamCatalog.modalitiesLabel')}
                         </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {REASONING_EFFORTS.map((eff) => {
-                            const active = reasoningEfforts.includes(eff);
+                        <div className="flex flex-wrap gap-2">
+                          {MODALITIES.map((mod) => {
+                            const active = modalities.includes(mod);
                             return (
                               <button
-                                key={eff}
+                                key={mod}
                                 type="button"
-                                onClick={() => toggleEffort(eff)}
-                                className="tap-target rounded-full border px-2.5 py-1 text-xs"
+                                onClick={() => toggleModality(mod)}
+                                className="tap-target rounded-full border px-3 py-1 text-xs font-medium transition-colors"
                                 style={{
                                   borderColor: active
                                     ? 'var(--color-accent-primary)'
@@ -2869,25 +2801,63 @@ export function TeamModelEditSheet({
                                     : 'var(--color-text-secondary)',
                                 }}
                                 aria-pressed={active}
-                                data-testid={`reasoning-effort-chip-${eff}`}
+                                data-testid={`modality-chip-${mod}`}
                               >
-                                {eff}
+                                {mod}
                               </button>
                             );
                           })}
                         </div>
                       </div>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    </>,
+                  )}
+
+                  {reasoningEnabled &&
+                    renderGroupSection(
+                      'reasoning',
+                      t('settings:dalton.teamCatalog.group4Title'),
+                      <div className="space-y-3">
+                        <div className="space-y-1.5">
+                          <div className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+                            {t('settings:dalton.teamCatalog.reasoningEffortsLabel')}
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {REASONING_EFFORTS.map((eff) => {
+                              const active = reasoningEfforts.includes(eff);
+                              return (
+                                <button
+                                  key={eff}
+                                  type="button"
+                                  onClick={() => toggleEffort(eff)}
+                                  className="tap-target rounded-full border px-2.5 py-1 text-xs"
+                                  style={{
+                                    borderColor: active
+                                      ? 'var(--color-accent-primary)'
+                                      : 'var(--color-border-muted)',
+                                    backgroundColor: active
+                                      ? 'color-mix(in srgb, var(--color-accent-primary) 14%, transparent)'
+                                      : 'var(--color-bg-elevated)',
+                                    color: active
+                                      ? 'var(--color-accent-primary)'
+                                      : 'var(--color-text-secondary)',
+                                  }}
+                                  aria-pressed={active}
+                                  data-testid={`reasoning-effort-chip-${eff}`}
+                                >
+                                  {eff}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
                         <div className="space-y-1">
                           <label htmlFor="reasoning-default" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
                             {t('settings:dalton.teamCatalog.reasoningDefaultLabel')}
                           </label>
-                          <select
+                          <Select
                             id="reasoning-default"
                             value={reasoningDefault}
                             onChange={(e) => setReasoningDefault(e.target.value)}
-                            className={selectCls}
-                            style={selectStyle}
                             data-testid="edit-model-reasoning-default-select"
                           >
                             {reasoningEfforts.map((eff) => (
@@ -2895,7 +2865,7 @@ export function TeamModelEditSheet({
                                 {eff}
                               </option>
                             ))}
-                          </select>
+                          </Select>
                         </div>
                         <div className="space-y-1">
                           <label htmlFor="reasoning-write" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
@@ -2911,146 +2881,137 @@ export function TeamModelEditSheet({
                           />
                         </div>
                       </div>
-                    </div>
-                  )}
-                </>,
-              )}
+                    )}
 
-              {/* Group 5: Ratings, Series & Curated Setup */}
-              {renderGroupSection(
-                'ratings',
-                t('settings:dalton.teamCatalog.group5Title'),
-                <>
-                  <div className="grid grid-cols-3 gap-2.5">
-                    <div className="space-y-1">
-                      <label htmlFor="rating-intelligence" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                        {t('settings:dalton.teamCatalog.ratingIntelligence')}
-                      </label>
-                      <select
-                        id="rating-intelligence"
-                        value={intelligence}
-                        onChange={(e) => setIntelligence(e.target.value)}
-                        className={selectCls}
-                        style={selectStyle}
-                        data-testid="edit-model-intelligence-select"
-                      >
-                        {RATING_VALUES.map((rv) => (
-                          <option key={rv || 'none'} value={rv}>
-                            {rv || '-'}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="space-y-1">
-                      <label htmlFor="rating-speed" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                        {t('settings:dalton.teamCatalog.ratingSpeed')}
-                      </label>
-                      <select
-                        id="rating-speed"
-                        value={speed}
-                        onChange={(e) => setSpeed(e.target.value)}
-                        className={selectCls}
-                        style={selectStyle}
-                        data-testid="edit-model-speed-select"
-                      >
-                        {RATING_VALUES.map((rv) => (
-                          <option key={rv || 'none'} value={rv}>
-                            {rv || '-'}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="space-y-1">
-                      <label htmlFor="rating-plain" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                        {t('settings:dalton.teamCatalog.ratingPlainLanguage')}
-                      </label>
-                      <select
-                        id="rating-plain"
-                        value={plainLanguage}
-                        onChange={(e) => setPlainLanguage(e.target.value)}
-                        className={selectCls}
-                        style={selectStyle}
-                        data-testid="edit-model-plain-select"
-                      >
-                        {RATING_VALUES.map((rv) => (
-                          <option key={rv || 'none'} value={rv}>
-                            {rv || '-'}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
+                  {renderGroupSection(
+                    'ratings',
+                    t('settings:dalton.teamCatalog.group5Title'),
+                    <>
+                      <div className={cn('grid gap-2.5', isMobile ? 'grid-cols-1' : 'grid-cols-3')} data-testid="edit-model-ratings-grid">
+                        <div className="space-y-1">
+                          <label htmlFor="rating-intelligence" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+                            {t('settings:dalton.teamCatalog.ratingIntelligence')}
+                          </label>
+                          <Select
+                            id="rating-intelligence"
+                            value={intelligence}
+                            onChange={(e) => setIntelligence(e.target.value)}
+                            data-testid="edit-model-intelligence-select"
+                          >
+                            {RATING_VALUES.map((rv) => (
+                              <option key={rv || 'none'} value={rv}>
+                                {rv || '-'}
+                              </option>
+                            ))}
+                          </Select>
+                        </div>
+                        <div className="space-y-1">
+                          <label htmlFor="rating-speed" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+                            {t('settings:dalton.teamCatalog.ratingSpeed')}
+                          </label>
+                          <Select
+                            id="rating-speed"
+                            value={speed}
+                            onChange={(e) => setSpeed(e.target.value)}
+                            data-testid="edit-model-speed-select"
+                          >
+                            {RATING_VALUES.map((rv) => (
+                              <option key={rv || 'none'} value={rv}>
+                                {rv || '-'}
+                              </option>
+                            ))}
+                          </Select>
+                        </div>
+                        <div className="space-y-1">
+                          <label htmlFor="rating-plain" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+                            {t('settings:dalton.teamCatalog.ratingPlainLanguage')}
+                          </label>
+                          <Select
+                            id="rating-plain"
+                            value={plainLanguage}
+                            onChange={(e) => setPlainLanguage(e.target.value)}
+                            data-testid="edit-model-plain-select"
+                          >
+                            {RATING_VALUES.map((rv) => (
+                              <option key={rv || 'none'} value={rv}>
+                                {rv || '-'}
+                              </option>
+                            ))}
+                          </Select>
+                        </div>
+                      </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <label htmlFor="meta-family" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                        {t('settings:dalton.teamCatalog.familyLabel')}
-                      </label>
-                      <Input
-                        id="meta-family"
-                        value={family}
-                        onChange={(e) => setFamily(e.target.value)}
-                        placeholder="zai-glm"
-                        className={inputCls}
-                      />
-                    </div>
-                    {oauthSyncEnabled && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <label htmlFor="meta-family" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+                            {t('settings:dalton.teamCatalog.familyLabel')}
+                          </label>
+                          <Input
+                            id="meta-family"
+                            value={family}
+                            onChange={(e) => setFamily(e.target.value)}
+                            placeholder="zai-glm"
+                            className={inputCls}
+                          />
+                        </div>
+                        {oauthSyncEnabled && (
+                          <div className="space-y-1">
+                            <label htmlFor="meta-series" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+                              {t('settings:dalton.teamCatalog.seriesLabel')}
+                            </label>
+                            <Input
+                              id="meta-series"
+                              value={series}
+                              onChange={(e) => setSeries(e.target.value)}
+                              placeholder="antigravity-oauth:gemini-4-neon"
+                              className={inputCls}
+                            />
+                          </div>
+                        )}
+                      </div>
+
                       <div className="space-y-1">
-                        <label htmlFor="meta-series" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                          {t('settings:dalton.teamCatalog.seriesLabel')}
+                        <label htmlFor="catalog-tool-calling" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
+                          {t('settings:dalton.teamCatalog.toolCallingLabel')}
                         </label>
-                        <Input
-                          id="meta-series"
-                          value={series}
-                          onChange={(e) => setSeries(e.target.value)}
-                          placeholder="antigravity-oauth:gemini-4-neon"
-                          className={inputCls}
+                        <Select
+                          id="catalog-tool-calling"
+                          value={toolCalling}
+                          onChange={(e) => setToolCalling(e.target.value as ToolCallingTriState)}
+                          disabled={busy}
+                          data-testid="edit-model-tool-calling-select"
+                        >
+                          <option value="unknown">{t('settings:dalton.teamCatalog.toolCallingUnknown')}</option>
+                          <option value="true">{t('settings:dalton.teamCatalog.toolCallingSupported')}</option>
+                          <option value="false">{t('settings:dalton.teamCatalog.toolCallingUnsupported')}</option>
+                        </Select>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium" style={{ color: 'var(--color-text-primary)' }}>
+                            {t('settings:dalton.teamCatalog.curatedToggleLabel')}
+                          </div>
+                          <div className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
+                            {t('settings:dalton.teamCatalog.curatedToggleDesc')}
+                          </div>
+                        </div>
+                        <ToggleSwitch
+                          checked={inCuratedSetup}
+                          onChange={() => {
+                            setInCuratedSetup((v) => !v);
+                            setConfirmLastCurated(null);
+                          }}
+                          disabled={busy}
+                          ariaLabel={t('settings:dalton.teamCatalog.curatedToggleLabel')}
+                          testId="edit-model-curated-toggle"
                         />
                       </div>
-                    )}
-                  </div>
+                    </>,
+                  )}
 
-                  <div className="space-y-1">
-                    <label htmlFor="catalog-tool-calling" className="text-xs font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                      {t('settings:dalton.teamCatalog.toolCallingLabel')}
-                    </label>
-                    <select
-                      id="catalog-tool-calling"
-                      value={toolCalling}
-                      onChange={(e) => setToolCalling(e.target.value as ToolCallingTriState)}
-                      disabled={busy}
-                      className={selectCls}
-                      style={selectStyle}
-                      data-testid="edit-model-tool-calling-select"
-                    >
-                      <option value="unknown">{t('settings:dalton.teamCatalog.toolCallingUnknown')}</option>
-                      <option value="true">{t('settings:dalton.teamCatalog.toolCallingSupported')}</option>
-                      <option value="false">{t('settings:dalton.teamCatalog.toolCallingUnsupported')}</option>
-                    </select>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium" style={{ color: 'var(--color-text-primary)' }}>
-                        {t('settings:dalton.teamCatalog.curatedToggleLabel')}
-                      </div>
-                      <div className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                        {t('settings:dalton.teamCatalog.curatedToggleDesc')}
-                      </div>
-                    </div>
-                    <ToggleSwitch
-                      checked={inCuratedSetup}
-                      onChange={() => {
-                        setInCuratedSetup((v) => !v);
-                        setConfirmLastCurated(null);
-                      }}
-                      disabled={busy}
-                      ariaLabel={t('settings:dalton.teamCatalog.curatedToggleLabel')}
-                      testId="edit-model-curated-toggle"
-                    />
-                  </div>
-                </>,
-              )}
+                </Disclosure>
+              </div>
             </>
           )}
 
