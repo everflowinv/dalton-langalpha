@@ -2014,7 +2014,6 @@ async def list_company_agents_for_cos(
     from src.dalton.services.execution_delivery_status import (
         enrich_automations_with_delivery_summary,
     )
-    from src.dalton.settings import is_dalton_enabled
 
     uid = await _require_cos_company_read_tier(caller_user_id, conn=conn)
     clean_status = (str(status).strip().lower() if status is not None else "") or None
@@ -2031,15 +2030,11 @@ async def list_company_agents_for_cos(
     dismissals = await company_data_db.load_viewer_company_dismissals(uid, conn=conn)
 
     if clean_status == "attention":
-        dalton_enabled = is_dalton_enabled()
-        report_skill_regex: str | None = None
-        if dalton_enabled:
-            from src.dalton.services.report_delivery import report_skill_sql_regex
+        from src.dalton.services.report_delivery import report_skill_sql_regex
 
-            report_skill_regex = report_skill_sql_regex()
+        report_skill_regex = report_skill_sql_regex()
         rows = await company_data_db.list_company_attention_agent_rows(
             dismissed_execution_ids=list(dismissals.keys()),
-            include_dalton=dalton_enabled,
             report_skill_regex=report_skill_regex,
             conn=conn,
         )

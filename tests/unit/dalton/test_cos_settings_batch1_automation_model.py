@@ -3385,7 +3385,6 @@ async def test_http_patch_automation_route_maintains_system_only_marker_to_final
         ],
     }
     _install_catalog_and_prefs(monkeypatch, owner_pref=owner_pref)
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: False)
     monkeypatch.setattr("src.dalton.settings.is_coverage_units_enabled", lambda: False)
     monkeypatch.setattr(
         cli_approval,

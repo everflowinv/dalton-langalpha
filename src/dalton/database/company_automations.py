@@ -239,7 +239,6 @@ ATTENTION_MAX_RESULTS = 300
 
 def build_agent_attention_sql_predicate(
     *,
-    include_dalton: bool,
     include_route_warning_candidates: bool,
     report_skill_regex: str | None = None,
     company_route_check: bool = False,
@@ -300,62 +299,61 @@ def build_agent_attention_sql_predicate(
     )
     _append_dismissed_param()
 
-    if include_dalton:
-        # 4. Completed latest run with failed/pending Dalton notify delivery row, not dismissed.
-        or_parts.append(
-            f"(le.last_execution IS NOT NULL"
-            f" AND le.last_execution->>'status' = 'completed'"
-            f" AND {not_dismissed_sql}"
-            f" AND EXISTS ("
-            f"   SELECT 1 FROM dalton_notify_deliveries dnd"
-            f"   WHERE dnd.execution_id = le.last_execution->>'automation_execution_id'"
-            f"     AND dnd.status IN ('failed', 'pending')"
-            f"     AND COALESCE(dnd.payload_json->>'source', '') <> 'automation_report_failure_alert'"
-            f" ))"
-        )
-        _append_dismissed_param()
+    # 4. Completed latest run with failed/pending Dalton notify delivery row, not dismissed.
+    or_parts.append(
+        f"(le.last_execution IS NOT NULL"
+        f" AND le.last_execution->>'status' = 'completed'"
+        f" AND {not_dismissed_sql}"
+        f" AND EXISTS ("
+        f"   SELECT 1 FROM dalton_notify_deliveries dnd"
+        f"   WHERE dnd.execution_id = le.last_execution->>'automation_execution_id'"
+        f"     AND dnd.status IN ('failed', 'pending')"
+        f"     AND COALESCE(dnd.payload_json->>'source', '') <> 'automation_report_failure_alert'"
+        f" ))"
+    )
+    _append_dismissed_param()
 
-        # 5. Report-skill instruction lacking a valid report_profile.
-        if report_skill_regex:
+    # 5. Report-skill instruction lacking a valid report_profile.
+    if report_skill_regex:
+        or_parts.append(
+            "(automations.instruction ~* %s"
+            " AND ("
+            "   automations.metadata IS NULL"
+            "   OR NOT (automations.metadata ? 'report_profile')"
+            "   OR jsonb_typeof(automations.metadata->'report_profile') <> 'object'"
+            "   OR NOT (automations.metadata->'report_profile' ? 'profile')"
+            " ))"
+        )
+        params.append(report_skill_regex)
+
+    # 6. Outbound route_warning candidates on tasks carrying report_profile.
+    if include_route_warning_candidates:
+        if company_route_check:
             or_parts.append(
-                "(automations.instruction ~* %s"
+                "(automations.metadata IS NOT NULL"
+                " AND jsonb_typeof(automations.metadata->'report_profile') = 'object'"
                 " AND ("
-                "   automations.metadata IS NULL"
-                "   OR NOT (automations.metadata ? 'report_profile')"
-                "   OR jsonb_typeof(automations.metadata->'report_profile') <> 'object'"
-                "   OR NOT (automations.metadata->'report_profile' ? 'profile')"
+                "   automations.notify_enabled = FALSE"
+                "   OR automations.notify_routes IS NULL"
+                "   OR EXISTS ("
+                "     SELECT 1 FROM jsonb_array_elements_text("
+                "       CASE WHEN jsonb_typeof(automations.metadata->'report_profile'->'report_targets') = 'array'"
+                "            THEN automations.metadata->'report_profile'->'report_targets' ELSE '[]'::jsonb END"
+                "       || CASE WHEN jsonb_typeof(automations.metadata->'report_profile'->'text_targets') = 'array'"
+                "               THEN automations.metadata->'report_profile'->'text_targets' ELSE '[]'::jsonb END"
+                "       || CASE WHEN jsonb_typeof(automations.metadata->'report_profile'->'failure_targets') = 'array'"
+                "               THEN automations.metadata->'report_profile'->'failure_targets' ELSE '[]'::jsonb END"
+                "     ) AS rt(target)"
+                "     WHERE BTRIM(rt.target) <> ''"
+                "       AND NOT (COALESCE(automations.notify_routes, '[]'::jsonb) @> to_jsonb(BTRIM(rt.target)))"
+                "   )"
                 " ))"
             )
-            params.append(report_skill_regex)
-
-        # 6. Outbound route_warning candidates on tasks carrying report_profile.
-        if include_route_warning_candidates:
-            if company_route_check:
-                or_parts.append(
-                    "(automations.metadata IS NOT NULL"
-                    " AND jsonb_typeof(automations.metadata->'report_profile') = 'object'"
-                    " AND ("
-                    "   automations.notify_enabled = FALSE"
-                    "   OR automations.notify_routes IS NULL"
-                    "   OR EXISTS ("
-                    "     SELECT 1 FROM jsonb_array_elements_text("
-                    "       CASE WHEN jsonb_typeof(automations.metadata->'report_profile'->'report_targets') = 'array'"
-                    "            THEN automations.metadata->'report_profile'->'report_targets' ELSE '[]'::jsonb END"
-                    "       || CASE WHEN jsonb_typeof(automations.metadata->'report_profile'->'text_targets') = 'array'"
-                    "               THEN automations.metadata->'report_profile'->'text_targets' ELSE '[]'::jsonb END"
-                    "       || CASE WHEN jsonb_typeof(automations.metadata->'report_profile'->'failure_targets') = 'array'"
-                    "               THEN automations.metadata->'report_profile'->'failure_targets' ELSE '[]'::jsonb END"
-                    "     ) AS rt(target)"
-                    "     WHERE BTRIM(rt.target) <> ''"
-                    "       AND NOT (COALESCE(automations.notify_routes, '[]'::jsonb) @> to_jsonb(BTRIM(rt.target)))"
-                    "   )"
-                    " ))"
-                )
-            else:
-                or_parts.append(
-                    "(automations.metadata IS NOT NULL"
-                    " AND jsonb_typeof(automations.metadata->'report_profile') = 'object')"
-                )
+        else:
+            or_parts.append(
+                "(automations.metadata IS NOT NULL"
+                " AND jsonb_typeof(automations.metadata->'report_profile') = 'object')"
+            )
 
     not_running_sql = (
         "(COALESCE(le.last_execution->>'status', '') = 'waiting'"
@@ -375,7 +373,6 @@ async def list_scope_attention_candidates_db(
     scope: AutomationScope,
     caller_user_id: str,
     computer_id: str | None = None,
-    include_dalton: bool = True,
     include_route_warning_candidates: bool = False,
     report_skill_regex: str | None = None,
     conn: Any = None,
@@ -388,7 +385,6 @@ async def list_scope_attention_candidates_db(
     )
 
     attention_sql, attention_params = build_agent_attention_sql_predicate(
-        include_dalton=include_dalton,
         include_route_warning_candidates=include_route_warning_candidates,
         report_skill_regex=report_skill_regex,
     )

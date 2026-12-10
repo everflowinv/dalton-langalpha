@@ -97,7 +97,6 @@ async def list_company_agent_rows(
 async def list_company_attention_agent_rows(
     *,
     dismissed_execution_ids: list[str] | None = None,
-    include_dalton: bool = True,
     report_skill_regex: str | None = None,
     conn: Any = None,
 ) -> list[dict[str, Any]]:
@@ -106,8 +105,7 @@ async def list_company_attention_agent_rows(
     from src.server.database.automation import AUTOMATION_COLUMNS, _last_execution_join
 
     attention_sql, attention_params = build_agent_attention_sql_predicate(
-        include_dalton=include_dalton,
-        include_route_warning_candidates=include_dalton,
+        include_route_warning_candidates=True,
         report_skill_regex=report_skill_regex,
         company_route_check=True,
         dismissed_execution_ids=dismissed_execution_ids,
@@ -140,7 +138,6 @@ async def list_company_attention_script_rows(
     job_keys: list[str],
     *,
     dismissed_execution_ids: list[str] | None = None,
-    include_dalton: bool = True,
     conn: Any = None,
 ) -> list[dict[str, Any]]:
     """Return all DB-filtered company script definitions with their latest run that may need attention."""
@@ -183,19 +180,18 @@ async def list_company_attention_script_rows(
     )
     _append_dismissed()
 
-    if include_dalton:
-        or_parts.append(
-            f"(lr.run_id IS NOT NULL"
-            f" AND lr.status = 'succeeded'"
-            f" AND {not_dismissed_sql}"
-            f" AND EXISTS ("
-            f"   SELECT 1 FROM dalton_notify_deliveries dnd"
-            f"   WHERE dnd.execution_id = lr.run_id::text"
-            f"     AND dnd.status IN ('failed', 'pending')"
-            f"     AND COALESCE(dnd.payload_json->>'source', '') <> 'automation_report_failure_alert'"
-            f" ))"
-        )
-        _append_dismissed()
+    or_parts.append(
+        f"(lr.run_id IS NOT NULL"
+        f" AND lr.status = 'succeeded'"
+        f" AND {not_dismissed_sql}"
+        f" AND EXISTS ("
+        f"   SELECT 1 FROM dalton_notify_deliveries dnd"
+        f"   WHERE dnd.execution_id = lr.run_id::text"
+        f"     AND dnd.status IN ('failed', 'pending')"
+        f"     AND COALESCE(dnd.payload_json->>'source', '') <> 'automation_report_failure_alert'"
+        f" ))"
+    )
+    _append_dismissed()
 
     lateral_sql = """
         LEFT JOIN LATERAL (

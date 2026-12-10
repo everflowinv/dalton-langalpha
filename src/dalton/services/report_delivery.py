@@ -3328,9 +3328,8 @@ async def populate_route_warnings(items: Sequence[Any]) -> None:
     and batches per-owner preference lookups once per distinct owner.
     """
     from src.dalton.company_identity import is_company_system_user
-    from src.dalton.settings import is_dalton_enabled
 
-    if not items or not is_dalton_enabled():
+    if not items:
         return
 
     company_candidates: list[tuple[Any, dict[str, Any], list[str]]] = []

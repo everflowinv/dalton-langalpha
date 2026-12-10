@@ -662,15 +662,11 @@ class AutomationUpdate(_ScheduleFields):
         return self
 
 
-# DALTON-HOOK(report-delivery): validate metadata.report_profile structure when Dalton is enabled
+# DALTON-HOOK(report-delivery): validate metadata.report_profile structure
 def _validate_metadata_report_profile(metadata: Any, *, allow_null: bool = False) -> None:
     if not isinstance(metadata, dict) or "report_profile" not in metadata:
         return
     if allow_null and metadata.get("report_profile") is None:
-        return
-    from src.dalton.settings import is_dalton_enabled
-
-    if not is_dalton_enabled():
         return
     from src.dalton.database.automation_reports import (
         validate_report_profile_metadata_for_rest,
