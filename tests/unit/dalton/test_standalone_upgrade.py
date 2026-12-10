@@ -2391,7 +2391,7 @@ def _build_r11_backup_fixture(
 
     work_dir = tmp_path / "work"
     (work_dir / "scripts" / "standalone").mkdir(parents=True)
-    for name in ("backup.sh", "storage_config.py", "env_tokens.sh"):
+    for name in ("backup.sh", "storage_config.py", "env_tokens.sh", "_compose_env.sh"):
         src = _REPO_ROOT / "scripts" / "standalone" / name
         dst = work_dir / "scripts" / "standalone" / name
         shutil.copy2(src, dst)
@@ -5419,7 +5419,7 @@ def test_standalone_restore_hints_legacy_env_keys_on_completion(tmp_path: Path) 
     )
     scripts_dir = work_dir / "scripts/standalone"
     scripts_dir.mkdir(parents=True)
-    for fname in ("restore.sh", "env_tokens.sh", "storage_config.py"):
+    for fname in ("restore.sh", "env_tokens.sh", "_compose_env.sh", "storage_config.py"):
         shutil.copy2(_REPO_ROOT / "scripts/standalone" / fname, scripts_dir / fname)
 
     env_text = (

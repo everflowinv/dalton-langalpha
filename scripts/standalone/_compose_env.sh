@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shared Standalone Core Docker Compose project-name and file-chain helpers.
 #
-# Sourced by scripts/standalone/init.sh, scripts/standalone/upgrade.sh, and
+# Sourced by scripts/standalone/init.sh, upgrade.sh, backup.sh, restore.sh, and
 # standalone container-recreation flows so every caller resolves the exact same
 # COMPOSE_PROJECT_NAME and TLS/IPv6 compose file chain from the instance `.env`.
 
