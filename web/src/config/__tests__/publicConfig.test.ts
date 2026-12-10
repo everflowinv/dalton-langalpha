@@ -680,6 +680,50 @@ describe('publicConfig user-locale default and onboarding auto-start', () => {
       expect(publicConfig.getPublicConfigLoadStatus()).toBe('failed');
       expect(publicConfig.resolveDefaultUserLocale()).toBe(expectedLocale);
       expect(publicConfig.isOnboardingAutoStart()).toBe(false);
+      expect(publicConfig.curatedEmptyMeansNoModels()).toBe(profile === 'everflow');
     },
   );
+
+  it('reads curated_empty_means_no_models from the server', async () => {
+    vi.stubEnv('VITE_DALTON_PROFILE', 'everflow');
+    vi.resetModules();
+    const publicConfig = await import('../publicConfig');
+
+    publicConfig.applyDaltonPublicConfig({ curated_empty_means_no_models: false });
+    expect(publicConfig.curatedEmptyMeansNoModels()).toBe(false);
+    publicConfig.applyDaltonPublicConfig({ curated_empty_means_no_models: true });
+    expect(publicConfig.curatedEmptyMeansNoModels()).toBe(true);
+  });
+
+  it.each([
+    ['everflow', 'Dalton'],
+    ['core', 'Acme'],
+  ])('a %s build without bot_name from the server names the bot %s', async (profile, expected) => {
+    vi.stubEnv('VITE_DALTON_PROFILE', profile);
+    vi.stubEnv('VITE_BRAND_NAME', 'Acme');
+    vi.resetModules();
+    const brand = await import('../brand');
+    expect(brand.getBotName()).toBe(expected);
+  });
+
+  it('an empty server bot_name follows the brand, including a runtime rename in {{botName}}', async () => {
+    vi.stubEnv('VITE_DALTON_PROFILE', 'core');
+    vi.resetModules();
+    const publicConfig = await import('../publicConfig');
+    const brand = await import('../brand');
+    const { default: i18n, initI18n } = await import('@/i18n');
+    await initI18n(catalogs);
+    await i18n.changeLanguage('en-US');
+
+    publicConfig.applyDaltonPublicConfig({ brand_name: 'Acme', bot_name: '' });
+    expect(brand.getBotName()).toBe('Acme');
+    expect(i18n.t('dalton.feishuGroups.empty')).toContain('the Acme bot');
+
+    publicConfig.setRuntimeBrandName('Renamed');
+    expect(brand.getBotName()).toBe('Renamed');
+    expect(i18n.t('dalton.feishuGroups.empty')).toContain('the Renamed bot');
+
+    publicConfig.applyDaltonPublicConfig({ brand_name: 'Everflow', bot_name: 'Dalton' });
+    expect(brand.getBotName()).toBe('Dalton');
+  });
 });

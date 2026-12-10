@@ -26,6 +26,7 @@ import {
   DaltonStatusBadge,
 } from '@/components/dalton/primitives';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
+import { curatedEmptyMeansNoModels } from '@/config/publicConfig';
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useLocale } from '@/hooks/useLocale';
@@ -87,9 +88,9 @@ export function TeamModelCatalogCard() {
   const locale = useLocale();
   const isMobile = useIsMobile();
   const { isAdmin } = useCallerIdentity();
-  const { hasCapability, profile } = useCapabilities();
+  const { hasCapability } = useCapabilities();
   const oauthSyncEnabled = hasCapability('native_oauth_sync');
-  const isCoreProfile = profile === 'core';
+  const curatedEmptyLeavesNoModels = curatedEmptyMeansNoModels();
 
   const catalogQuery = useTeamModelCatalog(true);
   const { models: publicModelsData } = useModels();
@@ -159,7 +160,7 @@ export function TeamModelCatalogCard() {
   );
 
   const isLastVisibleCuratedModel = (modelKey: string): boolean =>
-    !isCoreProfile && visibleCuratedKeys.length === 1 && visibleCuratedKeys[0] === modelKey;
+    curatedEmptyLeavesNoModels && visibleCuratedKeys.length === 1 && visibleCuratedKeys[0] === modelKey;
 
   // Build unified provider options for filter dropdown and EditSheet
   const providerOptions = useMemo<ProviderOptionItem[]>(() => {

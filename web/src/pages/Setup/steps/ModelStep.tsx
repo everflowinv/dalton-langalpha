@@ -13,7 +13,7 @@ import { isPlatformMode } from '@/config/hostMode';
 // DALTON-HOOK(team-model-catalog): resolve curated providers from server `dalton_curated_providers`
 import { isDaltonBuild } from '@/config/brand';
 import { getDaltonModelStepConfig } from '@/config/daltonSetup';
-import { effectiveModelsAnswer, isDaltonEverflowCuratedEmpty, resolveDaltonCuratedProviders } from '../answers/setupSteps';
+import { effectiveModelsAnswer, isDaltonCuratedEmpty, resolveDaltonCuratedProviders } from '../answers/setupSteps';
 import { useDaltonTeamModels } from '../answers/useTeamModels';
 import { useConfiguredProviders } from '@/hooks/useConfiguredProviders';
 import { useAccount, useRule } from '@/hooks/useAccount';
@@ -53,14 +53,11 @@ export default function ModelStep() {
   if (!flow.answers) return <Navigate to="/setup" replace />;
   const effectiveModels = effectiveModelsAnswer(flow.answers.models, team.available);
   if (isDaltonBuild && team.available) return <Navigate to="/setup/default" replace />;
-  // DALTON-HOOK(team-model-catalog): in Everflow, when the live catalog revision defines zero curated candidates (`[]`)
+  // DALTON-HOOK(team-model-catalog): when the live catalog revision defines zero curated candidates (`[]`) on an install where that leaves members none
   // or team credentials are not configured yet (`team.empty`), hold non-admin members on /setup/model with a contact-admin
   // notice; keep admins (canManage) in SubscriptionStep with policy-permitted connections and subscriptions.
-  const everflowCuratedEmpty = isDaltonEverflowCuratedEmpty(
-    team.daltonProfile,
-    team.daltonSetupCandidates,
-  );
-  if ((everflowCuratedEmpty || (isDaltonBuild && team.empty)) && !team.canManage) {
+  const curatedEmpty = isDaltonCuratedEmpty(team.daltonSetupCandidates);
+  if ((curatedEmpty || (isDaltonBuild && team.empty)) && !team.canManage) {
     return (
       <div data-testid="setup-model-team-models-empty">
         <WizardStepHeader
@@ -77,7 +74,7 @@ export default function ModelStep() {
   }
   if (isDaltonBuild && effectiveModels === 'claude_code') return <Navigate to="/setup/use" replace />;
   // DALTON-HOOK(team-model-catalog): keep admins on SubscriptionStep when Everflow curated setup is empty instead of bouncing to empty /setup/default
-  if (effectiveModels === 'langalpha_models' && !(isDaltonBuild && (team.empty || everflowCuratedEmpty))) {
+  if (effectiveModels === 'langalpha_models' && !(isDaltonBuild && (team.empty || curatedEmpty))) {
     return <Navigate to="/setup/default" replace />;
   }
   if (effectiveModels !== 'claude_code') {

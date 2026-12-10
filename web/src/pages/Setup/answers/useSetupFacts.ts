@@ -32,7 +32,7 @@ import { useServerPacks } from '@/hooks/useServerPacks';
 import { isDaltonSetupProviderAllowed } from '@/config/daltonSetup';
 import { afterSetupPathFor } from './afterSetup';
 import { useDaltonTeamModelsAvailable } from './useTeamModelsAvailable';
-import { effectiveModelsAnswer, isDaltonEverflowCuratedEmpty, nextSetupPath, nextSetupStep, readAnswers, resolveDaltonCuratedProviders, setupRail, type ServerStepState, type SetupFacts } from './setupSteps';
+import { effectiveModelsAnswer, isDaltonCuratedEmpty, nextSetupPath, nextSetupStep, readAnswers, resolveDaltonCuratedProviders, setupRail, type ServerStepState, type SetupFacts } from './setupSteps';
 
 /**
  * The server's own step, from its setup status: owed while it says the step is,
@@ -147,7 +147,7 @@ export function useSetupFacts({ refetchInterval = false }: { refetchInterval?: n
   const teamModelsEmpty =
     isDaltonBuild &&
     (team.empty ||
-      isDaltonEverflowCuratedEmpty(team.daltonProfile, team.daltonSetupCandidates));
+      isDaltonCuratedEmpty(team.daltonSetupCandidates));
   const facts: SetupFacts | null = answers && {
     answers,
     server,

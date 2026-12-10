@@ -203,7 +203,7 @@
       "refresh": "刷新",
       "save": "保存范围",
       "saving": "正在保存…",
-      "empty": "Dalton 机器人尚未加入任何飞书知识库空间。请先在飞书知识库「空间设置 → 成员权限」中将 Dalton 机器人加入成员（只读权限即可），再点击刷新。",
+      "empty": "{{botName}} 机器人尚未加入任何飞书知识库空间。请先在飞书知识库「空间设置 → 成员权限」中将 {{botName}} 机器人加入成员（只读权限即可），再点击刷新。",
       "saved": "已更新外部成员飞书可读范围"
     }
   },
@@ -4541,8 +4541,8 @@
     },
     "feishuGroups": {
       "title": "飞书团队群",
-      "description": "展示已将 Dalton 机器人拉入的飞书群聊，群成员可直接 @机器人提问或接收团队推送。",
-      "empty": "暂未发现包含 Dalton 机器人的飞书群聊。在飞书群设置中添加 Dalton 机器人后点击刷新。",
+      "description": "展示已将 {{botName}} 机器人拉入的飞书群聊，群成员可直接 @机器人提问或接收团队推送。",
+      "empty": "暂未发现包含 {{botName}} 机器人的飞书群聊。在飞书群设置中添加 {{botName}} 机器人后点击刷新。",
       "memberBadge": "机器人已入群",
       "chatIdLabel": "群聊标识",
       "syncTimeLabel": "最近同步",
@@ -4551,7 +4551,7 @@
     },
     "discordChannels": {
       "title": "Discord 频道",
-      "description": "登记后，自动化可以把群报告发到这个频道。Dalton 机器人需要已在该服务器并能看到这个频道。",
+      "description": "登记后，自动化可以把群报告发到这个频道。{{botName}} 机器人需要已在该服务器并能看到这个频道。",
       "empty": "暂未登记 Discord 频道。输入频道 ID 或频道链接即可添加。",
       "channelIdPlaceholder": "频道 ID 或 https://discord.com/channels/...",
       "namePlaceholder": "显示名称（可选）",

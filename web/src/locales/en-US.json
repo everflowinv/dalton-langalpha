@@ -203,7 +203,7 @@
       "refresh": "Refresh",
       "save": "Save",
       "saving": "Saving…",
-      "empty": "The Dalton bot has not been added to any Feishu wiki space yet. In Feishu Wiki \"Space Settings → Members\", add the Dalton bot (read access is enough), then click Refresh.",
+      "empty": "The {{botName}} bot has not been added to any Feishu wiki space yet. In Feishu Wiki \"Space Settings → Members\", add the {{botName}} bot (read access is enough), then click Refresh.",
       "saved": "Updated Feishu read scopes for external members"
     }
   },
@@ -4566,8 +4566,8 @@
     },
     "feishuGroups": {
       "title": "Feishu team groups",
-      "description": "Feishu group chats where the Dalton bot is a member and available for team Q&A or scheduled reports.",
-      "empty": "No Feishu groups found with the Dalton bot yet. Add the bot to a Feishu group and click Refresh.",
+      "description": "Feishu group chats where the {{botName}} bot is a member and available for team Q&A or scheduled reports.",
+      "empty": "No Feishu groups found with the {{botName}} bot yet. Add the bot to a Feishu group and click Refresh.",
       "memberBadge": "Bot active",
       "chatIdLabel": "Chat ID",
       "syncTimeLabel": "Last synced",
@@ -4576,7 +4576,7 @@
     },
     "discordChannels": {
       "title": "Discord channels",
-      "description": "Once registered, automations can send group reports to this channel. The Dalton bot must be in the server and able to see it.",
+      "description": "Once registered, automations can send group reports to this channel. The {{botName}} bot must be in the server and able to see it.",
       "empty": "No Discord channels registered yet. Enter a channel ID or channel URL to add one.",
       "channelIdPlaceholder": "Channel ID or https://discord.com/channels/...",
       "namePlaceholder": "Display name (optional)",
