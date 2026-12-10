@@ -1717,6 +1717,38 @@ async def test_a_write_naming_no_default_moves_no_threads(client):
     carry.assert_not_awaited()
 
 
+# DALTON-HOOK(account-defaults): expect_model_preference is checked under the profile lock; a moved value is a 409 and nothing is written
+@pytest.mark.asyncio
+async def test_an_expected_model_value_moved_under_the_lock_writes_nothing(client):
+    """A confirmed account-defaults card expects the values it showed. A save
+    elsewhere between the card's check and this write keeps its newer value."""
+    async with _default_change() as (upsert, carry):
+        resp = await client.put(
+            "/api/v1/users/me/preferences",
+            json={
+                "model_preference": {"preferred_model": "m-b"},
+                "expect_model_preference": {"preferred_model": "m-c"},
+            },
+        )
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "preference_changed"
+    assert resp.json()["detail"]["keys"] == ["preferred_model"]
+    upsert.assert_not_awaited()
+    carry.assert_not_awaited()
+
+    # The values still as the card showed them: the write lands, and nothing is stored of the expectation.
+    async with _default_change() as (upsert, _carry):
+        resp = await client.put(
+            "/api/v1/users/me/preferences",
+            json={
+                "model_preference": {"preferred_model": "m-b"},
+                "expect_model_preference": {"preferred_model": "m-a", "reasoning_effort": None},
+            },
+        )
+    assert resp.status_code == 200
+    assert upsert.await_args.kwargs["model_preference"] == {"preferred_model": "m-b"}
+
+
 @pytest.mark.parametrize("scope", ["ask", "new_threads", "existing_threads", None])
 @pytest.mark.asyncio
 async def test_a_known_default_model_scope_is_saved(client, scope):

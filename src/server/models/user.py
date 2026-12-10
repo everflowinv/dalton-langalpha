@@ -462,6 +462,13 @@ class UserPreferencesUpdate(UserPreferencesBase):
         "named key still holds exactly that, else 409 with code "
         "'preference_changed' and nothing written. Never stored.",
     )
+    # DALTON-HOOK(account-defaults): a confirmed account-defaults card writes only over the values it showed
+    expect_model_preference: Optional[Dict[str, Any]] = Field(
+        None,
+        description="Keys of model_preference with the value each held when "
+        "the client read it (null = absent), checked under the profile lock; "
+        "409 'preference_changed' as for expect_other_preference. Never stored.",
+    )
 
 
 class UserPreferencesResponse(UserPreferencesBase):

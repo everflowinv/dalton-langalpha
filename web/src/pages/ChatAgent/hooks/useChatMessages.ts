@@ -120,6 +120,7 @@ import { createStreamEventProcessor, type StreamRouterDeps } from '../session/st
 import { foldFailedSteer } from '../session/stream/steeringDelivery';
 import { DROPPED_BEFORE_RUN, forkRequest, retryRequest, retryRequestFor, sendRequest, settleRetryNotice, type HeldRetry, type RetryNotice, type TurnRequest } from '../session/stream/autoRetry';
 import { createLiveTranscript, type LiveMessages } from '../session/stream/liveMessages';
+import { refreshAfterAccountDefaultsWrite } from '@/lib/dalton/accountDefaults'; // DALTON-HOOK(account-defaults)
 // DALTON-HOOK(provenance-batch): frame-batched live provenance buffer
 import { createProvenanceFrameBuffer } from '../session/stream/provenanceBatch';
 import { useSubagentHistory } from '../session/subagents/useSubagentHistory';
@@ -4739,6 +4740,8 @@ export function useChatMessages(
       if (counted !== undefined && counted !== turn) requestThreadReload();
     },
     readMessage: (bubbleId) => liveMessages.get().find((m) => m.id === bubbleId),
+    // DALTON-HOOK(account-defaults): a switch_thread_model result refreshes the cached default model
+    onToolResult: (toolCallId) => refreshAfterAccountDefaultsWrite(queryClient, liveMessages.get(), toolCallId),
   };
 
   /** Composition-level callbacks for the recovery/ownership lifecycle; direct

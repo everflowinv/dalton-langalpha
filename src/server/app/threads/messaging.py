@@ -1248,6 +1248,13 @@ async def _handle_send_message(
         extra_cfg["origin_channel"] = origin_channel
         if is_tail_turn:
             extra_cfg["tail_turn_no_new_work"] = True
+    # DALTON-HOOK(account-defaults): a turn a token sent (la CLI, PAT, OAuth) is
+    # not the person's own; the run row keeps it so its resume and retry don't read as theirs.
+    from src.dalton.turn_origin import TURN_SENDER_TOKEN_KEY
+
+    if principal is not None and not principal.unlimited:
+        run_meta[TURN_SENDER_TOKEN_KEY] = principal.auth
+        extra_cfg = {**(extra_cfg or {}), TURN_SENDER_TOKEN_KEY: principal.auth}
 
     setup_over = asyncio.Event()
     gen = astream_agent_workflow(

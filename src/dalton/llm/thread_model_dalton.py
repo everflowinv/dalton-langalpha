@@ -15,6 +15,7 @@ from fastapi import HTTPException
 
 from src.dalton.database import model_switch as dalton_model_switch_db
 from src.dalton.llm.antigravity_series import is_builtin_antigravity_variant
+from src.dalton.turn_origin import TURN_SENDER_TOKEN_KEY
 from src.server.contracts.turn_kinds import NOTIFICATION_QUERY_TYPES, RUN_ORIGIN_META
 from src.server.database.conversation import threads_read, threads_write
 from src.server.services.llm import logger, user_models
@@ -707,17 +708,49 @@ async def clear_pending_model_handoff(
     )
 
 
+def continued_run_of(request: Any, prior: Any) -> Mapping[str, Any] | None:
+    """The run whose origin this turn keeps: the run a ``/retry`` names, or
+    for an answer to a card or question the paused run, or an earlier answer's
+    run that failed or was cancelled before taking it. That run is known by
+    the ``retried_origin`` every answer's run records; another message that
+    failed meanwhile has none, so the answer keeps no origin from it."""
+    if getattr(request, "retry_of_run_id", None):
+        return prior.retried
+    latest = prior.latest
+    if not getattr(request, "hitl_response", None) or not isinstance(latest, Mapping):
+        return None
+    status = latest.get("status")
+    if status == "interrupted":
+        return latest
+    meta = latest.get("metadata")
+    if (
+        status in ("error", "cancelled")
+        and isinstance(meta, Mapping)
+        and meta.get("retried_origin")
+    ):
+        return latest
+    return None
+
+
 async def resolve_retried_turn_origin(
     thread_id: str,
     retried_run: Mapping[str, Any] | None,
 ) -> str | None:
-    """Resolve the persisted origin of ``retried_run`` so ``/retry`` keeps non-user provenance."""
+    """Resolve the persisted origin of ``retried_run`` so ``/retry`` and a
+    HITL resume keep non-user provenance (a token-sent turn reads as ``cli``)."""
     if not isinstance(retried_run, Mapping):
         return None
     meta = retried_run.get("metadata") or {}
     if isinstance(meta, Mapping):
         carried = meta.get("retried_origin")
-        if isinstance(carried, str) and carried:
+        carried = carried if isinstance(carried, str) and carried else None
+        # A carried non-user origin wins; a token that sent this run then wins
+        # over a carried user origin (a web turn's card a PAT answered).
+        if carried is not None and carried not in ("user", "turn"):
+            return carried
+        if meta.get(TURN_SENDER_TOKEN_KEY):
+            return "cli"
+        if carried is not None:
             return carried
         stamped = meta.get(RUN_ORIGIN_META)
         if stamped in ("automation", "report", "wakeup", "market_target"):

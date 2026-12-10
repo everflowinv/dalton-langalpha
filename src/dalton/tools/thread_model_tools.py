@@ -27,6 +27,7 @@ from src.dalton.llm.thread_model_dalton import (
     switch_thread_model,
 )
 from src.dalton.tools.thread_settings import http_error_text, patch_thread
+from src.dalton.turn_origin import is_user_started_turn
 from src.llms.llm import LLM as LLMFactory
 from src.llms.preferences import custom_model, custom_model_names
 from src.llms.reasoning import REASONING_LEVELS
@@ -43,6 +44,7 @@ _MAX_LISTED_CANDIDATES = 40
 ACCOUNT_DEFAULTS_ACTION_TYPE = "dalton_account_defaults"
 
 _UNSET = "未设置（使用系统默认）"
+_FOLLOWING = "未设置（跟随默认模型 "
 
 
 def _running_model(config: Any) -> str | None:
@@ -136,19 +138,6 @@ def _is_direct_user_turn(
     if (cfg.get("metadata") or {}).get("origin") == "user":
         return True
     return bool(messages) and _user_steered(messages, cfg)
-
-
-def _user_started_run(config: RunnableConfig | None) -> bool:
-    """Whether the user started this run itself. Account settings ask for this:
-    a steer into an automation, wakeup or delegated turn does not count."""
-    cfg = config or {}
-    configurable = cfg.get("configurable") or {}
-    if str(configurable.get("checkpoint_ns") or "").split("|", 1)[0].startswith("task:"):
-        return False
-    retried_origin = configurable.get("retried_origin")
-    if retried_origin is not None and retried_origin not in ("user", "turn"):
-        return False
-    return (cfg.get("metadata") or {}).get("origin") == "user"
 
 
 def _model_provider_pair(
@@ -415,7 +404,8 @@ async def _set_account_defaults(
     from src.server.database.user import get_user_preferences
 
     row = await get_user_preferences(user_id, cached=False) or {}
-    pref = user_models.without_removed_providers(user_models.model_preference_of(row))
+    stored = user_models.model_preference_of(row)
+    pref = user_models.without_removed_providers(stored)
     other = row.get("other_preference") or {}
     model_patch: dict[str, Any] = {}
     other_patch: dict[str, Any] = {}
@@ -430,7 +420,7 @@ async def _set_account_defaults(
 
             followed = saved_default_model(pref, "background")
             if followed:
-                return f"未设置（跟随默认模型 {_display_label(pref, followed)}）"
+                return f"{_FOLLOWING}{_display_label(pref, followed)}）"
         return _UNSET
 
     for pref_key, raw, label in (
@@ -519,9 +509,16 @@ async def _set_account_defaults(
     )
     # What the card shows as "before" (a followed default included) and the
     # saved values under it.
+    expected_model = {key: stored.get(key) for key in model_patch}
+    if "preferred_background_model" in model_patch and _before_text(
+        "preferred_background_model"
+    ).startswith(_FOLLOWING):
+        # The card showed the Background model following the default model,
+        # so the write holds to that default too.
+        expected_model.setdefault("preferred_model", stored.get("preferred_model"))
     before = {
         "shown": {label: shown for label, shown, _after in changes},
-        "model_preference": {key: pref.get(key) for key in model_patch},
+        "model_preference": expected_model,
         "other_preference": {key: other.get(key) for key in other_patch},
     }
     token = _account_confirm_token(
@@ -553,10 +550,16 @@ async def _set_account_defaults(
                 model_preference=model_patch or None,
                 other_preference=other_patch or None,
                 apply_default_to=apply_default_to,
+                # The write lands only over the values the card showed.
+                expect_model_preference=before["model_preference"] or None,
+                expect_other_preference=before["other_preference"] or None,
             ),
             user_id,
         )
     except HTTPException as exc:
+        detail = exc.detail
+        if isinstance(detail, dict) and detail.get("code") == "preference_changed":
+            return "设置已被修改，请重新确认：账户默认设置在确认前已被另外修改，这次没有写入。"
         if exc.status_code >= 500:
             return "修改账户默认设置失败，请稍后再试。"
         return f"修改失败：{http_error_text(exc)}"
@@ -599,10 +602,10 @@ def create_thread_model_tools() -> list[BaseTool]:
         """
         user_id, thread_id = _extract_run_identity(config)
         if action == "set_account_default":
-            if not _user_started_run(config):
+            if not is_user_started_turn(config):
                 return (
                     "拒绝修改：账户默认设置只能在用户自己发起的对话轮次中修改"
-                    "（自动任务、定时唤醒、任务汇报、助手派发和子智能体轮次除外，即使用户中途插话）。"
+                    "（自动任务及其中的问答、定时唤醒、任务汇报、助手派发、子智能体，以及命令行或访问令牌发起的轮次除外，即使用户中途插话）。"
                 )
             if not user_id:
                 return "修改失败：缺少用户标识，无法确定账户。"

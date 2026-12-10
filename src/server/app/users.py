@@ -885,9 +885,22 @@ async def update_preferences(
             # and auto-prune diffs read the locked row before locking task rows.
             locked = (
                 await db_lock_user_preferences(user_id, conn=conn)
-                if changes_default or sets_structured or touches_dalton_notify
+                if changes_default
+                or sets_structured
+                or touches_dalton_notify
+                or request.expect_model_preference  # DALTON-HOOK(account-defaults)
                 else None
             )
+            # DALTON-HOOK(account-defaults): the values a confirmed card showed must still hold under the lock
+            if request.expect_model_preference:
+                held = model_preference_of(locked)
+                moved = sorted(
+                    key
+                    for key, value in request.expect_model_preference.items()
+                    if held.get(key) != value
+                )
+                if moved:
+                    raise PreferenceChanged(moved)
             before = locked if changes_default else None
             # DALTON-HOOK(data-jobs): re-evaluate `data:*` route
             # guard, target cleanup, and auto-prune diff inside the profile lock

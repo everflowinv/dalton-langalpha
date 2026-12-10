@@ -70,6 +70,7 @@ _PREF_UPDATE_TRANSIENT_FIELDS: frozenset[str] = frozenset(
     {
         "apply_default_to",
         "expect_other_preference",
+        "expect_model_preference",
     }
 )
 
