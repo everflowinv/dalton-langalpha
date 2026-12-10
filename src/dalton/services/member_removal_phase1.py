@@ -63,6 +63,7 @@ from src.dalton.auth.sessions import (
 )
 from src.dalton.company_identity import is_company_system_user
 from src.dalton.database import member_removals as member_removals_db
+from src.dalton.database.member_transfer_sql import home_handback_pending
 from src.dalton.database.members import disable_user_cos_sharing
 from src.dalton.database.team_model_catalog import acquire_catalog_shared_lock
 from src.dalton.database.user_integrations import (
@@ -98,6 +99,21 @@ class InternalTransferDisabledError(HTTPException):
         detail: str = "内部成员保留数据（转交管理员）稍后开放，当前请选择不保留数据。",
     ) -> None:
         super().__init__(status_code=409, detail=detail)
+
+
+class RemovalModeChangedError(HTTPException):
+    """Raised (HTTP 409) when the computed mode differs from the one the admin confirmed."""
+
+    def __init__(self, detail: str = "Member removal mode changed; refresh and confirm again.") -> None:
+        super().__init__(status_code=409, detail=detail)
+
+
+class HomeHandbackPendingError(HTTPException):
+    """Raised (HTTP 409) when a transfer would drop files still only on Home's cloud stand-in."""
+
+    def __init__(self, detail: str = "Home stand-in still holds files not handed back.") -> None:
+        super().__init__(status_code=409, detail=detail)
+
 
 _PERSONAL_SECRET_TABLES: tuple[str, ...] = (
     "user_api_keys",
@@ -869,8 +885,13 @@ async def execute_member_removal_phase1(
     keep_data: bool,
     client_ip: str | None = None,
     allow_internal_transfer: bool = True,
+    expected_mode: str | None = None,
 ) -> dict[str, Any]:
     """Atomically execute Phase 1 member removal cutoff in a single PostgreSQL transaction.
+
+    ``expected_mode`` is the mode the admin confirmed; when given and the mode
+    computed under the locks differs (the tier changed meanwhile), nothing is
+    written and ``RemovalModeChangedError`` is raised.
 
     Returns the inserted ``dalton_member_removals`` ledger row as a dict.
     """
@@ -1012,8 +1033,13 @@ async def execute_member_removal_phase1(
                     keep_data=bool(keep_data),
                     purge_after_30d=purge_after_30d,
                 )
+                if expected_mode is not None and expected_mode != mode:
+                    raise RemovalModeChangedError()
                 if mode == "transfer_to_admin" and not allow_internal_transfer:
                     raise InternalTransferDisabledError()
+                # An early refusal; ``transfer_db`` checks again under the stand-in lock.
+                if mode == "transfer_to_admin" and await home_handback_pending(cur, target_uid):
+                    raise HomeHandbackPendingError()
 
                 # 4. Channel unbind (Level 1 -> Weixin helper -> Level 6 -> Level 7).
                 await _unbind_channels_in_tx(

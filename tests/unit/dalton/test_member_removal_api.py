@@ -3,7 +3,7 @@
 Covers:
 - Route capability registration (CORE_CAPABILITY)
 - Auth enforcement: non-admin, PAT, CLI token, service token, OSS mode -> 403
-- GET /api/v1/dalton/members -> removed_members (active phases only, days_remaining) + internal_transfer_enabled=False
+- GET /api/v1/dalton/members -> removed_members (active phases only, days_remaining) + internal_transfer_enabled=True
 - 409 Chinese conflict responses: self-removal, sole/last admin, credential holder, internal keep_data=True
 - External seal -> GET /members -> restore closed loop
 - 30-day trash -> GET /members -> undo restore closed loop
@@ -108,6 +108,7 @@ def _make_phase1_guard_db(
     role_rows: list[dict[str, Any]],
     user_row: dict[str, Any] | None,
     holder_user_id: str | None = None,
+    handback_pending: bool = False,
 ) -> tuple[Any, dict[str, int]]:
     """Autospecced async DB connection serving Lock Layer 0a queries for phase1 guard tests."""
     tx_state = {"entered": 0, "committed": 0, "rolled_back": 0}
@@ -136,6 +137,8 @@ def _make_phase1_guard_db(
             return user_row
         if "from dalton_credential_holder" in q:
             return {"holder_user_id": holder_user_id} if holder_user_id else None
+        if "from home_away" in q:
+            return {"pending": handback_pending}
         if "clock_timestamp()" in q:
             now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
             return {"db_now": now, "purge_after_30d": now + timedelta(days=30)}
@@ -317,7 +320,7 @@ def test_list_members_includes_removed_members_and_internal_transfer_disabled(
     assert resp.status_code == 200
     assert resp.headers.get("cache-control") == "no-store"
     body = resp.json()
-    assert body["internal_transfer_enabled"] is False
+    assert body["internal_transfer_enabled"] is True
     assert len(body["members"]) == 1
     assert len(body["removed_members"]) == 2
 
@@ -390,11 +393,12 @@ def test_remove_member_protected_conflicts_return_409_chinese(
     worker_spy.wake.assert_not_called()
 
 
-def test_remove_internal_member_keep_data_returns_409_in_step3(
+def test_remove_internal_member_keep_data_returns_409_when_transfer_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise the real Lock Layer 0a guard in phase1 with allow_internal_transfer=False."""
     _setup_supabase_session(monkeypatch, caller_uid=ADMIN_UID, is_admin=True)
+    monkeypatch.setattr(dalton_router_mod, "INTERNAL_MEMBER_TRANSFER_ENABLED", False)
     worker_spy = _patch_worker_wake(monkeypatch)
 
     get_conn_mock, tx_state = _make_phase1_guard_db(
@@ -433,6 +437,137 @@ def test_remove_internal_member_keep_data_returns_409_in_step3(
     assert tx_state["rolled_back"] == 1
     assert tx_state["committed"] == 0
     worker_spy.wake.assert_not_called()
+
+
+def _setup_internal_keep_guard(
+    monkeypatch: pytest.MonkeyPatch, *, handback_pending: bool = False
+) -> dict[str, int]:
+    get_conn_mock, tx_state = _make_phase1_guard_db(
+        role_rows=[
+            {"user_id": ADMIN_UID, "tier": "admin"},
+            {"user_id": INTERNAL_UID, "tier": "internal"},
+        ],
+        user_row={
+            "user_id": INTERNAL_UID,
+            "email": "bob@example.test",
+            "name": "Bob Analyst",
+        },
+        holder_user_id=ADMIN_UID,
+        handback_pending=handback_pending,
+    )
+    monkeypatch.setattr(phase1_mod, "get_db_connection", get_conn_mock)
+    monkeypatch.setattr(
+        phase1_mod,
+        "acquire_catalog_shared_lock",
+        create_autospec(catalog_db.acquire_catalog_shared_lock, return_value=None),
+    )
+    monkeypatch.setattr(
+        member_removals_db,
+        "has_active_member_removal",
+        create_autospec(member_removals_db.has_active_member_removal, return_value=False),
+    )
+    return tx_state
+
+
+def test_remove_member_expected_mode_mismatch_returns_409_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The dialog showed "seal" (member was external) but the member is internal now."""
+    _setup_supabase_session(monkeypatch, caller_uid=ADMIN_UID, is_admin=True)
+    worker_spy = _patch_worker_wake(monkeypatch)
+    tx_state = _setup_internal_keep_guard(monkeypatch)
+
+    client = TestClient(_make_test_app())
+    resp = client.post(
+        f"/api/v1/dalton/members/{INTERNAL_UID}/remove",
+        headers={"Authorization": "Bearer admin-jwt"},
+        json={"keep_data": True, "expected_mode": "seal_external"},
+    )
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "removal_mode_changed"
+    assert tx_state["rolled_back"] == 1
+    assert tx_state["committed"] == 0
+    worker_spy.wake.assert_not_called()
+
+
+def test_remove_internal_member_keep_data_refused_while_home_handback_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_supabase_session(monkeypatch, caller_uid=ADMIN_UID, is_admin=True)
+    worker_spy = _patch_worker_wake(monkeypatch)
+    tx_state = _setup_internal_keep_guard(monkeypatch, handback_pending=True)
+
+    client = TestClient(_make_test_app())
+    resp = client.post(
+        f"/api/v1/dalton/members/{INTERNAL_UID}/remove",
+        headers={"Authorization": "Bearer admin-jwt"},
+        json={"keep_data": True, "expected_mode": "transfer_to_admin"},
+    )
+    assert resp.status_code == 409
+    detail = resp.json()["detail"]
+    assert detail["code"] == "home_handback_pending"
+    assert "30 天回收站" in detail["message"]
+    assert tx_state["rolled_back"] == 1
+    assert tx_state["committed"] == 0
+    worker_spy.wake.assert_not_called()
+
+
+def test_remove_internal_member_keep_data_enters_transferring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Step 4g: an internal member with keep_data=True goes to transfer_to_admin / transferring."""
+    _setup_supabase_session(monkeypatch, caller_uid=ADMIN_UID, is_admin=True)
+    worker_spy = _patch_worker_wake(monkeypatch)
+    now = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+
+    async def _fake_phase1(
+        *,
+        actor_user_id: str,
+        target_user_id: str,
+        keep_data: bool,
+        client_ip: str | None = None,
+        allow_internal_transfer: bool = True,
+        expected_mode: str | None = None,
+    ) -> dict[str, Any]:
+        _ = client_ip
+        assert actor_user_id == ADMIN_UID
+        assert target_user_id == INTERNAL_UID
+        assert keep_data is True
+        assert allow_internal_transfer is True
+        assert expected_mode == "transfer_to_admin"
+        return {
+            "removal_id": REMOVAL_ID_1,
+            "target_user_id": target_user_id,
+            "actor_user_id": actor_user_id,
+            "mode": "transfer_to_admin",
+            "phase": "transferring",
+            "previous_tier": "internal",
+            "email_snapshot": "bob@example.test",
+            "name_snapshot": "Bob Analyst",
+            "removed_at": now,
+            "purge_after": None,
+            "db_now": now,
+        }
+
+    monkeypatch.setattr(
+        phase1_mod,
+        "execute_member_removal_phase1",
+        create_autospec(phase1_mod.execute_member_removal_phase1, side_effect=_fake_phase1),
+    )
+
+    client = TestClient(_make_test_app())
+    resp = client.post(
+        f"/api/v1/dalton/members/{INTERNAL_UID}/remove",
+        headers={"Authorization": "Bearer admin-jwt"},
+        json={"keep_data": True, "expected_mode": "transfer_to_admin"},
+    )
+    assert resp.status_code == 200
+    removed = resp.json()["removed_member"]
+    assert removed["user_id"] == INTERNAL_UID
+    assert removed["mode"] == "transfer_to_admin"
+    assert removed["phase"] == "transferring"
+    assert removed["days_remaining"] is None
+    worker_spy.wake.assert_called_once()
 
 
 def test_external_seal_and_restore_closed_loop(
@@ -485,12 +620,13 @@ def test_external_seal_and_restore_closed_loop(
         keep_data: bool,
         client_ip: str | None = None,
         allow_internal_transfer: bool = True,
+        expected_mode: str | None = None,
     ) -> dict[str, Any]:
         _ = client_ip
         assert actor_user_id == ADMIN_UID
         assert target_user_id == EXTERNAL_UID
         assert keep_data is True
-        assert allow_internal_transfer is False
+        assert allow_internal_transfer is True
         member = active_members.pop(target_user_id)
         row = {
             "removal_id": REMOVAL_ID_1,
@@ -651,10 +787,11 @@ def test_trash_30d_and_undo_restore_closed_loop(
         keep_data: bool,
         client_ip: str | None = None,
         allow_internal_transfer: bool = True,
+        expected_mode: str | None = None,
     ) -> dict[str, Any]:
         _ = client_ip
         assert keep_data is False
-        assert allow_internal_transfer is False
+        assert allow_internal_transfer is True
         member = active_members.pop(target_user_id)
         row = {
             "removal_id": REMOVAL_ID_2,

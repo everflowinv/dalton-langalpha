@@ -892,3 +892,173 @@ async def test_phase1_serializes_with_roster_import_without_writing_back_role(
     finally:
         async with patched_get_db_connection() as conn:
             await _cleanup_users(conn, [admin_uid, target_uid], [admin_email, target_email])
+
+
+async def test_phase1_transfer_refused_while_home_handback_owed(
+    patched_get_db_connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep-data for an internal member waits until Home's stand-in files are handed back."""
+    suffix = uuid.uuid4().hex[:8]
+    admin_uid = f"p1-hb-adm-{suffix}"
+    target_uid = f"p1-hb-tgt-{suffix}"
+    admin_email = f"p1-hb-adm-{suffix}@example.test"
+    target_email = f"p1-hb-tgt-{suffix}@example.test"
+
+    monkeypatch.setattr(
+        phase1_mod,
+        "publish_member_removal_changed",
+        create_autospec(phase1_mod.publish_member_removal_changed),
+    )
+
+    try:
+        async with patched_get_db_connection() as conn:
+            await _seed_user_and_role(conn, admin_uid, admin_email, "admin")
+            await _seed_user_and_role(conn, target_uid, target_email, "internal")
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "INSERT INTO home_away (user_id, last_away_at) VALUES (%s, NOW())",
+                    (target_uid,),
+                )
+
+        with pytest.raises(phase1_mod.HomeHandbackPendingError):
+            await phase1_mod.execute_member_removal_phase1(
+                actor_user_id=admin_uid,
+                target_user_id=target_uid,
+                keep_data=True,
+                expected_mode="transfer_to_admin",
+            )
+        async with patched_get_db_connection() as conn:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    "SELECT 1 FROM dalton_member_removals WHERE target_user_id = %s",
+                    (target_uid,),
+                )
+                assert await cur.fetchone() is None
+                await cur.execute(
+                    "UPDATE home_away SET handed_back_through = last_away_at WHERE user_id = %s",
+                    (target_uid,),
+                )
+
+        removal_row = await phase1_mod.execute_member_removal_phase1(
+            actor_user_id=admin_uid,
+            target_user_id=target_uid,
+            keep_data=True,
+            expected_mode="transfer_to_admin",
+        )
+        assert removal_row["mode"] == "transfer_to_admin"
+        assert removal_row["phase"] == "transferring"
+    finally:
+        async with patched_get_db_connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "DELETE FROM home_away WHERE user_id = ANY(%s::text[])",
+                    ([admin_uid, target_uid],),
+                )
+            await _cleanup_users(conn, [admin_uid, target_uid], [admin_email, target_email])
+
+
+async def test_phase1_transfer_ignores_gave_up_notice_once_a_later_handback_finished(
+    patched_get_db_connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hand-back gave up (``failed`` notice on the stand-in's computer), then a later one
+    finished with nothing new to report and kept that notice: only the first state refuses."""
+    from psycopg.types.json import Jsonb
+
+    from src.server.database.home_workspace import HOME_STAND_IN_KEY, get_home_stand_in_id
+
+    suffix = uuid.uuid4().hex[:8]
+    admin_uid = f"p1-gu-adm-{suffix}"
+    target_uid = f"p1-gu-tgt-{suffix}"
+    admin_email = f"p1-gu-adm-{suffix}@example.test"
+    target_email = f"p1-gu-tgt-{suffix}@example.test"
+    computer = str(uuid.uuid4())
+    gave_up_at = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(
+        phase1_mod,
+        "publish_member_removal_changed",
+        create_autospec(phase1_mod.publish_member_removal_changed),
+    )
+
+    try:
+        async with patched_get_db_connection() as conn:
+            await _seed_user_and_role(conn, admin_uid, admin_email, "admin")
+            await _seed_user_and_role(conn, target_uid, target_email, "internal")
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "INSERT INTO computers (computer_id, user_id, name, kind, status, is_primary)"
+                    " VALUES (%s::uuid, %s, 'Cloud', 'daytona', 'stopped', FALSE)",
+                    (computer, target_uid),
+                )
+                await cur.execute(
+                    "INSERT INTO workspaces (workspace_id, user_id, name, config, computer_id,"
+                    " dir_name, status) VALUES (%s, %s, 'Home', %s::jsonb, %s::uuid,"
+                    " '.home-stand-in', 'stopped')",
+                    (
+                        get_home_stand_in_id(target_uid),
+                        target_uid,
+                        Jsonb({HOME_STAND_IN_KEY: True}),
+                        computer,
+                    ),
+                )
+                # As ``fail_handback`` leaves it on giving up.
+                await cur.execute(
+                    "INSERT INTO home_away (user_id, last_away_at, handed_back_through,"
+                    " last_handback) VALUES (%s, %s, %s, %s)",
+                    (
+                        target_uid,
+                        gave_up_at - timedelta(hours=4),
+                        gave_up_at - timedelta(hours=4),
+                        Jsonb(
+                            {
+                                "handback_id": str(uuid.uuid4()),
+                                "folder": None,
+                                "files": 0,
+                                "left_on_cloud": [],
+                                "unreadable": [],
+                                "failed": True,
+                                "cloud_computer_id": computer,
+                                "created_at": gave_up_at.isoformat(),
+                            }
+                        ),
+                    ),
+                )
+
+        with pytest.raises(phase1_mod.HomeHandbackPendingError):
+            await phase1_mod.execute_member_removal_phase1(
+                actor_user_id=admin_uid,
+                target_user_id=target_uid,
+                keep_data=True,
+                expected_mode="transfer_to_admin",
+            )
+
+        # The member used Home again and that hand-back finished; ``_record`` had
+        # nothing new, so ``finish_handback`` kept the gave-up notice.
+        async with patched_get_db_connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "UPDATE home_away SET last_away_at = %s, handed_back_through = %s"
+                    " WHERE user_id = %s",
+                    (
+                        gave_up_at + timedelta(hours=1),
+                        gave_up_at + timedelta(hours=2),
+                        target_uid,
+                    ),
+                )
+
+        removal_row = await phase1_mod.execute_member_removal_phase1(
+            actor_user_id=admin_uid,
+            target_user_id=target_uid,
+            keep_data=True,
+            expected_mode="transfer_to_admin",
+        )
+        assert removal_row["phase"] == "transferring"
+    finally:
+        async with patched_get_db_connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("DELETE FROM home_away WHERE user_id = %s", (target_uid,))
+                await cur.execute("DELETE FROM workspaces WHERE user_id = %s", (target_uid,))
+                await cur.execute("DELETE FROM computers WHERE user_id = %s", (target_uid,))
+            await _cleanup_users(conn, [admin_uid, target_uid], [admin_email, target_email])
