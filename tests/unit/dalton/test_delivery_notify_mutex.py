@@ -680,9 +680,31 @@ async def test_restore_automation_rejects_conflict_with_locked_dalton_route(
         async def __aexit__(self, *args: Any) -> bool:
             return False
 
+    pref_row = {
+        "model_preference": {
+            "dalton_notify_routes": {f"automation:{auto_id}": ["feishu:user:ou_alice"]}
+        }
+    }
+
+    class _PrefCur:
+        async def __aenter__(self) -> "_PrefCur":
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            assert "FROM user_preferences" in sql
+
+        async def fetchone(self) -> dict[str, Any]:
+            return pref_row
+
     class _FakeDb:
         def transaction(self) -> _FakeTx:
             return _FakeTx()
+
+        def cursor(self, **kwargs: Any) -> _PrefCur:
+            return _PrefCur()
 
     @asynccontextmanager
     async def _fake_conn(conn: Any = None):
@@ -691,11 +713,7 @@ async def test_restore_automation_rejects_conflict_with_locked_dalton_route(
 
     prepare_prefs_mock = create_autospec(
         recycle_svc._prepare_prefs,
-        return_value={
-            "model_preference": {
-                "dalton_notify_routes": {f"automation:{auto_id}": ["feishu:user:ou_alice"]}
-            }
-        },
+        return_value=pref_row,
     )
     lock_recycle_mock = create_autospec(
         recycle_db.lock_automation_for_recycle,

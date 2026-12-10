@@ -49,6 +49,11 @@ def _no_steers_to_keep():
             "src.server.database.workspace.workspace_is_moving",
             new=AsyncMock(return_value=False),
         ),
+        # DALTON-HOOK(personal-integrations): the purge fence reads the cursor too
+        patch(
+            "src.dalton.services.purge_fence.assert_thread_not_purging_tx",
+            autospec=True,
+        ),
         patch(
             "src.server.database.runs.lifecycle.lift_fork_steers",
             new=AsyncMock(return_value=([], None)),

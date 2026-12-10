@@ -102,9 +102,6 @@ PASSWORDLESS_OSS_CONFIRM_REFUSED_MESSAGE = (
 _GROUP_CHECK_CONCURRENCY = 4
 _GROUP_CHECK_TOTAL_TIMEOUT_S = 15.0
 
-# Process-local fallback for unit tests whose fake DB connection has no SQL cursor.
-_IN_MEMORY_HITL_SNAPSHOTS: dict[tuple[str, str], dict[str, Any]] = {}
-
 @lru_cache(maxsize=8)
 def _compile_skill_token_patterns(
     skills: tuple[str, ...],
@@ -2022,11 +2019,6 @@ def verify_report_delivery_interrupt_resume(
         )
 
 
-def clear_in_memory_hitl_snapshots() -> None:
-    """Clear process-local test fallback HITL snapshots."""
-    _IN_MEMORY_HITL_SNAPSHOTS.clear()
-
-
 def _normalize_hitl_snapshot_row(row: Mapping[str, Any]) -> dict[str, Any]:
     raw_labels = row.get("target_labels")
     labels = dict(raw_labels) if isinstance(raw_labels, Mapping) else {}
@@ -2064,12 +2056,6 @@ async def save_report_delivery_hitl_snapshot(
             code="invalid_request",
         )
     async with _use_conn(conn) as db_conn:
-        if not _conn_has_cursor(db_conn):
-            _IN_MEMORY_HITL_SNAPSHOTS.setdefault(
-                (norm["thread_id"], norm["tool_call_id"]),
-                copy.deepcopy(norm),
-            )
-            return
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
@@ -2135,11 +2121,6 @@ async def load_report_delivery_hitl_snapshot(
     if not tcid or not uid:
         return None
     async with _use_conn(conn) as db_conn:
-        if not _conn_has_cursor(db_conn):
-            found = _IN_MEMORY_HITL_SNAPSHOTS.get((tid, tcid))
-            if found is not None and found.get("caller_user_id") == uid:
-                return copy.deepcopy(found)
-            return None
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
@@ -2185,11 +2166,6 @@ async def delete_report_delivery_hitl_snapshot(
     if not tcid or not uid:
         return
     async with _use_conn(conn) as db_conn:
-        if not _conn_has_cursor(db_conn):
-            existing = _IN_MEMORY_HITL_SNAPSHOTS.get((tid, tcid))
-            if existing is not None and existing.get("caller_user_id") == uid:
-                _IN_MEMORY_HITL_SNAPSHOTS.pop((tid, tcid), None)
-            return
         async with db_conn.cursor() as cur:
             await cur.execute(
                 """

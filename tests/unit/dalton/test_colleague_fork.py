@@ -11,6 +11,7 @@ from fastapi import HTTPException
 
 from src.dalton import settings as dalton_settings
 from src.dalton import sharing as dalton_sharing
+from src.dalton.services import purge_fence
 from src.server.app.threads import fork as fork_app
 from src.server.database import thread_fork
 from src.server.database.conversation import threads_read
@@ -309,6 +310,18 @@ async def test_fork_with_write_permission_records_caller_as_user_id(
         ),
         patch.object(fork_service, "get_db_connection", _make_fake_conn_cm(fake_conn)),
         patch.object(
+            purge_fence,
+            "assert_fork_source_not_purging_tx",
+            create_autospec(purge_fence.assert_fork_source_not_purging_tx, return_value=None),
+        ),
+        patch.object(
+            purge_fence,
+            "copy_personal_integration_state_for_fork_tx",
+            create_autospec(
+                purge_fence.copy_personal_integration_state_for_fork_tx, return_value=None
+            ),
+        ),
+        patch.object(
             fork_service,
             "_hold_source",
             create_autospec(fork_service._hold_source, return_value=None),
@@ -429,6 +442,18 @@ async def test_fork_aborts_if_colleague_sharing_revoked_mid_copy(
             create_autospec(writer_guard.guard_enabled, return_value=True),
         ),
         patch.object(fork_service, "get_db_connection", _make_fake_conn_cm(fake_conn)),
+        patch.object(
+            purge_fence,
+            "assert_fork_source_not_purging_tx",
+            create_autospec(purge_fence.assert_fork_source_not_purging_tx, return_value=None),
+        ),
+        patch.object(
+            purge_fence,
+            "copy_personal_integration_state_for_fork_tx",
+            create_autospec(
+                purge_fence.copy_personal_integration_state_for_fork_tx, return_value=None
+            ),
+        ),
         patch.object(
             fork_service,
             "_hold_source",

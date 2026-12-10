@@ -6,12 +6,11 @@ import copy
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import NonCallableMock
 import uuid
 
+from psycopg import AsyncConnection
 from psycopg.rows import dict_row
 
-from src.dalton import access_tiers as _access_tiers
 from src.dalton.access_tiers import UserTier
 from src.dalton.autonomy.classification import (
     AutomationScope,
@@ -24,8 +23,6 @@ from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID
 from src.server.database.home_workspace import get_home_workspace_id
 from src.server.database.pool import get_db_connection
 
-_DEFAULT_IS_INTERNAL_OR_ADMIN = _access_tiers.is_internal_or_admin
-_DEFAULT_GET_USER_TIER = _access_tiers.get_user_tier
 
 
 def _valid_uuid(raw: Any) -> str | None:
@@ -56,54 +53,49 @@ async def fetch_scope_classification_context(
     trimmed_cov_owner = sql_trim_scope_text("c.user_id")
     trimmed_cov_ticker = sql_trim_scope_text("c.ticker")
 
-    try:
-        async with get_db_connection(conn) as db_conn:
-            async with db_conn.cursor(row_factory=dict_row) as cur:
-                await cur.execute(
-                    f"""
-                    SELECT
+    async with get_db_connection(conn) as db_conn:
+        async with db_conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                f"""
+                SELECT
+                    (
+                        SELECT to_jsonb(w_sub)
+                        FROM (
+                            SELECT w.workspace_id::text AS workspace_id, w.user_id, w.status
+                            FROM workspaces w
+                            WHERE w.workspace_id = %s::uuid
+                        ) w_sub
+                    ) AS workspace_row,
+                    COALESCE(
                         (
-                            SELECT to_jsonb(w_sub)
+                            SELECT jsonb_agg(to_jsonb(u_sub))
                             FROM (
-                                SELECT w.workspace_id::text AS workspace_id, w.user_id, w.status
-                                FROM workspaces w
-                                WHERE w.workspace_id = %s::uuid
-                            ) w_sub
-                        ) AS workspace_row,
-                        COALESCE(
-                            (
-                                SELECT jsonb_agg(to_jsonb(u_sub))
-                                FROM (
-                                    SELECT
-                                        u.workspace_id::text AS workspace_id,
-                                        u.owner_user_id,
-                                        u.lead_analyst_user_id,
-                                        u.kind,
-                                        u.status
-                                    FROM dalton_coverage_units u
-                                    WHERE u.workspace_id = %s::uuid
-                                      AND {trimmed_unit_owner} = %s
-                                ) u_sub
-                            ),
-                            '[]'::jsonb
-                        ) AS coverage_units,
-                        COALESCE(
-                            (
-                                SELECT jsonb_agg(c.ticker)
-                                FROM dalton_coverage c
-                                WHERE {trimmed_cov_owner} = %s
-                                  AND {trimmed_cov_ticker} <> ''
-                            ),
-                            '[]'::jsonb
-                        ) AS covered_tickers
-                    """,
-                    (clean_ws, clean_ws, clean_uid, clean_uid),
-                )
-                row = await cur.fetchone()
-    except TypeError:
-        if isinstance(conn, NonCallableMock):
-            return None, [], []
-        raise
+                                SELECT
+                                    u.workspace_id::text AS workspace_id,
+                                    u.owner_user_id,
+                                    u.lead_analyst_user_id,
+                                    u.kind,
+                                    u.status
+                                FROM dalton_coverage_units u
+                                WHERE u.workspace_id = %s::uuid
+                                  AND {trimmed_unit_owner} = %s
+                            ) u_sub
+                        ),
+                        '[]'::jsonb
+                    ) AS coverage_units,
+                    COALESCE(
+                        (
+                            SELECT jsonb_agg(c.ticker)
+                            FROM dalton_coverage c
+                            WHERE {trimmed_cov_owner} = %s
+                              AND {trimmed_cov_ticker} <> ''
+                        ),
+                        '[]'::jsonb
+                    ) AS covered_tickers
+                """,
+                (clean_ws, clean_ws, clean_uid, clean_uid),
+            )
+            row = await cur.fetchone()
 
     if not isinstance(row, Mapping):
         return None, [], []
@@ -494,9 +486,7 @@ def _to_iso_str(val: Any) -> str | None:
 
 
 def _is_real_db_conn(conn: Any) -> bool:
-    if conn is None or isinstance(conn, NonCallableMock):
-        return False
-    return hasattr(conn, "info") or hasattr(conn, "pgconn")
+    return isinstance(conn, AsyncConnection)
 
 
 async def lock_and_fetch_user_preferences_for_snapshot(
@@ -507,7 +497,7 @@ async def lock_and_fetch_user_preferences_for_snapshot(
 ) -> dict[str, Any]:
     """Acquire the user's profile advisory lock in ``conn``'s transaction and read ``user_preferences``.
 
-    Skipped when ``notify_storage_mode == 'task_row'`` or ``conn`` is an in-memory unit-test double.
+    Skipped when ``notify_storage_mode == 'task_row'`` or ``conn`` is not a database connection.
     """
     mode = str(notify_storage_mode or "legacy").strip() or "legacy"
     if mode == "task_row":
@@ -626,11 +616,9 @@ async def fetch_user_preferences_unlocked(
 ) -> dict[str, Any]:
     """Read ``user_preferences`` without acquiring ``lock_user_preferences``."""
     clean_uid = normalize_scope_text(user_id)
-    if not clean_uid or isinstance(conn, NonCallableMock):
+    if not clean_uid:
         return {}
     async with get_db_connection(conn) as db_conn:
-        if isinstance(db_conn, NonCallableMock):
-            return {}
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
@@ -663,22 +651,10 @@ async def resolve_owner_tier_for_snapshot(
         return "external"
     if is_company_system_user(uid):
         return "company"
-    if _access_tiers.is_internal_or_admin is not _DEFAULT_IS_INTERNAL_OR_ADMIN:
-        return (
-            "internal"
-            if bool(await _access_tiers.is_internal_or_admin(uid))
-            else "external"
-        )
-    if _access_tiers.get_user_tier is not _DEFAULT_GET_USER_TIER:
-        return await _access_tiers.get_user_tier(uid)
     if is_dalton_single_user_oss_mode():
         return "admin"
-    if isinstance(conn, NonCallableMock):
-        return "external"
 
     async with get_db_connection(conn) as db_conn:
-        if isinstance(db_conn, NonCallableMock):
-            return "external"
         async with db_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
