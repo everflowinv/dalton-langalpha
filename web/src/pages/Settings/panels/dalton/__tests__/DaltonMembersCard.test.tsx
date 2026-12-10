@@ -7,6 +7,7 @@ import { searchableSettings } from '@/pages/Settings/sections';
 import { DaltonMembersCard } from '../DaltonMembersCard';
 import type {
   DaltonMemberItem,
+  DaltonMemberRemovalMode,
   DaltonMemberRemoveResponse,
   DaltonMemberRestoreResponse,
   DaltonMembersListResponse,
@@ -25,7 +26,11 @@ const h = vi.hoisted(() => ({
     (userId: string, tier: DaltonMemberTier) => Promise<DaltonMemberUpdateResponse>
   >(),
   removeMember: vi.fn<
-    (userId: string, keepData: boolean) => Promise<DaltonMemberRemoveResponse>
+    (
+      userId: string,
+      keepData: boolean,
+      expectedMode: DaltonMemberRemovalMode,
+    ) => Promise<DaltonMemberRemoveResponse>
   >(),
   restoreMember: vi.fn<
     (userId: string, removalId: string) => Promise<DaltonMemberRestoreResponse>
@@ -87,8 +92,11 @@ vi.mock('@/pages/Settings/utils/daltonApi', () => ({
   fetchDaltonMembers: () => h.fetchMembers(),
   updateDaltonMemberTier: (userId: string, tier: DaltonMemberTier) =>
     h.updateMemberTier(userId, tier),
-  removeDaltonMember: (userId: string, keepData: boolean) =>
-    h.removeMember(userId, keepData),
+  removeDaltonMember: (
+    userId: string,
+    keepData: boolean,
+    expectedMode: DaltonMemberRemovalMode,
+  ) => h.removeMember(userId, keepData, expectedMode),
   restoreDaltonMember: (userId: string, removalId: string) =>
     h.restoreMember(userId, removalId),
 }));
@@ -447,7 +455,7 @@ describe('DaltonMembersCard', () => {
     // Confirm default keep_data=true (seal)
     fireEvent.click(screen.getByTestId('dalton-member-remove-confirm'));
     await waitFor(() => {
-      expect(h.removeMember).toHaveBeenCalledWith('u-ext-1', true);
+      expect(h.removeMember).toHaveBeenCalledWith('u-ext-1', true, 'seal_external');
     });
     expect(await screen.findByTestId('dalton-members-saved')).toHaveTextContent(
       'settings:dalton.members.removeSuccessSealed:Guest External',
@@ -463,10 +471,93 @@ describe('DaltonMembersCard', () => {
 
     fireEvent.click(screen.getByTestId('dalton-member-remove-confirm'));
     await waitFor(() => {
-      expect(h.removeMember).toHaveBeenCalledWith('u-int-1', false);
+      expect(h.removeMember).toHaveBeenCalledWith('u-int-1', false, 'trash_30d');
     });
     expect(await screen.findByTestId('dalton-members-saved')).toHaveTextContent(
       'settings:dalton.members.removeSuccessTrashed:Bob Analyst',
+    );
+  });
+
+  it('offers keep-data transfer to the acting admin for internal members when transfer is enabled', async () => {
+    h.fetchMembers.mockResolvedValue({
+      members: SAMPLE_MEMBERS,
+      removed_members: [],
+      internal_transfer_enabled: true,
+    });
+    h.removeMember.mockResolvedValueOnce({
+      removed_member: {
+        removal_id: 'rem-int-2',
+        user_id: 'u-int-1',
+        name: 'Bob Analyst',
+        email: 'bob@example.test',
+        display_name: 'Bob Analyst',
+        previous_tier: 'internal',
+        mode: 'transfer_to_admin',
+        phase: 'transferring',
+        removed_at: '2026-12-09T10:00:00Z',
+        purge_after: null,
+        days_remaining: null,
+      },
+    });
+
+    renderCard();
+
+    fireEvent.click(await screen.findByTestId('dalton-member-remove-u-int-1'));
+    expect(await screen.findByTestId('dalton-member-remove-dialog')).toBeInTheDocument();
+    const keepOption = screen.getByTestId('dalton-member-remove-option-keep');
+    const trashOption = screen.getByTestId('dalton-member-remove-option-trash');
+    const keepRadio = keepOption.querySelector('input[type="radio"]') as HTMLInputElement;
+    const trashRadio = trashOption.querySelector('input[type="radio"]') as HTMLInputElement;
+    // Internal members default to the 30-day trash; keep-data is an explicit choice.
+    expect(keepRadio.checked).toBe(false);
+    expect(trashRadio.checked).toBe(true);
+
+    expect(keepOption).toHaveTextContent('settings:dalton.members.removeOptionKeepInternalTitle');
+    expect(keepOption).toHaveTextContent('settings:dalton.members.removeOptionKeepInternalDesc');
+    expect(keepOption).not.toHaveTextContent('removeOptionKeepExternal');
+    const details = screen.getByTestId('dalton-member-remove-transfer-details');
+    expect(details).toHaveTextContent('settings:dalton.members.removeOptionKeepInternalTransferred');
+    expect(details).toHaveTextContent('settings:dalton.members.removeOptionKeepInternalDeleted');
+    expect(details).toHaveTextContent('settings:dalton.members.removeOptionKeepInternalConditions');
+    expect(trashOption).toHaveTextContent('settings:dalton.members.removeOptionTrashDescInternal');
+    expect(trashOption).not.toHaveTextContent('removeOptionTrashDescExternal');
+
+    fireEvent.click(keepRadio);
+    expect(keepRadio.checked).toBe(true);
+    fireEvent.click(screen.getByTestId('dalton-member-remove-confirm'));
+    await waitFor(() => {
+      expect(h.removeMember).toHaveBeenCalledWith('u-int-1', true, 'transfer_to_admin');
+    });
+    expect(await screen.findByTestId('dalton-members-saved')).toHaveTextContent(
+      'settings:dalton.members.removeSuccessTransferring:Bob Analyst',
+    );
+  });
+
+  it('shows the home hand-back message when keep-data is refused with home_handback_pending', async () => {
+    h.fetchMembers.mockResolvedValue({
+      members: SAMPLE_MEMBERS,
+      removed_members: [],
+      internal_transfer_enabled: true,
+    });
+    h.removeMember.mockRejectedValueOnce(
+      new ApiError('Request failed with status code 409', 'ERR_BAD_REQUEST', {
+        status: 409,
+        statusText: 'Conflict',
+        headers: {},
+        data: { detail: { code: 'home_handback_pending', message: 'pending' } },
+      }),
+    );
+
+    renderCard();
+
+    fireEvent.click(await screen.findByTestId('dalton-member-remove-u-int-1'));
+    const keepRadio = (await screen.findByTestId('dalton-member-remove-option-keep')).querySelector(
+      'input[type="radio"]',
+    ) as HTMLInputElement;
+    fireEvent.click(keepRadio);
+    fireEvent.click(screen.getByTestId('dalton-member-remove-confirm'));
+    expect(await screen.findByTestId('dalton-members-error')).toHaveTextContent(
+      'settings:dalton.members.errHomeHandbackPending',
     );
   });
 

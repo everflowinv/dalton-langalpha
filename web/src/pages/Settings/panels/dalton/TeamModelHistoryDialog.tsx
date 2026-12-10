@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, RotateCcw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Select } from '@/components/ui/select';
 import { ModalShell } from '@/components/ui/ModalShell';
 import {
   DaltonInlineNotice,
@@ -352,7 +353,7 @@ export function TeamModelHistoryDialog({
                 model: droppedModelNeedSuccessor,
               })}
             </div>
-            <select
+            <Select
               value={droppedSuccessors[droppedModelNeedSuccessor] ?? ''}
               onChange={(e) =>
                 setDroppedSuccessors((prev) => ({
@@ -360,12 +361,6 @@ export function TeamModelHistoryDialog({
                   [droppedModelNeedSuccessor]: e.target.value,
                 }))
               }
-              className="w-full rounded-md border px-3 py-2 text-base md:text-sm"
-              style={{
-                backgroundColor: 'var(--color-bg-input)',
-                borderColor: 'var(--color-border-muted)',
-                color: 'var(--color-text-primary)',
-              }}
               data-testid="rollback-dropped-successor-select"
             >
               <option value="">{t('settings:dalton.teamCatalog.selectSuccessorOption')}</option>
@@ -374,7 +369,7 @@ export function TeamModelHistoryDialog({
                   {m.display_name} ({m.model_key})
                 </option>
               ))}
-            </select>
+            </Select>
             <div className="flex justify-end">
               <Button
                 type="button"

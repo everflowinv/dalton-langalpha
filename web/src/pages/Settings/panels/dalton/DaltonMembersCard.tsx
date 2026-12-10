@@ -21,6 +21,7 @@ import {
   restoreDaltonMember,
   updateDaltonMemberTier,
   type DaltonMemberItem,
+  type DaltonMemberRemovalMode,
   type DaltonMemberTier,
   type DaltonRemovedMemberItem,
 } from '@/pages/Settings/utils/daltonApi';
@@ -65,6 +66,8 @@ const ERROR_CODE_KEYS: Record<string, string> = {
   last_admin: 'settings:dalton.members.errLastAdmin',
   credential_holder: 'settings:dalton.members.errCredentialHolder',
   internal_keep_unavailable: 'settings:dalton.members.errInternalKeepUnavailable',
+  removal_mode_changed: 'settings:dalton.members.errRemovalModeChanged',
+  home_handback_pending: 'settings:dalton.members.errHomeHandbackPending',
   already_removed: 'settings:dalton.members.errAlreadyRemoved',
   record_changed: 'settings:dalton.members.errRecordChanged',
   expired: 'settings:dalton.members.errExpired',
@@ -216,8 +219,15 @@ export function DaltonMembersCard({
   });
 
   const removeMutation = useMutation({
-    mutationFn: ({ userId, keepData }: { userId: string; keepData: boolean }) =>
-      removeDaltonMember(userId, keepData),
+    mutationFn: ({
+      userId,
+      keepData,
+      expectedMode,
+    }: {
+      userId: string;
+      keepData: boolean;
+      expectedMode: DaltonMemberRemovalMode;
+    }) => removeDaltonMember(userId, keepData, expectedMode),
     onSuccess: (res) => {
       const removed = res.removed_member;
       const name = removed.display_name || removed.name || removed.email || removed.user_id;
@@ -227,7 +237,9 @@ export function DaltonMembersCard({
       setSavedMessage(
         removed.phase === 'sealed'
           ? t('settings:dalton.members.removeSuccessSealed', { name })
-          : t('settings:dalton.members.removeSuccessTrashed', { name }),
+          : removed.phase === 'transferring'
+            ? t('settings:dalton.members.removeSuccessTransferring', { name })
+            : t('settings:dalton.members.removeSuccessTrashed', { name }),
       );
       void queryClient.invalidateQueries({ queryKey: queryKeys.dalton.members() });
     },
@@ -295,7 +307,10 @@ export function DaltonMembersCard({
     }
   };
 
-  const handleConfirmRemove = async (keepData: boolean) => {
+  const handleConfirmRemove = async (
+    keepData: boolean,
+    expectedMode: DaltonMemberRemovalMode,
+  ) => {
     if (!pendingRemove) return;
     const latest = identity.getLatestIdentity();
     if (latest.isConfirming || latest.status !== 'ready' || !latest.isAdmin) {
@@ -303,7 +318,7 @@ export function DaltonMembersCard({
     }
     const targetId = pendingRemove.user_id;
     try {
-      await removeMutation.mutateAsync({ userId: targetId, keepData });
+      await removeMutation.mutateAsync({ userId: targetId, keepData, expectedMode });
     } catch {
       /* handled in onError */
     }

@@ -1,4 +1,5 @@
 import { api, ApiError } from '@/api/client';
+import { apiErrorObject, apiErrorStatus } from '@/api/errors';
 import type { DaltonProfile } from '@/config/brand';
 
 export type CredentialSource = 'env' | 'saved' | 'unset';
@@ -295,76 +296,40 @@ export async function testDeploymentCredentials(
   }
 }
 
-/** Extract structured error codes from a failed deployment settings API call without leaking input values. */
+/**
+ * Extract structured error codes from a failed deployment settings API call without leaking
+ * input values. Status and a `detail.code` come from the shared readers in `api/errors`; the
+ * settings routes put their own `code`, `current_revision` and `errors` list at the top of
+ * the body, which those readers do not cover.
+ */
 export function parseDeploymentSettingsError(err: unknown): ParsedDeploymentSettingsError {
-  if (!(err instanceof ApiError)) {
-    return {
-      status: null,
-      code: null,
-      reasons: [],
-      errors: [],
-      isTimeout: false,
-      isNetworkError: false,
-    };
-  }
-  const isTimeout = err.code === 'ECONNABORTED';
-  const isNetworkError = err.code === 'ERR_NETWORK';
-  if (!err.response) {
-    return {
-      status: null,
-      code: null,
-      reasons: [],
-      errors: [],
-      isTimeout,
-      isNetworkError,
-    };
-  }
-  const { status, data } = err.response;
+  const apiErr = err instanceof ApiError ? err : null;
+  const data = apiErr?.response?.data;
   const body = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
-  const detail =
-    body.detail && typeof body.detail === 'object'
-      ? (body.detail as Record<string, unknown>)
-      : null;
+  const text = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+  const num = (v: unknown) => (typeof v === 'number' ? v : undefined);
 
-  const code =
-    (typeof body.code === 'string' && body.code) ||
-    (detail && typeof detail.code === 'string' && detail.code) ||
-    null;
-
-  const currentRevision =
-    typeof body.current_revision === 'number' ? body.current_revision : undefined;
-  const settingName = typeof body.setting_name === 'string' ? body.setting_name : undefined;
-  const affectedComputers =
-    typeof body.affected_computers === 'number' ? body.affected_computers : undefined;
-
-  const rawErrors = Array.isArray(body.errors) ? body.errors : [];
-  const reasons: string[] = [];
   const errors: DeploymentValidationErrorItem[] = [];
-  for (const item of rawErrors) {
-    if (item && typeof item === 'object') {
-      const rec = item as Record<string, unknown>;
-      if (typeof rec.reason === 'string') {
-        const reason = String(rec.reason);
-        reasons.push(reason);
-        errors.push({
-          setting_name: typeof rec.setting_name === 'string' ? rec.setting_name : '_body',
-          reason,
-          ...(typeof rec.provider === 'string' ? { provider: rec.provider } : {}),
-        });
-      }
-    }
+  for (const item of Array.isArray(body.errors) ? body.errors : []) {
+    const rec = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    if (typeof rec.reason !== 'string') continue;
+    errors.push({
+      setting_name: typeof rec.setting_name === 'string' ? rec.setting_name : '_body',
+      reason: rec.reason,
+      ...(typeof rec.provider === 'string' ? { provider: rec.provider } : {}),
+    });
   }
 
   return {
-    status,
-    code,
-    currentRevision,
-    settingName,
-    affectedComputers,
-    reasons,
+    status: apiErr?.response ? apiErrorStatus(apiErr) : null,
+    code: text(body.code) ?? text(apiErrorObject(apiErr)?.code) ?? null,
+    currentRevision: num(body.current_revision),
+    settingName: typeof body.setting_name === 'string' ? body.setting_name : undefined,
+    affectedComputers: num(body.affected_computers),
+    reasons: errors.map((e) => e.reason),
     errors,
-    isTimeout,
-    isNetworkError,
+    isTimeout: apiErr?.code === 'ECONNABORTED',
+    isNetworkError: apiErr?.code === 'ERR_NETWORK',
   };
 }
 

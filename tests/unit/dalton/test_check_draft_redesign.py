@@ -2910,7 +2910,7 @@ def test_r13_item8_same_value_window_preserves_entity_metric_period_conflict_win
 
 def test_r13_item9_sheet_only_citation_preserves_space_before_cjk() -> None:
     """R13 #9: Sheet-only model citations containing spaces followed by CJK characters (e.g. `#2024 年报`)
-    MUST NOT truncate at the space before CJK, while explicit separator commentary is still stripped."""
+    MUST NOT truncate at the space before CJK, while explicit separator commentary is still stripped at sheet lookup."""
     from src.dalton.publish.numbers import parse_footnotes
 
     draft = (
@@ -2920,9 +2920,13 @@ def test_r13_item9_sheet_only_citation_preserves_space_before_cjk() -> None:
         "[引用1]: model:model/report.xlsx#2024 年报\n"
         "[引用2]: model:model/report.xlsx#2024 年报 - 利润表汇总\n"
     )
+    from src.dalton.publish.match import _resolve_sheet_match
+
     fns = parse_footnotes(draft)
     assert fns["引用1"] == "model:model/report.xlsx#2024 年报"
-    assert fns["引用2"] == "model:model/report.xlsx#2024 年报"
+    # Commentary after a spaced separator is dropped at sheet lookup when no sheet has the full name
+    assert fns["引用2"] == "model:model/report.xlsx#2024 年报 - 利润表汇总"
+    assert _resolve_sheet_match("2024 年报 - 利润表汇总", [("2024 年报", "x1")], drop_commentary=True) == ("2024 年报", "x1")
 
 
 # ---------------------------------------------------------------------------

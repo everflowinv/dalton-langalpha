@@ -7,6 +7,7 @@ import dataclasses
 import io
 import posixpath
 import re
+import sys
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -293,6 +294,11 @@ def _figure_tol_base(fig: ExtractedFigure, fig_dim: str, src_dim: str | None = N
     return tol_display * fig_eff_scale
 
 
+def _within_tol(a: float, b: float, tol: float) -> bool:
+    """``|a - b| <= tol`` plus float error that scales with magnitude, never a looser rounding rule."""
+    return abs(a - b) <= tol + max(abs(a), abs(b)) * 4 * sys.float_info.epsilon
+
+
 def values_within_tolerance(
     fig: ExtractedFigure, src_value: float, src_unit: str, src_scale: float = 1.0, *,
     stored_as_ratio: bool = False, pct_from_number_format: bool = False,
@@ -324,14 +330,14 @@ def values_within_tolerance(
                 s_lo_b, s_hi_b = sorted((_to_base(src_range[0] * rm, eff_u, eff_s, eff_c)[0], _to_base(src_range[1] * rm, eff_u, eff_s, eff_c)[0]))
                 if (lo_b * s_lo_b < 0) or (hi_b * s_hi_b < 0):
                     return False, False, abs(fig_base - src_base)
-                if abs(lo_b - s_lo_b) <= tol_base * 1.0001 and abs(hi_b - s_hi_b) <= tol_base * 1.0001:
+                if _within_tol(lo_b, s_lo_b, tol_base) and _within_tol(hi_b, s_hi_b, tol_base):
                     return True, False, 0.0
             return False, False, abs(fig_base - src_base)
         if src_range is not None:
             return False, False, abs(fig_base - src_base)
         if fig_base * src_base < 0:
             return False, False, abs(fig_base - src_base)
-        if abs(fig_base - src_base) <= tol_base * 1.0001:
+        if _within_tol(fig_base, src_base, tol_base):
             return True, False, 0.0
         return False, False, abs(fig_base - src_base)
 
@@ -1005,8 +1011,14 @@ def _infer_xml_cell_context(
     return resolved_unit, False, None, row_label, col_label, sheet_unit_note
 
 
-def _resolve_sheet_match(sheet_query: str, sheets: list[tuple[str, str]]) -> tuple[str, str] | None:
-    """Resolve ``sheet_query`` against workbook sheets by exact, case-insensitive, or unique prefix match."""
+def _resolve_sheet_match(
+    sheet_query: str, sheets: list[tuple[str, str]], *, drop_commentary: bool = False
+) -> tuple[str, str] | None:
+    """Resolve ``sheet_query`` against workbook sheets by exact, case-insensitive, or unique prefix match.
+
+    ``drop_commentary`` (sheet-only references): when no sheet carries the full name, cut trailing
+    commentary at a spaced separator (`#2024 年报 - 利润表汇总`), keeping the longest name that exists.
+    """
     q = (sheet_query or "").strip().strip("'\"")
     if not q or not sheets:
         return None
@@ -1020,6 +1032,11 @@ def _resolve_sheet_match(sheet_query: str, sheets: list[tuple[str, str]]) -> tup
     pfx_matches = [(sname, spath) for sname, spath in sheets if sname.lower().startswith(q_low)]
     if len(pfx_matches) == 1:
         return pfx_matches[0]
+    if drop_commentary:
+        for sep in reversed(list(re.finditer(r"\s+[-–—:：]", q))):
+            q_head = q[: sep.start()].strip()
+            if q_head and (hit := _resolve_sheet_match(q_head, sheets)) is not None:
+                return hit
     return None
 
 
@@ -1177,7 +1194,7 @@ def read_model_sheet_cells(raw_bytes: bytes, sheet: str) -> tuple[str, list[dict
             sheets = _resolve_workbook_sheets(zf)
             if not sheets:
                 return "", [], "模型文件中没有可用工作表"
-            matched = _resolve_sheet_match(sheet_name, sheets)
+            matched = _resolve_sheet_match(sheet_name, sheets, drop_commentary=True)
             if matched is None:
                 return "", [], f"模型文件中没有工作表 {sheet_name}"
             resolved_sheet, target_ws_path = matched
@@ -1500,7 +1517,7 @@ def _match_sheet_in_cells_map(
             return "", False, str(file_err["error"])
         return "", False, None
 
-    matched = _resolve_sheet_match(q, [(sh, sh) for sh in available_sheets])
+    matched = _resolve_sheet_match(q, [(sh, sh) for sh in available_sheets], drop_commentary=True)
     if matched is None:
         return "", False, None
     resolved_sh = matched[0]
@@ -1968,6 +1985,7 @@ def _extract_semantic_window_with_span(
     q_aliases: set[str] | None = None,
     metric_aliases: dict[str, list[str]] | None = None,
     exclude_span: tuple[int, int] | None = None,
+    use_source_headings: bool = False,
 ) -> tuple[str, tuple[int, int]] | None:
     """Locate a semantic window centered on the draft's entity + metric + period outside ``exclude_span``.
 
@@ -2011,6 +2029,14 @@ def _extract_semantic_window_with_span(
                         blocks.append((pos, min(le, pos + window)))
                         pos += step
 
+    # A block's subject may be named only in the heading above it (`## 甲公司` then `FY25 营收为 200 亿元`);
+    # counted only when the draft's own subject comes from its heading.
+    heading_starts: list[int] = []
+    heading_texts: list[str] = []
+    for hm in re.finditer(r"(?m)^#{1,6}[ \t]+[^\n]+", body) if use_source_headings else ():
+        heading_starts.append(hm.start())
+        heading_texts.append(hm.group(0))
+
     best_score: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
     best_block: tuple[int, int] | None = None
     for bs, be in blocks:
@@ -2020,6 +2046,8 @@ def _extract_semantic_window_with_span(
                 continue
         b_txt = body[bs:be]
         b_toks = _extract_recall_tokens(b_txt)
+        if (h_i := bisect.bisect_right(heading_starts, bs) - 1) >= 0:
+            b_toks = b_toks | _extract_recall_tokens(heading_texts[h_i])
         miss_hits = len(missing_loc_toks & b_toks) if missing_loc_toks else 0
         loc_hits = len(loc_toks & b_toks) if loc_toks else 0
         met_hits = len(met_toks & b_toks) if met_toks else 0
@@ -2120,6 +2148,33 @@ def _extract_local_recall_context(fig: ExtractedFigure) -> str:
             break
     phrase = sent[left:right].strip()
     return f"{fig.metric} {phrase}".strip() if fig.metric else phrase
+
+
+_SUBJECTLESS_RUN_RE = re.compile(
+    r"同比|环比|增长|增加|下降|下滑|减少|提升|达到|实现|录得|约为|约|其中|全年|同期|上年|去年|本季度|季度|年度|截至|截止|"
+    r"百万元|亿元|万元|美元|港元|人民币|元|亿|万|较|为|是|其|的|了|"
+    r"non[-\s–—]*gaap|non[-\s–—]*ifrs|非\s*gaap|非\s*ifrs|gaap|ifrs|非通用会计准则|通用会计准则|经调整|调整后|口径"
+)
+_GENERIC_SUBJECT_RUNS = frozenset({"公司", "本公司", "该公司", "集团", "本集团"})
+_NON_SUBJECT_LATIN = frozenset({"fy", "yoy", "qoq", "ttm", "ltm", "ntm", "bp", "bps", "pp", "usd", "rmb", "cny", "hkd", "mn", "bn"})
+
+
+def _names_subject(local_text: str, fig: ExtractedFigure, metric_aliases: dict[str, list[str]] | None = None) -> bool:
+    """Whether the draft phrase around ``fig`` names a subject beyond metric, period, number and filler words."""
+    low = " ".join(re.sub(r"\[(?:\^|引用)[^\]]*\]", " ", local_text or "").lower().split())
+    if fig.raw:
+        low = low.replace(fig.raw.lower(), " ")
+    low = _PERIOD_TOKEN_RE.sub(" ", low)
+    merged = {**DEFAULT_METRIC_ALIASES, **(metric_aliases or {})}
+    words = sorted({w.lower() for ws in merged.values() for w in ws if w}, key=len, reverse=True)
+    for w in words:
+        if w in low and _alias_in_metric(w, low):
+            low = low.replace(w, " ")
+    low = _SUBJECTLESS_RUN_RE.sub(" ", low)
+    for run in re.findall(r"[a-z]{2,}|[\u4e00-\u9fff]{2,}", re.sub(r"[\d_]", " ", low)):
+        if run not in _GENERIC_SUBJECT_RUNS and run not in _NON_SUBJECT_LATIN:
+            return True
+    return False
 
 
 def _extract_recall_tokens(text: str) -> set[str]:
@@ -2323,6 +2378,12 @@ def retrieve_candidate_sources(
     q_tokens, q_aliases = _extract_recall_tokens(q_text), _alias_groups_in_text(q_text, metric_aliases)
     local_tokens = _extract_recall_tokens(local_text) if local_text else set()
     local_aliases = _alias_groups_in_text(local_text, metric_aliases) if local_text else set()
+    # When the draft sentence names no subject, the heading above it (`## 甲公司`) is the subject:
+    # the semantic window then looks for the heading's tokens and scores source blocks by their headings.
+    heading_is_subject = not loc.get("table") and not _names_subject(local_text, fig, metric_aliases)
+    sem_local_tokens = (
+        local_tokens | _extract_recall_tokens(str(loc.get("section") or "")) if heading_is_subject else local_tokens
+    )
 
     # Sort key: (fn_hit, per_and_metric, pm_ctx_score, metric_hit, per_hit, val_or_raw, local_kw_ov, val_hit, raw_hit, kw_ov)
     # Within period+metric matches, local-clause entity/metric overlap (3x) + keyword overlap breaks ties ahead of
@@ -2434,8 +2495,9 @@ def retrieve_candidate_sources(
                 ref_body,
                 fig,
                 window=1000 if fn_hit else 500,
-                local_tokens=local_tokens,
+                local_tokens=sem_local_tokens,
                 m_tokens=m_tokens,
+                use_source_headings=heading_is_subject,
                 local_aliases=local_aliases,
                 q_aliases=q_aliases,
                 metric_aliases=metric_aliases,
@@ -2635,8 +2697,9 @@ def retrieve_candidate_sources(
                     body,
                     fig,
                     window=p_win_len,
-                    local_tokens=local_tokens,
+                    local_tokens=sem_local_tokens,
                     m_tokens=m_tokens,
+                    use_source_headings=heading_is_subject,
                     local_aliases=local_aliases,
                     q_aliases=q_aliases,
                     metric_aliases=metric_aliases,

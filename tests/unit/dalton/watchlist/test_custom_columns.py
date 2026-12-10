@@ -1459,7 +1459,7 @@ async def test_watchlist_chat_tools_validation_range52w_and_mounting_gate(
 # 8. Settings registry separation check (Row 13)
 # ---------------------------------------------------------------------------
 def test_settings_registry_separates_custom_column_create_and_patch() -> None:
-    """Row 13: PATCH fields registered separately as API-maintained; create tool registered separately."""
+    """Row 13: PATCH fields registered separately (changed via watchlist_manage_columns); create tool registered separately."""
     repo_root = Path(__file__).resolve().parents[4]
     data = yaml.safe_load((repo_root / "src" / "dalton" / "settings_registry.yaml").read_text("utf-8"))
     by_key = {item["key"]: item for item in data["settings"]}
@@ -1470,7 +1470,7 @@ def test_settings_registry_separates_custom_column_create_and_patch() -> None:
 
     assert create_entry["cos"] == "tool:watchlist_create_custom_column"
     assert "routes" not in create_entry
-    assert update_entry["cos"].startswith("excluded:")
+    assert update_entry["cos"] == "tool:watchlist_manage_columns"
     assert update_entry["routes"] == ["PATCH /api/v1/dalton/watchlist/custom-columns/{column_id}"]
     assert set(update_entry["route_fields"]) == {
         "label",

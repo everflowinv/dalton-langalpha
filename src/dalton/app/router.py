@@ -3309,8 +3309,8 @@ _MEMBERS_NO_STORE_HEADERS: dict[str, str] = {
     "Pragma": "no-cache",
 }
 
-# Step 3 keeps internal member data transfer disabled until Step 4 ships.
-INTERNAL_MEMBER_TRANSFER_ENABLED: bool = False
+# Step 4g: internal members may choose "keep data" (transfer_to_admin, design §3.3 / §11.5).
+INTERNAL_MEMBER_TRANSFER_ENABLED: bool = True
 
 
 class MemberTierUpdateRequest(BaseModel):
@@ -3327,6 +3327,9 @@ class MemberRemoveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     keep_data: bool
+    # The mode the dialog showed; a mismatch with the mode computed under the
+    # locks (the tier changed meanwhile) is refused with 409 removal_mode_changed.
+    expected_mode: Literal["seal_external", "trash_30d", "transfer_to_admin"] | None = None
 
 
 class MemberRestoreRequest(BaseModel):
@@ -3554,7 +3557,7 @@ async def remove_member_endpoint(
     request: Request,
     admin_user_id: AdminSessionUserId,
 ) -> JSONResponse:
-    """Remove a team member via Phase 1 cutoff (external seal or 30-day trash)."""
+    """Remove a team member via Phase 1 cutoff (external seal, transfer to admin, or 30-day trash)."""
     _require_dalton_enabled()
     from src.dalton.auth import roles as auth_roles
     from src.dalton.auth.sessions import extract_client_ip
@@ -3573,6 +3576,7 @@ async def remove_member_endpoint(
             keep_data=body.keep_data,
             client_ip=client_ip,
             allow_internal_transfer=INTERNAL_MEMBER_TRANSFER_ENABLED,
+            expected_mode=body.expected_mode,
         )
     except auth_roles.SelfRemovalProtectedError as exc:
         raise HTTPException(
@@ -3604,6 +3608,25 @@ async def remove_member_endpoint(
             detail={
                 "code": "internal_keep_unavailable",
                 "message": "内部成员当前仅支持移入 30 天回收站。",
+            },
+        ) from exc
+    except phase1_mod.RemovalModeChangedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "removal_mode_changed",
+                "message": "该成员的权限档位已变化，请刷新后重新确认删除方式。",
+            },
+        ) from exc
+    except phase1_mod.HomeHandbackPendingError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "home_handback_pending",
+                "message": (
+                    "该成员云端 Home 里的部分文件还在等待复制回其电脑。"
+                    "可选择移入 30 天回收站，或等文件复制回该电脑后再选择保留数据。"
+                ),
             },
         ) from exc
     except HTTPException as exc:

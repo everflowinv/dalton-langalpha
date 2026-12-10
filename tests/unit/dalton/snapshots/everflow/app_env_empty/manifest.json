@@ -981,6 +981,7 @@
     "dalton_schedule_automation",
     "dalton_system_jobs",
     "dalton_watch_event",
+    "dalton_workspace_settings",
     "delegate_to_analyst",
     "feishu_append",
     "feishu_create_doc",
@@ -1017,6 +1018,7 @@
     "switch_thread_model",
     "watchlist_apply_table_state",
     "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
   ],
   "mcp_servers": [

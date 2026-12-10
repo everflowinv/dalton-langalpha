@@ -584,10 +584,11 @@ export async function updateDaltonMemberTier(
 export async function removeDaltonMember(
   userId: string,
   keepData: boolean,
+  expectedMode: DaltonMemberRemovalMode,
 ): Promise<DaltonMemberRemoveResponse> {
   const { data } = await api.post<DaltonMemberRemoveResponse>(
     `/api/v1/dalton/members/${encodeURIComponent(userId)}/remove`,
-    { keep_data: keepData },
+    { keep_data: keepData, expected_mode: expectedMode },
   );
   return data;
 }
