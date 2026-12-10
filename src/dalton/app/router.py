@@ -53,6 +53,7 @@ from src.dalton.services.provider_status import (
 from src.dalton.deployment_credentials.auth import (
     AdminSessionUserId,
     SessionUserId,
+    refuse_non_web_session,
     require_deployment_admin_session,
 )
 from src.dalton.settings import get_dalton_settings, is_dalton_enabled
@@ -959,16 +960,21 @@ async def get_budget_endpoint(user_id: CurrentUserId) -> dict[str, Any]:
     return await get_budget_settings(user_id, include_company=caller_is_admin)
 
 
+_budget_optional_bearer = HTTPBearer(auto_error=False)
+
+
 @router.put("/budget")
 @handle_api_exceptions("update dalton budget settings", logger)
 async def update_budget_endpoint(
     body: BudgetSettingsUpdateRequest,
     user_id: CurrentUserId,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_budget_optional_bearer),
 ) -> dict[str, Any]:
     _require_dalton_enabled()
     from src.dalton.access_tiers import is_admin_user
     from src.dalton.database.budget import _UNSET
-    from src.dalton.settings import is_dalton_auth_enabled
+    from src.dalton.settings import is_dalton_auth_enabled, is_dalton_single_user_oss_mode
 
     caller_is_admin = (
         await is_admin_user(user_id) if is_dalton_auth_enabled() else True
@@ -979,22 +985,24 @@ async def update_budget_endpoint(
         if "unattended_cash_daily_cap_usd" in fields_set
         else _UNSET
     )
-    company_ucash_arg: Any = _UNSET
-    if "company_unattended_cash_daily_cap_usd" in fields_set:
-        if not caller_is_admin:
-            raise HTTPException(
-                status_code=403,
-                detail="仅管理员可修改公司自动任务的每日现金上限",
-            )
-        company_ucash_arg = body.company_unattended_cash_daily_cap_usd
-    new_member_cap_arg: Any = _UNSET
-    if "new_member_daily_cap_usd" in fields_set:
-        if not caller_is_admin:
-            raise HTTPException(
-                status_code=403,
-                detail="新成员默认日预算由管理员在设置 → 用量与预算修改",
-            )
-        new_member_cap_arg = body.new_member_daily_cap_usd
+    # Team fields are written only from an administrator's web session, checked
+    # live (not the cached role); service and CLI callers are refused. In the
+    # single-user loopback mode the local owner's own requests write them.
+    if fields_set & {"company_unattended_cash_daily_cap_usd", "new_member_daily_cap_usd"}:
+        if is_dalton_single_user_oss_mode():
+            refuse_non_web_session(request, credentials)
+        else:
+            await require_deployment_admin_session(request, credentials)
+    company_ucash_arg: Any = (
+        body.company_unattended_cash_daily_cap_usd
+        if "company_unattended_cash_daily_cap_usd" in fields_set
+        else _UNSET
+    )
+    new_member_cap_arg: Any = (
+        body.new_member_daily_cap_usd
+        if "new_member_daily_cap_usd" in fields_set
+        else _UNSET
+    )
 
     try:
         return await save_budget_settings(

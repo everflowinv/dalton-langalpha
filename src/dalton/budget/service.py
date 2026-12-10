@@ -479,8 +479,9 @@ def default_unattended_cash_daily_cap_usd(user_id: str) -> Decimal:
 async def resolve_user_budget_config(conn: Any, user_id: str) -> dict[str, Any]:
     """Read user budget config from DB, falling back to `dalton.yaml`.
 
-    Without a DB row the new-member default applies: the team value saved on the budget
-    page, else `default_daily_cap_usd`. If neither is set, `daily_cap_usd` is 0 (fail-closed)
+    A member without a DB row, or whose row leaves ``daily_cap_usd`` empty, gets the
+    new-member default: the team value saved on the budget page, else
+    `default_daily_cap_usd`. If neither is set, `daily_cap_usd` is 0 (fail-closed)
     and `configured` is False.
     """
     row = await fetch_budget_config(conn, user_id)
@@ -489,55 +490,35 @@ async def resolve_user_budget_config(conn: Any, user_id: str) -> dict[str, Any]:
     # The budget day follows the deployment timezone; the per-user DB column is not read.
     deployment_tz = str(dalton_settings.timezone)
     default_ucash_cap = default_unattended_cash_daily_cap_usd(user_id)
-    if row is not None:
-        raw_ucash = row.get("unattended_cash_daily_cap_usd")
-        return {
-            "user_id": user_id,
-            "daily_cap_usd": Decimal(str(row["daily_cap_usd"])),
-            "default_task_cap_usd": (
-                Decimal(str(row["default_task_cap_usd"]))
-                if row.get("default_task_cap_usd") is not None
-                else (
-                    Decimal(str(settings.default_task_cap_usd))
-                    if settings.default_task_cap_usd is not None
-                    else None
-                )
-            ),
-            "unattended_cash_daily_cap_usd": (
-                Decimal(str(raw_ucash)) if raw_ucash is not None else default_ucash_cap
-            ),
-            "timezone": deployment_tz,
-            "configured": True,
-        }
+    yaml_task_cap = (
+        Decimal(str(settings.default_task_cap_usd))
+        if settings.default_task_cap_usd is not None
+        else None
+    )
 
-    default_daily_cap = await read_team_new_member_daily_cap(conn)
-    if default_daily_cap is None and settings.default_daily_cap_usd is not None:
-        default_daily_cap = Decimal(str(settings.default_daily_cap_usd))
-    if default_daily_cap is not None:
-        return {
-            "user_id": user_id,
-            "daily_cap_usd": default_daily_cap,
-            "default_task_cap_usd": (
-                Decimal(str(settings.default_task_cap_usd))
-                if settings.default_task_cap_usd is not None
-                else None
-            ),
-            "unattended_cash_daily_cap_usd": default_ucash_cap,
-            "timezone": deployment_tz,
-            "configured": True,
-        }
+    daily_cap: Decimal | None = None
+    if row is not None and row.get("daily_cap_usd") is not None:
+        daily_cap = Decimal(str(row["daily_cap_usd"]))
+    else:
+        daily_cap = await read_team_new_member_daily_cap(conn)
+        if daily_cap is None and settings.default_daily_cap_usd is not None:
+            daily_cap = Decimal(str(settings.default_daily_cap_usd))
+
+    task_cap = yaml_task_cap
+    ucash_cap = default_ucash_cap
+    if row is not None:
+        if row.get("default_task_cap_usd") is not None:
+            task_cap = Decimal(str(row["default_task_cap_usd"]))
+        if row.get("unattended_cash_daily_cap_usd") is not None:
+            ucash_cap = Decimal(str(row["unattended_cash_daily_cap_usd"]))
 
     return {
         "user_id": user_id,
-        "daily_cap_usd": Decimal("0"),
-        "default_task_cap_usd": (
-            Decimal(str(settings.default_task_cap_usd))
-            if settings.default_task_cap_usd is not None
-            else None
-        ),
-        "unattended_cash_daily_cap_usd": default_ucash_cap,
+        "daily_cap_usd": daily_cap if daily_cap is not None else Decimal("0"),
+        "default_task_cap_usd": task_cap,
+        "unattended_cash_daily_cap_usd": ucash_cap,
         "timezone": deployment_tz,
-        "configured": False,
+        "configured": daily_cap is not None,
     }
 
 
@@ -921,13 +902,11 @@ async def update_unattended_cash_daily_cap(
         ucash_dec = Decimal(str(cap_usd))
         if ucash_dec.is_nan() or ucash_dec.is_infinite() or ucash_dec < 0:
             raise ValueError("unattended_cash_daily_cap_usd must be >= 0")
-    async with get_db_connection() as conn:
-        cfg = await resolve_user_budget_config(conn, subject_id)
     await upsert_budget_config(
         subject_id,
-        cfg["daily_cap_usd"],
-        cfg["default_task_cap_usd"],
-        cfg["timezone"],
+        _UNSET,
+        _UNSET,
+        str(get_dalton_settings().timezone),
         unattended_cash_daily_cap_usd=ucash_dec,
     )
     return await get_budget_settings(subject_id)
@@ -982,16 +961,11 @@ async def save_budget_settings(
             new_member_daily_cap_usd, actor_user_id=user_id
         )
     if cap_dec is not None or task_dec is not _UNSET or ucash_arg is not _UNSET:
-        if cap_dec is None or task_dec is _UNSET:
-            async with get_db_connection() as conn:
-                current = await resolve_user_budget_config(conn, user_id)
-            if cap_dec is None:
-                cap_dec = current["daily_cap_usd"]
-            if task_dec is _UNSET:
-                task_dec = current["default_task_cap_usd"]
+        # Only the sent fields are written. An unsent daily cap keeps the saved one;
+        # with none saved it stays empty, so the member follows the team default.
         await upsert_budget_config(
             user_id,
-            cap_dec,
+            cap_dec if cap_dec is not None else _UNSET,
             task_dec,
             str(get_dalton_settings().timezone),
             unattended_cash_daily_cap_usd=ucash_arg,

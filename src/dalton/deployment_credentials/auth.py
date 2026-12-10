@@ -51,11 +51,12 @@ def _is_non_web_session_token(raw_token: str) -> bool:
     return False
 
 
-async def require_deployment_admin_session(
+def refuse_non_web_session(
     request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Depends(_optional_bearer),
-) -> str:
-    """FastAPI dependency enforcing an authenticated interactive web administrator session."""
+    credentials: HTTPAuthorizationCredentials | None,
+) -> None:
+    """403 ``session_auth_required`` for a service token, a non-web-session bearer
+    token, or a request its user resolver already marked as not a web session."""
     if "x-service-token" in request.headers:
         raise _forbid(
             "session_auth_required",
@@ -77,6 +78,15 @@ async def require_deployment_admin_session(
                 "session_auth_required",
                 "Interactive web session authentication is required.",
             )
+
+
+async def require_deployment_admin_session(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_optional_bearer),
+) -> str:
+    """FastAPI dependency enforcing an authenticated interactive web administrator session."""
+    refuse_non_web_session(request, credentials)
+    scope = getattr(request, "scope", None)
 
     mode = get_dalton_auth_mode()
     if mode == "oss":

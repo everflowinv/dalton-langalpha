@@ -52,53 +52,41 @@ async def fetch_budget_config(conn: Any, user_id: str) -> dict[str, Any] | None:
 
 async def upsert_budget_config(
     user_id: str,
-    daily_cap_usd: Decimal,
-    default_task_cap_usd: Decimal | None,
+    daily_cap_usd: Any,
+    default_task_cap_usd: Any,
     timezone_str: str,
     unattended_cash_daily_cap_usd: Any = _UNSET,
 ) -> dict[str, Any]:
+    """Write the budget fields that were passed; a field passed as ``_UNSET`` keeps
+    its saved value (NULL on a new row), so concurrent saves of different fields
+    do not overwrite each other."""
+    fields = {
+        "daily_cap_usd": daily_cap_usd,
+        "default_task_cap_usd": default_task_cap_usd,
+        "unattended_cash_daily_cap_usd": unattended_cash_daily_cap_usd,
+    }
+    sent = [name for name, value in fields.items() if value is not _UNSET]
+    set_clause = "".join(f"{name} = EXCLUDED.{name}, " for name in sent)
     async with get_db_connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
-            if unattended_cash_daily_cap_usd is _UNSET:
-                await cur.execute(
-                    """
-                    INSERT INTO dalton_budget_config (user_id, daily_cap_usd, default_task_cap_usd, timezone, updated_at)
-                    VALUES (%s, %s, %s, %s, NOW())
-                    ON CONFLICT (user_id) DO UPDATE
-                    SET daily_cap_usd = EXCLUDED.daily_cap_usd,
-                        default_task_cap_usd = EXCLUDED.default_task_cap_usd,
-                        timezone = EXCLUDED.timezone,
-                        updated_at = NOW()
-                    RETURNING user_id, daily_cap_usd, default_task_cap_usd,
-                              unattended_cash_daily_cap_usd, timezone, updated_at
-                    """,
-                    (user_id, daily_cap_usd, default_task_cap_usd, timezone_str),
+            await cur.execute(
+                f"""
+                INSERT INTO dalton_budget_config (
+                    user_id, daily_cap_usd, default_task_cap_usd,
+                    unattended_cash_daily_cap_usd, timezone, updated_at
                 )
-            else:
-                await cur.execute(
-                    """
-                    INSERT INTO dalton_budget_config (
-                        user_id, daily_cap_usd, default_task_cap_usd,
-                        unattended_cash_daily_cap_usd, timezone, updated_at
-                    )
-                    VALUES (%s, %s, %s, %s, %s, NOW())
-                    ON CONFLICT (user_id) DO UPDATE
-                    SET daily_cap_usd = EXCLUDED.daily_cap_usd,
-                        default_task_cap_usd = EXCLUDED.default_task_cap_usd,
-                        unattended_cash_daily_cap_usd = EXCLUDED.unattended_cash_daily_cap_usd,
-                        timezone = EXCLUDED.timezone,
-                        updated_at = NOW()
-                    RETURNING user_id, daily_cap_usd, default_task_cap_usd,
-                              unattended_cash_daily_cap_usd, timezone, updated_at
-                    """,
-                    (
-                        user_id,
-                        daily_cap_usd,
-                        default_task_cap_usd,
-                        unattended_cash_daily_cap_usd,
-                        timezone_str,
-                    ),
-                )
+                VALUES (%s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (user_id) DO UPDATE
+                SET {set_clause}timezone = EXCLUDED.timezone, updated_at = NOW()
+                RETURNING user_id, daily_cap_usd, default_task_cap_usd,
+                          unattended_cash_daily_cap_usd, timezone, updated_at
+                """,
+                (
+                    user_id,
+                    *(None if value is _UNSET else value for value in fields.values()),
+                    timezone_str,
+                ),
+            )
             row = await cur.fetchone()
             assert row is not None
             return dict(row)
