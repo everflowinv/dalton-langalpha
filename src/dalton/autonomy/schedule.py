@@ -20,7 +20,7 @@ from src.dalton.auth import (
     resolve_caller_home_workspace_id,
     verify_workspace_access,
 )
-from src.dalton.settings import get_dalton_settings
+from src.dalton.settings import get_dalton_settings, get_deployment_timezone
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
@@ -65,12 +65,11 @@ def infer_dalton_kind_from_name(name: str) -> str | None:
         return "data_health"
     return None
 
-DELTA_TIMEZONE = "Asia/Shanghai"
 DELTA_CRON_CORE = "0 11 * * 2-6"
 DELTA_CRON_WATCH = "0 11 * * 6"
 
 # 行业单元（P3）：议程探针每 2 小时（工作日、研究时区）检查到期项；资料增量
-# 每周六北京时间 11:00 扫描——行业没有一致预期/SEC/股价，采集只走内部资料
+# 每周六部署时区 11:00 扫描——行业没有一致预期/SEC/股价，采集只走内部资料
 # 检索路（dalton-sector-delta），频率对齐公司 Watch 档的每周节奏。
 SECTOR_AGENDA_CRON = "0 8-18/2 * * 1-5"
 SECTOR_DELTA_CRON = "0 11 * * 6"
@@ -79,7 +78,7 @@ SECTOR_DELTA_CRON = "0 11 * * 6"
 def resolve_delta_schedule(tier: str) -> tuple[str, str]:
     """Return ``(cron_expression, timezone)`` for a company's ``dalton-<t>-delta`` task."""
     is_core = str(tier or "").strip().lower() == "core"
-    return (DELTA_CRON_CORE if is_core else DELTA_CRON_WATCH), DELTA_TIMEZONE
+    return (DELTA_CRON_CORE if is_core else DELTA_CRON_WATCH), get_deployment_timezone()
 
 _inproc_user_locks: dict[str, asyncio.Lock] = {}
 _held_user_locks: contextvars.ContextVar[frozenset[tuple[int, str]]] = contextvars.ContextVar(
@@ -254,7 +253,7 @@ def build_company_watch_specs(
     tz = timezone_name or ("Asia/Shanghai" if is_cnhk else "America/New_York")
     watch_cron = eff_policy.watch_cron
     delta_cron = eff_policy.delta_cron
-    delta_tz = eff_policy.delta_timezone or DELTA_TIMEZONE
+    delta_tz = eff_policy.delta_timezone or get_deployment_timezone()
     move_pct = float(eff_policy.move_threshold_pct)
     move_pct_label = _format_move_pct_label(move_pct)
     clean_unit_id = str(unit_id or "").strip()
@@ -443,7 +442,7 @@ def build_sector_watch_specs(
             "description": f"{name} 行业资料增量周扫（内部检索，无证券探针）",
             "trigger_type": "cron",
             "cron_expression": SECTOR_DELTA_CRON,
-            "timezone": DELTA_TIMEZONE,
+            "timezone": get_deployment_timezone(),
             "workspace_id": workspace_id,
             "thread_strategy": "new",
             "instruction": (

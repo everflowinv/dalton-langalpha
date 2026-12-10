@@ -1094,6 +1094,11 @@ async def test_insert_company_agent_defaults_v1_history_and_file_name_savepoint_
     assert history[0]["actor_user_id"] == ADMIN_ID
     assert history[0]["snapshot"]["notify_enabled"] is True
     assert history[0]["snapshot"]["notify_routes"] == []
+    # Omitted timezone: the INSERT binds the deployment timezone (NOT NULL column).
+    from src.dalton.settings import get_deployment_timezone
+
+    assert captured_params[-1][7] == get_deployment_timezone()
+    assert history[0]["snapshot"]["timezone"] == get_deployment_timezone()
 
 
 @pytest.mark.asyncio

@@ -590,6 +590,18 @@ get_dalton_config.cache_clear = _clear_dalton_config_caches  # type: ignore[attr
 get_dalton_settings = get_dalton_config
 
 
+def get_deployment_timezone() -> str:
+    """The deployment's IANA timezone (``timezone`` setting), or ``UTC`` when it doesn't load."""
+    from zoneinfo import ZoneInfo
+
+    name = str(get_dalton_config().timezone or "").strip()
+    try:
+        ZoneInfo(name)
+    except (ValueError, KeyError, OSError):
+        return "UTC"
+    return name
+
+
 def get_dalton_mandate_settings() -> DaltonMandateSettings:
     """Return configured `DaltonMandateSettings` (§5, §12.1, §12.8)."""
     return get_dalton_config().mandate

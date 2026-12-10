@@ -58,6 +58,7 @@ from src.dalton.settings import (
     get_dalton_bridge_admin_token,
     get_dalton_bridge_base_url,
     get_dalton_config,
+    get_deployment_timezone,
     is_coverage_units_enabled,
 )
 from src.server.database import automation as auto_db
@@ -652,7 +653,7 @@ def _build_home_job_entry(
         "title": title,
         "description": str((row.get("description") if row else None) or spec.get("description") or title),
         "schedule": str((row.get("cron_expression") if row else None) or spec.get("cron_expression") or ""),
-        "timezone": str((row.get("timezone") if row else None) or spec.get("timezone") or "Asia/Shanghai"),
+        "timezone": str((row.get("timezone") if row else None) or spec.get("timezone") or get_deployment_timezone()),
         "status": status,
         "enabled": status == "on",
         "paused_by_user": paused_by_user,
@@ -907,7 +908,7 @@ async def _build_company_job_entry(
         "scope": "company",
         "title": f"{ticker} 自动跟踪",
         "description": str(tracking.get("label") or ""),
-        "schedule": "盯盘每 30 分钟 · 内部资料北京时间 11:00 扫描，Core 每交易日、Watch 每周 · 涨跌 ±4% 触发",
+        "schedule": "盯盘每 30 分钟 · 内部资料 11:00（部署时区）扫描，Core 每交易日、Watch 每周 · 涨跌 ±4% 触发",
         "workspace_id": str(workspace_id),
         "ticker": ticker,
         "tier": tracking.get("tier"),

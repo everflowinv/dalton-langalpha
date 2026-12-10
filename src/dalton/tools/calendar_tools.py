@@ -101,6 +101,7 @@ from src.dalton.services.user_integrations_oauth import (
     ensure_fresh_access_token,
     is_calendar_write_authorized,
 )
+from src.dalton.settings import get_deployment_timezone
 from src.tools.secretary._commands import InjectedToolCallId, hitl_confirm
 
 logger = logging.getLogger(__name__)
@@ -1383,7 +1384,7 @@ def create_calendar_tools(
         tz_name = str(
             timezone
             or (cfg.get("timezone") if isinstance(cfg, Mapping) else None)
-            or "Asia/Shanghai"
+            or get_deployment_timezone()
         ).strip()
 
         # Resolve user's calendar connections (metadata only; tokens fetched via ensure_fresh_access_token)
@@ -2947,7 +2948,7 @@ async def _execute_confirmed_calendar_write(
     cal_id = str(frozen_state["calendar_id"])
     act = str(frozen_state["action"])
     event_id = frozen_state.get("event_id")
-    tz_name = str(frozen_state.get("tz_name") or "Asia/Shanghai")
+    tz_name = str(frozen_state.get("tz_name") or get_deployment_timezone())
     write_payload = dict(frozen_state["write_payload"])
     card_args = frozen_state.get("card_args") if isinstance(frozen_state.get("card_args"), Mapping) else {}
     frozen_attendees = frozen_state.get("attendees")
