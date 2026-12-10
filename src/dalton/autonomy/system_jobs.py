@@ -6,7 +6,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import json
 import logging
-import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -60,8 +59,10 @@ from src.dalton.settings import (
     get_dalton_backend_var_dir,
     get_dalton_config,
     get_deployment_timezone,
+    get_ops_status_file_override,
+    get_ops_status_max_age_seconds,
     is_coverage_units_enabled,
-    parse_env_bool,
+    is_ops_jobs_via_bridge_enabled,
 )
 from src.server.database import automation as auto_db
 from src.server.database import automation_executions as exec_db
@@ -254,39 +255,15 @@ async def _call_host_bridge(
 
 
 OPS_STATUS_SCHEMA_VERSION = 1
-DEFAULT_OPS_STATUS_MAX_AGE_SECONDS = 300
 MAX_OPS_STATUS_FUTURE_SKEW_SECONDS = 60
-
-
-def is_ops_jobs_via_bridge_enabled() -> bool:
-    """Return True when ``DALTON_OPS_JOBS_VIA_BRIDGE`` rollback switch is enabled."""
-    return parse_env_bool(os.getenv("DALTON_OPS_JOBS_VIA_BRIDGE"))
 
 
 def resolve_ops_status_file_path() -> Path:
     """Resolve the ``ops_jobs_status.json`` path read by the backend."""
-    explicit = os.getenv("DALTON_OPS_STATUS_FILE", "").strip()
+    explicit = get_ops_status_file_override()
     if explicit:
         return Path(explicit).expanduser()
     return Path(get_dalton_backend_var_dir()).expanduser() / "ops_jobs_status.json"
-
-
-def get_ops_status_max_age_seconds() -> int:
-    """Return maximum allowed age (seconds) for ``ops_jobs_status.json`` before rejection."""
-    raw = os.getenv("DALTON_OPS_STATUS_MAX_AGE_SECONDS", "").strip()
-    if raw:
-        try:
-            parsed = int(raw)
-            if parsed >= 1:
-                return parsed
-        except ValueError:
-            pass
-        logger.warning(
-            "[DALTON_SYSTEM_JOBS] Ignoring invalid DALTON_OPS_STATUS_MAX_AGE_SECONDS=%r; using %ds",
-            raw,
-            DEFAULT_OPS_STATUS_MAX_AGE_SECONDS,
-        )
-    return DEFAULT_OPS_STATUS_MAX_AGE_SECONDS
 
 
 def _default_ops_jobs_map() -> dict[str, dict[str, Any]]:

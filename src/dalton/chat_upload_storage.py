@@ -13,11 +13,11 @@ from __future__ import annotations
 from collections.abc import Iterator
 import hashlib
 import logging
-import os
 import threading
 from typing import Any
 
 from src.dalton import transcription_storage as _store
+from src.dalton.settings import get_chat_upload_storage_env
 
 logger = logging.getLogger(__name__)
 
@@ -26,12 +26,13 @@ PRIVATE_CHAT_UPLOAD_KEY_PREFIX = "private-media/chat-uploads"
 _VERIFY_CHUNK_BYTES = 1024 * 1024
 _STREAM_CHUNK_BYTES = 4 * 1024 * 1024
 
-_DEDICATED_PRIMARY_ENV_VARS = (
-    "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL",
-    "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME",
-    "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID",
-    "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY",
-)
+# Env name -> field of ``get_chat_upload_storage_env()``.
+_DEDICATED_PRIMARY_ENV_VARS = {
+    "DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL": "endpoint_url",
+    "DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME": "bucket_name",
+    "DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID": "access_key_id",
+    "DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY": "secret_access_key",
+}
 
 _CLIENT_LOCK = threading.Lock()
 _CLIENT_KEY: tuple[str, str, str, str, str] | None = None
@@ -48,8 +49,9 @@ def _has_dedicated_env() -> bool:
     names (never their values) and falls back as a whole to ``DALTON_ASR_STORAGE_*``.
     """
     global _PARTIAL_ENV_WARNED_MISSING
+    env = get_chat_upload_storage_env()
     present = [
-        name for name in _DEDICATED_PRIMARY_ENV_VARS if (os.getenv(name) or "").strip()
+        name for name, field in _DEDICATED_PRIMARY_ENV_VARS.items() if env[field]
     ]
     if len(present) == len(_DEDICATED_PRIMARY_ENV_VARS):
         _PARTIAL_ENV_WARNED_MISSING = None
@@ -72,16 +74,14 @@ def _has_dedicated_env() -> bool:
 
 def _endpoint_url() -> str:
     if _has_dedicated_env():
-        return (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL") or "").strip().rstrip("/")
+        return get_chat_upload_storage_env()["endpoint_url"].rstrip("/")
     return _store._endpoint_url()
 
 
 def signing_endpoint_url() -> str:
     """Endpoint URL used when presigning direct download URLs (Everflow profile)."""
     if _has_dedicated_env():
-        explicit = (
-            os.getenv("DALTON_CHAT_UPLOAD_STORAGE_SIGNING_ENDPOINT_URL") or ""
-        ).strip().rstrip("/")
+        explicit = get_chat_upload_storage_env()["signing_endpoint_url"].rstrip("/")
         if explicit:
             return explicit
         return _endpoint_url()
@@ -90,25 +90,25 @@ def signing_endpoint_url() -> str:
 
 def _bucket_name() -> str:
     if _has_dedicated_env():
-        return (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME") or "").strip()
+        return get_chat_upload_storage_env()["bucket_name"]
     return _store._bucket_name()
 
 
 def _access_key_id() -> str:
     if _has_dedicated_env():
-        return (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID") or "").strip()
+        return get_chat_upload_storage_env()["access_key_id"]
     return _store._access_key_id()
 
 
 def _secret_access_key() -> str:
     if _has_dedicated_env():
-        return (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY") or "").strip()
+        return get_chat_upload_storage_env()["secret_access_key"]
     return _store._secret_access_key()
 
 
 def _region() -> str:
     if _has_dedicated_env():
-        explicit = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_REGION") or "").strip()
+        explicit = get_chat_upload_storage_env()["region"]
         if explicit:
             return explicit
     return _store._region()
@@ -116,7 +116,7 @@ def _region() -> str:
 
 def _addressing_style() -> str:
     if _has_dedicated_env():
-        explicit = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_ADDRESSING_STYLE") or "").strip().lower()
+        explicit = get_chat_upload_storage_env()["addressing_style"].lower()
         if explicit:
             return explicit
     return _store._addressing_style()
@@ -124,10 +124,8 @@ def _addressing_style() -> str:
 
 def _key_prefix() -> str:
     if _has_dedicated_env():
-        if "DALTON_CHAT_UPLOAD_STORAGE_KEY_PREFIX" in os.environ:
-            raw = (os.getenv("DALTON_CHAT_UPLOAD_STORAGE_KEY_PREFIX") or "").strip().strip("/")
-            return f"{raw}/" if raw else ""
-        return ""
+        raw = get_chat_upload_storage_env()["key_prefix"].strip("/")
+        return f"{raw}/" if raw else ""
     return _store._key_prefix()
 
 

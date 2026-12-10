@@ -1092,7 +1092,9 @@ async def _lifespan(
     await _enter_services(_pack_parts, pack_services)
 
     # DALTON-HOOK(data-map): run one-shot data-source health check on startup if not checked in 24h and not paused
-    if os.getenv("DALTON_HEALTH_ON_STARTUP", "1").strip().lower() not in ("0", "false", "no"):
+    from src.dalton.settings import is_health_on_startup_enabled
+
+    if is_health_on_startup_enabled():
         from src.dalton.data_map.health import run_startup_health_check_once
 
         _dalton_health_startup_task = asyncio.create_task(

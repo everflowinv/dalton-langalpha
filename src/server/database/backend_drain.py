@@ -25,7 +25,6 @@ Wait deadline vs drain lease expiry:
 from __future__ import annotations
 
 import logging
-import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional
@@ -100,7 +99,9 @@ def resolve_drain_target(target: Optional[str] = None) -> str:
     """Resolve the active drain target slot (explicit arg > DALTON_DRAIN_TARGET > 'default')."""
     if target is not None and str(target).strip():
         return str(target).strip()
-    env_val = (os.getenv("DALTON_DRAIN_TARGET") or "").strip()
+    from src.dalton.settings import get_dalton_drain_target_env
+
+    env_val = get_dalton_drain_target_env()
     return env_val or DEFAULT_DRAIN_TARGET
 
 
