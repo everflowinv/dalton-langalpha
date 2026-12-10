@@ -72,6 +72,7 @@ const SKIP_CODES = new Set([
   "no_targets",
   "target_removed",
   "eve_tracking_mirror_pending",
+  "chat_mirror_pending",
   "task_deleted",
   "already_sent",
 ]);

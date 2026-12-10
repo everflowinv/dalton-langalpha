@@ -10,9 +10,14 @@ Keep this module stdlib-only so both backend code and standalone helpers can imp
 
 from __future__ import annotations
 
+import importlib.util
+import logging
 import os
 from pathlib import Path
+from types import ModuleType
 from typing import Mapping
+
+logger = logging.getLogger(__name__)
 
 GENERIC_CONTAINER_HOME = "/home/dalton"
 GENERIC_WORKSPACE_DIR = "/workspace"
@@ -23,6 +28,26 @@ WORKSPACE_PLACEHOLDER = "${DALTON_DATA_TASK_WORKSPACE}"
 DEPLOYMENT_DATA_JOBS_DIR = Path(__file__).resolve().parents[3] / "plugins" / "dalton_data" / "data_jobs"
 _EVERFLOW_WORKSPACE_OVERLAY = DEPLOYMENT_DATA_JOBS_DIR / "workspace.dalton.yaml"
 _EVERFLOW_DEFAULTS_FILE = DEPLOYMENT_DATA_JOBS_DIR / "everflow_defaults.yaml"
+
+
+def load_deployment_data_jobs_module(path: Path, module_name: str) -> ModuleType | None:
+    """Run a deployment's Python file from ``DEPLOYMENT_DATA_JOBS_DIR`` and return it.
+
+    Core has no such file and gets None. A file that fails to load is logged and
+    skipped, so Core's own tables stay usable.
+    """
+    if not path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(module_name, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception:
+        logger.exception("Deployment data-task file failed to load from %s", path)
+        return None
+    return module
 
 
 def _read_simple_yaml_mapping(yaml_path: Path) -> dict[str, str]:

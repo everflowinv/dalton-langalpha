@@ -29,9 +29,9 @@ from src.dalton.data_jobs.container_runner import (
     write_run_secrets_dir,
 )
 from src.dalton.data_jobs.evaluators import (
+    DEPLOYMENT_EVALUATORS,
     EVALUATOR_REGISTRY,
     TaskEvaluationContext,
-    evaluate_t1_t29_bbg_data_pull,
     evaluate_task_run,
     get_evaluator,
     previous_weekday,
@@ -2360,6 +2360,8 @@ def test_bridge_secret_redactor_matches_runner_wrapper_redactor() -> None:
 
 
 def test_t1_and_t29_evaluator_registration_and_validation() -> None:
+    # The Bloomberg evaluator comes from the data plugin's evaluators.py.
+    evaluate_t1_t29_bbg_data_pull = DEPLOYMENT_EVALUATORS.evaluate_t1_t29_bbg_data_pull
     assert EVALUATOR_REGISTRY["bbg_data_pull"] is evaluate_t1_t29_bbg_data_pull
     assert get_evaluator("T1") is evaluate_t1_t29_bbg_data_pull
     assert get_evaluator("T29") is evaluate_t1_t29_bbg_data_pull
@@ -2417,6 +2419,19 @@ def test_t1_and_t29_evaluator_registration_and_validation() -> None:
         assert res_exit1.ok is False
         assert res_exit1.status == "failed"
         assert res_exit1.failure_reason == "openclaw_not_updated"
+
+        # Non-JSON output: the task's exit_failure_markers name the failure.
+        res_marker = evaluate_task_run(
+            TaskEvaluationContext(job_key=job_key, exit_code=1, stdout="waiting...\nopenclaw_not_updated\n")
+        )
+        assert res_marker.failure_reason == "openclaw_not_updated"
+        assert res_marker.failure_code == "openclaw_not_updated"
+
+    # A task without markers keeps the plain exit-code failure.
+    res_plain = evaluate_task_run(
+        TaskEvaluationContext(job_key="cn-leverage-daily", exit_code=1, stdout="openclaw_not_updated\n")
+    )
+    assert res_plain.failure_code == "exit_code_1"
 
 
 @pytest.mark.asyncio
