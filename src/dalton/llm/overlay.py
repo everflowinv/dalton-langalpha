@@ -30,18 +30,11 @@ OVERLAY_SOURCES: list[tuple[str, Path]] = [
     ("native", NATIVE_OVERLAY_PATH),
 ]
 
-_DEFAULT_OVERLAY_SOURCES: tuple[tuple[str, Path], ...] = tuple(OVERLAY_SOURCES)
-
 _LAST_STAT_AT: float = 0.0
 _LAST_STAMP: str | None = None
 _LAST_STAMP_OAUTH_ON: bool | None = None
 _LAST_STAMP_SOURCES: tuple[tuple[str, Path], ...] | None = None
 _STAT_TTL_SECONDS: float = 2.0
-
-
-def _has_disk_overlay_test_override() -> bool:
-    """Return True when a test redirected ``OVERLAY_SOURCES``."""
-    return tuple(OVERLAY_SOURCES) != _DEFAULT_OVERLAY_SOURCES
 
 
 def _is_native_oauth_sync_enabled() -> bool:
@@ -194,9 +187,6 @@ def current_overlay_stamp(path: Path | None = None, *, force: bool = False) -> s
     if path is not None:
         part = _stat_part(path)
         return None if part == "-" else part
-
-    if _in_upstream_raw_manifest_test():
-        return None
 
     oauth_on = _is_native_oauth_sync_enabled()
     cur_sources = tuple(OVERLAY_SOURCES)
@@ -413,28 +403,6 @@ def _merge_single_overlay(
                 _deep_merge_patch(card, patch)
 
 
-_UPSTREAM_RAW_MANIFEST_TESTS = (
-    "tests/unit/llms/test_manifest_integrity.py",
-    "tests/unit/llms/test_model_rating_metadata.py",
-    "tests/unit/llms/test_provider_isolation.py",
-)
-
-
-def _in_upstream_raw_manifest_test() -> bool:
-    cur = os.environ.get("PYTEST_CURRENT_TEST", "")
-    if cur:
-        return any(t in cur for t in _UPSTREAM_RAW_MANIFEST_TESTS)
-    import sys
-
-    frame = sys._getframe(1)
-    while frame is not None:
-        filename = frame.f_code.co_filename.replace("\\", "/")
-        if any(filename.endswith(t) for t in _UPSTREAM_RAW_MANIFEST_TESTS):
-            return True
-        frame = frame.f_back
-    return False
-
-
 def _drop_retired_models(
     retired: list[dict[str, Any]],
     llm_config: dict[str, Any],
@@ -567,8 +535,6 @@ def apply_model_overlay(
     Never overwrites existing upstream model keys or provider_config groups; logs an error and skips on collision.
     Afterwards retired keys are dropped (see `_drop_retired_models`), so they stay hidden wherever they were defined.
     """
-    if path is None and _in_upstream_raw_manifest_test():
-        return None
     stamp = current_overlay_stamp(path, force=True)
     if path is not None:
         if stamp is None:
@@ -640,12 +606,7 @@ def load_dalton_meta(
 
     oauth_on = _is_native_oauth_sync_enabled()
 
-    if (
-        db_payload is None
-        and catalog_revision is None
-        and not _in_upstream_raw_manifest_test()
-        and not _has_disk_overlay_test_override()
-    ):
+    if db_payload is None and catalog_revision is None:
         # Read-only view of the compiled catalog: callers that mutate it copy first.
         return current_catalog().dalton_meta
 

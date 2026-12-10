@@ -406,3 +406,44 @@ def sample_thread_dict():
         return data
 
     return _make
+
+
+# DALTON-HOOK(llm-overlay): upstream manifest tests declare they want the raw
+# models.json / providers.json / task_costs.json: no Dalton overlay in
+# ``ModelConfig()``, and the model config, pricing meta and task costs that
+# lookups read pinned to that raw data instead of this process's compiled
+# catalog. Module scope, so a module-scoped fixture can depend on it.
+@pytest.fixture(scope="module")
+def upstream_manifest_only():
+    from unittest.mock import create_autospec
+
+    from src.dalton.llm import overlay as overlay_mod
+    from src.llms import task_costs as task_costs_mod
+    from src.llms.llm import LLM, ModelConfig
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            overlay_mod,
+            "apply_model_overlay",
+            create_autospec(overlay_mod.apply_model_overlay, return_value=None),
+        )
+        mp.setattr(
+            overlay_mod,
+            "load_dalton_meta",
+            create_autospec(overlay_mod.load_dalton_meta, return_value={}),
+        )
+        mp.setattr(
+            LLM,
+            "get_model_config",
+            classmethod(
+                create_autospec(LLM.get_model_config.__func__, return_value=ModelConfig())
+            ),
+        )
+        mp.setattr(
+            task_costs_mod,
+            "_active_task_costs",
+            create_autospec(
+                task_costs_mod._active_task_costs, side_effect=task_costs_mod._shipped
+            ),
+        )
+        yield

@@ -702,22 +702,10 @@ class LLM:
     @classmethod
     def get_model_config(cls) -> ModelConfig:
         """Get or create the model configuration singleton."""
-        # DALTON-HOOK(team-model-catalog): read this worker's in-memory CompiledCatalog
-        # (unless running upstream raw manifest integrity tests or a disk-overlay test override).
-        from src.dalton.llm.overlay import (
-            _has_disk_overlay_test_override,
-            _in_upstream_raw_manifest_test,
-            overlay_changed,
-        )
+        # DALTON-HOOK(team-model-catalog): read this worker's in-memory CompiledCatalog.
+        from src.dalton.services.team_model_catalog.compiled import current_catalog
 
-        if not _in_upstream_raw_manifest_test() and not _has_disk_overlay_test_override():
-            from src.dalton.services.team_model_catalog.compiled import current_catalog
-
-            return current_catalog().model_config
-        # DALTON-HOOK(llm-overlay): rebuild when the overlay file changed (re-sync button)
-        if cls._model_config is None or overlay_changed(getattr(cls._model_config, "overlay_stamp", None)):
-            cls._model_config = ModelConfig()
-        return cls._model_config
+        return current_catalog().model_config
 
     def __init__(
         self,

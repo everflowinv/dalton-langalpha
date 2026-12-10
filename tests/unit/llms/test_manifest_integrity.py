@@ -17,6 +17,9 @@ from src.llms.pricing_utils import find_model_pricing
 
 _REPO = Path(__file__).resolve().parents[3]
 
+# DALTON-HOOK(llm-overlay): check the raw upstream manifest, not Dalton's merged catalog.
+pytestmark = pytest.mark.usefixtures("upstream_manifest_only")
+
 #: Keys that ship with no price card today. Leaving this set means gaining a
 #: card; joining it is a decision, which is the point: a retirement that drops
 #: a card some key still points at lands here instead of billing that key at $0.

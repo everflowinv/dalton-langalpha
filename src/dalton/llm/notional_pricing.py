@@ -684,7 +684,6 @@ def build_notional_price_index(
     if (
         overlay_loader is None
         and _overlay_mod.load_dalton_meta is _DEFAULT_LOAD_DALTON_META
-        and not _overlay_mod._has_disk_overlay_test_override()
     ):
         try:
             from src.dalton.services.team_model_catalog.compiled import current_catalog
