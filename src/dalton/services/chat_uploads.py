@@ -34,6 +34,7 @@ from harness.core.paths import WorkspaceLayout, lexical_path
 from harness.core.project_context import ProjectContext, current_project
 from harness.core.sandbox.retry import RetryPolicy
 from src.dalton import chat_upload_storage as storage
+from src.dalton import signed_ticket
 from src.dalton.database import chat_uploads as db
 from src.dalton.profile import is_core_profile
 from src.dalton.settings import (
@@ -92,7 +93,6 @@ CLEANUP_BATCH_LIMIT = 25
 _FALLBACK_CHUNK_BYTES = 4 * _MIB
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_CHAR_RE = re.compile(r"[^A-Za-z0-9._-]+")
-_B64URL_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 
 # Short-lived, single-object HMAC token parameters for the core-profile sandbox
 # download relay (`GET /api/v1/dalton/chat-uploads/sandbox-object`, token passed in
@@ -115,15 +115,6 @@ _STREAM_EOF = object()
 
 # Bounds concurrent in-flight 8 MiB part buffers in one backend worker process.
 _PART_UPLOAD_SEMAPHORE = asyncio.Semaphore(6)
-
-
-def _b64url_encode(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-
-def _b64url_decode(encoded: str) -> bytes:
-    padded = encoded + "=" * (-len(encoded) % 4)
-    return base64.urlsafe_b64decode(padded.encode("ascii"))
 
 
 def _is_acceptable_signing_seed(candidate: str) -> bool:
@@ -201,7 +192,6 @@ def mint_sandbox_object_token(
     exp = iat + clamped_ttl
     payload = {
         "v": 1,
-        "typ": SANDBOX_OBJECT_TOKEN_TYP,
         "uid": uid,
         "ws": ws,
         "key": key,
@@ -210,12 +200,7 @@ def mint_sandbox_object_token(
         "iat": iat,
         "exp": exp,
     }
-    payload_bytes = json.dumps(
-        payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False
-    ).encode("utf-8")
-    payload_b64 = _b64url_encode(payload_bytes)
-    sig = hmac.new(hmac_key, payload_b64.encode("ascii"), hashlib.sha256).digest()
-    return f"{payload_b64}.{_b64url_encode(sig)}", exp
+    return signed_ticket.sign(payload, key=hmac_key, purpose=SANDBOX_OBJECT_TOKEN_TYP), exp
 
 
 def verify_sandbox_object_token(
@@ -232,42 +217,12 @@ def verify_sandbox_object_token(
             status_code=503,
             detail="Chat upload sandbox relay signing key is not configured",
         )
-    cleaned = str(token or "").strip()
-    parts = cleaned.split(".")
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise HTTPException(status_code=401, detail="Invalid sandbox download token")
-
-    payload_b64, sig_b64 = parts[0], parts[1]
-    if not _B64URL_RE.fullmatch(payload_b64) or not _B64URL_RE.fullmatch(sig_b64):
-        raise HTTPException(status_code=401, detail="Invalid sandbox download token")
-    try:
-        expected_sig = hmac.new(
-            hmac_key, payload_b64.encode("ascii"), hashlib.sha256
-        ).digest()
-        supplied_sig = _b64url_decode(sig_b64)
-    except Exception as exc:
+    claims = signed_ticket.verify(
+        token, key=hmac_key, purpose=SANDBOX_OBJECT_TOKEN_TYP, now=now_ts
+    )
+    if claims is None or claims.get("v") != 1:
         raise HTTPException(
-            status_code=401, detail="Invalid sandbox download token signature"
-        ) from exc
-    if not hmac.compare_digest(supplied_sig, expected_sig):
-        raise HTTPException(
-            status_code=401, detail="Invalid sandbox download token signature"
-        )
-
-    try:
-        claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
-    except Exception as exc:
-        raise HTTPException(
-            status_code=401, detail="Malformed sandbox download token payload"
-        ) from exc
-
-    if (
-        not isinstance(claims, dict)
-        or claims.get("v") != 1
-        or claims.get("typ") != SANDBOX_OBJECT_TOKEN_TYP
-    ):
-        raise HTTPException(
-            status_code=401, detail="Unsupported sandbox download token"
+            status_code=401, detail="Invalid or expired sandbox download token"
         )
 
     iat = claims.get("iat")
@@ -275,16 +230,10 @@ def verify_sandbox_object_token(
     if (
         not isinstance(iat, int)
         or isinstance(iat, bool)
-        or not isinstance(exp, int)
-        or isinstance(exp, bool)
         or exp <= iat
         or (exp - iat) > MAX_SANDBOX_OBJECT_TOKEN_TTL_S + 60
     ):
         raise HTTPException(status_code=401, detail="Invalid sandbox download token window")
-
-    now = int(now_ts if now_ts is not None else time.time())
-    if now >= exp:
-        raise HTTPException(status_code=401, detail="Sandbox download token expired")
 
     uid = str(claims.get("uid") or "").strip()
     ws = str(claims.get("ws") or "").strip()

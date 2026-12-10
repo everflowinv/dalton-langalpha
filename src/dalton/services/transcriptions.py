@@ -14,11 +14,8 @@ Enforces:
 from __future__ import annotations
 
 import asyncio
-import base64
 from collections.abc import AsyncIterator, Mapping
 from datetime import datetime, timezone
-import hashlib
-import hmac
 import json
 import logging
 import math
@@ -32,6 +29,7 @@ from uuid import UUID, uuid4, uuid5
 import httpx
 from fastapi import HTTPException
 
+from src.dalton import signed_ticket
 from src.dalton.access_tiers import get_user_tier
 from src.dalton.auth import verify_workspace_access
 from src.dalton.database import transcriptions as db
@@ -62,6 +60,7 @@ from src.dalton.transcription_storage import (
 
 logger = logging.getLogger(__name__)
 
+TRANSCRIPTION_TICKET_TYP = "dalton_asr_ticket"
 DEFAULT_TICKET_TTL_S: int = 7200
 MAX_TRANSCRIPTION_AUDIO_BYTES: int = 2 * 1024 * 1024 * 1024  # 2 GiB
 TRANSCRIPTION_UPLOAD_PART_BYTES: int = 16 * 1024 * 1024  # 16 MiB
@@ -110,15 +109,6 @@ _STATUS_PROGRESS_ORDER: dict[str, int] = {
     TranscriptionJobStatus.CANCELLED.value: 9,
     TranscriptionJobStatus.SUCCEEDED.value: 10,
 }
-
-
-def _b64url_encode(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
-def _b64url_decode(text: str) -> bytes:
-    padded = text + "=" * ((4 - len(text) % 4) % 4)
-    return base64.urlsafe_b64decode(padded.encode("ascii"))
 
 
 def normalize_hotwords(hotwords: list[str] | str | None) -> list[str]:
@@ -245,7 +235,6 @@ def issue_transcription_ticket(
 
     payload = {
         "v": 1,
-        "typ": "dalton_asr_ticket",
         "job_id": str(job_id).strip(),
         "user_id": str(user_id).strip(),
         "workspace_id": str(workspace_id).strip(),
@@ -257,28 +246,14 @@ def issue_transcription_ticket(
         "iat": iat,
         "exp": exp,
     }
-    payload_bytes = json.dumps(
-        payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False
-    ).encode("utf-8")
-    payload_b64 = _b64url_encode(payload_bytes)
-    sig = hmac.new(hmac_key, payload_b64.encode("ascii"), hashlib.sha256).digest()
-    sig_b64 = _b64url_encode(sig)
-    return f"{payload_b64}.{sig_b64}", exp
+    return signed_ticket.sign(payload, key=hmac_key, purpose=TRANSCRIPTION_TICKET_TYP), exp
 
 
 def is_transcription_ticket_token(token: str | None) -> bool:
     """Return True if `token` looks like a 2-segment Dalton transcription ticket (not a 3-segment JWT)."""
     if not token or not isinstance(token, str):
         return False
-    parts = token.strip().split(".")
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        return False
-    try:
-        raw = _b64url_decode(parts[0])
-        parsed = json.loads(raw.decode("utf-8"))
-        return isinstance(parsed, dict) and parsed.get("typ") == "dalton_asr_ticket"
-    except Exception:
-        return False
+    return signed_ticket.peek_purpose(token) == TRANSCRIPTION_TICKET_TYP
 
 
 def verify_transcription_ticket(
@@ -295,48 +270,12 @@ def verify_transcription_ticket(
             status_code=503,
             detail="Transcription ticket signing key is not configured",
         )
-    cleaned = str(token or "").strip()
-    parts = cleaned.split(".")
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise HTTPException(status_code=401, detail="Invalid transcription ticket")
-
-    payload_b64, sig_b64 = parts[0], parts[1]
-    expected_sig = hmac.new(
-        hmac_key, payload_b64.encode("ascii"), hashlib.sha256
-    ).digest()
-    try:
-        supplied_sig = _b64url_decode(sig_b64)
-    except Exception as exc:
+    claims = signed_ticket.verify(
+        token, key=hmac_key, purpose=TRANSCRIPTION_TICKET_TYP, now=now_ts
+    )
+    if claims is None or claims.get("v") != 1:
         raise HTTPException(
-            status_code=401, detail="Invalid transcription ticket signature"
-        ) from exc
-
-    if not hmac.compare_digest(supplied_sig, expected_sig):
-        raise HTTPException(
-            status_code=401, detail="Invalid transcription ticket signature"
-        )
-
-    try:
-        claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
-    except Exception as exc:
-        raise HTTPException(
-            status_code=401, detail="Malformed transcription ticket payload"
-        ) from exc
-
-    if (
-        not isinstance(claims, dict)
-        or claims.get("v") != 1
-        or claims.get("typ") != "dalton_asr_ticket"
-    ):
-        raise HTTPException(
-            status_code=401, detail="Unsupported transcription ticket version"
-        )
-
-    now = int(now_ts if now_ts is not None else time.time())
-    exp = claims.get("exp")
-    if not isinstance(exp, int) or now >= exp:
-        raise HTTPException(
-            status_code=401, detail="Transcription ticket has expired"
+            status_code=401, detail="Invalid or expired transcription ticket"
         )
 
     for str_key in ("job_id", "user_id", "workspace_id", "source_object_key", "source_sha256"):

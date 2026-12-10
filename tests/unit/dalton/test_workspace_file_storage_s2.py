@@ -26,6 +26,7 @@ from harness.core.sandbox import wsfiles_transfer_runtime as transfer_rt
 from harness.core.sandbox.files import FileOverCap
 from src.dalton import (
     download_ticket,
+    signed_ticket,
     storage_bucket_rules,
     storage_config,
     storage_refs,
@@ -1182,9 +1183,9 @@ class TestDownloadTicket:
 
         # Tampered payload
         p_b64, s_b64 = tok.split(".")
-        raw_payload = json.loads(download_ticket._b64url_decode(p_b64).decode())
+        raw_payload = json.loads(signed_ticket.b64url_decode(p_b64).decode())
         tampered_payload = dict(raw_payload, uid="u-2")
-        bad_payload_b64 = download_ticket._b64url_encode(
+        bad_payload_b64 = signed_ticket.b64url_encode(
             json.dumps(tampered_payload, separators=(",", ":"), sort_keys=True).encode()
         )
         bad_cases.append((f"{bad_payload_b64}.{s_b64}", now + 1))
@@ -1200,10 +1201,10 @@ class TestDownloadTicket:
             {**raw_payload, "typ": "ws_ticket"},
             {k: v for k, v in raw_payload.items() if k != "nonce"},
         ):
-            pb = download_ticket._b64url_encode(
+            pb = signed_ticket.b64url_encode(
                 json.dumps(mutated, separators=(",", ":"), sort_keys=True).encode()
             )
-            sb = download_ticket._b64url_encode(
+            sb = signed_ticket.b64url_encode(
                 download_ticket.hmac.new(key, pb.encode("ascii"), hashlib.sha256).digest()
             )
             bad_cases.append((f"{pb}.{sb}", now + 1))
