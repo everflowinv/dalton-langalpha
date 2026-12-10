@@ -445,7 +445,6 @@ async def test_sharing_gates_block_public_link_and_workspace_share_and_create_sh
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tid = str(uuid4())
-    monkeypatch.setattr(guard_mod, "is_dalton_enabled", lambda: True)
 
     # assert_thread_sharable_tx raises 403 personal_integration_thread_not_sharable
     conn = _ScriptedConn([{"has_personal_integration_data": True}])
@@ -474,7 +473,6 @@ async def test_require_thread_access_and_thread_access_return_404_for_non_owner_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tid = str(uuid4())
-    monkeypatch.setattr(guard_mod, "is_dalton_enabled", lambda: True)
 
     # Non-owner gets 404 on enforce_personal_thread_owner_only
     with pytest.raises(HTTPException) as exc:

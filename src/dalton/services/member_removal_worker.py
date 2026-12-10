@@ -79,7 +79,6 @@ from src.dalton.services.member_runtime_stop import (
     _STOP_RETRY_S,
     stop_removed_member_work,
 )
-from src.dalton.settings import is_dalton_enabled
 from src.server.database import computer_data_tokens as computer_data_tokens_db
 from src.server.database.pool import get_db_connection
 from src.server.services import data_tokens
@@ -238,9 +237,7 @@ class MemberRemovalWorker:
     # ---------------------------------------------------------------- lifecycle
 
     def start(self) -> asyncio.Task[None] | None:
-        """Start the background loop (idempotent; inert when Dalton is disabled)."""
-        if not is_dalton_enabled():
-            return None
+        """Start the background loop (idempotent)."""
         if self._loop_task is not None and not self._loop_task.done():
             return self._loop_task
         self._stop_event = asyncio.Event()

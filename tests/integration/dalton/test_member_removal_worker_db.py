@@ -558,15 +558,9 @@ async def test_pg_concurrent_removal_commit_vs_edit_start_preserves_history_or_e
       and guaranteed to be visible to ``open_runs_of_user`` for runtime stop.
     """
     from src.dalton.auth.sessions import account_advisory_lock_key
-    import src.dalton.services.member_runtime_stop as runtime_stop_mod
     import src.server.database.runs.lifecycle as tl_db
     from src.server.services.account import AccountSuspended
 
-    monkeypatch.setattr(
-        runtime_stop_mod,
-        "is_dalton_enabled",
-        create_autospec(runtime_stop_mod.is_dalton_enabled, return_value=True),
-    )
 
     async def _seed_thread_with_history(
         conn: Any,
