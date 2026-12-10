@@ -100,8 +100,22 @@ def _thread_row(**overrides: Any) -> dict[str, Any]:
     return row
 
 
-def _tool():
-    return create_thread_model_tools()[0]
+class _ToolCaller:
+    """Invokes the tool as the agent does, with a full ToolCall, and returns its text."""
+
+    def __init__(self) -> None:
+        self._tool = create_thread_model_tools()[0]
+
+    async def ainvoke(self, args: dict, config: dict | None = None) -> str:
+        message = await self._tool.ainvoke(
+            {"name": self._tool.name, "args": args, "id": "call-1", "type": "tool_call"},
+            config=config,
+        )
+        return message.content
+
+
+def _tool() -> _ToolCaller:
+    return _ToolCaller()
 
 
 # ---------------------------------------------------------------------------

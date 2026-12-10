@@ -791,22 +791,21 @@ async def update_preferences(
                 user_id=user_id,
             )
 
-        _validate_model_tuning(model_pref, effective)
-        _validate_default_model_choices(model_pref)
-        # DALTON-HOOK(settings-section): validate Dalton model preference keys (catalog membership, dedup, timeout 60..1800).
-        # When notify keys are touched, validation and `data:*` route diffing run
-        # inside the profile lock below so concurrent writes cannot be overwritten.
-        if not touches_dalton_notify:
-            from src.dalton.llm.model_prefs import validate_dalton_model_preferences
+        # DALTON-HOOK(account-defaults): tuning, default-model choices and the
+        # Dalton model keys (catalog membership, dedup, timeout 60..1800) are
+        # checked in one function the research director's tool also calls.
+        # When notify keys are touched, the Dalton keys and `data:*` route
+        # diffing run inside the profile lock below so concurrent writes
+        # cannot be overwritten.
+        from src.dalton.llm.account_defaults import validate_account_defaults
 
-            try:
-                validate_dalton_model_preferences(
-                    model_pref,
-                    effective_model_preference=effective,
-                    stored_model_preference=stored_model_pref,
-                )
-            except TuningError as exc:
-                raise _tuning_400(exc) from exc
+        validate_account_defaults(
+            model_pref,
+            None,
+            effective=effective,
+            stored_model_pref=stored_model_pref,
+            check_dalton_keys=not touches_dalton_notify,
+        )
 
         # After validation, so a bad level in the patch still gets its 400 and
         # only levels already in the row are cleared.
@@ -815,40 +814,12 @@ async def update_preferences(
                 model_pref, effective, stored_model_pref.get("profiles")
             )
 
-    # Validate search_provider / search_depth if present (None = key deletion,
-    # allowed). Shape validation only — tier gating happens at resolve time.
-    if other_pref and (
-        other_pref.get("search_provider") is not None
-        or other_pref.get("search_depth") is not None
-    ):
-        from src.tools.web.manifest import (
-            CAPABILITY_SEARCH,
-            providers_with_capability,
-            search_levels,
-        )
-
-        providers = providers_with_capability(CAPABILITY_SEARCH)
-
-        sp = other_pref.get("search_provider")
-        if sp is not None and (not isinstance(sp, str) or sp not in providers):
-            raise HTTPException(
-                status_code=400,
-                detail=f"search_provider must be one of {sorted(providers)}",
-            )
-
-        sd = other_pref.get("search_depth")
-        if sd is not None:
-            # Depth names are provider-scoped: validate against the provider
-            # in this payload, or any provider when none is being set (the
-            # effective provider isn't known at write time).
-            valid_depths = search_levels(sp)
-            if not isinstance(sd, str) or sd not in valid_depths:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"search_depth must be one of {sorted(valid_depths)}",
-                )
-
+    # DALTON-HOOK(account-defaults): search_provider / search_depth are checked
+    # in the function the research director's tool also calls.
     if other_pref:
+        from src.dalton.llm.account_defaults import validate_account_defaults
+
+        validate_account_defaults(None, other_pref)
         _validate_subagents_default(other_pref)
 
     # Only a write naming a default key can move threads off the old default.
