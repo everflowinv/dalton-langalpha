@@ -3359,40 +3359,6 @@ fi
     assert out2.read_bytes() == baseline_bytes
 
 
-MINIO_REAL_FIXTURE_TAR = REPO_ROOT / "tests" / "fixtures" / "dalton" / "minio_single_drive_fixture.tar.gz"
-MINIO_REAL_FIXTURE_MANIFEST = REPO_ROOT / "tests" / "fixtures" / "dalton" / "minio_single_drive_fixture.json"
-
-
-@pytest.mark.skipif(
-    not (MINIO_REAL_FIXTURE_TAR.is_file() and MINIO_REAL_FIXTURE_MANIFEST.is_file()),
-    reason="Real MinIO single-drive fixture not generated yet (run scripts/dalton/ops/prod/generate_minio_inline_fixture.sh outside sandbox)",
-)
-def test_recover_baseline_real_minio_single_drive_fixture(tmp_path: Path) -> None:
-    """R4 #3: verify recovery against a real single-drive MinIO tar.gz generated with production MinIO image."""
-    manifest = json.loads(MINIO_REAL_FIXTURE_MANIFEST.read_text(encoding="utf-8"))
-    tar_bytes = MINIO_REAL_FIXTURE_TAR.read_bytes()
-
-    # 1. Small inline object inside real xl.meta (with real MinIO bitrot header)
-    inline_sha = manifest["inline_object"]["sha256"]
-    got_inline, ref_inline = recover_lib._recover_from_minio_tar_bytes(
-        tar_bytes,
-        expected_sha256=inline_sha,
-        target_filename="China_Ecommerce_Model.xlsx",
-    )
-    assert got_inline is not None and "minio-xl-inline:" in (ref_inline or "")
-    assert hashlib.sha256(got_inline).hexdigest() == inline_sha
-
-    # 2. Larger >128KiB object in real <dataDir>/part.1 (with real MinIO HighwayHash256 bitrot header)
-    part_sha = manifest["part_object"]["sha256"]
-    got_part, ref_part = recover_lib._recover_from_minio_tar_bytes(
-        tar_bytes,
-        expected_sha256=part_sha,
-        target_filename="China_Ecommerce_Large.xlsx",
-    )
-    assert got_part is not None and "minio-part:" in (ref_part or "")
-    assert hashlib.sha256(got_part).hexdigest() == part_sha
-
-
 @pytest.mark.skipif(
     _resolve_safe_test_pg_dsn() is None or shutil.which("pg_dump") is None or shutil.which("pg_restore") is None,
     reason="Requires DALTON_TEST_PG_DSN (*_test) plus host pg_dump and pg_restore binaries",

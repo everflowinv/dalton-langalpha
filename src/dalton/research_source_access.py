@@ -1035,30 +1035,6 @@ def _is_declared_source_enabled_locally(
     return True
 
 
-def discover_local_research_sources(
-    *,
-    profile: DeploymentProfile | None = None,
-    environ: Mapping[str, str] | None = None,
-    overrides: Mapping[str, bool] | None = None,
-) -> list[ResearchSourceAccessInfo]:
-    """Build the deployed research source list from local connector & plugin declarations."""
-    active_profile = resolve_profile() if profile is None else profile
-    active_caps = effective_capabilities(profile=active_profile, environ=environ)
-    eff_overrides = overrides or {}
-    catalog = collect_local_source_catalog(profile=active_profile, environ=environ)
-    results: list[ResearchSourceAccessInfo] = []
-    for decl in catalog.sources:
-        if not _is_declared_source_enabled_locally(
-            decl,
-            active_caps,
-            profile=active_profile,
-            environ=environ,
-        ):
-            continue
-        results.append(_build_source_info(decl, overrides=eff_overrides, enabled=True))
-    return results
-
-
 async def list_research_sources_with_overrides(
     *,
     conn: Any = None,

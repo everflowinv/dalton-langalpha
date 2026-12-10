@@ -346,6 +346,7 @@ _PERSONAL_IDENTITY_AND_CONFIG_TABLES_IN_ORDER: tuple[tuple[str, str], ...] = (
     ("user_mcp_tool_schemas", "user_id"),
     ("user_mcp_builtin_disables", "user_id"),
     ("mcp_oauth_pending", "user_id"),
+    ("mcp_description_jobs", "user_id"),
     ("user_ssh_keys", "user_id"),
     ("ssh_tunnels", "user_id"),
     ("user_mcp_servers", "user_id"),
@@ -353,6 +354,7 @@ _PERSONAL_IDENTITY_AND_CONFIG_TABLES_IN_ORDER: tuple[tuple[str, str], ...] = (
     # ``plugin_subagents`` go with their plugin. The skills' archive objects are dropped
     # after commit (``select_skill_archive_keys``).
     ("user_skills", "user_id"),
+    ("user_subagents", "user_id"),
     ("user_plugins", "user_id"),
     # Personal settings & preferences
     ("user_preferences", "user_id"),

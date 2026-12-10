@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import uuid
 from datetime import UTC, datetime
@@ -42,11 +43,41 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.dalton.migrate_owner_identity import (  # noqa: E402
-    build_conninfo,
-    resolve_db_params,
-)
+from src.dalton.config_env import parse_and_resolve_dotenv  # noqa: E402
 from src.dalton.knowledge.render import render_document_md  # noqa: E402
+from src.dalton.pg_config import build_pg_dsn  # noqa: E402
+
+
+def resolve_db_params(env_file: Path | None = None) -> dict[str, str]:
+    """Resolve DB connection parameters from process env first, then ``.env`` file."""
+    env_path = env_file or (REPO_ROOT / ".env")
+    dotenv_vars: dict[str, str] = {}
+    if env_path.is_file():
+        values = parse_and_resolve_dotenv(env_path, base_env={}, override=True)
+        dotenv_vars = {key: val for key, val in values.items() if key.startswith("DB_")}
+
+    def _get(key: str, default: str) -> str:
+        return os.environ.get(key) or dotenv_vars.get(key) or default
+
+    return {
+        "host": _get("DB_HOST", "localhost"),
+        "port": _get("DB_PORT", "5432"),
+        "dbname": _get("DB_NAME", "langalpha"),
+        "user": _get("DB_USER", "postgres"),
+        "password": _get("DB_PASSWORD", ""),
+        "sslmode": _get("DB_SSLMODE", "prefer"),
+    }
+
+
+def build_conninfo(params: dict[str, str]) -> str:
+    return build_pg_dsn(
+        host=params["host"],
+        port=params["port"],
+        dbname=params["dbname"],
+        user=params["user"],
+        password=params["password"],
+        sslmode=params["sslmode"],
+    )
 
 TRIGGER = "trg_dalton_kv_guard"
 
