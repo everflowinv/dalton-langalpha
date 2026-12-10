@@ -224,6 +224,21 @@ export default function MoreOptions({
       ? (effortLabelFor(t, form.reasoning_effort) ?? form.reasoning_effort)
       : null;
 
+  // Every delivery that applies; "no delivery" only when there is none.
+  const reportCardCount = form.report_profile?.report_targets.length ?? 0;
+  const deliverySummary = [
+    ...(form.delivery_methods.length
+      ? [t('automation:deliversTo', { method: form.delivery_methods.map(entryName).join(', ') })]
+      : []),
+    // DALTON-HOOK(dalton-notify): Dalton notify also decides where results go
+    ...(daltonNotifyManaged ? [t('automation:summaryDaltonNotify')] : []),
+    // DALTON-HOOK(report-delivery): report cards configured in this form are part of where results go
+    ...(hasCapability('channel_gateway') && reportCardCount
+      ? [t('automation:summaryReportCards', { count: reportCardCount })]
+      : []),
+  ];
+  if (deliverySummary.length === 0) deliverySummary.push(t('automation:noDelivery'));
+
   // What the folded options are set to, so they can stay folded.
   const summary = [
     allWorkspaces ? t('agents.chiefOfStaff') : placeLabel({ workspace_id: form.place }, workspaceName),
@@ -235,11 +250,7 @@ export default function MoreOptions({
     t(form.thread_strategy === 'continue' ? 'automation:continueExisting' : 'automation:newThreadEachRun'),
     ...(omitDelivery
       ? []
-      : [
-          form.delivery_methods.length
-            ? t('automation:deliversTo', { method: form.delivery_methods.map(entryName).join(', ') })
-            : t('automation:noDelivery'),
-        ]),
+      : deliverySummary),
     t('automation:stopsAfter', { count: form.max_failures }),
   ].join(' · ');
 
@@ -434,7 +445,7 @@ export default function MoreOptions({
 
         {/* DALTON-HOOK(report-delivery): optional report_profile delivery targets gated on channel_gateway capability */}
         {!omitDelivery && hasCapability('channel_gateway') && (
-          <FormRow label={t('automation:reportDeliverySection', '报告外发')}>
+          <FormRow label={t('automation:reportDeliverySection', '推送到')}>
             <ReportProfileFields
               value={form.report_profile}
               onChange={(next) => patch('report_profile', next)}

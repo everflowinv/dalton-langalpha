@@ -32,11 +32,14 @@ release package, or whose capability is off, is absent here.
 from __future__ import annotations
 
 import importlib
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -157,14 +160,23 @@ def report_profile_catalog() -> dict[str, list[dict[str, object]]]:
     """The report profiles and Radar skills of the exposed skills, for the app.
 
     ``profiles`` lists each skill's ``report_profiles`` and ``helper_report_profiles``
-    with its display names and Radar kind; profiles from a provider (one per
-    configured ticker) are left out, the app names those itself.
+    with its display names and Radar kind, and the profiles a provider returns
+    now (one per configured ticker), which carry no Radar kind and are named by
+    the app unless the skill labels them. A provider that fails is skipped.
     """
     profiles: list[dict[str, object]] = []
     radar_skills: list[dict[str, object]] = []
     for skill in _enabled_declarations():
         for profile in skill.static_profiles:
             profiles.append(_catalog_entry(skill, profile, skill.radar))
+        if skill.profiles_provider:
+            try:
+                provided = skill.profiles()
+            except Exception:
+                logger.warning("report profiles provider failed for %s", skill.name, exc_info=True)
+                provided = ()
+            for profile in provided:
+                profiles.append(_catalog_entry(skill, profile, None))
         for profile in skill.helper_report_profiles:
             profiles.append(_catalog_entry(skill, profile, None))
         if skill.radar:

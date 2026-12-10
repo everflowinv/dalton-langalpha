@@ -8,8 +8,10 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { ToggleSwitch } from '@/components/ui/switch';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { useCapabilities } from '@/hooks/useCapabilities';
+import { useLocale } from '@/hooks/useLocale';
 import { usePreferences } from '@/hooks/usePreferences';
 import { useUpdatePreferences } from '@/hooks/useUpdatePreferences';
+import { formatUnitList } from '@/lib/format';
 import { queryKeys } from '@/lib/queryKeys';
 import {
   modelPrefs,
@@ -26,6 +28,7 @@ import {
 import {
   GENERAL_CARD_REPORT_PROFILE,
   KNOWN_REPORT_PROFILE_IDS,
+  extractReportProfile,
 } from '@/lib/dalton/reportProfileUtils';
 import {
   catalogProfileLabel,
@@ -165,6 +168,7 @@ export function AutomationNotifySection({
   expectedConfigVersion = null,
 }: AutomationNotifySectionProps): React.ReactElement | null {
   const { t } = useTranslation();
+  const locale = useLocale();
   const reportProfileCatalog = useReportProfileCatalog();
   const { hasCapability } = useCapabilities();
   const canNotifyChannels = hasCapability(NOTIFY_CHANNEL_CAPABILITIES);
@@ -449,6 +453,11 @@ export function AutomationNotifySection({
             name: formatReportProfileLabel(validProfileId, t, reportProfileCatalog),
           })
         : t('automation:notifyContentSummaryCard');
+  // Report cards (set in the task's edit form) are listed here too, so one
+  // section shows everywhere a run's results go.
+  const reportCardTargets = validProfileId
+    ? (extractReportProfile(automation.metadata)?.report_targets ?? [])
+    : [];
 
   // 1. Excluded background patrol tasks (dalton-*-watch, dalton-*-delta, dalton-director-daily, dalton-data-health)
   if (isExcluded) {
@@ -556,6 +565,14 @@ export function AutomationNotifySection({
       }}
     >
       <p data-testid="automation-notify-content-desc">{contentDescription}</p>
+      {reportCardTargets.length > 0 && (
+        <p data-testid="automation-notify-report-targets">
+          {/* Company tasks are edited elsewhere, so only personal tasks get the "change in Edit" pointer. */}
+          {t(isCompany ? 'automation:notifyReportCardTargetsReadOnly' : 'automation:notifyReportCardTargets', {
+            targets: formatUnitList(reportCardTargets.map(formatTargetLabel), locale),
+          })}
+        </p>
+      )}
       {isPriceMove && (
         <p data-testid="automation-notify-price-move-note">{t('automation:notifyPriceMoveNote')}</p>
       )}

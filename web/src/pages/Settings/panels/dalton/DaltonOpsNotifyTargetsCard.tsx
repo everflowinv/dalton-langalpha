@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
 import {
+  DaltonAdvancedFold,
   DaltonInlineNotice,
   DaltonItemRow,
   DaltonKeyValueList,
@@ -719,6 +720,10 @@ export function DaltonOpsNotifyTargetsCard() {
               </div>
             </div>
 
+            <DaltonAdvancedFold
+              label={t('settings:dalton.opsNotifyTargets.manualFold')}
+              testId="dalton-ops-notify-manual-fold"
+            >
             <form onSubmit={handleAddManual} className="space-y-1.5">
               <label
                 htmlFor="dalton-ops-notify-manual-input"
@@ -754,6 +759,7 @@ export function DaltonOpsNotifyTargetsCard() {
                 </Button>
               </div>
             </form>
+            </DaltonAdvancedFold>
           </div>
 
           {formError && (

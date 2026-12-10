@@ -4305,7 +4305,8 @@
       "loadFailed": "加载失败，请稍后重试",
       "saveFailed": "保存失败，请稍后重试",
       "adminOnlyHint": "仅团队管理员可修改",
-      "noData": "暂无数据"
+      "noData": "暂无数据",
+      "advanced": "高级"
     },
     "cosSharing": {
       "enabledBadge": "已开启共享",
@@ -4470,9 +4471,9 @@
       "platformWeixin": "个人微信",
       "customTargetsTitle": "其他已配置推送目标",
       "customTargetsDesc": "历史配置或由管理员额外添加的群聊/频道推送目标。",
-      "manualAddTitle": "管理员手动添加推送目标",
-      "manualAddDesc": "支持个人推送目标（feishu:user:ou_xxx 或 discord:user:数字 ID）；群聊推送请在任务的推送设置里选择。",
-      "manualAddDescWithWeixin": "支持个人推送目标（feishu:user:ou_xxx、discord:user:数字 ID 或本人已连接的 weixin:user:微信号 ID）；群聊推送请在任务的推送设置里选择。",
+      "manualAddTitle": "高级：按 ID 添加推送目标（管理员）",
+      "manualAddDesc": "可添加个人推送目标，格式为 feishu:user:ou_xxx 或 discord:user:数字 ID。群聊和频道在各任务的「推送到」里选择。",
+      "manualAddDescWithWeixin": "可添加个人推送目标，格式为 feishu:user:ou_xxx、discord:user:数字 ID 或本人已连接的 weixin:user:微信号 ID。群聊和频道在各任务的「推送到」里选择。",
       "manualAddPlaceholder": "例如 feishu:user:ou_xxx 或 discord:user:123",
       "manualAddPlaceholderWithWeixin": "例如 feishu:user:ou_xxx、discord:user:123 或 weixin:user:id",
       "manualAddButton": "添加目标",
@@ -4492,7 +4493,7 @@
       "disableBoundConfirm": "关闭后，自动任务结果和提醒将不再发送到「{{label}}」，随时可重新开启。",
       "disableBoundWeixinConfirm": "关闭后，使用默认推送规则的自动任务将停止发送到「{{label}}」；已单独勾选微信推送的任务会继续发送，随时可重新开启。",
       "disableBoundWeixinConfirmWithCount": "关闭后，使用默认推送规则的自动任务将停止发送到「{{label}}」；当前有 {{count}} 个已单独勾选微信推送的任务会继续发送，随时可重新开启。",
-      "groupTargetHint": "群聊推送请在任务的推送设置里选择",
+      "groupTargetHint": "群聊和频道请在各任务的「推送到」里选择",
       "aliasPlaceholder": "备注名（可选，最多 40 字）",
       "aliasAria": "目标 {{target}} 的备注名",
       "aliasSaved": "已保存目标备注名",
