@@ -20,23 +20,11 @@ import urllib.request
 import zipfile
 from zoneinfo import ZoneInfo
 
+from feishu_mail_proxy_codes import is_proxy_reason_code
 from research_images import MAX_BYTES,atomic_json,sha,now
 
 WECHAT_MP_DAILY_IMAGE_DISCOVERY_CAP=10
 _SHANGHAI_TZ=ZoneInfo('Asia/Shanghai')
-_FEISHU_PROXY_SAFE_CODES=frozenset({
-    'attachment_download_url_missing',
-    'attachment_download_failed',
-    'feishu_upstream_error',
-    'missing_attachment_ids',
-    'invalid_params',
-    'token_refresh_failed',
-    'invalid_session_secret',
-    'readonly_proxy_forbidden',
-    'mailbox_override_forbidden',
-    'mailbox_not_allowed',
-    'rate_limited',
-})
 _FEISHU_PERMANENT_MISSING_CODES=frozenset({'attachment_download_url_missing','missing_attachment_ids'})
 _FEISHU_404_MISSING_CODES=frozenset({'attachment_download_url_missing','attachment_download_failed','feishu_upstream_error'})
 
@@ -516,7 +504,7 @@ def _call_feishu_attachment_proxy(proxy_ctx, mailbox_key, feishu_message_id, att
         raise ChannelPausedError('integration_epoch_revoked')
     if resp.get('ok') is not True:
         raw_code = str(resp.get('code') or '').strip().lower()
-        safe_code = raw_code if raw_code in _FEISHU_PROXY_SAFE_CODES else 'attachment_fetch_failed'
+        safe_code = raw_code if is_proxy_reason_code(raw_code) else 'attachment_fetch_failed'
         raw_status = resp.get('status')
         status = int(raw_status) if isinstance(raw_status, int) and not isinstance(raw_status, bool) and 100 <= raw_status <= 599 else None
         raw_fc = resp.get('feishu_code')
