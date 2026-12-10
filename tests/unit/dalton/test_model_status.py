@@ -263,6 +263,86 @@ def test_key_outputs_keep_shared_id_and_shared_inputs_pass_through(
         ("云收入增速", "cloud_growth_fy2027")
     ]
     assert out["shared_inputs"] == [shared]
+    assert any("引用 1 个共用假设" in h and "model_shared.py" in h for h in out["hints"])
+
+
+def test_shared_summary_hint_counts_pending_and_off_pairs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws_aaa = "11111111-0000-4000-8000-000000000001"
+    ws_bbb = "22222222-0000-4000-8000-000000000002"
+    _write_model(tmp_path)
+    _registry(
+        tmp_path,
+        _version(
+            shared_inputs=[
+                {
+                    "name": "AAA 供给",
+                    "ref": {
+                        "workspace_id": ws_aaa,
+                        "doc_key": "models",
+                        "version_no": 1,
+                        "entry_id": "supply_fy2027",
+                        "relation": "assumes",
+                    },
+                    "own_value": 100.0,
+                    "pair_id": "pair_off",
+                    "side": "a",
+                },
+                {
+                    "name": "BBB 采购",
+                    "ref": {
+                        "workspace_id": ws_bbb,
+                        "doc_key": "models",
+                        "version_no": 1,
+                        "entry_id": "demand_fy2027",
+                        "relation": "assumes",
+                    },
+                    "own_value": 120.0,
+                    "pair_id": "pair_off",
+                    "side": "b",
+                },
+                {
+                    "name": "AAA 股权价值",
+                    "ref": {
+                        "workspace_id": ws_aaa,
+                        "doc_key": "models",
+                        "version_no": 1,
+                        "entry_id": "equity_value",
+                        "relation": "derived_from",
+                    },
+                    "own_value": 50.0,
+                },
+            ]
+        ),
+    )
+    _write_json(
+        tmp_path / "data" / "agenda.json",
+        {
+            "schema_version": 2,
+            "open_questions": [
+                {
+                    "id": "Q-001",
+                    "question": "【模型】共用假设待复核：AAA 股权价值已更新到 v02",
+                    "origin": "model",
+                    "status": "open",
+                    "source_ref": {
+                        "workspace_id": ws_aaa,
+                        "doc_key": "models",
+                        "version_no": 2,
+                        "entry_id": "equity_value",
+                        "relation": "derived_from",
+                    },
+                }
+            ],
+        },
+    )
+    out = _run(tmp_path, capsys=capsys)
+    assert any(
+        "本模型引用 3 个共用假设，其中 1 条待复核；1 个对账对里 1 个对不上" in h
+        and "model_shared.py" in h
+        for h in out["hints"]
+    )
 
 
 def test_vs_consensus_carries_the_matching_diff_report(

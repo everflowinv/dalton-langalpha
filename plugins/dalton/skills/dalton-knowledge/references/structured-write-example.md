@@ -15,6 +15,7 @@
 - `key_outputs[]`：`kind`（`output` 结果类 / `driver` 驱动假设）、`basis`（口径）、`shared_id`（共用输出 id，供其他模型引用）；
 - `actuals_through`：模型已填入实际财报的截止期间；
 - `shared_inputs[]`：本模型引用的其他模型共用输出，每项只有 `name` 和 `ref` 必填。`ref` 的 `version_no` 是拥有方模型登记的知识版本号（样例中为 7），`owner_label` 里的 v03 是拥有方的模型文件版本，两者各记各的；`entry_id` 填拥有方的 `shared_id`；按 `derived_from` 换算后继续采用，`adopted` 填 `true`；
+- 对账对字段（`shared_inputs[]` 可选）：`pair_id` 标出应当对得上的同一条经济关系，`side`（位置 `models.versions[].shared_inputs[].side`，`a` 或 `b`）标出属于哪一侧，`tolerance` 设该对的容许差额（与 `own_value` 同单位，大于等于 0，省略时按较大一侧的 0.5% 计）；
 - `prior_forecast_check`：业绩更新时的事后对账，核对上一版模型对刚披露期间的预测与实际值。
 
 ```json

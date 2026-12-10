@@ -296,26 +296,39 @@ def test_no_current_means_no_current_model() -> None:
     assert cross_unit.changed_shared_outputs(_owner_doc(("v1", 100)), no_current) == {}
 
 
-class _ScanConn:
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
-        self.rows = rows
-        self.seen: list[tuple[str, tuple[Any, ...]]] = []
+def _make_scan_conn(
+    rows: list[dict[str, Any]],
+) -> tuple[Any, list[tuple[str, tuple[Any, ...]]]]:
+    """Autospec'd ``psycopg.AsyncConnection`` + ``psycopg.AsyncCursor`` double."""
+    import psycopg
 
-    def cursor(self, *args: Any, **kwargs: Any) -> "_ScanConn":
-        return self
+    seen: list[tuple[str, tuple[Any, ...]]] = []
+    cursor = create_autospec(psycopg.AsyncCursor, instance=True)
+    cursor.__aenter__.return_value = cursor
+    cursor.__aexit__.return_value = None
 
-    async def __aenter__(self) -> "_ScanConn":
-        return self
+    async def _execute(
+        query: Any,
+        params: Any = None,
+        *,
+        prepare: bool | None = None,
+        binary: bool | None = None,
+    ) -> Any:
+        seen.append((" ".join(str(query).split()), tuple(params or ())))
+        return cursor
 
-    async def __aexit__(self, *args: Any) -> None:
-        return None
+    async def _fetchall() -> list[dict[str, Any]]:
+        needle = seen[-1][1][0]
+        return [r for r in rows if needle in json.dumps(r["content"])]
 
-    async def execute(self, sql: Any, params: Any = None) -> None:
-        self.seen.append((" ".join(str(sql).split()), tuple(params or ())))
+    cursor.execute.side_effect = _execute
+    cursor.fetchall.side_effect = _fetchall
 
-    async def fetchall(self) -> list[dict[str, Any]]:
-        needle = self.seen[-1][1][0]
-        return [r for r in self.rows if needle in json.dumps(r["content"])]
+    conn = create_autospec(psycopg.AsyncConnection, instance=True)
+    conn.__aenter__.return_value = conn
+    conn.__aexit__.return_value = None
+    conn.cursor.return_value = cursor
+    return conn, seen
 
 
 @pytest.mark.asyncio
@@ -340,7 +353,7 @@ async def test_find_model_refs_checks_current_version_and_older_ref(
         # the owner's own doc
         {"workspace_id": WS_OWNER, "version_no": 4, "content": _referencer_doc([_shared_input(version_no=1)])},
     ]
-    conn = _ScanConn(rows)
+    conn, seen = _make_scan_conn(rows)
     monkeypatch.setattr(
         pool_mod, "get_db_connection", create_autospec(pool_mod.get_db_connection, return_value=conn)
     )
@@ -348,7 +361,7 @@ async def test_find_model_refs_checks_current_version_and_older_ref(
         workspace_id=WS_OWNER, entry_ids={"equity_value"}, before_version=5
     )
     assert list(out) == [WS_REF_A]
-    sql, params = conn.seen[0]
+    sql, params = seen[0]
     assert "doc_key = 'models'" in sql and "DISTINCT ON (workspace_id)" in sql
     assert params == (WS_OWNER,)
 
@@ -852,4 +865,79 @@ async def test_replay_after_sharing_revoked_delivers_valueless_text(
     [q] = store.questions(WS_REF_A)
     assert q["question"] == (
         "【模型】共用假设待复核：QZX 被投公司股权总价值 已更新到 v2；本模型仍引用 QZX v01"
+    )
+
+
+@pytest.mark.asyncio
+async def test_topic_workspace_without_ticker_receives_model_re_review(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A topic/sector reconciliation workspace (no stock ticker) still gets the re-review.
+
+    Provides the topic workspace's models row at the DB boundary so both the real
+    ``find_model_refs_to_owner`` scan and the real agenda write execute end to end.
+    """
+    import src.dalton.knowledge.profiles as profiles_mod
+    import src.server.database.pool as pool_mod
+
+    ws_topic = "aaaaaaaa-0000-4000-8000-000000000099"
+    store = _Store()
+    store.install(monkeypatch)
+
+    async def _profile_side_effect(workspace_id: str, *, conn: Any = None) -> str:
+        return profiles_mod.PROFILE_SECTOR if str(workspace_id) == ws_topic else "company"
+
+    profile_mock = create_autospec(
+        profiles_mod.resolve_workspace_profile, side_effect=_profile_side_effect
+    )
+    monkeypatch.setattr(svc_mod, "resolve_workspace_profile", profile_mock)
+
+    store.seed(WS_OWNER, "models", _owner_doc(("v1", 100)))
+    topic_input = {
+        **_shared_input(),
+        "own_value": 100.0,
+        "pair_id": "supply_demand_fy2027",
+        "side": "a",
+    }
+    topic_models_doc = {
+        "schema_version": 1,
+        "current": "v1",
+        "versions": [
+            {
+                "id": "v1",
+                "path": "model/topic-recon-v01.xlsx",
+                "created_at": "2026-11-02T12:00:00Z",
+                "reason": "initial topic reconciliation",
+                "shared_inputs": [topic_input],
+            }
+        ],
+    }
+    store.seed(ws_topic, "models", topic_models_doc)
+    store.seed(ws_topic, "agenda", _empty_agenda())
+
+    conn, seen = _make_scan_conn(
+        [
+            {"workspace_id": WS_OWNER, "version_no": 2, "content": _owner_doc(("v1", 100), ("v2", 125))},
+            {"workspace_id": ws_topic, "version_no": 1, "content": topic_models_doc},
+        ]
+    )
+    monkeypatch.setattr(
+        pool_mod, "get_db_connection", create_autospec(pool_mod.get_db_connection, return_value=conn)
+    )
+    _allow_write(monkeypatch)
+
+    res = await _publish("v2", 125, base_version=1)
+    assert res["ok"] is True, res
+    assert seen and "doc_key = 'models'" in seen[0][0]
+    assert any(call.args[0] == ws_topic for call in profile_mock.call_args_list)
+    assert [e["status"] for e in res["cross_unit_effects"]] == ["created"]
+    qs = store.questions(ws_topic)
+    assert len(qs) == 1
+    assert qs[0]["origin"] == "model"
+    assert qs[0]["question"] == (
+        "【模型】共用假设待复核：QZX 被投公司股权总价值 已更新到 v2，"
+        "取值由 100 USD_bn 到 125 USD_bn；本模型仍引用 QZX v01"
+    )
+    assert cross_unit.source_ref_key(qs[0]["source_ref"]) == (
+        WS_OWNER, "models", "2", "equity_value", "derived_from"
     )

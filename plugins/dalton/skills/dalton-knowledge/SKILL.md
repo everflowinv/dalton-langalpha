@@ -38,10 +38,11 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
   - `ref`：跨知识引用。`workspace_id` 填拥有方工作区 ID（目标已登记覆盖单元时可补 `unit_id`）；`doc_key` 填 models；`version_no` 填拥有方模型登记的知识版本号（`knowledge_read(doc="models")` 返回的版本号，与模型文件名里的 vNN 是两回事）；`entry_id` 填拥有方的 `shared_id`；`relation` 填 `assumes` 表示直接沿用，填 `derived_from` 表示换算后采用。
   - `cell`：本模型里放这个数的输入格。
   - `owner_label`：报告里显示的拥有方代码与模型文件版本，如 ABC v03。
-  - `owner_value`、`unit`、`period`：引用时拥有方的取值、单位与期间。
+  - `owner_value`、`unit`、`period`：引用时拥有方的取值、单位与期间；对账项（带 `pair_id`）的 `unit` 和 `period` 填换算后的单位和期间（与 `own_value` 对应）。
   - `own_value`：本模型实际取值。
   - `adopted`：`true` 表示采用拥有方的假设，按 `derived_from` 换算后继续采用也算 `true`；`false` 表示本模型另取了独立假设值，理由写在 `note`。
   - `note`：换算口径，或另取独立值（`adopted` 为 `false`）的理由，一句话。
+  - 对账对字段（可选）：`pair_id`（小写字母、数字、下划线，同一条经济关系的各项共用同一编号；对账项填换算后的 `own_value`、`unit` 和 `period`）、`side`（位置 `models.versions[].shared_inputs[].side`：`a` 或 `b`，标出属于对账对哪一侧；仅两项时可省略）、`tolerance`（容许差额，与 `own_value` 同单位，大于等于 0；省略时按较大一侧的 0.5% 计）。
 - **关联议程**：写入模型共用假设的待复核问题时，`agenda.open_questions[].origin` 填 `model`（拥有方模型改版后，本模型复核是否继续采用）。
 - **`prior_forecast_check`**：业绩更新时的事后对账，核对上一版模型对刚披露期间的预测与实际值，结构为 `{period, prior_version, items[]}`（三项均必填，`prior_version` 填上一版本的 id，如 v1）。`items[]` 每项必填 `name`、`forecast`（上一版预测）、`actual`；按需填写 `consensus`（财报前一致预期）、`unit`，以及 `closer`（位置 `models.versions[].prior_forecast_check.items[].closer`）：`house` 表示本方模型更接近实际，`consensus` 表示一致预期更接近，`tie` 表示一样接近。
 

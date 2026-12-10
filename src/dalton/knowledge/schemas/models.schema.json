@@ -3,9 +3,9 @@
   "type": "object", "additionalProperties": false,
   "properties": {
     "schema_version": {"const": 1},
-    "current": {"type": "string", "description": "当前版本 id，如 v12"},
+    "current": {"$ref": "#/$defs/modelVersionId", "description": "当前版本 id，如 v12"},
     "versions": {"type": "array", "description": "只追加", "items": {"type": "object", "additionalProperties": false,
-      "properties": {"id": {"type": "string", "pattern": "^v\\d+$"}, "path": {"type": "string", "pattern": "^model/.+\\.xlsx$"},
+      "properties": {"id": {"$ref": "#/$defs/modelVersionId"}, "path": {"type": "string", "pattern": "^model/.+\\.xlsx$"},
                      "sha256": {"type": "string", "description": "服务端读文件计算"}, "created_at": {"$ref": "common#/$defs/isoTime"},
                      "reason": {"type": "string"}, "recalculated": {"type": "boolean", "description": "是否已跑 xlsx skill 的 recalc.py"},
                      "actuals_through": {"type": "object", "additionalProperties": false, "description": "模型已落格的实际财报截止期间",
@@ -15,7 +15,7 @@
                        "properties": {"name": {"type": "string"}, "cell": {"type": "string"}, "value": {"type": "number"}, "unit": {"$ref": "common#/$defs/unit"}, "period": {"$ref": "common#/$defs/period"},
                                       "kind": {"enum": ["output","driver"], "description": "output=结果类（收入、经营利润、EPS、每股价值等）；driver=驱动假设。省略时按 output 读取"},
                                       "basis": {"type": "string", "description": "口径，如 GAAP、Non-GAAP、公司披露、估算"},
-                                      "shared_id": {"type": "string", "pattern": "^[a-z0-9_]{1,64}$", "description": "共用输出 id（小写字母、数字、下划线）：其他模型通过 shared_inputs[].ref.entry_id 引用这个数"}},
+                                      "shared_id": {"$ref": "#/$defs/sharedIdentifier", "description": "共用输出 id（小写字母、数字、下划线）：其他模型通过 shared_inputs[].ref.entry_id 引用这个数"}},
                        "required": ["name","cell"]}},
                      "shared_inputs": {"type": "array", "description": "本模型引用的其他模型的共用输出", "items": {"type": "object", "additionalProperties": false,
                        "properties": {"name": {"type": "string"}, "cell": {"type": "string", "description": "本模型里放这个数的输入格"},
@@ -24,11 +24,14 @@
                                       "owner_value": {"type": "number"}, "unit": {"$ref": "common#/$defs/unit"}, "period": {"$ref": "common#/$defs/period"},
                                       "own_value": {"type": "number", "description": "本模型实际取值"},
                                       "adopted": {"type": "boolean", "description": "true=采用拥有方的假设（含按 derived_from 换算后继续采用）；false=本模型另取了独立假设值，理由写在 note"},
-                                      "note": {"type": "string", "description": "换算口径，或另取独立值（adopted=false）的理由（一句话）"}},
+                                      "note": {"type": "string", "description": "换算口径，或另取独立值（adopted=false）的理由（一句话）"},
+                                      "pair_id": {"$ref": "#/$defs/sharedIdentifier", "description": "对账对的编号（小写字母、数字、下划线，同一份模型里自定）：相同 pair_id 的各项描述同一条经济关系，换算到同一口径后应当相等"},
+                                      "side": {"enum": ["a","b"], "description": "这一项属于对账对的哪一侧（a 或 b）；每侧可有一项或多项，仅两项时可省略"},
+                                      "tolerance": {"type": "number", "minimum": 0, "description": "容许的差额（与 own_value 同单位，大于等于 0）；同一对里取各项的最大值，省略时按该对较大一侧的 0.5% 计"}},
                        "required": ["name","ref"]}},
                      "prior_forecast_check": {"type": "object", "additionalProperties": false, "description": "业绩更新时的事后对账：核对上一版模型对刚披露期间的预测与实际值",
                        "properties": {"period": {"anyOf": [{"$ref": "common#/$defs/period"}, {"type": "string", "pattern": "^(?:FY(?:\\d{2}|\\d{4})Q[1-4]|[1-4]QFY(?:\\d{2}|\\d{4}))$"}]},
-                                      "prior_version": {"type": "string", "pattern": "^v\\d+$"},
+                                      "prior_version": {"$ref": "#/$defs/modelVersionId"},
                                       "items": {"type": "array", "items": {"type": "object", "additionalProperties": false,
                                         "properties": {"name": {"type": "string"}, "forecast": {"type": "number"}, "consensus": {"type": "number"}, "actual": {"type": "number"},
                                                        "unit": {"$ref": "common#/$defs/unit"}, "closer": {"enum": ["house","consensus","tie"], "description": "谁更接近实际：house=本方模型，consensus=一致预期，tie=一样接近"}},
@@ -36,5 +39,9 @@
                        "required": ["period","prior_version","items"]}},
       "required": ["id","path","created_at","reason"]}}
   },
-  "required": ["schema_version","versions"]
+  "required": ["schema_version","versions"],
+  "$defs": {
+    "modelVersionId": {"type": "string", "pattern": "^v[0-9]+(?!\\n)$"},
+    "sharedIdentifier": {"type": "string", "pattern": "^[a-z0-9_]{1,64}$"}
+  }
 }
