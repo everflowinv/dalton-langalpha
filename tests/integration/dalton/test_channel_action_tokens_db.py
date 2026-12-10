@@ -181,6 +181,13 @@ async def pg_b3_env(
     monkeypatch.setattr(cg_db, "check_team_member_status_live", roster_mock)
     monkeypatch.setattr(cat, "check_team_member_status_live", roster_mock)
     monkeypatch.setattr(wx_db, "check_team_member_status_live", roster_mock)
+    # Interrupt runtime switches come from environment variables; start every test at the defaults.
+    for env in (
+        "DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED",
+        "DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED",
+        "DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED",
+    ):
+        monkeypatch.delenv(env, raising=False)
 
     epoch: int | None = None
     pool_opened = False
@@ -197,18 +204,7 @@ async def pg_b3_env(
                 )
                 # Ensure pgcrypto is available for real pgp_sym_encrypt / pgp_sym_decrypt
                 await cur.execute("CREATE EXTENSION IF NOT EXISTS pgcrypto")
-                # Reset runtime barrier & weixin config, and expire any stale prior lease
-                await cur.execute(
-                    """
-                    INSERT INTO dalton_channel_interrupt_runtime_config (singleton_id)
-                    VALUES (1)
-                    ON CONFLICT (singleton_id) DO UPDATE SET
-                        interactive_actions_enabled = TRUE,
-                        interrupt_ledger_enabled = TRUE,
-                        bt2_link_recovery_enabled = TRUE,
-                        updated_at = NOW()
-                    """
-                )
+                # Reset weixin config, and expire any stale prior lease
                 await cur.execute(
                     """
                     INSERT INTO dalton_channel_weixin_config (singleton_id, enabled, allow_external)
@@ -301,8 +297,6 @@ async def pg_b3_env(
     finally:
         # Always reset concurrency hooks, release gateway lease, clean up rows, and close pool
         cat._after_preview_hook = None
-        cat._before_7b0_lock_hook = None
-        cat._after_7b0_lock_hook = None
         cat._after_7a_inbound_lock_hook = None
         cat._before_7b2_lock_hook = None
         cat._after_7b2_lock_hook = None
@@ -378,16 +372,6 @@ async def pg_b3_env(
                             (ws_id,),
                         )
                         await cur.execute("DELETE FROM users WHERE user_id = %s", (uid,))
-                        await cur.execute(
-                            """
-                            UPDATE dalton_channel_interrupt_runtime_config
-                            SET interactive_actions_enabled = TRUE,
-                                interrupt_ledger_enabled = TRUE,
-                                bt2_link_recovery_enabled = TRUE,
-                                updated_at = NOW()
-                            WHERE singleton_id = 1
-                            """
-                        )
         finally:
             await local_pool.close()
 
@@ -615,15 +599,9 @@ async def test_d058_real_db_upgrade_downgrade_roundtrip_and_constraints(pg_b3_en
             )
             assert {r["indexname"] for r in await cur.fetchall()} == set(expected_indexes)
 
-            # CHECK 1: runtime_config forbids ledger=FALSE & interactive=TRUE
-            with pytest.raises(psycopg.errors.CheckViolation):
-                await cur.execute(
-                    """
-                    UPDATE dalton_channel_interrupt_runtime_config
-                    SET interrupt_ledger_enabled = FALSE, interactive_actions_enabled = TRUE
-                    WHERE singleton_id = 1
-                    """
-                )
+            # d078 drops the runtime-config table; the switches come from environment variables
+            await cur.execute("SELECT to_regclass('public.dalton_channel_interrupt_runtime_config') AS rc")
+            assert (await cur.fetchone())["rc"] is None
 
             # CHECK 2: send_in_flight requires send_attempt_started_at NOT NULL
             with pytest.raises(psycopg.errors.CheckViolation):
@@ -1994,359 +1972,13 @@ async def test_pg_interleaving_10_weixin_ack_claim_text_recovery_with_backfill_w
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("i6_format", ["bt2_files", "legacy_links"])
-async def test_pg_interleaving_11_cross_worker_7b0_for_share_with_i6_files_and_drain_barrier_repeatable_read(
-    pg_b3_env, monkeypatch: pytest.MonkeyPatch, i6_format: str
-) -> None:
-    """Interleaving ⑪ (both BT2 file-carrying I-6 AND legacy-format ``deliverables-links:<run_id>``):
-    1. Contrast Path A button-only toggle (does NOT expire tokens or flip BT2).
-    2. Prove via ``pg_stat_activity`` + ``pg_locks`` (``wait_event_type = 'Lock'``) that
-       ``enter_interrupt_drain_mode`` (``7b-0 FOR UPDATE``) genuinely WAITS for the in-flight
-       I-6 holding ``7b-0 FOR SHARE``.
-    3. Verify post-drain I-6 is blocked (``bt2_drain_disabled`` with ZERO rows inserted for
-       parent / legacy links) and §5.4 ``REPEATABLE READ`` counts drop to ``(0, 0)`` after drain."""
-    pool, uid, tid, epoch = pg_b3_env["pool"], pg_b3_env["uid"], pg_b3_env["tid"], pg_b3_env["epoch"]
-    pfx = pg_b3_env["prefix"]
-    scope = f"dm:{pg_b3_env['feishu_puid']}"
-    mid = f"{pfx}_m11_{i6_format}"
-    run_id = f"run-11-{i6_format}"
-    int_id = f"int-11-{i6_format}"
-    action_req = {"type": "ask_user_question", "question": "Proceed?"}
-    _patch_live_checkpoint(monkeypatch, interrupt_id=int_id, action_req=action_req)
-    await _seed_session_and_inbound(
-        pool, platform="feishu", message_id=mid, uid=uid, scope_key=scope,
-        chat_address="feishu:@me", tid=tid, run_id=run_id, interrupt_id=int_id,
-    )
-
-    # 1) Contrast Path A: toggle interactive_actions_enabled=False -> preserves bound token & BT2=True
-    minted = await cat.mint_channel_action_token(
-        platform="feishu", dalton_user_id=uid, initiator_platform_user_id=pg_b3_env["feishu_puid"],
-        origin_chat_type="dm", origin_chat_address="feishu:@me", origin_scope_key=scope,
-        session_generation=1, thread_id=tid, run_id=run_id, interrupt_id=int_id,
-        interrupt_value={"kind": "ask_user_question", "action_requests": [action_req]},
-        gateway_epoch=epoch,
-    )
-    await cat.bind_channel_action_card(
-        approval_nonce=minted["approval_nonce"], phase="prepare_send", gateway_epoch=epoch
-    )
-    await cat.bind_channel_action_card(
-        approval_nonce=minted["approval_nonce"], phase="confirm_bound",
-        card_channel_id="oc_dm_11", card_message_id=f"om_card_11_{i6_format}", gateway_epoch=epoch,
-    )
-    btn_off = await cat.set_interrupt_runtime_config(interactive_actions_enabled=False)
-    assert btn_off["interactive_actions_enabled"] is False
-    assert btn_off["interrupt_ledger_enabled"] is True
-    assert btn_off["bt2_link_recovery_enabled"] is True
-    assert btn_off["expired_bound_tokens"] == 0
-    await cat.set_interrupt_runtime_config(interactive_actions_enabled=True)
-
-    # 2) Pre-drain I-6 #1 acquires 7b-0 FOR SHARE and pauses WHILE HOLDING IT!
-    holding_share = asyncio.Event()
-    release_share = asyncio.Event()
-    first_i6 = True
-    expected_hook_op = "i6_files" if i6_format == "bt2_files" else "i6_links_legacy"
-
-    async def _after_7b0_hook(op: str) -> None:
-        nonlocal first_i6
-        if op == expected_hook_op and first_i6:
-            first_i6 = False
-            holding_share.set()
-            await asyncio.wait_for(release_share.wait(), timeout=_SYNC_TIMEOUT)
-
-    cat._after_7b0_lock_hook = _after_7b0_hook
-
-    if i6_format == "bt2_files":
-        pre_key = f"tool:{run_id}:{pfx}_pre"
-        i6_pre_task = asyncio.create_task(
-            cg_db.authorize_and_claim_delivery(
-                delivery_key=pre_key,
-                kind="agent_send",
-                user_id=uid,
-                thread_id=tid,
-                run_id=run_id,
-                target="feishu:@me",
-                requested_files=[{"workspace_id": pg_b3_env["ws_id"], "path": "pre.pdf"}],
-                gateway_epoch=epoch,
-                require_gateway_epoch=True,
-            )
-        )
-    else:
-        # Legacy-format deliverables-links:<run_id> without any new BT2 fields
-        pre_key = f"deliverables-links:{run_id}-{pfx}-pre"
-        i6_pre_task = asyncio.create_task(
-            cg_db.authorize_and_claim_delivery(
-                delivery_key=pre_key,
-                kind="fallback",
-                user_id=uid,
-                thread_id=tid,
-                run_id=run_id,
-                gateway_epoch=epoch,
-                require_gateway_epoch=True,
-            )
-        )
-
-    try:
-        await asyncio.wait_for(holding_share.wait(), timeout=_SYNC_TIMEOUT)
-        # Start enter_interrupt_drain_mode (7b-0 FOR UPDATE) while I-6 #1 holds 7b-0 FOR SHARE!
-        drain_task = asyncio.create_task(cat.enter_interrupt_drain_mode())
-        # Poll pg_stat_activity + pg_locks on a separate connection to PROVE drain is waiting on 7b-0 Lock!
-        lock_wait_row = await _wait_for_pg_lock_wait(
-            pool, "%dalton_channel_interrupt_runtime_config%"
-        )
-        assert lock_wait_row["wait_event_type"] == "Lock"
-        assert not drain_task.done(), (
-            "enter_interrupt_drain_mode MUST block while I-6 holds 7b-0 FOR SHARE"
-        )
-    finally:
-        release_share.set()
-
-    i6_pre, drain_res = await asyncio.wait_for(
-        asyncio.gather(i6_pre_task, drain_task), timeout=_SYNC_TIMEOUT
-    )
-    cat._after_7b0_lock_hook = None
-
-    assert i6_pre["claim_status"] == "claimed"
-    assert drain_res["interactive_actions_enabled"] is False
-    assert drain_res["interrupt_ledger_enabled"] is False
-    assert drain_res["bt2_link_recovery_enabled"] is False
-    assert drain_res["expired_bound_tokens"] >= 1
-
-    # 3) Post-drain I-6 #2 blocked by bt2_link_recovery_enabled = FALSE with ZERO new parent rows!
-    if i6_format == "bt2_files":
-        assert i6_pre["bt2_enrolled"] is True
-        post_key = f"tool:{run_id}:{pfx}_post"
-        i6_post = await cg_db.authorize_and_claim_delivery(
-            delivery_key=post_key,
-            kind="agent_send",
-            user_id=uid,
-            thread_id=tid,
-            run_id=run_id,
-            target="feishu:@me",
-            requested_files=[{"workspace_id": pg_b3_env["ws_id"], "path": "post.pdf"}],
-            gateway_epoch=epoch,
-            require_gateway_epoch=True,
-        )
-        assert i6_post["claim_status"] == "claimed"
-        assert i6_post["bt2_enrolled"] is False
-
-        denied_parent_key = f"deliverables-links:{post_key}"
-        denied_p = await cg_db.authorize_and_claim_delivery(
-            delivery_key=denied_parent_key,
-            kind="fallback",
-            source_delivery_key=post_key,
-            gateway_epoch=epoch,
-            require_gateway_epoch=True,
-        )
-        assert denied_p["claim_status"] == "denied"
-        assert denied_p["code"] == "bt2_drain_disabled"
-    else:
-        # Verify pre-drain legacy row stayed legacy (bt2_enrolled=FALSE, claim_attempt_id=NULL, lease=NULL)
-        async with pool.connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    SELECT bt2_enrolled, claim_attempt_id, claim_lease_expires_at
-                    FROM dalton_channel_deliveries
-                    WHERE delivery_key = %s
-                    """,
-                    (pre_key,),
-                )
-                pre_row = await cur.fetchone()
-                assert pre_row is not None
-                assert pre_row["bt2_enrolled"] is False
-                assert pre_row["claim_attempt_id"] is None
-                assert pre_row["claim_lease_expires_at"] is None
-
-        denied_parent_key = f"deliverables-links:{run_id}-{pfx}-post"
-        denied_p = await cg_db.authorize_and_claim_delivery(
-            delivery_key=denied_parent_key,
-            kind="fallback",
-            user_id=uid,
-            thread_id=tid,
-            run_id=run_id,
-            gateway_epoch=epoch,
-            require_gateway_epoch=True,
-        )
-        assert denied_p["claim_status"] == "denied"
-        assert denied_p["status"] == "failed"
-        assert denied_p["code"] == "bt2_drain_disabled"
-
-    # Verify ZERO rows were inserted for the post-drain denied parent key
-    async with pool.connection() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "SELECT 1 FROM dalton_channel_deliveries WHERE delivery_key = %s",
-                (denied_parent_key,),
-            )
-            assert await cur.fetchone() is None
-
-    async def _run_repeatable_read_counts() -> tuple[int, int]:
-        async with pool.connection() as conn:
-            async with conn.transaction():
-                async with conn.cursor() as cur:
-                    await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                    await cur.execute(
-                        """
-                        SELECT interactive_actions_enabled,
-                               interrupt_ledger_enabled,
-                               bt2_link_recovery_enabled
-                        FROM dalton_channel_interrupt_runtime_config
-                        WHERE singleton_id = 1
-                        FOR SHARE
-                        """
-                    )
-                    cfg = await cur.fetchone()
-                    assert cfg["interactive_actions_enabled"] is False
-                    assert cfg["interrupt_ledger_enabled"] is False
-                    assert cfg["bt2_link_recovery_enabled"] is False
-                    await cur.execute(
-                        """
-                        SELECT
-                            (
-                                SELECT count(*)
-                                FROM dalton_channel_interrupt_resumes
-                                WHERE thread_id = %s::uuid
-                                  AND requires_gateway_ack = TRUE
-                                  AND (
-                                      resume_status = 'pending_dispatch'
-                                      OR (resume_status = 'admitted' AND run_consumed_at IS NULL)
-                                      OR channel_ack_at IS NULL
-                                  )
-                            )
-                            +
-                            (
-                                SELECT count(*)
-                                FROM dalton_channel_action_tokens
-                                WHERE thread_id = %s::uuid
-                                  AND token_role IN ('direct', 'gate')
-                                  AND (
-                                      bind_status IN ('pending_bind', 'send_in_flight', 'send_unknown')
-                                      OR late_patch_status = 'pending'
-                                  )
-                            ) AS remaining_drain_items,
-                            (
-                                SELECT count(*)
-                                FROM dalton_channel_deliveries src
-                                WHERE src.user_id = %s
-                                  AND (
-                                      (
-                                          src.delivery_key LIKE 'deliverables-links:%%'
-                                          AND src.delivery_key NOT LIKE 'deliverables-links:%%:item:%%'
-                                          AND (
-                                              src.status IN ('in_flight', 'partial', 'unknown')
-                                              OR (
-                                                  src.status = 'failed'
-                                                  AND COALESCE(src.error_code, '') NOT IN (
-                                                      'not_allowed',
-                                                      'max_attempts_exceeded',
-                                                      'skipped_platform_disabled'
-                                                  )
-                                              )
-                                          )
-                                      )
-                                      OR (
-                                          src.bt2_enrolled = TRUE
-                                          AND src.delivery_key NOT LIKE 'deliverables-links:%%'
-                                          AND src.deliverable_manifest IS NOT NULL
-                                          AND jsonb_typeof(src.deliverable_manifest) = 'array'
-                                          AND jsonb_array_length(src.deliverable_manifest) > 0
-                                          AND NOT EXISTS (
-                                              SELECT 1
-                                              FROM dalton_channel_deliveries p
-                                              WHERE p.delivery_key = CASE
-                                                  WHEN src.delivery_key LIKE 'deliverables:%%'
-                                                  THEN 'deliverables-links:' || substr(src.delivery_key, 14)
-                                                  ELSE 'deliverables-links:' || src.delivery_key
-                                              END
-                                          )
-                                          AND (
-                                              src.status = 'in_flight'
-                                              OR (
-                                                  (
-                                                      src.status IN ('sent', 'partial', 'unknown')
-                                                      OR (
-                                                          src.status = 'failed'
-                                                          AND COALESCE(src.error_code, '') NOT IN (
-                                                              'not_allowed',
-                                                              'max_attempts_exceeded',
-                                                              'skipped_platform_disabled'
-                                                          )
-                                                      )
-                                                  )
-                                                  AND EXISTS (
-                                                      SELECT 1
-                                                      FROM jsonb_array_elements(src.deliverable_manifest) m
-                                                      WHERE NOT EXISTS (
-                                                          SELECT 1
-                                                          FROM jsonb_array_elements(COALESCE(src.files_status, '[]'::jsonb)) fs
-                                                          WHERE COALESCE(fs->>'workspace_id', '') = COALESCE(m->>'workspace_id', '')
-                                                            AND fs->>'path' = m->>'path'
-                                                            AND (
-                                                                fs->>'status' IN ('sent', 'linked')
-                                                                OR (
-                                                                    fs->>'status' = 'failed'
-                                                                    AND COALESCE(fs->>'reason', '') IN (
-                                                                        'not_allowed',
-                                                                        'max_attempts_exceeded',
-                                                                        'skipped_platform_disabled'
-                                                                    )
-                                                                )
-                                                            )
-                                                      )
-                                                  )
-                                              )
-                                          )
-                                      )
-                                  )
-                            ) AS pending_link_recoveries
-                        """,
-                        (tid, tid, uid),
-                    )
-                    counts = await cur.fetchone()
-                    return int(counts["remaining_drain_items"]), int(counts["pending_link_recoveries"])
-
-    # 4) Verify counts are > 0 BEFORE draining
-    rem_before, bt2_before = await _run_repeatable_read_counts()
-    assert rem_before >= 1, f"Expected remaining_drain_items >= 1 for late_patch token, got {rem_before}"
-    assert bt2_before >= 1, f"Expected pending_link_recoveries >= 1 for pre-drain row, got {bt2_before}"
-
-    # 5) Settle the expired late-patch token AND the pre-drain delivery -> counts MUST drop to 0 / 0!
-    await cat.ack_channel_interrupt_resume(
-        late_card_results=[{"token_hash": minted["token_hash"], "patch_status": "patched"}],
-        gateway_epoch=epoch,
-    )
-    if i6_format == "bt2_files":
-        await cg_db.update_delivery_progress(
-            delivery_key=pre_key,
-            status="sent",
-            delivery_attempt=i6_pre["delivery_attempt"],
-            claim_attempt_id=i6_pre["claim_attempt_id"],
-            files_status=[{"workspace_id": pg_b3_env["ws_id"], "path": "pre.pdf", "status": "sent"}],
-            gateway_epoch=epoch,
-            require_gateway_epoch=True,
-        )
-    else:
-        await cg_db.update_delivery_progress(
-            delivery_key=pre_key,
-            status="sent",
-            delivery_attempt=i6_pre["delivery_attempt"],
-            gateway_epoch=epoch,
-            require_gateway_epoch=True,
-        )
-
-    rem_after, bt2_after = await _run_repeatable_read_counts()
-    assert rem_after == 0, f"Expected remaining_drain_items == 0 after drain, got {rem_after}"
-    assert bt2_after == 0, f"Expected pending_link_recoveries == 0 after drain, got {bt2_after}"
-
-
-@pytest.mark.asyncio
 async def test_pg_r4_item1_drain_zero_then_legacy_replay_terminal_parent_keeps_zero(
-    pg_b3_env,
+    pg_b3_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """r4 Item 1 (real PG):
     1) Pre-drain legacy ``deliverables-links:<run_id>`` fails terminally with ``not_allowed``
        (``bt2_enrolled = FALSE``);
-    2) Enter 3-switch drain mode and verify §5.4 ``REPEATABLE READ`` counts are ``0 / 0``;
+    2) Switch BT2 link recovery off (environment variable) and verify §5.4 ``REPEATABLE READ`` counts are ``0 / 0``;
     3) Replay the SAME ``deliverables-links:<run_id>`` using legacy-format I-6 (production
        fields, no BT2 args) -> MUST return existing terminal state, leave the DB row and
        ``delivery_attempt`` untouched, and keep ``pending_link_recoveries == 0``."""
@@ -2401,25 +2033,15 @@ async def test_pg_r4_item1_drain_zero_then_legacy_replay_terminal_parent_keeps_z
         require_gateway_epoch=True,
     )
 
-    # 2) Close drain barrier and verify REPEATABLE READ count is 0
-    drain_res = await cat.enter_interrupt_drain_mode()
-    assert drain_res["bt2_link_recovery_enabled"] is False
+    # 2) Switch BT2 link recovery off and verify REPEATABLE READ count is 0
+    monkeypatch.setenv("DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED", "false")
+    assert cat.read_interrupt_runtime_flags()["bt2_link_recovery_enabled"] is False
 
     async def _count_unsettled_bt2() -> int:
         async with pool.connection() as conn:
             async with conn.transaction():
                 async with conn.cursor() as cur:
                     await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                    await cur.execute(
-                        """
-                        SELECT bt2_link_recovery_enabled
-                        FROM dalton_channel_interrupt_runtime_config
-                        WHERE singleton_id = 1
-                        FOR SHARE
-                        """
-                    )
-                    cfg = await cur.fetchone()
-                    assert cfg is not None and cfg["bt2_link_recovery_enabled"] is False
                     await cur.execute(
                         """
                         SELECT count(*) AS cnt

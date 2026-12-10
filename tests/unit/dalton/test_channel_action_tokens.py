@@ -63,13 +63,12 @@ class _InMemoryBatch3DB:
 
     def __init__(self) -> None:
         self.now = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
+        # Interrupt runtime switches (deployment environment variables in production;
+        # ``_install_db`` routes the settings readers to this dict).
         self.runtime_config: dict[str, Any] = {
-            "singleton_id": 1,
             "interactive_actions_enabled": True,
             "interrupt_ledger_enabled": True,
             "bt2_link_recovery_enabled": True,
-            "config_revision": 1,
-            "updated_at": self.now,
         }
         self.tokens: dict[str, dict[str, Any]] = {}
         self.resumes: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -94,7 +93,6 @@ class _InMemoryBatch3DB:
         self.sql_log: list[str] = []
 
     _STATE_ATTRS: tuple[str, ...] = (
-        "runtime_config",
         "tokens",
         "resumes",
         "deliveries",
@@ -198,29 +196,6 @@ class _FakeCursorState:
                 "expires_at": self.db.now + timedelta(seconds=60),
                 "db_now": self.db.now,
             }
-            return
-
-        # --- runtime config (7b-0) ---
-        if "FROM DALTON_CHANNEL_INTERRUPT_RUNTIME_CONFIG" in norm:
-            self._one = dict(self.db.runtime_config)
-            return
-        if "INSERT INTO DALTON_CHANNEL_INTERRUPT_RUNTIME_CONFIG" in norm:
-            return
-        if "UPDATE DALTON_CHANNEL_INTERRUPT_RUNTIME_CONFIG" in norm:
-            if "INTERACTIVE_ACTIONS_ENABLED = FALSE" in norm and "BT2_LINK_RECOVERY_ENABLED = FALSE" in norm:
-                self.db.runtime_config["interactive_actions_enabled"] = False
-                self.db.runtime_config["interrupt_ledger_enabled"] = False
-                self.db.runtime_config["bt2_link_recovery_enabled"] = False
-            elif len(p) == 1:
-                self.db.runtime_config["interactive_actions_enabled"] = bool(p[0])
-            else:
-                self.db.runtime_config["interactive_actions_enabled"] = bool(p[0])
-                self.db.runtime_config["interrupt_ledger_enabled"] = bool(p[1])
-                self.db.runtime_config["bt2_link_recovery_enabled"] = bool(p[2])
-            self.db.runtime_config["config_revision"] += 1
-            self.db.runtime_config["updated_at"] = self.db.now
-            self._one = dict(self.db.runtime_config)
-            self.rowcount = 1
             return
 
         # --- weixin config ---
@@ -1458,6 +1433,19 @@ def _install_db(
     monkeypatch.setattr(cg_db, "check_team_member_status_live", roster_mock)
     monkeypatch.setattr(cat, "check_team_member_status_live", roster_mock)
 
+    for name, key in (
+        ("is_channel_interactive_actions_enabled", "interactive_actions_enabled"),
+        ("is_channel_interrupt_ledger_enabled", "interrupt_ledger_enabled"),
+        ("is_channel_bt2_link_recovery_enabled", "bt2_link_recovery_enabled"),
+    ):
+        monkeypatch.setattr(
+            cat,
+            name,
+            create_autospec(
+                getattr(cat, name), side_effect=lambda key=key: bool(db.runtime_config[key])
+            ),
+        )
+
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "true")
@@ -1596,24 +1584,57 @@ def test_d058_alembic_offline_sql_upgrade_and_downgrade() -> None:
         assert f"DROP TABLE IF EXISTS {tbl}" in down.stdout
 
 
-@pytest.mark.asyncio
-async def test_runtime_barrier_db_resolution(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    db = _InMemoryBatch3DB()
-    _install_db(monkeypatch, db)
+def test_d078_drops_runtime_config_table() -> None:
+    up = subprocess.run(
+        [sys.executable, "-m", "alembic", "-c", "src/dalton/alembic.ini", "upgrade", "d077:d078", "--sql"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert up.returncode == 0, f"alembic upgrade --sql failed:\n{up.stderr}"
+    assert "DROP TABLE IF EXISTS dalton_channel_interrupt_runtime_config" in up.stdout
 
-    eff = await cat.read_effective_interrupt_runtime_config_in_tx(db.cursor())
-    assert eff["interactive_actions_enabled"] is True
-    assert eff["interrupt_ledger_enabled"] is True
-    assert eff["bt2_link_recovery_enabled"] is True
+    down = subprocess.run(
+        [sys.executable, "-m", "alembic", "-c", "src/dalton/alembic.ini", "downgrade", "d078:d077", "--sql"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert down.returncode == 0, f"alembic downgrade --sql failed:\n{down.stderr}"
+    assert "CREATE TABLE IF NOT EXISTS dalton_channel_interrupt_runtime_config" in down.stdout
+    assert "INSERT INTO dalton_channel_interrupt_runtime_config (singleton_id)" in down.stdout
 
-    # DB ledger=false forces interactive=false even when DB interactive=true
-    db.runtime_config["interrupt_ledger_enabled"] = False
-    eff2 = await cat.read_effective_interrupt_runtime_config_in_tx(db.cursor())
-    assert eff2["interrupt_ledger_enabled"] is False
-    assert eff2["interactive_actions_enabled"] is False
-    assert eff2["bt2_link_recovery_enabled"] is True
+
+def test_interrupt_runtime_flags_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for env in (
+        "DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED",
+        "DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED",
+        "DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED",
+    ):
+        monkeypatch.delenv(env, raising=False)
+    assert cat.read_interrupt_runtime_flags() == {
+        "interactive_actions_enabled": True,
+        "interrupt_ledger_enabled": True,
+        "bt2_link_recovery_enabled": True,
+    }
+
+    monkeypatch.setenv("DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED", "false")
+    assert cat.read_interrupt_runtime_flags()["interactive_actions_enabled"] is False
+    assert cat.read_interrupt_runtime_flags()["interrupt_ledger_enabled"] is True
+
+    # Buttons need the ledger: ledger off forces buttons off.
+    monkeypatch.setenv("DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED", "false")
+    monkeypatch.setenv("DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED", "false")
+    assert cat.read_interrupt_runtime_flags() == {
+        "interactive_actions_enabled": False,
+        "interrupt_ledger_enabled": False,
+        "bt2_link_recovery_enabled": False,
+    }
 
 
 # ===========================================================================
@@ -1823,12 +1844,12 @@ async def test_platform_allowlist_and_capability_gate_before_epoch(
 
 
 # ===========================================================================
-# STEP 2 REQUIRED TEST: Button-Only Toggle vs 3-Switch Drain Separation
+# STEP 2 REQUIRED TEST: Button-Only Switch vs All Switches Off
 # ===========================================================================
 
 
 @pytest.mark.asyncio
-async def test_button_only_toggle_vs_three_switch_drain_separation(
+async def test_button_only_switch_vs_all_switches_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db = _InMemoryBatch3DB()
@@ -1882,12 +1903,8 @@ async def test_button_only_toggle_vs_three_switch_drain_separation(
         gateway_epoch=1,
     )
 
-    # Path A: turn OFF interactive_actions_enabled ONLY -> token & BT2 stay untouched!
-    res_a = await cat.set_interrupt_runtime_config(interactive_actions_enabled=False)
-    assert res_a["mode"] == "config_update"
-    assert res_a["interactive_actions_enabled"] is False
-    assert res_a["interrupt_ledger_enabled"] is True
-    assert res_a["bt2_link_recovery_enabled"] is True
+    # Buttons switched off only -> token & BT2 stay untouched
+    db.runtime_config["interactive_actions_enabled"] = False
     assert db.tokens[th]["consumed_at"] is None
     assert db.tokens[th]["late_patch_status"] is None
 
@@ -1967,17 +1984,11 @@ async def test_button_only_toggle_vs_three_switch_drain_separation(
         "apps": {"feishu": {"agent_messages": {"enabled": True, "allowed": ["feishu:@me"]}}},
     }
 
-    # Path B: enter_interrupt_drain_mode -> sets all 3 switches FALSE & expires bound token to late_patch=pending
-    res_b = await cat.enter_interrupt_drain_mode()
-    assert res_b["mode"] == "drain"
-    assert res_b["interactive_actions_enabled"] is False
-    assert res_b["interrupt_ledger_enabled"] is False
-    assert res_b["bt2_link_recovery_enabled"] is False
-    assert res_b["expired_bound_tokens"] == 1
-    assert db.tokens[th]["consumed_via"] == "expired"
-    assert db.tokens[th]["late_patch_status"] == "pending"
+    # All three switches off (environment variables)
+    db.runtime_config["interrupt_ledger_enabled"] = False
+    db.runtime_config["bt2_link_recovery_enabled"] = False
 
-    # claim-text during drain returns fallback_direct_dispatch and leaves inbound 'pending'
+    # claim-text with the ledger off returns fallback_direct_dispatch and leaves inbound 'pending'
     db.inbounds[("feishu", "om_text_1")] = {
         "platform": "feishu",
         "message_id": "om_text_1",
@@ -2020,7 +2031,7 @@ async def test_button_only_toggle_vs_three_switch_drain_separation(
     assert denied_new["code"] == "bt2_drain_disabled"
     assert "deliverables-links:tool:run-post:c1" not in db.deliveries
 
-    # Pre-barrier bt2_enrolled=True source IS still allowed to build its parent during drain!
+    # An already enrolled (bt2_enrolled=True) source can still build its parent
     allowed_pre = await cg_db.authorize_and_claim_delivery(
         delivery_key="deliverables-links:tool:run-pre:c1",
         kind="fallback",
@@ -2307,8 +2318,10 @@ async def test_late_bind_b_and_two_drain_edge_cases(
     )
     assert db.tokens[m3["token_hash"]]["bind_status"] == "send_unknown"
 
-    # Enter 3-switch drain mode
-    await cat.enter_interrupt_drain_mode()
+    # All three switches off (environment variables)
+    db.runtime_config["interactive_actions_enabled"] = False
+    db.runtime_config["interrupt_ledger_enabled"] = False
+    db.runtime_config["bt2_link_recovery_enabled"] = False
 
     # Drain Edge Case #1: Discord send_unknown gate card clicked during drain -> Branch 3 self-heal + late_patch_status='pending'
     with pytest.raises(HTTPException) as exc_gate:
@@ -2813,70 +2826,19 @@ async def test_bt2_active_source_skip_sent_source_recovery_revoke_dual_dm_indepe
 # ===========================================================================
 
 
-@pytest.mark.asyncio
-async def test_r2_set_interrupt_runtime_config_path_a_rejects_ledger_and_bt2(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Path A only modifies interactive_actions_enabled; ledger & BT2 are rejected outside enter_drain."""
-    db = _InMemoryBatch3DB()
-    _install_db(monkeypatch, db)
-
-    # Direct service calls trying to alter ledger or BT2 via Path A MUST raise 400 drain_mode_required
-    for kwargs in (
-        {"interrupt_ledger_enabled": False},
-        {"bt2_link_recovery_enabled": False},
-        {"interactive_actions_enabled": False, "interrupt_ledger_enabled": False},
-        {"interactive_actions_enabled": False, "bt2_link_recovery_enabled": False},
-        {
-            "interactive_actions_enabled": False,
-            "interrupt_ledger_enabled": False,
-            "bt2_link_recovery_enabled": False,
-        },
-    ):
-        with pytest.raises(HTTPException) as exc:
-            await cat.set_interrupt_runtime_config(**kwargs)
-        assert exc.value.status_code == 400
-        assert exc.value.detail["code"] == "drain_mode_required"
-
-    # DB state remained untouched
-    assert db.runtime_config["interactive_actions_enabled"] is True
-    assert db.runtime_config["interrupt_ledger_enabled"] is True
-    assert db.runtime_config["bt2_link_recovery_enabled"] is True
-
-    # HTTP endpoint also rejects ledger/BT2 without mode='enter_drain'
+def test_interrupt_runtime_config_endpoint_removed() -> None:
+    """The switches come from environment variables; there is no runtime-config write endpoint."""
     app = FastAPI()
     app.include_router(channels_router, prefix="/api/v1/dalton")
     client = TestClient(app)
-    hdrs = {"X-Service-Token": SERVICE_TOKEN}
-    r_bad = client.post(
-        "/api/v1/dalton/channels/internal/interrupt-runtime-config",
-        json={"interactive_actions_enabled": False, "bt2_link_recovery_enabled": False},
-        headers=hdrs,
-    )
-    assert r_bad.status_code == 400
-    assert r_bad.json()["code"] == "drain_mode_required"
-
-    # Path A button-only toggle succeeds without touching ledger or BT2
-    r_ok = client.post(
+    r = client.post(
         "/api/v1/dalton/channels/internal/interrupt-runtime-config",
         json={"interactive_actions_enabled": False},
-        headers=hdrs,
+        headers={"X-Service-Token": SERVICE_TOKEN},
     )
-    assert r_ok.status_code == 200
-    assert r_ok.json()["interactive_actions_enabled"] is False
-    assert r_ok.json()["interrupt_ledger_enabled"] is True
-    assert r_ok.json()["bt2_link_recovery_enabled"] is True
-
-    # mode='enter_drain' sets all 3 to FALSE
-    r_drain = client.post(
-        "/api/v1/dalton/channels/internal/interrupt-runtime-config",
-        json={"mode": "enter_drain"},
-        headers=hdrs,
-    )
-    assert r_drain.status_code == 200
-    assert r_drain.json()["interactive_actions_enabled"] is False
-    assert r_drain.json()["interrupt_ledger_enabled"] is False
-    assert r_drain.json()["bt2_link_recovery_enabled"] is False
+    assert r.status_code == 404
+    assert not hasattr(cat, "set_interrupt_runtime_config")
+    assert not hasattr(cat, "enter_interrupt_drain_mode")
 
 
 @pytest.mark.asyncio
@@ -2938,21 +2900,22 @@ async def test_r2_consume_locks_level2_group_and_level6_session_generation_befor
     )
     assert res["ok"] is True
 
-    # Verify strict lock order in SQL log: 0b-2 -> Level 2 group lock -> Level 6 session_generations FOR UPDATE -> 7b-0 -> 7b-2
+    # Verify strict lock order in SQL log: 0b-2 -> Level 2 group lock -> Level 6 session_generations FOR UPDATE -> 7b-2
     idx_lease = next(i for i, s in enumerate(db.sql_log) if "FROM DALTON_CHANNEL_GATEWAY_LEASE" in s)
     idx_grp = next(i for i, s in enumerate(db.sql_log) if i > idx_lease and "PG_ADVISORY_XACT_LOCK" in s)
     idx_sg = next(
         i for i, s in enumerate(db.sql_log)
         if "FROM DALTON_CHANNEL_SESSION_GENERATIONS" in s and "FOR UPDATE" in s
     )
-    idx_7b0 = next(i for i, s in enumerate(db.sql_log) if "FROM DALTON_CHANNEL_INTERRUPT_RUNTIME_CONFIG" in s)
     idx_7b2 = next(i for i, s in enumerate(db.sql_log) if "FROM DALTON_CHANNEL_INTERRUPT_RESUMES" in s and "FOR UPDATE" in s)
-    assert idx_lease < idx_grp < idx_sg < idx_7b0 < idx_7b2
-    # Zero unlocked SELECT on session_generations after 7b-0
+    assert idx_lease < idx_grp < idx_sg < idx_7b2
+    # Zero unlocked SELECT on session_generations after the session_generations row lock
     assert not any(
-        "FROM DALTON_CHANNEL_SESSION_GENERATIONS" in s
-        for s in db.sql_log[idx_7b0:]
+        "FROM DALTON_CHANNEL_SESSION_GENERATIONS" in s and "FOR UPDATE" not in s
+        for s in db.sql_log[idx_sg:]
     )
+    # The claim transaction never reads the dropped runtime-config table
+    assert not any("INTERRUPT_RUNTIME_CONFIG" in s for s in db.sql_log)
 
     # Superseded session generation is rejected with 409 session_generation_superseded
     m2 = await cat.mint_channel_action_token(
@@ -3481,7 +3444,7 @@ async def test_r2_bt2_failure_preserves_fallback_pending_when_other_obligations_
     2. Explicit parent I-6 denial while another delivery/body/explicit send on the same run is still
        unsettled does NOT clear run fallback_pending.
     3. Once all other obligations are settled, parent I-6 denial clears fallback_pending AND SQL log
-       confirms Level 7a lock order: inbound_events -> background_runs -> deliveries -> 7b-0."""
+       confirms Level 7a lock order: inbound_events -> background_runs -> deliveries."""
     db = _InMemoryBatch3DB()
     tid = str(uuid4())
     uid = "u-alice"
@@ -3591,12 +3554,13 @@ async def test_r2_bt2_failure_preserves_fallback_pending_when_other_obligations_
     assert db.inbounds[("feishu", "om_multi")]["fallback_pending"] is False
     assert db.background_runs["run-multi"]["fallback_pending"] is False
 
-    # Verify strict Lock Order ②: inbound FOR UPDATE < background_runs FOR UPDATE < deliveries FOR UPDATE < 7b-0 FOR SHARE
+    # Verify strict Lock Order ②: inbound FOR UPDATE < background_runs FOR UPDATE < deliveries FOR UPDATE
     idx_inb = next(i for i, s in enumerate(db.sql_log) if "FROM DALTON_CHANNEL_INBOUND_EVENTS" in s and "FOR UPDATE" in s)
     idx_bg = next(i for i, s in enumerate(db.sql_log) if "FROM DALTON_CHANNEL_BACKGROUND_RUNS" in s and "FOR UPDATE" in s)
     idx_del = next(i for i, s in enumerate(db.sql_log) if "FROM DALTON_CHANNEL_DELIVERIES" in s and "FOR UPDATE" in s)
-    idx_7b0 = next(i for i, s in enumerate(db.sql_log) if "FROM DALTON_CHANNEL_INTERRUPT_RUNTIME_CONFIG" in s)
-    assert idx_inb < idx_bg < idx_del < idx_7b0
+    assert idx_inb < idx_bg < idx_del
+    # The I-6 outbound claim never reads the dropped runtime-config table
+    assert not any("INTERRUPT_RUNTIME_CONFIG" in s for s in db.sql_log)
 
 
 @pytest.mark.asyncio
@@ -3682,15 +3646,10 @@ async def test_r2_unit_db_transaction_rollback_semantics() -> None:
         async with conn.transaction():
             async with conn.cursor() as cur:
                 assert isinstance(cur, psycopg.AsyncCursor)
-                await cur.execute(
-                    "UPDATE dalton_channel_interrupt_runtime_config SET interactive_actions_enabled = %s WHERE singleton_id = 1",
-                    (False,),
-                )
-                assert db.runtime_config["interactive_actions_enabled"] is False
+                db.tokens["th-rollback"] = {"token_hash": "th-rollback"}
                 raise RuntimeError("boom")
-    # Transaction rolled back -> runtime_config restored to True!
-    assert db.runtime_config["interactive_actions_enabled"] is True
-    assert db.runtime_config["config_revision"] == 1
+    # Transaction rolled back -> in-memory rows restored
+    assert "th-rollback" not in db.tokens
 
 
 # ===========================================================================
@@ -3704,7 +3663,7 @@ async def test_r3_item1_legacy_deliverables_links_barrier_and_bt2_enrolled_prote
 ) -> None:
     """r3 Item 1: legacy-format ``deliverables-links:<run_id>`` (no new BT2 fields)
     1) Denied with ``bt2_drain_disabled`` & zero rows written when ``bt2_link_recovery_enabled == False``
-       (reading 7b-0 FOR SHARE after 7a-4 with ``i6_links_legacy`` hooks);
+       (switch read from environment variables, no runtime-config table read);
     2) Matches main-branch behavior when barrier is open (``bt2_enrolled=False``,
        ``claim_attempt_id=None``, ``claim_lease_expires_at=None``);
     3) Never overwrites an existing ``bt2_enrolled = TRUE`` row via ordinary I-6 ON CONFLICT."""
@@ -3733,63 +3692,40 @@ async def test_r3_item1_legacy_deliverables_links_barrier_and_bt2_enrolled_prote
         "raw_payload": {"platform_user_id": "ou_alice"},
     }
 
-    # (a) Barrier closed -> legacy deliverables-links denied with ZERO rows written
-    hook_ops: list[str] = []
+    # (a) Switch off -> legacy deliverables-links denied with ZERO rows written
+    db.runtime_config["bt2_link_recovery_enabled"] = False
+    db.sql_log.clear()
+    denied = await cg_db.authorize_and_claim_delivery(
+        delivery_key="deliverables-links:run-leg-1",
+        kind="fallback",
+        user_id=uid,
+        thread_id=tid,
+        run_id="run-leg-1",
+        gateway_epoch=1,
+        require_gateway_epoch=True,
+    )
+    assert denied["claim_status"] == "denied"
+    assert denied["status"] == "failed"
+    assert denied["code"] == "bt2_drain_disabled"
+    assert "deliverables-links:run-leg-1" not in db.deliveries
+    assert not any("INTERRUPT_RUNTIME_CONFIG" in s for s in db.sql_log)
 
-    async def _before_hook(op: str) -> None:
-        hook_ops.append(f"before:{op}")
-
-    async def _after_hook(op: str) -> None:
-        hook_ops.append(f"after:{op}")
-
-    cat._before_7b0_lock_hook = _before_hook
-    cat._after_7b0_lock_hook = _after_hook
-    try:
-        db.runtime_config["bt2_link_recovery_enabled"] = False
-        db.sql_log.clear()
-        denied = await cg_db.authorize_and_claim_delivery(
-            delivery_key="deliverables-links:run-leg-1",
-            kind="fallback",
-            user_id=uid,
-            thread_id=tid,
-            run_id="run-leg-1",
-            gateway_epoch=1,
-            require_gateway_epoch=True,
-        )
-        assert denied["claim_status"] == "denied"
-        assert denied["status"] == "failed"
-        assert denied["code"] == "bt2_drain_disabled"
-        assert "deliverables-links:run-leg-1" not in db.deliveries
-        assert hook_ops == ["before:i6_links_legacy", "after:i6_links_legacy"]
-        idx_7a4 = next(
-            i for i, s in enumerate(db.sql_log)
-            if "FROM DALTON_CHANNEL_DELIVERIES" in s and "FOR UPDATE" in s
-        )
-        idx_7b0 = next(
-            i for i, s in enumerate(db.sql_log)
-            if "FROM DALTON_CHANNEL_INTERRUPT_RUNTIME_CONFIG" in s and "FOR SHARE" in s
-        )
-        assert idx_7a4 < idx_7b0
-
-        # (b) Barrier open -> legacy row created identically to main branch
-        db.runtime_config["bt2_link_recovery_enabled"] = True
-        claimed = await cg_db.authorize_and_claim_delivery(
-            delivery_key="deliverables-links:run-leg-1",
-            kind="fallback",
-            user_id=uid,
-            thread_id=tid,
-            run_id="run-leg-1",
-            gateway_epoch=1,
-            require_gateway_epoch=True,
-        )
-        assert claimed["claim_status"] == "claimed"
-        leg_row = db.deliveries["deliverables-links:run-leg-1"]
-        assert leg_row["bt2_enrolled"] is False
-        assert leg_row["claim_attempt_id"] is None
-        assert leg_row["claim_lease_expires_at"] is None
-    finally:
-        cat._before_7b0_lock_hook = None
-        cat._after_7b0_lock_hook = None
+    # (b) Switch on -> legacy row created identically to main branch
+    db.runtime_config["bt2_link_recovery_enabled"] = True
+    claimed = await cg_db.authorize_and_claim_delivery(
+        delivery_key="deliverables-links:run-leg-1",
+        kind="fallback",
+        user_id=uid,
+        thread_id=tid,
+        run_id="run-leg-1",
+        gateway_epoch=1,
+        require_gateway_epoch=True,
+    )
+    assert claimed["claim_status"] == "claimed"
+    leg_row = db.deliveries["deliverables-links:run-leg-1"]
+    assert leg_row["bt2_enrolled"] is False
+    assert leg_row["claim_attempt_id"] is None
+    assert leg_row["claim_lease_expires_at"] is None
 
     # (c) Legacy request hitting bt2_enrolled=TRUE parent rows MUST NOT modify them
     for key, st, err, exp_claim_status in [
@@ -4340,7 +4276,7 @@ async def test_r3_item6_mint_and_inspect_gate_lock_order_and_generation_mismatch
 ) -> None:
     """r3 Item 6: Lock Order ④ for ``mint`` and ``inspect-gate``:
     1) Level 2 (group advisory lock) and Level 6 (``session_generations FOR UPDATE``) execute
-       strictly BEFORE Level 7b-0 (``interrupt_runtime_config FOR SHARE``);
+       strictly BEFORE the token / resume row writes and locks, with no runtime-config table read;
     2) ``mint`` rejects mismatched ``session_generation`` with HTTP 409 ``session_generation_superseded``."""
     db = _InMemoryBatch3DB()
     tid = str(uuid4())
@@ -4392,7 +4328,7 @@ async def test_r3_item6_mint_and_inspect_gate_lock_order_and_generation_mismatch
     assert exc_gen.value.detail["code"] == "session_generation_superseded"
     assert len(db.tokens) == 0
 
-    # (b) Matching session_generation=2 succeeds and acquires Level 2 -> Level 6 -> Level 7b-0 in order!
+    # (b) Matching session_generation=2 succeeds and acquires Level 2 -> Level 6 -> token insert in order!
     db.sql_log.clear()
     minted = await cat.mint_channel_action_token(
         platform="discord",
@@ -4414,11 +4350,11 @@ async def test_r3_item6_mint_and_inspect_gate_lock_order_and_generation_mismatch
         i for i, s in enumerate(db.sql_log)
         if "FROM DALTON_CHANNEL_SESSION_GENERATIONS" in s and "FOR UPDATE" in s
     )
-    m_7b0 = next(
-        i for i, s in enumerate(db.sql_log)
-        if "FROM DALTON_CHANNEL_INTERRUPT_RUNTIME_CONFIG" in s and "FOR SHARE" in s
+    m_tok = next(
+        i for i, s in enumerate(db.sql_log) if "INSERT INTO DALTON_CHANNEL_ACTION_TOKENS" in s
     )
-    assert m_l2 < m_l6 < m_7b0
+    assert m_l2 < m_l6 < m_tok
+    assert not any("INTERRUPT_RUNTIME_CONFIG" in s for s in db.sql_log)
 
     await cat.bind_channel_action_card(
         approval_nonce=minted["approval_nonce"],
@@ -4434,7 +4370,7 @@ async def test_r3_item6_mint_and_inspect_gate_lock_order_and_generation_mismatch
         gateway_epoch=1,
     )
 
-    # (c) inspect-gate acquires Level 2 -> Level 6 -> Level 7b-0 in strict order!
+    # (c) inspect-gate acquires Level 2 -> Level 6 -> Level 7b-2 in strict order!
     db.sql_log.clear()
     gate_res = await cat.inspect_discord_gate_token(
         approval_nonce=minted["approval_nonce"],
@@ -4449,11 +4385,12 @@ async def test_r3_item6_mint_and_inspect_gate_lock_order_and_generation_mismatch
         i for i, s in enumerate(db.sql_log)
         if "FROM DALTON_CHANNEL_SESSION_GENERATIONS" in s and "FOR UPDATE" in s
     )
-    g_7b0 = next(
+    g_7b2 = next(
         i for i, s in enumerate(db.sql_log)
-        if "FROM DALTON_CHANNEL_INTERRUPT_RUNTIME_CONFIG" in s and "FOR SHARE" in s
+        if "FROM DALTON_CHANNEL_INTERRUPT_RESUMES" in s and "FOR UPDATE" in s
     )
-    assert g_l2 < g_l6 < g_7b0
+    assert g_l2 < g_l6 < g_7b2
+    assert not any("INTERRUPT_RUNTIME_CONFIG" in s for s in db.sql_log)
 
 
 # ===========================================================================

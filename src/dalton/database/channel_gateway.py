@@ -10017,7 +10017,7 @@ async def _settle_bt2_turn_fallback_pending_in_tx(
     error_code: str | None = None,
 ) -> bool:
     """Advance ``fallback_pending = FALSE`` ONLY on already-locked originating turn
-    rows (preserving Lock Order ``7a-1 -> 7a-3 -> 7a-4 -> 7b-0``) and ONLY when no
+    rows (preserving Lock Order ``7a-1 -> 7a-3 -> 7a-4``) and ONLY when no
     other unsettled obligations remain for ``run_id``."""
     cleaned_rid = str(run_id or "").strip()
     if not cleaned_rid:
@@ -10137,7 +10137,8 @@ async def _authorize_and_claim_bt2_links_delivery(
     """BT2 parent (`deliverables-links:<src>`) and `:item:` child I-6 authorization & claim
     following Lock Order ②: unlocked pre-read -> ``0b-1 (dalton_inbound) -> 0b-2 (gateway_lease)
     -> 0b-3 (dalton_delivery) -> 3a (weixin_accounts ASC FOR KEY SHARE) -> 7a (inbound_events ->
-    background_runs -> deliveries ASC FOR UPDATE) -> 7b-0 (interrupt_runtime_config FOR SHARE)``."""
+    background_runs -> deliveries ASC FOR UPDATE)``; the BT2 enrolment switch comes from
+    ``read_interrupt_runtime_flags`` (deployment environment variables)."""
     for attempt in range(1, _TX_RETRY_MAX_ATTEMPTS + 1):
         try:
             return await _run_tx_with_retry(
@@ -10416,12 +10417,8 @@ async def _authorize_and_claim_bt2_links_delivery_once(
                 source_row = companion if not is_item else None
                 parent_row = companion if is_item else None
 
-                # Level 7b-0: read runtime barrier config FOR SHARE
-                if cat_mod._before_7b0_lock_hook is not None:
-                    await cat_mod._before_7b0_lock_hook("i6_bt2")
-                rt_cfg = await cat_mod.read_effective_interrupt_runtime_config_in_tx(cur, for_update=False)
-                if cat_mod._after_7b0_lock_hook is not None:
-                    await cat_mod._after_7b0_lock_hook("i6_bt2")
+                # BT2 enrolment switch (deployment environment variables)
+                rt_cfg = cat_mod.read_interrupt_runtime_flags()
                 bt2_enabled_now = bool(rt_cfg["bt2_link_recovery_enabled"])
 
                 source_matches_parent = bool(
@@ -11297,7 +11294,7 @@ async def authorize_and_claim_delivery(
 
     # BT2 parent (`deliverables-links:<src>`) and `:item:` child fast-path (§3.5(2))
     # Runs BEFORE opening the write transaction so unlocked pre-read + Lock Order ②
-    # (`0b-1 -> 0b-2 -> 0b-3 -> 3a -> 7a inbound/bg/deliveries -> 7b-0`) is strictly respected.
+    # (`0b-1 -> 0b-2 -> 0b-3 -> 3a -> 7a inbound/bg/deliveries`) is strictly respected.
     if is_bt2_links_key(cleaned_key) and (
         is_bt2_item_key(cleaned_key)
         or source_delivery_key is not None
@@ -11397,22 +11394,16 @@ async def authorize_and_claim_delivery(
                 is_legacy_links_parent = (
                     is_bt2_links_key(cleaned_key) and not is_bt2_item_key(cleaned_key)
                 )
-                legacy_links_7b0_checked = False
+                legacy_links_bt2_checked = False
 
                 async def _check_legacy_links_bt2_barrier_in_tx() -> dict[str, Any] | None:
-                    nonlocal legacy_links_7b0_checked
-                    if not is_legacy_links_parent or legacy_links_7b0_checked:
+                    nonlocal legacy_links_bt2_checked
+                    if not is_legacy_links_parent or legacy_links_bt2_checked:
                         return None
                     from src.dalton import channel_action_tokens as cat_mod
 
-                    if cat_mod._before_7b0_lock_hook is not None:
-                        await cat_mod._before_7b0_lock_hook("i6_links_legacy")
-                    rt_cfg = await cat_mod.read_effective_interrupt_runtime_config_in_tx(
-                        cur, for_update=False
-                    )
-                    if cat_mod._after_7b0_lock_hook is not None:
-                        await cat_mod._after_7b0_lock_hook("i6_links_legacy")
-                    legacy_links_7b0_checked = True
+                    rt_cfg = cat_mod.read_interrupt_runtime_flags()
+                    legacy_links_bt2_checked = True
                     if not bool(rt_cfg["bt2_link_recovery_enabled"]):
                         if existing is None:
                             return {
@@ -13735,13 +13726,7 @@ async def authorize_and_claim_delivery(
 
                     from src.dalton import channel_action_tokens as cat_mod
 
-                    if cat_mod._before_7b0_lock_hook is not None:
-                        await cat_mod._before_7b0_lock_hook("i6_files")
-                    rt_cfg = await cat_mod.read_effective_interrupt_runtime_config_in_tx(
-                        cur, for_update=False
-                    )
-                    if cat_mod._after_7b0_lock_hook is not None:
-                        await cat_mod._after_7b0_lock_hook("i6_files")
+                    rt_cfg = cat_mod.read_interrupt_runtime_flags()
                     bt2_enrolled = bool(rt_cfg["bt2_link_recovery_enabled"])
                     parent_links_key = derive_bt2_parent_links_key(cleaned_key)
                     bt2_manifest = build_bt2_deliverable_manifest(

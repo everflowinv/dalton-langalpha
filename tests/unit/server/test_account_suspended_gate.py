@@ -193,7 +193,6 @@ NO_USER_CREDENTIAL = {
     ("POST", "/api/v1/dalton/channels/internal/inbound/register-and-resolve"),
     ("POST", "/api/v1/dalton/channels/internal/interrupt-resumes/ack"),
     ("POST", "/api/v1/dalton/channels/internal/interrupt-resumes/claim-text"),
-    ("POST", "/api/v1/dalton/channels/internal/interrupt-runtime-config"),
     ("POST", "/api/v1/dalton/channels/internal/session/command"),
     ("POST", "/api/v1/dalton/channels/internal/steers/reconcile"),
     ("POST", "/api/v1/dalton/channels/internal/weixin/accounts/reconcile"),
