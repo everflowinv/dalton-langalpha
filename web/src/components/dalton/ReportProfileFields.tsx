@@ -2,6 +2,7 @@ import React, { useEffect, useId, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
+import { Select } from '@/components/ui/select';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { usePreferences } from '@/hooks/usePreferences';
@@ -201,17 +202,11 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
         <label htmlFor={`${uid}-profile`} className="block text-xs" style={{ color: 'var(--color-text-secondary)' }}>
           {t('automation:reportDeliveryConfirmProfile', '报告类型')}
         </label>
-        <select
+        <Select
           id={`${uid}-profile`}
           aria-label={t('automation:reportDeliveryConfirmProfile', '报告类型')}
           value={selectProfileValue}
           onChange={(e) => handleProfileSelectChange(e.target.value)}
-          className="h-9 w-full rounded-md border px-2.5 text-xs"
-          style={{
-            backgroundColor: 'var(--color-bg-input, var(--color-bg-elevated))',
-            borderColor: 'var(--color-border-muted)',
-            color: 'var(--color-text-primary)',
-          }}
         >
           <option value="" disabled={Boolean(savedProfile)}>
             {t('automation:reportDeliveryProfilePlaceholder', '请选择报告类型')}
@@ -226,7 +221,7 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
               {formatReportProfileLabel(profileId, t, reportProfileCatalog)}
             </option>
           ))}
-        </select>
+        </Select>
         {selectProfileValue === GENERAL_CARD_REPORT_PROFILE && (
           <p className="text-[11px] leading-relaxed" style={{ color: 'var(--color-text-tertiary)' }}>
             {t(
@@ -260,22 +255,16 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
         <label htmlFor={`${uid}-text-mode`} className="block text-xs" style={{ color: 'var(--color-text-secondary)' }}>
           {t('automation:reportDeliveryConfirmTextTargets', '纯文本目标')}
         </label>
-        <select
+        <Select
           id={`${uid}-text-mode`}
           aria-label={t('automation:reportDeliveryTextMode', '纯文本发送方式')}
           value={textMode}
           onChange={(e) => handleTextModeChange(e.target.value as TextTargetMode)}
-          className="h-9 w-full rounded-md border px-2.5 text-xs"
-          style={{
-            backgroundColor: 'var(--color-bg-input, var(--color-bg-elevated))',
-            borderColor: 'var(--color-border-muted)',
-            color: 'var(--color-text-primary)',
-          }}
         >
           <option value="inherit">{t('automation:reportDeliveryTextModeInherit', '沿用报告卡片目标')}</option>
           <option value="custom">{t('automation:reportDeliveryTextModeCustom', '自定义纯文本目标')}</option>
           <option value="none">{t('automation:reportDeliveryTextModeNone', '不发送纯文本')}</option>
-        </select>
+        </Select>
         {textMode === 'custom' && (
           <ChannelTargetPicker
             id={`${uid}-text`}
@@ -295,22 +284,16 @@ export default function ReportProfileFields({ value, onChange }: ReportProfileFi
         <label htmlFor={`${uid}-failure-mode`} className="block text-xs" style={{ color: 'var(--color-text-secondary)' }}>
           {t('automation:reportDeliveryConfirmFailureTargets', '失败告警目标')}
         </label>
-        <select
+        <Select
           id={`${uid}-failure-mode`}
           aria-label={t('automation:reportDeliveryFailureMode', '失败提醒方式')}
           value={failureMode}
           onChange={(e) => handleFailureModeChange(e.target.value as FailureTargetMode)}
-          className="h-9 w-full rounded-md border px-2.5 text-xs"
-          style={{
-            backgroundColor: 'var(--color-bg-input, var(--color-bg-elevated))',
-            borderColor: 'var(--color-border-muted)',
-            color: 'var(--color-text-primary)',
-          }}
         >
           <option value="inherit">{t('automation:reportDeliveryFailureModeInherit', '跟随全局运维通知设置')}</option>
           <option value="custom">{t('automation:reportDeliveryFailureModeCustom', '指定失败提醒目标')}</option>
           <option value="none">{t('automation:reportDeliveryFailureModeNone', '关闭失败提醒')}</option>
-        </select>
+        </Select>
         {failureMode === 'custom' && (
           <ChannelTargetPicker
             id={`${uid}-failure`}

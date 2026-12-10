@@ -16,6 +16,7 @@ import {
 } from '@/components/dalton/primitives';
 import PageLoading from '@/components/PageLoading/PageLoading';
 import { Button } from '@/components/ui/button';
+import { Select } from '@/components/ui/select';
 import { BRAND_NAME } from '@/config/brand';
 import { useAuth } from '@/contexts/AuthContext';
 import { copyText } from '@/lib/clipboard';
@@ -1030,21 +1031,16 @@ export function DaltonMcpPatsCard() {
             >
               {t('settings:dalton.mcpPats.expiryLabel')}
             </label>
-            <select
+            <Select
               id="mcp-pat-expiry"
               value={expiry}
               onChange={(e) => setExpiry(e.target.value as McpPatExpiryChoice)}
-              className="rounded-md border px-3 py-1.5 text-sm"
-              style={{
-                borderColor: 'var(--color-border-default)',
-                backgroundColor: 'var(--color-bg-card)',
-                color: 'var(--color-text-primary)',
-              }}
+              className="w-fit"
             >
               <option value="30">{t('settings:dalton.mcpPats.expiry30Days')}</option>
               <option value="90">{t('settings:dalton.mcpPats.expiry90Days')}</option>
               <option value="never">{t('settings:dalton.mcpPats.expiryNever')}</option>
-            </select>
+            </Select>
           </div>
 
           {formError && <DaltonInlineNotice tone="error">{formError}</DaltonInlineNotice>}
