@@ -515,8 +515,13 @@ def _has_validated_report_profile(automation: Mapping[str, Any] | None) -> bool:
     from src.dalton.database.automation_reports import (
         automation_has_validated_report_profile,
     )
+    from src.dalton.report_skills import ReportProfilesUnavailable
 
-    return automation_has_validated_report_profile(automation)
+    try:
+        return automation_has_validated_report_profile(automation)
+    except ReportProfilesUnavailable:
+        # Profile unknown while its provider is down: keep treating it as the report task it was saved as.
+        return True
 
 
 def resolve_automation_notify_state(

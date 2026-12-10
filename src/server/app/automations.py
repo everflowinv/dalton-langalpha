@@ -154,6 +154,9 @@ def _report_delivery_http_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=404, detail=detail)
     if code == "conflict":
         return HTTPException(status_code=409, detail=detail)
+    # DALTON-HOOK(report-delivery): a failed report profiles provider is retryable
+    if code == "profiles_unavailable":
+        return HTTPException(status_code=503, detail=detail)
     return HTTPException(status_code=400, detail=detail)
 
 

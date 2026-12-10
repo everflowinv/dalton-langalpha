@@ -63,16 +63,16 @@ def supported_bullbear_tickers(skill_dir: Path | None = None) -> tuple[str, ...]
 
 
 def bullbear_report_profiles(skill_dir: Path | None = None) -> tuple[str, ...]:
-    """Return `<ticker>-tracker` profile names for all supported bull/bear tickers."""
+    """Return `<ticker>-tracker` profile names for all supported bull/bear tickers.
+
+    Raises when the tracker config cannot be read, so callers see the profiles
+    as unavailable rather than empty.
+    """
     cfg_mod = _load_tracker_config()
     if cfg_mod is None:
-        return ()
+        raise RuntimeError(f"bull/bear tracker config unavailable: {_TRACKER_CONFIG_PATH}")
     target = Path(skill_dir) if skill_dir is not None else BULLBEAR_SKILL_DIR
-    try:
-        return tuple(cfg_mod.bullbear_report_profiles(skill_dir=target))
-    except Exception:
-        logger.exception("Failed resolving bull/bear report profiles from %s", target)
-        return ()
+    return tuple(cfg_mod.bullbear_report_profiles(skill_dir=target))
 
 
 def explain_unsupported_bullbear_ticker(

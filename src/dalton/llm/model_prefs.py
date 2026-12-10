@@ -1429,6 +1429,7 @@ async def _validate_report_automation_route_entries(
         automation_has_validated_report_profile,
         parse_report_profile,
     )
+    from src.dalton.report_skills import ReportProfilesUnavailable
     from src.dalton.services.report_delivery import (
         ReportDeliveryError,
         instruction_uses_report_skill,
@@ -1447,25 +1448,30 @@ async def _validate_report_automation_route_entries(
         delivery_conflict = check_route_held_delivery_conflict(auto, targets)
         if delivery_conflict:
             raise HTTPException(status_code=409, detail=delivery_conflict)
-        if not (
-            automation_has_validated_report_profile(auto)
-            or instruction_uses_report_skill(auto.get("instruction"))
-        ):
-            continue
-
         meta = auto.get("metadata") if isinstance(auto.get("metadata"), Mapping) else {}
-        existing_parsed, _ = parse_report_profile(meta)
-        if existing_parsed:
-            profile_id = str(existing_parsed["profile"])
-        else:
-            try:
+        try:
+            if not (
+                automation_has_validated_report_profile(auto)
+                or instruction_uses_report_skill(auto.get("instruction"))
+            ):
+                continue
+            existing_parsed, _ = parse_report_profile(meta)
+            if existing_parsed:
+                profile_id = str(existing_parsed["profile"])
+            else:
                 profile_id = resolve_report_profile_id(
                     auto.get("instruction"),
                     metadata=meta,
                     name=auto.get("name"),
                 )
-            except ReportDeliveryError as exc:
-                raise HTTPException(status_code=400, detail=exc.message) from None
+        except ReportProfilesUnavailable as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"技能 {exc.skill} 的报告类型列表暂时读取失败，请稍后重试。",
+            ) from None
+        except ReportDeliveryError as exc:
+            status = 503 if exc.code == "profiles_unavailable" else 400
+            raise HTTPException(status_code=status, detail=exc.message) from None
 
         feishu_targets = [t for t in targets if t.startswith("feishu:")]
         discord_dms = [t for t in targets if t.startswith("discord:user:")]
@@ -1514,7 +1520,7 @@ async def _validate_report_automation_route_entries(
                 "dm_not_bound",
                 "feishu_not_bound",
                 "owner_tier_forbidden",
-            } else 400
+            } else 503 if exc.code == "profiles_unavailable" else 400
             raise HTTPException(status_code=status, detail=exc.message) from None
         validated_changes.append((change, dict(auto)))
     return validated_changes

@@ -18,6 +18,7 @@ from harness.agent.middleware.skills import dalton_registry
 from src.dalton.database.automation_reports import (
     GENERAL_CARD_REPORT_PROFILE,
     REPORT_PROFILES,
+    validate_report_profile_metadata_for_rest,
 )
 from src.dalton.report_skills import clear_report_skills_cache, report_skills
 from src.dalton.services import report_delivery as rd
@@ -426,3 +427,134 @@ def test_catalog_lists_provider_profiles_and_skips_a_failing_provider(
     assert rs.report_profile_catalog()["profiles"] == [
         {"profile": "ibm-tracker", "skill": "acme-tracker", "label": None, "radar": None}
     ]
+
+
+
+def _failing_bullbear_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.dalton import bullbear_tickers
+
+    def boom(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+        raise RuntimeError("tracker config unreadable")
+
+    monkeypatch.setattr(bullbear_tickers, "bullbear_report_profiles", boom)
+
+
+def test_failing_provider_is_unavailable_not_empty(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from src.dalton import report_skills as rs
+
+    _failing_bullbear_provider(monkeypatch)
+    with (
+        caplog.at_level("WARNING", logger=rs.__name__),
+        pytest.raises(rs.ReportProfilesUnavailable),
+    ):
+        report_skills()["dalton-bullbear-tracker"].profiles()
+    assert "dalton-bullbear-tracker" in caplog.text
+
+    # Other skills' profiles stay known; the provider's own may not be judged invalid.
+    assert "market-digest-am" in rs.declared_report_profiles()
+    assert "market-digest-am" in REPORT_PROFILES
+    with pytest.raises(rs.ReportProfilesUnavailable):
+        "msft-tracker" in REPORT_PROFILES  # noqa: B015
+    assert any(p["skill"] == "dalton-market-digest" for p in rs.report_profile_catalog()["profiles"])
+
+
+def test_failing_provider_never_switches_the_inferred_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _failing_bullbear_provider(monkeypatch)
+    inst = "完整读取并执行 dalton-bullbear-tracker/SKILL.md（跟踪 MSFT）"
+    for kwargs in ({}, {"requested_profile": "msft-tracker"}, {"metadata": {"ticker": "MSFT"}}):
+        with pytest.raises(rd.ReportDeliveryError) as exc_info:
+            rd.resolve_report_profile_id(inst, **kwargs)
+        assert exc_info.value.code == "profiles_unavailable"
+
+    # A task on another skill still resolves and validates.
+    digest = "完整读取并执行 dalton-market-digest/SKILL.md 晨报"
+    assert rd.resolve_report_profile_id(digest) == "market-digest-am"
+    with pytest.raises(ValueError, match="retry"):
+        validate_report_profile_metadata_for_rest(
+            {"report_profile": {"profile": "msft-tracker", "report_targets": ["feishu:chat:oc_abc"]}}
+        )
+
+
+def test_failing_ticker_explainer_falls_back_to_generic_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton import bullbear_tickers
+
+    def boom(*_args: object, **_kwargs: object) -> str:
+        raise RuntimeError("tracker config unreadable")
+
+    monkeypatch.setattr(
+        bullbear_tickers, "bullbear_report_profiles", lambda *_a, **_k: ("msft-tracker",)
+    )
+    monkeypatch.setattr(bullbear_tickers, "explain_unsupported_bullbear_ticker", boom)
+    inst = "完整读取并执行 dalton-bullbear-tracker/SKILL.md"
+    with pytest.raises(rd.ReportDeliveryError) as exc_info:
+        rd.resolve_report_profile_id(inst, metadata={"ticker": "META"})
+    assert exc_info.value.code == "unsupported_ticker"
+    assert "META" in exc_info.value.message
+
+
+def test_real_provider_raises_when_config_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton import bullbear_tickers
+
+    monkeypatch.setattr(bullbear_tickers, "_load_tracker_config", lambda: None)
+    with pytest.raises(RuntimeError):
+        bullbear_tickers.bullbear_report_profiles()
+
+    # Tracker + one static report skill: the static profile must not be picked instead.
+    mixed = (
+        "完整读取并执行 dalton-bullbear-tracker/SKILL.md（跟踪 MSFT），"
+        "再按 dalton-daily-filing-alert/SKILL.md 运行。"
+    )
+    with pytest.raises(rd.ReportDeliveryError) as exc_info:
+        rd.resolve_report_profile_id(mixed)
+    assert exc_info.value.code == "profiles_unavailable"
+
+
+def test_read_path_warnings_survive_a_failing_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.dalton import settings as dalton_settings
+    from src.dalton.services.company_automations import populate_report_and_route_warnings
+
+    _failing_bullbear_provider(monkeypatch)
+    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: True)
+    dynamic_meta = {
+        "report_profile": {"profile": "msft-tracker", "report_targets": ["feishu:chat:oc_abc"]}
+    }
+    assert rd.report_profile_route_targets(dynamic_meta) == []
+    assert (
+        rd.build_missing_report_profile_warning(
+            "完整读取并执行 dalton-bullbear-tracker/SKILL.md", dynamic_meta
+        )
+        is None
+    )
+
+    def item(instruction: str, metadata: dict) -> SimpleNamespace:
+        return SimpleNamespace(
+            engine_kind="agent",
+            instruction=instruction,
+            metadata=metadata,
+            report_delivery_warning=None,
+            route_warning=None,
+            user_id="",
+            scope="personal",
+            automation_id=None,
+            name="t",
+        )
+
+    dynamic = item("完整读取并执行 dalton-bullbear-tracker/SKILL.md", dynamic_meta)
+    static = item("按 dalton-daily-filing-alert/SKILL.md 运行。", {})
+    asyncio.run(populate_report_and_route_warnings([dynamic, static]))
+    assert dynamic.report_delivery_warning is None
+    assert static.report_delivery_warning == rd.MISSING_REPORT_PROFILE_WARNING

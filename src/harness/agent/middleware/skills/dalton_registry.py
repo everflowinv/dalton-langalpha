@@ -37,6 +37,7 @@ from types import MappingProxyType
 import yaml
 
 from src.dalton.capabilities import (
+    BUNDLED_PLUGIN_CAPABILITY_MAP,
     CORE_CAPABILITY,
     CapabilityId,
     effective_capabilities,
@@ -72,33 +73,39 @@ _SKILL_OVERRIDE_FILES: tuple[Path, ...] = tuple(
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*(?:\n|$)", re.DOTALL)
 
-# All 21 skills in the upstream `langalpha-research` bundle. Gated on
-# `CapabilityId.UPSTREAM_RESEARCH_SKILLS` (Standalone Core default on,
+# DALTON-HOOK(skills-registry): every skill shipped in a bundled plugin whose
+# `plugin.json` name is bound to `CapabilityId.UPSTREAM_RESEARCH_SKILLS` in
+# `BUNDLED_PLUGIN_CAPABILITY_MAP` (today the 21 skills of upstream
+# `langalpha-research`). Gated on that capability (Standalone Core default on,
 # Everflow default off) so Everflow production routes every research task
 # through Dalton's own skills while Standalone Core preserves upstream defaults.
-UPSTREAM_RESEARCH_BUNDLE_SKILLS: frozenset[str] = frozenset({
-    "research-conventions",
-    "comps-analysis",
-    "dcf-model",
-    "earnings-preview",
-    "company-profile",
-    "idea-generation",
-    "check-model",
-    "morning-note",
-    "catalyst-calendar",
-    "check-deck",
-    "thesis-tracker",
-    "portfolio-diagnosis",
-    "model-update",
-    "impact-analysis",
-    "trade-pitch",
-    "3-statements",
-    "earnings-analysis",
-    "sector-overview",
-    "competitive-analysis",
-    "initiating-coverage",
-    "market-watch",
-})
+# A research skill added upstream joins this set without a code change.
+# A plugin is known by its manifest ``name`` or, failing that, its directory
+# name, as in ``harness.config.plugins``; an unreadable manifest is logged and
+# read as empty by the same loader helper, so it never blocks startup.
+def _plugin_skills_requiring(
+    capability: CapabilityId, *, plugins_dir: Path = DALTON_SKILLS_DIR.parents[1]
+) -> frozenset[str]:
+    from harness.config.plugins import _read_json
+
+    names: set[str] = set()
+    for plugin_dir in sorted(p for p in plugins_dir.iterdir() if p.is_dir()):
+        manifest, _ok = _read_json(plugin_dir / "plugin.json")
+        declared = (manifest or {}).get("name")
+        # Same key and normalisation as ``bundles_on_disk`` and
+        # ``is_bundled_plugin_enabled_by_capability``.
+        key = (declared if isinstance(declared, str) and declared else plugin_dir.name).strip()
+        requirement = BUNDLED_PLUGIN_CAPABILITY_MAP.get(key)
+        if requirement is None and "_" in key:
+            requirement = BUNDLED_PLUGIN_CAPABILITY_MAP.get(key.replace("_", "-"))
+        if requirement == capability:
+            names.update(p.parent.name for p in plugin_dir.glob("skills/*/SKILL.md"))
+    return frozenset(names)
+
+
+UPSTREAM_RESEARCH_BUNDLE_SKILLS: frozenset[str] = _plugin_skills_requiring(
+    CapabilityId.UPSTREAM_RESEARCH_SKILLS
+)
 
 # Upstream `onboarding` (in `langalpha-service`) fires at the exact same
 # first-run moment as `dalton-onboarding` and routes to brokerage connect.

@@ -204,16 +204,16 @@ def test_report_profiles_accepts_dynamic_bullbear_config_without_code_change(
     assert parse_report_profile(_profile("norules-tracker")) == (None, "profile_invalid")
 
 
-def test_parse_report_profile_logs_and_returns_invalid_when_tracker_config_missing(
+def test_parse_report_profile_logs_and_is_unavailable_when_tracker_config_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     from src.dalton import bullbear_tickers
+    from src.dalton.report_skills import ReportProfilesUnavailable
 
     missing_cfg = tmp_path / "does_not_exist" / "tracker_config.py"
     monkeypatch.setattr(bullbear_tickers, "_TRACKER_CONFIG_PATH", missing_cfg)
-    with caplog.at_level("WARNING"):
-        parsed, err = parse_report_profile(_profile("msft-tracker"))
-    assert parsed is None and err == "profile_invalid"
+    with caplog.at_level("WARNING"), pytest.raises(ReportProfilesUnavailable):
+        parse_report_profile(_profile("msft-tracker"))
     assert any("missing" in rec.message.lower() for rec in caplog.records)
 
 
