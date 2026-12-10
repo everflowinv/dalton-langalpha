@@ -257,7 +257,8 @@ def _build_sqlite_history_world() -> tuple[sqlite3.Connection, dict[str, str]]:
             created_at TEXT NOT NULL,
             dismissed_at TEXT,
             wait_reason TEXT,
-            result_excerpt TEXT
+            result_excerpt TEXT,
+            data_gaps TEXT
         );
         CREATE INDEX idx_automation_executions_automation_created
             ON automation_executions(automation_id, created_at DESC);

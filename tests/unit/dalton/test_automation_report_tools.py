@@ -36,7 +36,7 @@ _AUTOMATION = "22222222-2222-4222-8222-222222222222"
 _EXECUTION = "11111111-1111-4111-8111-111111111111"
 _EXECUTION_B = "33333333-3333-4333-8333-333333333333"
 _REPORT = "msft-2026-11-10"
-_CALLER_ARGS = {"action", "report_run_id", "material", "cards", "failure_text", "text"}
+_CALLER_ARGS = {"action", "report_run_id", "material", "cards", "failure_text", "text", "gaps"}
 _ROLES = ("analyst", "chief_of_staff")
 
 _CARDS = [
@@ -193,6 +193,7 @@ def test_schema_takes_only_the_report_arguments() -> None:
         "cards",
         "failure_text",
         "text",
+        "gaps",
         "config",
     ]
     for name, field in tool.args_schema.model_fields.items():

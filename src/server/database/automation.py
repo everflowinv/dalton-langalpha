@@ -47,13 +47,14 @@ AUTOMATION_COLUMNS = """
 
 # One execution as every reader returns it: the history, the run feed and an
 # automation's newest run. ``e`` is automation_executions.
+# DALTON-HOOK(execution-data-gaps): include nullable data_gaps column on execution reads
 EXECUTION_COLUMNS = """
     e.automation_execution_id, e.automation_id,
     e.status, e.conversation_thread_id,
     e.scheduled_at, e.started_at, e.completed_at,
     e.error_message, e.skip_reason, e.failure_reason, e.server_id,
     e.delivery_result, e.created_at, e.dismissed_at, e.wait_reason,
-    e.result_excerpt AS excerpt
+    e.result_excerpt AS excerpt, e.data_gaps
 """
 
 UNSETTLED_STATUSES = "('pending', 'waiting', 'running')"
