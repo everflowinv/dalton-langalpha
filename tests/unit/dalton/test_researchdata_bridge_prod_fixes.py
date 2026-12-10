@@ -467,6 +467,9 @@ async def test_startup_defers_ensure_initialized_after_listen_and_healthz_return
     orig_init = rb.ResearchDataBridge.__init__
 
     def _capture_bridge_init(self, cfg):
+        # The default data root is the repo's var/dalton/openclaw-data, shared by every
+        # xdist worker; another worker holding its owner lock would skip recovery here.
+        cfg.data_tasks_data_root = tmp_path / "openclaw-data"
         orig_init(self, cfg)
         captured_bridge.append(self)
 
@@ -708,6 +711,7 @@ async def test_startup_defers_quick_check_after_listen_with_slow_stub(
     orig_init = rb.ResearchDataBridge.__init__
 
     def _capture_bridge_init(self, cfg):
+        cfg.data_tasks_data_root = tmp_path / "openclaw-data"  # not the repo root every worker shares
         orig_init(self, cfg)
         captured_bridge.append(self)
 
@@ -897,6 +901,7 @@ async def test_background_quick_check_failure_marks_cache_unavailable_healthz_an
     orig_init = rb.ResearchDataBridge.__init__
 
     def _capture_bridge_init(self, cfg):
+        cfg.data_tasks_data_root = tmp_path / "openclaw-data"  # not the repo root every worker shares
         orig_init(self, cfg)
         captured_bridge.append(self)
 
@@ -1150,6 +1155,7 @@ async def test_startup_valid_handoff_receipt_runs_background_quick_check_and_mar
     orig_init = rb.ResearchDataBridge.__init__
 
     def _capture_bridge_init(self, cfg):
+        cfg.data_tasks_data_root = tmp_path / "openclaw-data"  # not the repo root every worker shares
         orig_init(self, cfg)
         captured_bridge.append(self)
 

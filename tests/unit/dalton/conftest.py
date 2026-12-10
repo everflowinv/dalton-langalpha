@@ -12,6 +12,7 @@ mark a test with ``@pytest.mark.real_heavy_subprocess`` to keep the real runner.
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import create_autospec
@@ -83,7 +84,7 @@ def inline_heavy_compute(request: pytest.FixtureRequest, monkeypatch: pytest.Mon
 @pytest.fixture(autouse=True)
 def _isolated_bridge_env_file(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
-) -> None:
+):
     """Point the bridge at an empty env file, never the machine's real one.
 
     The bridge loads ``DALTON_BRIDGE_ENV_FILE`` (default
@@ -91,10 +92,42 @@ def _isolated_bridge_env_file(
     builds its config. Read in a unit test, real tokens and Seed-ASR / TOS keys
     would land in the test process and switch the ASR worker from the fake to
     the real one. A test that needs file-backed settings writes its own file.
+
+    ``BridgeConfig()`` also writes the tokens from that file into ``os.environ``
+    (only when unset) and pops ``GEMINI_API_KEY``. Each test starts with the
+    tokens unset and gets these keys back as they were, so a token one test
+    loaded can't shadow the next test's file (401 instead of 503).
+
+    The changes are recorded twice, and either record alone would lose values:
+    - in the test's ``monkeypatch``, whose final undo runs after the test's own
+      ``monkeypatch.setenv`` restores and so writes the originals last;
+    - in a MonkeyPatch of its own, restored after module fixtures clean up,
+      because a module fixture may undo ``monkeypatch`` early and then prune
+      ``os.environ`` to its snapshot (``test_deployment_credentials_api``).
+    Both restore before class- or module-scoped fixtures tear down.
     """
     empty = tmp_path_factory.getbasetemp() / "isolated-bridge.env"
     empty.touch(exist_ok=True)
-    monkeypatch.setenv("DALTON_BRIDGE_ENV_FILE", str(empty))
+    keys = ("DALTON_BRIDGE_ENV_FILE", "DALTON_BRIDGE_TOKEN", "DALTON_BRIDGE_ADMIN_TOKEN", "GEMINI_API_KEY")
+    original = {key: os.environ.get(key) for key in keys}  # None: absent
+    with pytest.MonkeyPatch.context() as own:
+        for mp in (monkeypatch, own):
+            # Each MonkeyPatch must record the original values, not the other's.
+            for key, value in original.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            # setenv first records the value (or its absence) for undo; a bare
+            # delenv on an unset key records nothing.
+            for key in keys:
+                mp.setenv(key, os.environ.get(key, ""))
+                if original[key] is None:
+                    mp.delenv(key)
+            mp.setenv("DALTON_BRIDGE_ENV_FILE", str(empty))
+            mp.delenv("DALTON_BRIDGE_TOKEN", raising=False)
+            mp.delenv("DALTON_BRIDGE_ADMIN_TOKEN", raising=False)
+        yield
 
 
 @pytest.fixture(autouse=True)

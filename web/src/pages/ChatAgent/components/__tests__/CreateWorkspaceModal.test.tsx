@@ -499,7 +499,9 @@ describe('CreateWorkspaceModal, a computer still being prepared', () => {
     expect(onClose).toHaveBeenCalled();
     // DALTON-HOOK(settings-reorg): assert real FallbackComputersHost opens and closes in place on /dashboard
     expect(openComputersPanel).toHaveBeenCalledWith({ view: 'create' });
-    const form = await screen.findByRole('dialog', { name: 'New computer' });
+    // The host lazy-loads ComputersDialogHost and its copy; the first load in this
+    // file can take over the default 1s when the machine is busy.
+    const form = await screen.findByRole('dialog', { name: 'New computer' }, { timeout: 10_000 });
     expect(screen.getByTestId('path')).toHaveTextContent('/dashboard');
 
     await user.click(within(form).getByRole('button', { name: 'Cancel' }));
@@ -508,7 +510,7 @@ describe('CreateWorkspaceModal, a computer still being prepared', () => {
       expect(screen.queryByText('Computers', { selector: 'h3' })).not.toBeInTheDocument();
     });
     expect(screen.getByTestId('path')).toHaveTextContent('/dashboard');
-  });
+  }, 15_000);
 
   // DALTON-HOOK(settings-reorg): navigating back from /dashboard to /chat while FallbackComputersHost holds an open dialog must yield to /chat's page host with only one dialog shown
   it('yields FallbackComputersHost to the page host on browser back from dashboard to chat', async () => {
