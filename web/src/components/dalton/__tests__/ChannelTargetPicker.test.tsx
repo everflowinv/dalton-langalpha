@@ -9,6 +9,8 @@ import type { ReportProfileConfig } from '@/types/automation';
 import ChannelTargetPicker from '../ChannelTargetPicker';
 import ReportDeliveryConfirmDialog from '../ReportDeliveryConfirmDialog';
 import ReportProfileFields from '../ReportProfileFields';
+import { setReportProfileCatalog } from '@/lib/dalton/reportProfileCatalog';
+import { EVERFLOW_REPORT_PROFILE_CATALOG } from '@/lib/dalton/__tests__/reportProfileCatalogFixture';
 
 const h = vi.hoisted(() => ({
   capabilities: new Set<CapabilityId>(['channel_gateway', 'channel_feishu', 'channel_discord', 'channel_weixin']),
@@ -78,6 +80,10 @@ function StatefulPicker({
     />
   );
 }
+
+beforeEach(() => {
+  setReportProfileCatalog(EVERFLOW_REPORT_PROFILE_CATALOG);
+});
 
 describe('ChannelTargetPicker', () => {
   beforeEach(async () => {

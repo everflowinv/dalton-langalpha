@@ -12,6 +12,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import type { ReportDeliveryPrecheckResponse } from '@/lib/dalton/reportDeliveryConfirmation';
+import { useReportProfileCatalog } from '@/lib/dalton/useReportProfileCatalog';
 import { formatReportProfileLabel } from './AutomationNotifySection';
 import { useChannelTargetDirectory } from './ChannelTargetPicker';
 
@@ -80,6 +81,7 @@ export default function ReportDeliveryConfirmDialog({
   onConfirm,
 }: ReportDeliveryConfirmDialogProps) {
   const { t } = useTranslation();
+  const reportProfileCatalog = useReportProfileCatalog();
   const { isAdmin } = useCallerIdentity({ enabled: open && !!precheck });
   const { resolveTargetLabel } = useChannelTargetDirectory({
     enabled: open && !!precheck,
@@ -90,7 +92,7 @@ export default function ReportDeliveryConfirmDialog({
 
   const isCreate = precheck.action === 'create';
   const labels = precheck.target_labels || {};
-  const profileLabel = precheck.profile ? formatReportProfileLabel(precheck.profile, t) : '';
+  const profileLabel = precheck.profile ? formatReportProfileLabel(precheck.profile, t, reportProfileCatalog) : '';
   const profileDisplay =
     precheck.profile && profileLabel && profileLabel !== precheck.profile
       ? `${profileLabel} (${precheck.profile})`

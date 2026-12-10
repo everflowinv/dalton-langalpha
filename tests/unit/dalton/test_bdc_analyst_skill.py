@@ -95,7 +95,7 @@ def test_registry_frontmatter_layout_and_refs() -> None:
     end_idx = skill_md.find("\n---\n", 4)
     assert end_idx != -1
     meta = yaml.safe_load(skill_md[4:end_idx])
-    assert set(meta) == {"name", "description"}
+    assert set(meta) == {"name", "description", "report_radar"}
     assert meta["name"] == SKILL_NAME
     desc = meta["description"].strip()
     assert 0 < len(desc) <= 120

@@ -2,6 +2,7 @@
 name: dalton-tmeet-weekly-minutes
 description: "无人值守的腾讯会议周会纪要：只读拉取录制与转写，写成纪要并提交纯文本。"
 report_profiles: [tmeet-weekly-minutes]
+report_profile_labels: {tmeet-weekly-minutes: {zh-CN: "周会纪要", en-US: "Weekly Meeting Minutes"}}
 requires_capabilities: [fund_automations, feishu_docs]
 release: everflow_only
 ---
