@@ -39,7 +39,8 @@ const UseStep = React.lazy(() => import('./steps/UseStep'));
 const ServerStep = React.lazy(withCopy(() => import('./steps/ServerStep'), ['mcp', 'settings']));
 const ComputerStep = React.lazy(withCopy(() => import('./steps/ComputerStep'), ['filePanel']));
 const SshStep = React.lazy(() => import('./steps/SshStep'));
-const ModelStep = React.lazy(() => import('./steps/ModelStep'));
+// DALTON-HOOK(standalone-core): ModelStep shows CapabilitiesUnread, which reaches the mcp copy namespace.
+const ModelStep = React.lazy(withCopy(() => import('./steps/ModelStep'), ['mcp']));
 const DefaultStep = React.lazy(withCopy(() => import('./steps/DefaultStep'), ['settings']));
 // The Mac route's pages.
 const MacHandoffStep = React.lazy(() => import('./mac/MacHandoffStep'));
