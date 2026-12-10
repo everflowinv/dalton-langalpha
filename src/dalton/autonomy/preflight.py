@@ -397,8 +397,8 @@ def _determine_kind(automation: dict[str, Any]) -> str:
         return "company_watch"
     if name.endswith("-delta"):
         return "weekly_delta"
-    if "-earn-" in name:
-        return "earnings_window"
+    # 财报任务按自己声明的 dalton_kind（earnings_tm3/t0/tp1）判断：创建时写入，
+    # 老行由迁移 d077 按名称补齐，这里不再从名称猜。
     if "-move-" in name:
         return "price_move"
     return "custom_dalton"
@@ -2089,14 +2089,16 @@ async def _preflight_check_inner(
             user_id=user_id,
         )
         emitted.extend(sigs)
-    elif kind in ("weekly_delta", "earnings_window", "custom_dalton"):
+    elif kind in ("weekly_delta", "earnings_window", "earnings_tm3", "earnings_t0", "earnings_tp1", "custom_dalton"):
         # 同一用户、同一代码、同一天可以有多个计划任务（早班/晚班、多个
         # dalton-dash-…）。跟踪状态和信号表按工作区共享，键带上自动化 ID，
-        # 每个任务当天各自有一条计划唤醒信号。
+        # 每个任务当天各自有一条计划唤醒信号。财报三档沿用旧键前缀
+        # earnings_window，升级当天已跑过的任务不会被再唤醒一次；具体档位在 payload。
+        key_prefix = "earnings_window" if kind.startswith("earnings_") else kind
         emitted.append(
             ProbeSignal(
                 probe="schedule",
-                signal_key=f"{kind}:{automation_id}:{datetime.now(tz).date().isoformat()}",
+                signal_key=f"{key_prefix}:{automation_id}:{datetime.now(tz).date().isoformat()}",
                 priority="P1",
                 summary=f"{ticker or name} 计划任务唤醒（{kind}）",
                 payload={"kind": kind},
