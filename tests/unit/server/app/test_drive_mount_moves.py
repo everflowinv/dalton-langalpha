@@ -20,6 +20,16 @@ from tests.unit.server.services.drive.conftest import entry, personal, team
 MINE, THEIRS = personal(), team()
 
 
+@pytest.fixture(autouse=True)
+def _enable_drive_for_upstream_route_tests(monkeypatch):
+    # DALTON-HOOK(drive-kill-switch): Drive defaults off in Dalton; opt Drive on when exercising upstream Drive routes.
+    from src.config import features as feature_catalog
+    from src.config.models import FeatureFlagOverride, InfrastructureConfig
+
+    cfg = InfrastructureConfig(features={"drive": FeatureFlagOverride(enabled=True)})
+    monkeypatch.setattr(feature_catalog, "get_infrastructure_config", lambda: cfg)
+
+
 @pytest.fixture
 def mount(monkeypatch):
     app = FastAPI()

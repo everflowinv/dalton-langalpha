@@ -75,11 +75,6 @@ class StagedOutbox(Protocol):
         """Tell the live stream what was stored: only after the commit, and
         only when its store did not fail."""
 
-    # DALTON-HOOK(channel-chart-snapshot): generic accessor for staged layer payloads across outbox implementations
-    def layer_bodies(self) -> Sequence[Any]:
-        """Staged layer payloads for snapshot registration and rendering."""
-        ...
-
 
 @dataclass(frozen=True)
 class StagedReport:

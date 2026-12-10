@@ -200,6 +200,20 @@ WAITING: dict[str, int] = {
 # DALTON-HOOK(sync17-layers): Dalton-owned files and the CLI help line that
 # intentionally mention LangAlpha as the upstream base or User-Agent.
 _DALTON_BRAND_KEEPS: dict[str, tuple[tuple[str, ...], str]] = {
+    # market-data-fallback: the OHLCV tool's docstring names the yfinance step
+    # Dalton inserts between LangAlpha Data and FMP; the rest is upstream's list.
+    "plugins/langalpha_market_data/price_data_mcp_server.py": (
+        (
+            _NOT_CONFIGURED.format("Short"),
+            "LangAlpha Data request failed",
+            "Fetch stock OHLCV: LangAlpha Data (CN daily, then US) → yfinance → FMP fallback (global).",
+            "Bars from LangAlpha Data's US tier, else FMP, in the shape of ``_fetch_stock_bars``.",
+            "LangAlpha Data refused the credential for %s: %s",
+            "LangAlpha Data CN daily unavailable for %s: %s",
+            "LangAlpha Data CN daily failed for %s",
+        ),
+        _DATA_SERVICE,
+    ),
     "cli/src/main.ts": (
         ("return `langalpha ${VERSION}: LangAlpha from the command line",),
         "CLI header string in Dalton's main.ts",

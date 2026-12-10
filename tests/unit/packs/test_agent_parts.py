@@ -1870,10 +1870,22 @@ def test_an_override_of_an_absent_packs_server_is_not_the_operators_own(deploy):
     assert "price_data" in {server.name for server in create_mcp_config(data).servers}
 
 
-def test_a_definition_named_after_an_absent_packs_subagent_is_left_out(deploy):
+def test_a_definition_named_after_an_absent_packs_subagent_is_left_out(deploy, monkeypatch):
     from structlog.testing import capture_logs
 
     from harness.config.agent import SubagentConfig
+
+    # DALTON-HOOK(test-isolation): under xdist an earlier test in the same worker
+    # may run configure_structlog, which caches the registry logger's first bind
+    # (cache_logger_on_first_use), so capture_logs cannot see its warning. A
+    # fresh proxy, swapped in for this test only, binds inside the capture.
+    import structlog
+
+    from harness.agent.subagents import registry as subagent_registry
+
+    monkeypatch.setattr(
+        subagent_registry, "logger", structlog.get_logger(subagent_registry.__name__)
+    )
 
     definitions = {"data-prep": SubagentConfig(model="m-deploy")}
 
