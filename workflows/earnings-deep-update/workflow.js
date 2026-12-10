@@ -105,7 +105,7 @@ const calib =
         }
 2) 按第二节的财报后校准规则，对 ${W}/thesis.md 每个支柱给信号与状态，写 ${R}/thesis-calibration.md；
 3) 更新指引兑现记录：本季实际 vs 上季给的指引，判断管理层指引风格是否延续，写 ${R}/management-delta.md；
-4) 把 ${R}/reconcile.md、${R}/thesis-calibration.md、${R}/management-delta.md 的结论各用一两句话写进 ${reportPath} 正文「投资逻辑的验证」节（逐条表格留在内部文件），改完返回 ${reportPath} 新的 sha256。
+4) 把 ${R}/reconcile.md、${R}/thesis-calibration.md、${R}/management-delta.md 的结论各用一两句话写进 ${reportPath} 正文「投资逻辑的验证」节（逐条表格留在内部文件）${modelPath ? `；若 ${R}/model_dump/forecast-vs-actual.json 存在，其 new_model 等于 ${modelPath} 且 new_model_sha256 等于 ${R}/model_dump/model-verification.json 中的 final_model_sha256，则按 ${S}/SKILL.md 阶段 2 第 4 条一并处理 ${R}/model_dump/forecast-vs-actual.md（未全部匹配时跳过该项）` : ''}；改完返回 ${reportPath} 新的 sha256。
 材料：${W}/drafts/${D}-deep-${Q}.md${hasModelDelta ? `，${R}/model-delta.md` : ''}${
           modelPath ? `；最终模型 ${modelPath}（只读）` : currentModel ? `；本方模型 ${currentModel}（已含本季实际值，只读）` : ''
         }。`,
