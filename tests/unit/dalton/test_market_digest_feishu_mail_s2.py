@@ -7471,7 +7471,7 @@ def test_r2_candidate_promotion_never_overwrites_pure_gmail_and_cleans_used_cand
         encoding="utf-8",
     )
 
-    # Case 3: Corrupt/unreadable formal file -> promote committed candidate & clean candidate!
+    # Case 3: Undecodable formal file without a committed backup -> never overwritten; candidate kept.
     corrupt_formal = cli.DIGEST_OUTPUT_DIR / "digest_2026-11-28_AM.json"
     corrupt_formal.write_text("{not-valid-json", encoding="utf-8")
     corrupt_cand = cli.DIGEST_OUTPUT_DIR / ".digest_2026-11-28_AM.json.candidate.2026-11-28_AM_corrupt_recover.102.tmp"
@@ -7510,9 +7510,9 @@ def test_r2_candidate_promotion_never_overwrites_pure_gmail_and_cleans_used_cand
     # Older formal PM snapshot MUST be upgraded to v2 and BOTH used/older candidates deleted!
     assert [e["id"] for e in json.loads(pm_formal.read_text(encoding="utf-8"))["emails"]] == ["pm-v1", "pm-v2"]
     assert not pm_cand_v1.exists() and not pm_cand_v2.exists()
-    # Corrupt formal file MUST be replaced by committed candidate and candidate deleted!
-    assert [e["id"] for e in json.loads(corrupt_formal.read_text(encoding="utf-8"))["emails"]] == ["recovered-from-corrupt"]
-    assert not corrupt_cand.exists()
+    # Undecodable formal file MUST stay as it is, and its candidate stays for a later recovery.
+    assert corrupt_formal.read_text(encoding="utf-8") == "{not-valid-json"
+    assert corrupt_cand.exists()
     vec_conn.close()
 
 

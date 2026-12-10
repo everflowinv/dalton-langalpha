@@ -1075,16 +1075,13 @@ def _load_json_file(path: Path) -> tuple[dict[str, Any] | None, bytes | None, st
 
 
 def _emails_ok(doc: Mapping[str, Any], date_value: str, period: str) -> str | None:
-    if doc.get("date") != date_value:
-        return "date_mismatch"
-    if doc.get("period") != period:
-        return "period_mismatch"
-    emails = doc.get("emails")
-    if not isinstance(emails, list):
-        return "emails_missing"
-    if any(not isinstance(item, dict) for item in emails):
-        return "emails_invalid"
-    return None
+    """Same date / period / emails check as the digest CLI (``feishu_mail_ingest`` beside this file)."""
+    script_dir = str(Path(__file__).resolve().parent / "research_runtime" / "scripts")
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import feishu_mail_ingest as fmi  # type: ignore[import-not-found]
+
+    return fmi.formal_snapshot_shape_error(doc, date_str=date_value, period=period)
 
 
 def _load_digest_file(
@@ -1482,39 +1479,20 @@ def _recover_committed_candidate_for_date(
     date_value: str,
     period: str,
 ) -> bool:
-    """Verify and promote any SQLite-committed candidate snapshot for ``(date_value, period)``."""
+    """Verify and promote any SQLite-committed candidate snapshot for ``(date_value, period)``.
+
+    Same rule as the digest CLI: with a committed candidate, an undecodable formal snapshot is
+    restored from a valid committed ``.last_committed.json``; without one nothing is promoted and
+    the file stays as it is.
+    """
     directory = config.digest_output_dir
     if directory is None or not directory.is_dir():
         return False
     out_file = _expected_file(directory, _digest_filename(date_value, period))
+    backup_path = out_file.with_name(f".{out_file.name}.last_committed.json")
     try:
         cand_paths = sorted(directory.glob(f".{out_file.name}.candidate.*.tmp"))
     except OSError:
-        return False
-
-    out_is_pure_gmail = False
-    out_order: tuple[int, str] | None = None
-    out_doc_valid: dict[str, Any] | None = None
-    if out_file.exists() or out_file.is_symlink():
-        out_doc, _out_raw, out_err = _load_json_file(out_file)
-        if out_err is None and out_doc is not None and _emails_ok(out_doc, date_value, period) is None:
-            out_commit = out_doc.get("mail_commit")
-            if isinstance(out_commit, Mapping):
-                info = _batch_commit_info_ro(config, str(out_commit.get("batch_id") or ""))
-                if info is not None:
-                    out_order = (info[0], info[1])
-                    out_doc_valid = out_doc
-            else:
-                out_is_pure_gmail = True
-
-    def _mark_pub(doc_obj: Mapping[str, Any] | None) -> None:
-        if isinstance(doc_obj, Mapping):
-            _mark_batch_snapshot_published_best_effort(
-                config, str((doc_obj.get("mail_commit") or {}).get("batch_id") or "")
-            )
-
-    if not cand_paths:
-        _mark_pub(out_doc_valid)
         return False
 
     committed_candidates: list[tuple[tuple[int, str], str, Path, dict[str, Any]]] = []
@@ -1531,6 +1509,49 @@ def _recover_committed_candidate_for_date(
             continue
         committed_candidates.append(((info[0], info[1]), cp.name, cp, doc))
 
+    out_is_pure_gmail = False
+    out_order: tuple[int, str] | None = None
+    out_doc_valid: dict[str, Any] | None = None
+    if out_file.exists() or out_file.is_symlink():
+        out_doc, _out_raw, out_err = _load_json_file(out_file)
+        if out_err == "invalid_json":
+            # Restore from the backup only to promote a committed candidate on top of it.
+            if not committed_candidates:
+                return False
+            backup_doc, _b_raw, b_err = _load_json_file(backup_path)
+            fmi_backup = _load_feishu_ingest_module(config)
+            if (
+                b_err is not None
+                or fmi_backup is None
+                or not fmi_backup.formal_backup_usable(
+                    backup_doc,
+                    date_str=date_value,
+                    period=period,
+                    batch_committed=lambda bid: _batch_commit_info_ro(config, bid) is not None,
+                )
+            ):
+                return False
+            try:
+                _atomic_json(out_file, backup_doc)
+            except OSError:
+                return False
+            out_doc, out_err = backup_doc, None
+        if out_err is None and out_doc is not None and _emails_ok(out_doc, date_value, period) is None:
+            out_commit = out_doc.get("mail_commit")
+            if isinstance(out_commit, Mapping):
+                info = _batch_commit_info_ro(config, str(out_commit.get("batch_id") or ""))
+                if info is not None:
+                    out_order = (info[0], info[1])
+                    out_doc_valid = out_doc
+            else:
+                out_is_pure_gmail = True
+
+    def _mark_pub(doc_obj: Mapping[str, Any] | None) -> None:
+        if isinstance(doc_obj, Mapping):
+            _mark_batch_snapshot_published_best_effort(
+                config, str((doc_obj.get("mail_commit") or {}).get("batch_id") or "")
+            )
+
     if not committed_candidates:
         _mark_pub(out_doc_valid)
         return False
@@ -1540,7 +1561,6 @@ def _recover_committed_candidate_for_date(
     fmi = _load_feishu_ingest_module(config)
     committed_candidates.sort(key=lambda item: (item[0], item[1]))
     best_order, _best_name, best_cp, best_doc = committed_candidates[-1]
-    backup_path = out_file.with_name(f".{out_file.name}.last_committed.json")
     needs_promote = out_order is None or best_order > out_order
     promoted = False
     used_best_via_replace = False

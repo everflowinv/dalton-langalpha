@@ -61,6 +61,55 @@ class EpochRevokedError(RuntimeError):
     """Raised immediately when the backend reports ``integration_epoch_revoked``."""
 
 
+_SAFE_REASON_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def _safe_reason_token(value: Any) -> str | None:
+    """Return ``value`` as a short identifier-like token, or None (never mail content or tokens)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    text = str(value).strip()
+    return text if _SAFE_REASON_TOKEN_RE.match(text) else None
+
+
+class ProxyCallError(RuntimeError):
+    """Non-success reply from the read-only mail proxy.
+
+    ``reason_code`` (the proxy's code) and ``reason_note`` (HTTP status, Feishu code,
+    transport error type) are identifier-only so callers can persist them with the shift.
+    """
+
+    def __init__(
+        self,
+        code: Any,
+        *,
+        action: str = "",
+        status: Any = None,
+        feishu_code: Any = None,
+        detail: Any = None,
+    ) -> None:
+        self.reason_code = _safe_reason_token(code) or "unknown"
+        notes = []
+        for key, val in (("status", status), ("feishu_code", feishu_code), ("detail", detail)):
+            tok = _safe_reason_token(val)
+            if tok is not None:
+                notes.append(f"{key}={tok}")
+        self.reason_note = ";".join(notes)
+        prefix = f"{action} failed: " if action else ""
+        suffix = f" ({self.reason_note})" if self.reason_note else ""
+        super().__init__(f"{prefix}{self.reason_code}{suffix}")
+
+    @classmethod
+    def from_response(cls, action: str, resp: Mapping[str, Any], *, default_code: str) -> ProxyCallError:
+        return cls(
+            _safe_reason_token(resp.get("code")) or default_code,
+            action=action,
+            status=resp.get("status"),
+            feishu_code=resp.get("feishu_code"),
+            detail=resp.get("detail"),
+        )
+
+
 class RetryableMessageError(RuntimeError):
     """Raised when a single Feishu message lacks parseable raw .eml, internal_date, or body."""
 
@@ -1506,12 +1555,12 @@ class FeishuMailProxyClient:
         if resp.get("ok") is not True:
             if resp.get("code") == "integration_epoch_revoked":
                 raise EpochRevokedError("integration_epoch_revoked")
-            raise RuntimeError(str(resp.get("code") or "epoch_check_failed"))
+            raise ProxyCallError.from_response("check_epoch", resp, default_code="epoch_check_failed")
 
     def list_folders(self, mailbox: str) -> list[dict[str, Any]]:
         resp = self.call(action="list_folders", mailbox=mailbox)
         if resp.get("ok") is not True:
-            raise RuntimeError(f"list_folders failed ({resp.get('code')})")
+            raise ProxyCallError.from_response("list_folders", resp, default_code="list_folders_failed")
         items = (resp.get("data") or {}).get("items") or []
         return [i for i in items if isinstance(i, dict)]
 
@@ -1531,7 +1580,7 @@ class FeishuMailProxyClient:
             fcode = resp.get("feishu_code")
             if fcode in _EXPIRED_PAGE_TOKEN_CODES:
                 return {"_expired_page_token": True, "items": [], "has_more": False}
-            raise RuntimeError(f"list_messages failed ({resp.get('code')}, feishu_code={fcode})")
+            raise ProxyCallError.from_response("list_messages", resp, default_code="list_messages_failed")
         return dict(resp.get("data") or {})
 
     def get_message(self, mailbox: str, message_id: str) -> dict[str, Any]:
@@ -1956,7 +2005,7 @@ def scan_mailbox_folder(
             if isinstance(page, Mapping) and page.get("_expired_page_token"):
                 expired_retries += 1
                 if expired_retries > expired_token_limit:
-                    raise RuntimeError("expired_page_token_retries_exhausted")
+                    raise ProxyCallError("expired_page_token_retries_exhausted")
                 page_tok = None
                 continue
             expired_retries = 0
@@ -2053,7 +2102,7 @@ def scan_mailbox_folder(
             if isinstance(page, Mapping) and page.get("_expired_page_token"):
                 expired_retries += 1
                 if expired_retries > expired_token_limit:
-                    raise RuntimeError("expired_page_token_retries_exhausted")
+                    raise ProxyCallError("expired_page_token_retries_exhausted")
                 # Expired top cursor -> restart from page 1 with the SAME fixed top_floor_ms
                 page_tok = None
                 sweeping_from_page_one = True
@@ -2124,7 +2173,7 @@ def scan_mailbox_folder(
                         if isinstance(fpage, Mapping) and fpage.get("_expired_page_token"):
                             fresh_expired_retries += 1
                             if fresh_expired_retries > expired_token_limit:
-                                raise RuntimeError("expired_page_token_retries_exhausted")
+                                raise ProxyCallError("expired_page_token_retries_exhausted")
                             fresh_tok = None
                             continue
                         fresh_expired_retries = 0
@@ -2223,7 +2272,7 @@ def scan_mailbox_folder(
             if isinstance(page, Mapping) and page.get("_expired_page_token"):
                 bf_expired_retries += 1
                 if bf_expired_retries > expired_token_limit:
-                    raise RuntimeError("expired_page_token_retries_exhausted")
+                    raise ProxyCallError("expired_page_token_retries_exhausted")
                 # Expired cursor -> fast-forward from page 1 skipping committed message IDs.
                 # The rescan starts above the floor again, so re-detect it from the new pages.
                 fast_forward_mode = True
@@ -3247,6 +3296,47 @@ def candidate_emails_covered_by_formal(
         isinstance(e, Mapping) and isinstance(e.get("id"), str) and e["id"].strip() in formal_ids
         for e in cand_emails
     )
+
+
+def formal_snapshot_shape_error(doc: Mapping[str, Any], *, date_str: str, period: str) -> str | None:
+    """Why a digest snapshot doc does not fit ``(date_str, period)``, or None when it does.
+
+    Shared by the digest CLI and the prepare host: right date and period and an ``emails`` list
+    of objects.
+    """
+    if doc.get("date") != date_str:
+        return "date_mismatch"
+    if doc.get("period") != period:
+        return "period_mismatch"
+    emails = doc.get("emails")
+    if not isinstance(emails, list):
+        return "emails_missing"
+    if any(not isinstance(e, Mapping) for e in emails):
+        return "emails_invalid"
+    return None
+
+
+def formal_backup_usable(
+    doc: Any,
+    *,
+    date_str: str,
+    period: str,
+    batch_committed: Callable[[str], bool],
+) -> bool:
+    """Whether a ``.last_committed.json`` doc may stand in for an undecodable formal snapshot.
+
+    Shared by the digest CLI and the prepare host: ``formal_snapshot_shape_error`` passes and,
+    for a Feishu batch, ``mail_commit.batch_id`` is committed. Only a doc without the
+    ``mail_commit`` key counts as a Gmail snapshot.
+    """
+    if not isinstance(doc, Mapping) or formal_snapshot_shape_error(doc, date_str=date_str, period=period):
+        return False
+    if "mail_commit" not in doc:
+        return True
+    commit = doc["mail_commit"]
+    if not isinstance(commit, Mapping):
+        return False
+    return bool(batch_committed(str(commit.get("batch_id") or "").strip()))
 
 
 def merge_missing_emails_into_formal(

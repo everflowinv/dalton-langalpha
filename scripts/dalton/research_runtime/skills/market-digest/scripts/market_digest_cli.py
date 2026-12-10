@@ -874,21 +874,6 @@ def _promote_committed_candidates_for_file(out_file, cand_paths, vec_conn, *, ex
     snapshots.
     """
     fmi = feishu_ingest_helpers()
-    out_is_pure_gmail = False
-    out_order = None
-    out_doc = None
-    if out_file.exists():
-        try:
-            with open(out_file, encoding="utf-8") as fh:
-                out_doc = json.load(fh)
-        except (json.JSONDecodeError, UnicodeError, OSError):
-            out_doc = None
-        if isinstance(out_doc, dict):
-            out_commit = out_doc.get("mail_commit")
-            if isinstance(out_commit, dict):
-                out_order = _batch_commit_order(vec_conn, out_commit.get("batch_id"))
-            else:
-                out_is_pure_gmail = True
 
     def _mark_pub(doc_obj):
         bid = str(((doc_obj or {}).get("mail_commit") or {}).get("batch_id") or "").strip()
@@ -918,6 +903,40 @@ def _promote_committed_candidates_for_file(out_file, cand_paths, vec_conn, *, ex
         if (expected_date and info[2] and info[2] != expected_date) or (expected_period and info[3] and info[3] != expected_period):
             continue
         committed_candidates.append(((info[0], info[1]), cp.name, cp, doc))
+
+    # This also runs for other dates/slots, so a write failure (restore, promotion, or the backup
+    # written once after a promotion) is reported and the slot skipped; the current shift's own
+    # snapshot fails hard in ``_load_committed_prior_snapshot``.
+    def _skip_after_write_failure(exc):
+        print(
+            f"WARNING: could not restore, promote or back up {out_file.name} ({type(exc).__name__}); skipped",
+            file=sys.stderr,
+        )
+        return False
+
+    # An undecodable formal snapshot is only touched when a committed candidate is waiting for it.
+    if committed_candidates:
+        try:
+            if not _restore_undecodable_formal_from_backup(out_file, vec_conn):
+                return False
+        except OSError as exc:
+            return _skip_after_write_failure(exc)
+
+    out_is_pure_gmail = False
+    out_order = None
+    out_doc = None
+    if out_file.exists():
+        try:
+            with open(out_file, encoding="utf-8") as fh:
+                out_doc = json.load(fh)
+        except (json.JSONDecodeError, UnicodeError, OSError):
+            out_doc = None
+        if isinstance(out_doc, dict):
+            out_commit = out_doc.get("mail_commit")
+            if isinstance(out_commit, dict):
+                out_order = _batch_commit_order(vec_conn, out_commit.get("batch_id"))
+            else:
+                out_is_pure_gmail = True
 
     if not committed_candidates:
         if out_order is not None and isinstance(out_doc, dict):
@@ -964,7 +983,6 @@ def _promote_committed_candidates_for_file(out_file, cand_paths, vec_conn, *, ex
             cand_doc for _o, _n, cp, cand_doc in committed_candidates if cp != best_cp
         ]
         target_doc, did_merge = fmi.merge_missing_emails_into_formal(best_doc, donors)
-        _preserve_committed_snapshot_backup(out_file, vec_conn)
         try:
             if did_merge:
                 _write_merged_formal_snapshot(out_file, target_doc)
@@ -976,19 +994,18 @@ def _promote_committed_candidates_for_file(out_file, cand_paths, vec_conn, *, ex
             active_formal_doc = target_doc
             _mark_pub(target_doc)
         except OSError as exc:
-            log(f"Preserving candidate snapshot {best_cp.name} after atomic replace failure ({exc})")
+            return _skip_after_write_failure(exc)
     elif isinstance(out_doc, dict):
         donors = [cand_doc for order, _n, _cp, cand_doc in committed_candidates if out_order is not None and order <= out_order]
         merged_doc, did_merge = fmi.merge_missing_emails_into_formal(out_doc, donors)
         if did_merge:
-            _preserve_committed_snapshot_backup(out_file, vec_conn)
             try:
                 _write_merged_formal_snapshot(out_file, merged_doc)
                 log(f"Merged missing candidate emails into formal snapshot {out_file.name}")
                 promoted = True
                 active_formal_doc = merged_doc
             except OSError as exc:
-                log(f"Preserving candidates after merged snapshot replace failure ({exc})")
+                return _skip_after_write_failure(exc)
         _mark_pub(active_formal_doc)
 
     for order, _name, cp, cand_doc in committed_candidates:
@@ -1233,27 +1250,90 @@ def _recover_committed_candidate_snapshots(out_file, vec_conn, *, expected_date=
     return any_promoted
 
 
-def _snapshot_is_committed(doc, vec_conn):
-    if not isinstance(doc, dict):
+class CorruptFormalSnapshotError(RuntimeError):
+    """The formal snapshot cannot be decoded and has no committed backup; it must not be overwritten."""
+
+    code = "formal_snapshot_undecodable"
+
+
+def _exit_corrupt_formal_snapshot(exc):
+    log(f"Refusing to overwrite formal snapshot: {exc}")
+    output({"ok": False, "code": exc.code, "error": str(exc)})
+    sys.exit(1)
+
+
+def _formal_snapshot_undecodable(out_file):
+    if not out_file.is_file():
         return False
-    commit = doc.get("mail_commit")
-    if isinstance(commit, dict):
-        bid = str(commit.get("batch_id") or "").strip()
-        fmi = feishu_ingest_helpers()
-        return bool(bid and fmi.get_batch_commit(vec_conn, bid) is not None)
+    try:
+        with open(out_file, encoding="utf-8") as fh:
+            json.load(fh)
+    except (json.JSONDecodeError, UnicodeError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _snapshot_doc_usable(out_file, doc, vec_conn):
+    """Whether ``doc`` is a committed snapshot for ``out_file``'s date and slot (same check as the host)."""
+    m = _FORMAL_SNAPSHOT_NAME_RE.match(out_file.name)
+    if not m:
+        return False
+    fmi = feishu_ingest_helpers()
+
+    def _committed(batch_id):
+        if not batch_id or vec_conn is None:
+            return False
+        try:
+            return fmi.get_batch_commit(vec_conn, batch_id) is not None
+        except sqlite3.Error:
+            return False
+
+    return fmi.formal_backup_usable(doc, date_str=m.group(1), period=m.group(2), batch_committed=_committed)
+
+
+def _usable_committed_backup(out_file, vec_conn):
+    """The ``.last_committed.json`` doc when it may stand in for ``out_file``."""
+    try:
+        with open(_committed_snapshot_backup_path(out_file), encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (json.JSONDecodeError, UnicodeError, OSError):
+        return None
+    return doc if _snapshot_doc_usable(out_file, doc, vec_conn) else None
+
+
+def _restore_undecodable_formal_from_backup(out_file, vec_conn):
+    """An undecodable formal snapshot is never overwritten by new data.
+
+    With a valid committed ``.last_committed.json`` the backup becomes the formal snapshot again,
+    so every later step works on readable committed content. Returns False when ``out_file`` is
+    undecodable and no valid backup exists; the file is then left untouched.
+    """
+    if not _formal_snapshot_undecodable(out_file):
+        return True
+    backup_doc = _usable_committed_backup(out_file, vec_conn)
+    if backup_doc is None:
+        log(f"Formal snapshot {out_file.name} cannot be decoded and has no valid committed backup; left in place")
+        return False
+    image_helpers().atomic_json(out_file, backup_doc)
+    log(f"Formal snapshot {out_file.name} could not be decoded; restored it from the committed backup")
     return True
 
 
 def _preserve_committed_snapshot_backup(out_file, vec_conn):
-    """Persist a durable backup of ``out_file`` if it holds a committed snapshot."""
+    """Persist a durable backup of ``out_file`` if it holds a usable committed snapshot.
+
+    An unusable formal file (``{}``, wrong slot, uncommitted batch) never replaces the backup.
+    """
     if not out_file.exists():
         return
     try:
         with open(out_file, encoding="utf-8") as f:
             prior = json.load(f)
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, UnicodeError, OSError):
         return
-    if _snapshot_is_committed(prior, vec_conn):
+    if _snapshot_doc_usable(out_file, prior, vec_conn):
         image_helpers().atomic_json(_committed_snapshot_backup_path(out_file), prior)
 
 
@@ -1272,8 +1352,10 @@ def _load_committed_prior_snapshot(
     - Feishu snapshots (with ``mail_commit``) are accepted ONLY when ``mail_commit.batch_id``
       is present in SQLite ``email_batch_commits``.
     - If ``out_file`` is missing, unreadable, or holds an uncommitted snapshot, falls back to
-      the last committed snapshot sidecar (verified against ``email_batch_commits``) so
-      previously committed emails are never lost across an interrupted incremental batch.
+      the last committed snapshot sidecar (``_usable_committed_backup``: right date, period and
+      committed batch) so previously committed emails are never lost across an interrupted incremental batch.
+    - An undecodable ``out_file`` is restored from a valid committed sidecar; without one,
+      raises ``CorruptFormalSnapshotError`` so the shift fails and the file stays as it is.
     - Stored sell-side emails from Feishu personal mailbox are treated identically to
       Gmail / public-mailbox research data and reused normally.
     """
@@ -1283,6 +1365,8 @@ def _load_committed_prior_snapshot(
         expected_date=expected_date,
         expected_period=expected_period,
     )
+    if not _restore_undecodable_formal_from_backup(out_file, vec_conn):
+        raise CorruptFormalSnapshotError(f"Existing formal snapshot {out_file.name} cannot be decoded; left in place")
 
     def _read_if_committed(path, *, mark_published=False):
         if not path.exists():
@@ -1315,12 +1399,11 @@ def _load_committed_prior_snapshot(
     emails, chunks, reason = _read_if_committed(out_file, mark_published=True)
     if emails is not None:
         return emails, chunks, None
-    backup_path = _committed_snapshot_backup_path(out_file)
-    b_emails, b_chunks, b_reason = _read_if_committed(backup_path, mark_published=False)
-    if b_emails is not None:
+    backup_doc = _usable_committed_backup(out_file, vec_conn)
+    if backup_doc is not None:
         log(f"Recovered prior committed snapshot for {out_file.name} from committed backup")
-        return b_emails, b_chunks, None
-    return [], 0, reason or b_reason
+        return list(backup_doc["emails"]), int(backup_doc.get("raw_chunks_indexed") or 0), None
+    return [], 0, reason
 
 
 def _build_digest_snapshot_payload(
@@ -2695,13 +2778,26 @@ def _run_feishu_shadow_mailboxes(
                     return None
 
                 internal_ms = int(mail["internal_date_ms"])
+                feishu_key = (_mb, fmsg_id)
                 stype = fmi.classify_feishu_mail(mail, mailbox_key=_mb, domains=domains, is_funda_fn=is_funda)
                 if stype is None:
+                    if feishu_key in seen_feishu_match_keys:
+                        # A copy of an already-paired message that now falls outside the source
+                        # filter differs from the paired copy: keep it so the report records the conflict.
+                        shadow_items.append({
+                            "mailbox_key": _mb,
+                            "feishu_message_id": fmsg_id,
+                            "source_type": "",
+                            "dedupe_key": mail["dedupe_key"],
+                            "rfc_message_id": mail["rfc_message_id"],
+                            "body_sha256": mail["body_sha256"],
+                            "internal_date_ms": internal_ms,
+                            "image_count": 0,
+                        })
                     return internal_ms
 
                 s_rfc = fmi.normalize_rfc_message_id(str(mail.get("rfc_message_id") or ""))
                 s_sha = str(mail.get("body_sha256") or "")
-                feishu_key = (_mb, fmsg_id)
                 matched_idx = None
                 if feishu_key not in seen_feishu_match_keys:
                     matched_idx = _find_unmatched_prod_idx(s_rfc, s_sha)
@@ -2711,7 +2807,9 @@ def _run_feishu_shadow_mailboxes(
 
                 # Messages older than count_floor_ms are ONLY kept for matching against
                 # unmatched formal emails; never counted as feishu_only.
-                if internal_ms < count_floor_ms and matched_idx is None:
+                # An already-paired older message still goes on so a differing second copy is
+                # recorded as a duplicate conflict.
+                if internal_ms < count_floor_ms and matched_idx is None and feishu_key not in seen_feishu_match_keys:
                     return internal_ms
 
                 feishu_payload = {
@@ -2897,6 +2995,18 @@ def _filter_gmail_dedupe(emails, vec_conn, *, unpublished_batch_ids=()):
     return new_emails, relabel_ids
 
 
+def _shadow_failure_reason(prefix, exc):
+    """``prefix:ExcType`` plus the mail proxy's safe ``reason_code`` / ``reason_note`` when present."""
+    reason = f"{prefix}:{type(exc).__name__}"
+    code = getattr(exc, "reason_code", None)
+    if code:
+        reason += f":{code}"
+        note = getattr(exc, "reason_note", None)
+        if note:
+            reason += f"({note})"
+    return reason
+
+
 def _build_failed_shadow_result(
     *,
     fmi,
@@ -3047,7 +3157,7 @@ def _run_shadow_branch_safely(
             execution_id=execution_id,
         )
     except Exception as exc:
-        reason = f"shadow_scan_failed:{type(exc).__name__}"
+        reason = _shadow_failure_reason("shadow_scan_failed", exc)
         log(f"Shadow compare scan failed ({reason}); continuing formal digest production")
         return _build_failed_shadow_result(
             fmi=fmi,
@@ -3152,7 +3262,7 @@ def _finalize_shadow_compare_after_gmail(
                 else (
                     "integration_epoch_revoked"
                     if (epoch_exc_types and isinstance(exc, epoch_exc_types))
-                    else f"shadow_epoch_check_failed:{type(exc).__name__}"
+                    else _shadow_failure_reason("shadow_epoch_check_failed", exc)
                 )
             )
             if shadow_summary is not None and pending_shadow_report is not None and shadow_summary.get("ok") is False:
@@ -3408,11 +3518,30 @@ def _extract_shadow_compare_from_formal_digest(
         return None, prod_coverage, f"shadow_sample_extract_failed:{type(exc).__name__}"
 
 
+def _readonly_vec_conn():
+    """Read-only ``vectors.db`` for batch-commit lookups on the Gmail path, which never creates tables."""
+    if not DB_PATH.is_file():
+        return None
+    try:
+        return sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+
+
+def _run_gmail_formal_digest_and_output(period, config):
+    try:
+        _date_str, out_payload = _run_gmail_formal_digest_core(period, config)
+    except CorruptFormalSnapshotError as exc:
+        _exit_corrupt_formal_snapshot(exc)
+    output(out_payload)
+
+
 def _run_gmail_formal_digest_core(period, config):
     """Verbatim main-branch (legacy_gws) Gmail production digest flow.
 
     Does NOT touch Feishu tokens, shadow sampling, shadow sidecar files, candidate snapshots,
-    ``email_batch_commits``, ``.last_committed.json``, or ``ingested_mail_dedupe``.
+    or ``ingested_mail_dedupe``. Only an undecodable formal snapshot reads ``.last_committed.json``
+    (and ``email_batch_commits`` read-only) to restore it; without a valid backup the shift fails.
     Returns ``(date_str, out_payload)``.
     """
     hkt = timezone(timedelta(hours=8))
@@ -3435,7 +3564,22 @@ def _run_gmail_formal_digest_core(period, config):
             prior_emails = prior.get("emails", []) or []
             prior_chunks = prior.get("raw_chunks_indexed", 0) or 0
             log(f"Found existing {out_file.name} with {len(prior_emails)} email(s); will merge")
-        except (json.JSONDecodeError, OSError) as e:
+        except (json.JSONDecodeError, UnicodeError) as e:
+            vec_conn = _readonly_vec_conn()
+            try:
+                restored = _restore_undecodable_formal_from_backup(out_file, vec_conn)
+            finally:
+                if vec_conn is not None:
+                    vec_conn.close()
+            if not restored:
+                raise CorruptFormalSnapshotError(
+                    f"Existing formal snapshot {out_file.name} cannot be decoded; left in place"
+                ) from e
+            with open(out_file) as f:
+                prior = json.load(f)
+            prior_emails = prior.get("emails", []) or []
+            prior_chunks = prior.get("raw_chunks_indexed", 0) or 0
+        except OSError as e:
             log(f"Existing {out_file.name} unreadable ({e}); treating as empty")
 
     # Fetch emails
@@ -3727,8 +3871,7 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
 
     # ---- Mode 1 (legacy_gws) & Mode 2 formal Gmail subprocess (no --mail-proxy-stdin) ----
     if not getattr(args, "mail_proxy_stdin", False):
-        _date_str, out_payload = _run_gmail_formal_digest_core(period, config)
-        output(out_payload)
+        _run_gmail_formal_digest_and_output(period, config)
         return
 
     proxy_desc = _read_mail_proxy_descriptor_stdin(True)
@@ -3757,8 +3900,7 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
     # Formal Gmail process NEVER runs Feishu shadow scan or shadow sampling in-process; shadow runs
     # in its own isolated `shadow-compare` subprocess AFTER Gmail + TMTB have completed.
     if production_source == "legacy_gws":
-        _date_str, out_payload = _run_gmail_formal_digest_core(period, config)
-        output(out_payload)
+        _run_gmail_formal_digest_and_output(period, config)
         return
 
     # ---- Mode 3: Feishu production modes ----
@@ -4163,6 +4305,8 @@ def cmd_digest(args, config, *, inject_fault_fn=None):
             "output_file": str(out_file),
             "senders": [e.get("from", "") for e in merged_emails],
         })
+    except CorruptFormalSnapshotError as exc:
+        _exit_corrupt_formal_snapshot(exc)
     except fmi.EpochRevokedError:
         print(
             "ALARM: Feishu mail authorization invalid, disconnected, or switched; stopping digest fetch.",
@@ -4261,6 +4405,8 @@ def cmd_catchup_feishu(args, config):
         if prior_skip_reason:
             out_payload["skipped_prior_reason"] = prior_skip_reason
         output(out_payload)
+    except CorruptFormalSnapshotError as exc:
+        _exit_corrupt_formal_snapshot(exc)
     except fmi.EpochRevokedError:
         print(
             "ALARM: Feishu mail authorization invalid, disconnected, or switched; stopping catchup fetch.",

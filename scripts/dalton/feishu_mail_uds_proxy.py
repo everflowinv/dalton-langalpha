@@ -23,10 +23,12 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Mapping
 import hmac
+import importlib.util
 import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -60,11 +62,62 @@ _MAX_UDS_LINE_BYTES = 2 * 1024 * 1024
 _MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 
 
+def _load_reason_codes() -> tuple[Callable[[object], bool], str]:
+    """Reason-code check shared with the attachment client (``research_runtime/scripts/feishu_mail_proxy_codes.py``)."""
+    path = Path(__file__).resolve().parent / "research_runtime" / "scripts" / "feishu_mail_proxy_codes.py"
+    spec = importlib.util.spec_from_file_location("_dalton_feishu_mail_proxy_codes", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.is_proxy_reason_code, str(mod.BACKEND_ERROR_CODE)
+
+
+# Backend codes outside the shared list are reported as ``backend_error`` so free text never leaves the proxy.
+_is_proxy_reason_code, _BACKEND_ERROR_CODE = _load_reason_codes()
+_TRANSPORT_ERROR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+
 def _validate_segment(value: object, name: str) -> str:
     text = str(value or "").strip()
     if not text or any(ch in text for ch in ("/", "\\", "?", "#", "\r", "\n")) or ".." in text:
         raise ValueError(f"Invalid {name}")
     return text
+
+
+def _local_transport_error(status: int, payload: Mapping[str, Any]) -> str | None:
+    """Exception type name of a local request failure.
+
+    Only ``_default_http_json``'s exception branch returns status 0 (an HTTP reply never does),
+    so a remote body is never read as a local error.
+    """
+    if status != 0:
+        return None
+    name = payload.get("error")
+    return name if isinstance(name, str) and _TRANSPORT_ERROR_NAME_RE.match(name) else None
+
+
+def _backend_failure(status: int, payload: Mapping[str, Any], default_code: str) -> dict[str, Any]:
+    """Proxy reply for a failed mail-token call: a known reason code plus a local transport detail.
+
+    The backend puts its code at the top level or, for FastAPI ``HTTPException``, under
+    ``detail``. Codes outside the shared list become ``backend_error``; messages are
+    never forwarded.
+    """
+    code = payload.get("code")
+    detail = payload.get("detail")
+    if not (isinstance(code, str) and code) and isinstance(detail, Mapping):
+        code = detail.get("code")
+    if not (isinstance(code, str) and code):
+        code = default_code
+    out: dict[str, Any] = {
+        "ok": False,
+        "status": status or 502,
+        "code": code if _is_proxy_reason_code(code) else _BACKEND_ERROR_CODE,
+    }
+    transport_error = _local_transport_error(status, payload)
+    if transport_error:
+        out["detail"] = transport_error
+    return out
 
 
 def _default_http_json(
@@ -445,11 +498,7 @@ class FeishuMailReadOnlyUdsProxy:
         if status == 403 and payload.get("code") == "integration_epoch_revoked":
             return {"ok": False, "status": 403, "code": "integration_epoch_revoked"}
         if status != 200 or payload.get("ok") is not True:
-            return {
-                "ok": False,
-                "status": status or 502,
-                "code": str(payload.get("code") or "epoch_check_failed"),
-            }
+            return _backend_failure(status, payload, "epoch_check_failed")
         return None
 
     def _get_token_for_mailbox(self, mailbox: str, *, force_refresh: bool = False) -> tuple[str | None, dict[str, Any] | None]:
@@ -483,11 +532,7 @@ class FeishuMailReadOnlyUdsProxy:
             if status == 403 and payload.get("code") == "integration_epoch_revoked":
                 return None, {"ok": False, "status": 403, "code": "integration_epoch_revoked"}
             if status != 200 or payload.get("ok") is not True:
-                return None, {
-                    "ok": False,
-                    "status": status or 502,
-                    "code": str(payload.get("code") or "token_refresh_failed"),
-                }
+                return None, _backend_failure(status, payload, "token_refresh_failed")
             with self._state_lock:
                 tok = self._user_token if mailbox == "user" else self._tenant_token
         if not tok:
@@ -620,12 +665,16 @@ class FeishuMailReadOnlyUdsProxy:
             if token_invalid and attempt == 0:
                 continue
             if status >= 400 or (feishu_code is not None and feishu_code != 0):
-                return {
+                upstream_err: dict[str, Any] = {
                     "ok": False,
                     "status": status or 502,
                     "feishu_code": feishu_code,
                     "code": "feishu_upstream_error",
                 }
+                transport_error = _local_transport_error(status, payload)
+                if transport_error:
+                    upstream_err["detail"] = transport_error
+                return upstream_err
             data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
             if action == "get_attachment_download_url" and params.get("download_bytes") is True:
                 urls = data.get("download_urls") or []
