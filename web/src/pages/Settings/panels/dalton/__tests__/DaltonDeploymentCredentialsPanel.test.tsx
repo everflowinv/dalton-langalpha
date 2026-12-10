@@ -3809,4 +3809,663 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     expect(screen.getByTestId('save-cap-DALTON_CAP_COLLEAGUE_SHARING-btn')).toBeDisabled();
     expect(mocks.updateMock).not.toHaveBeenCalled();
   });
+
+  // Pins what each save / clear sends and which rows each deployment shows, so the
+  // panel's rows and save paths can be rebuilt from one field table without drift.
+  describe('field contract', () => {
+    const SAVED_TEXT: Record<string, string> = {
+      DALTON_GOOGLE_OAUTH_CLIENT_ID: 'old-google-id',
+      DALTON_FEISHU_APP_ID: 'old-feishu-id',
+      SEC_USER_AGENT: 'Old sec@example.com',
+      SANDBOX_PROVIDER: 'docker',
+      BRAND_NAME: 'Old Brand',
+      DALTON_TIMEZONE: 'Asia/Shanghai',
+      DALTON_INVITE_EMAIL_DOMAIN: 'old.example.com',
+      DALTON_DISABLED_PROVIDERS: 'old',
+      DALTON_ASSIST_FALLBACK_MODEL: 'old-model',
+      PLUGIN_MARKETPLACE_URL: 'https://github.com/acme/old',
+      APNS_KEY_ID: 'OLDKEYID12',
+      APNS_TEAM_ID: 'OLDTEAM123',
+      APNS_BUNDLE_IDS: 'com.old.app',
+      FEISHU_SEND_CARD_TIMEOUT_S: '15',
+      DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS: '50',
+      WEB_BASE_URL: 'https://old.example.com',
+      DALTON_DISCORD_APPLICATION_ID: '123456789012345678',
+      DALTON_EMBEDDING_PROVIDER: 'openai',
+      DALTON_EMBEDDING_DIMENSIONS: '1536',
+      DALTON_WHISPER_MODEL: 'whisper-1',
+    };
+    const SAVED_SECRETS = [
+      'DALTON_GOOGLE_OAUTH_CLIENT_SECRET',
+      'DALTON_FEISHU_APP_SECRET',
+      'DALTON_FEISHU_ENCRYPT_KEY',
+      'DALTON_FEISHU_VERIFICATION_TOKEN',
+      'FMP_API_KEY',
+      'TAVILY_API_KEY',
+      'SERPER_API_KEY',
+      'EXA_API_KEY',
+      'BOCHA_API_KEY',
+      'PARALLEL_API_KEY',
+      'DAYTONA_API_KEY',
+      'E2B_API_KEY',
+      'PLUGIN_MARKETPLACE_TOKEN',
+      'APNS_PRIVATE_KEY',
+      'DALTON_DISCORD_BOT_TOKEN',
+      'OPENAI_API_KEY',
+      'DALTON_EMBEDDING_API_KEY',
+      'DALTON_WHISPER_API_KEY',
+    ];
+
+    function savedOverrides(): Record<string, Partial<DeploymentSettingField>> {
+      const out: Record<string, Partial<DeploymentSettingField>> = {};
+      for (const [name, value] of Object.entries(SAVED_TEXT)) {
+        out[name] = { source: 'saved', configured: true, readonly: false, value };
+      }
+      for (const name of SAVED_SECRETS) {
+        out[name] = { source: 'saved', configured: true, readonly: false };
+      }
+      out.DALTON_CAP_CHANNEL_FEISHU = { effective_value: true };
+      out.DALTON_CAP_CHANNEL_DISCORD = { effective_value: true };
+      out.DALTON_CAP_CHANNEL_WEIXIN = { effective_value: true };
+      out.DALTON_CAP_CONVERSATION_ARCHIVE = { effective_value: true };
+      out.DALTON_CAP_TRANSCRIPTION = { effective_value: true };
+      return out;
+    }
+
+    function everflowResponse(): DeploymentSettingsResponse {
+      const ov = savedOverrides();
+      return makeResponse({
+        profile: 'everflow',
+        revision: 40,
+        applied_revision: 40,
+        pending_apply: false,
+        whisper_worker_eligible: true,
+        existing_cloud_computer_counts: {},
+        required_cloud_providers: [],
+        fields: [
+          ...makeBatch3ChannelFields(ov),
+          ...makeBatch4Fields(ov, { includeEmbedding: true, includeWhisper: true }),
+        ],
+      });
+    }
+
+    function coreResponse(): DeploymentSettingsResponse {
+      const ov = savedOverrides();
+      return makeResponse({
+        profile: 'core',
+        revision: 40,
+        applied_revision: 40,
+        pending_apply: false,
+        whisper_worker_eligible: true,
+        existing_cloud_computer_counts: {},
+        required_cloud_providers: [],
+        fields: [
+          ...makeBatch2Fields(ov),
+          ...makeBatch4Fields(ov, { includeEmbedding: true, includeWhisper: true }),
+        ],
+      });
+    }
+
+    function useEverflow() {
+      mocks.profile = 'everflow';
+      mocks.brandName = 'Everflow';
+      mocks.capabilities = new Set<CapabilityId>([
+        'channel_gateway',
+        'channel_feishu',
+        'channel_discord',
+        'channel_weixin',
+        'conversation_archive',
+        'transcription',
+      ]);
+    }
+
+    const type = (testId: string, value: string) =>
+      fireEvent.change(screen.getByTestId(testId), { target: { value } });
+    const click = (testId: string) => fireEvent.click(screen.getByTestId(testId));
+    const flip = (rowTestId: string) =>
+      fireEvent.click(screen.getByTestId(rowTestId).querySelector('button[role="switch"]')!);
+
+    async function sent(act: () => void): Promise<string> {
+      mocks.fetchMock.mockResolvedValue(everflowResponse());
+      mocks.updateMock.mockResolvedValue({
+        revision: 41,
+        changed: [],
+        pending_apply: true,
+        warnings: [],
+      });
+      const view = renderPanel();
+      await screen.findByTestId('channels-card');
+      try {
+        act();
+        await waitFor(() => expect(mocks.updateMock).toHaveBeenCalledTimes(1));
+        return JSON.stringify(mocks.updateMock.mock.calls[0][0]);
+      } catch (err) {
+        return `no request: ${String(err).slice(0, 200)}`;
+      } finally {
+        view.unmount();
+        mocks.updateMock.mockReset();
+      }
+    }
+
+    const body = (values: Record<string, string | null>) =>
+      JSON.stringify({ expected_revision: 40, values });
+
+    it('sends the same request body for every save and clear', async () => {
+      useEverflow();
+      const cases: Array<[string, () => void, Record<string, string | null>]> = [
+        [
+          'google save',
+          () => {
+            type('input-google-client-secret', 'g-secret');
+            click('save-google-oauth-btn');
+          },
+          { DALTON_GOOGLE_OAUTH_CLIENT_SECRET: 'g-secret' },
+        ],
+        [
+          'google clear',
+          () => click('clear-google-oauth-btn'),
+          { DALTON_GOOGLE_OAUTH_CLIENT_ID: null, DALTON_GOOGLE_OAUTH_CLIENT_SECRET: null },
+        ],
+        [
+          'feishu app save',
+          () => {
+            type('input-feishu-app-secret', 'f-secret');
+            click('save-feishu-app-btn');
+          },
+          { DALTON_FEISHU_APP_SECRET: 'f-secret' },
+        ],
+        [
+          'feishu app clear',
+          () => click('clear-feishu-app-btn'),
+          { DALTON_FEISHU_APP_ID: null, DALTON_FEISHU_APP_SECRET: null },
+        ],
+        [
+          'feishu event save',
+          () => {
+            type('input-feishu-verify-token', ' vt ');
+            click('save-feishu-event-btn');
+          },
+          { DALTON_FEISHU_VERIFICATION_TOKEN: 'vt' },
+        ],
+        [
+          'feishu event clear',
+          () => click('clear-feishu-event-btn'),
+          { DALTON_FEISHU_ENCRYPT_KEY: null, DALTON_FEISHU_VERIFICATION_TOKEN: null },
+        ],
+        [
+          'sec save',
+          () => {
+            type('input-SEC_USER_AGENT', ' New sec@example.com ');
+            click('save-SEC_USER_AGENT-btn');
+          },
+          { SEC_USER_AGENT: 'New sec@example.com' },
+        ],
+        ['sec clear', () => click('clear-SEC_USER_AGENT-btn'), { SEC_USER_AGENT: null }],
+        [
+          'fmp save',
+          () => {
+            type('input-FMP_API_KEY', ' fmp ');
+            click('save-FMP_API_KEY-btn');
+          },
+          { FMP_API_KEY: 'fmp' },
+        ],
+        ['fmp clear', () => click('clear-FMP_API_KEY-btn'), { FMP_API_KEY: null }],
+        [
+          'search save',
+          () => {
+            type('input-BOCHA_API_KEY', 'bocha');
+            click('save-BOCHA_API_KEY-btn');
+          },
+          { BOCHA_API_KEY: 'bocha' },
+        ],
+        ['search clear', () => click('clear-EXA_API_KEY-btn'), { EXA_API_KEY: null }],
+        [
+          'sandbox provider save',
+          () => {
+            type('select-SANDBOX_PROVIDER', 'e2b');
+            click('save-SANDBOX_PROVIDER-btn');
+          },
+          { SANDBOX_PROVIDER: 'e2b' },
+        ],
+        [
+          'sandbox provider clear',
+          () => click('clear-SANDBOX_PROVIDER-btn'),
+          { SANDBOX_PROVIDER: null },
+        ],
+        [
+          'cloud key save',
+          () => {
+            type('input-DAYTONA_API_KEY', 'day');
+            click('save-DAYTONA_API_KEY-btn');
+          },
+          { DAYTONA_API_KEY: 'day' },
+        ],
+        ['cloud key clear', () => click('clear-E2B_API_KEY-btn'), { E2B_API_KEY: null }],
+        [
+          'policy text save',
+          () => {
+            type('input-DALTON_TIMEZONE', '');
+            click('save-DALTON_TIMEZONE-btn');
+          },
+          { DALTON_TIMEZONE: null },
+        ],
+        ['policy text clear', () => click('clear-BRAND_NAME-btn'), { BRAND_NAME: null }],
+        [
+          'marketplace save',
+          () => {
+            type('input-PLUGIN_MARKETPLACE_TOKEN', 'tok');
+            click('save-plugin-marketplace-btn');
+          },
+          { PLUGIN_MARKETPLACE_TOKEN: 'tok' },
+        ],
+        [
+          'marketplace clear',
+          () => click('clear-plugin-marketplace-btn'),
+          { PLUGIN_MARKETPLACE_URL: null, PLUGIN_MARKETPLACE_TOKEN: null },
+        ],
+        [
+          'apns save',
+          () => {
+            click('toggle-apns-section');
+            type('input-APNS_KEY_ID', 'NEWKEYID12');
+            click('save-apns-btn');
+          },
+          {
+            APNS_KEY_ID: 'NEWKEYID12',
+            APNS_TEAM_ID: 'OLDTEAM123',
+            APNS_BUNDLE_IDS: 'com.old.app',
+          },
+        ],
+        [
+          'apns clear',
+          () => {
+            click('toggle-apns-section');
+            click('clear-apns-btn');
+          },
+          {
+            APNS_KEY_ID: null,
+            APNS_TEAM_ID: null,
+            APNS_PRIVATE_KEY: null,
+            APNS_BUNDLE_IDS: null,
+          },
+        ],
+        [
+          'channel text save',
+          () => {
+            type('input-FEISHU_SEND_CARD_TIMEOUT_S', '20');
+            click('save-FEISHU_SEND_CARD_TIMEOUT_S-btn');
+          },
+          { FEISHU_SEND_CARD_TIMEOUT_S: '20' },
+        ],
+        [
+          'channel text clear',
+          () => click('clear-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS-btn'),
+          { DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS: null },
+        ],
+        [
+          'web base url save',
+          () => {
+            type('input-WEB_BASE_URL', 'https://new.example.com');
+            click('save-WEB_BASE_URL-btn');
+          },
+          { WEB_BASE_URL: 'https://new.example.com' },
+        ],
+        ['web base url clear', () => click('clear-WEB_BASE_URL-btn'), { WEB_BASE_URL: null }],
+        [
+          'discord save',
+          () => {
+            type('input-DALTON_DISCORD_BOT_TOKEN', 'bot');
+            type('input-DALTON_DISCORD_APPLICATION_ID', '');
+            click('save-discord-bot-btn');
+          },
+          { DALTON_DISCORD_BOT_TOKEN: 'bot', DALTON_DISCORD_APPLICATION_ID: null },
+        ],
+        [
+          'discord clear',
+          () => click('clear-discord-bot-btn'),
+          { DALTON_DISCORD_BOT_TOKEN: null, DALTON_DISCORD_APPLICATION_ID: null },
+        ],
+        [
+          'llm key save',
+          () => {
+            type('input-ACME_LLM_API_KEY', 'acme');
+            click('save-ACME_LLM_API_KEY-btn');
+          },
+          { ACME_LLM_API_KEY: 'acme' },
+        ],
+        ['llm key clear', () => click('clear-OPENAI_API_KEY-btn'), { OPENAI_API_KEY: null }],
+        [
+          'embedding save',
+          () => {
+            type('input-DALTON_EMBEDDING_DIMENSIONS', '768');
+            type('input-DALTON_EMBEDDING_API_KEY', '');
+            click('save-embedding-btn');
+          },
+          { DALTON_EMBEDDING_DIMENSIONS: '768' },
+        ],
+        [
+          'embedding clear',
+          () => click('clear-embedding-btn'),
+          {
+            DALTON_EMBEDDING_PROVIDER: null,
+            DALTON_EMBEDDING_MODEL: null,
+            DALTON_EMBEDDING_API_MODEL: null,
+            DALTON_EMBEDDING_DIMENSIONS: null,
+            DALTON_EMBEDDING_API_KEY: null,
+            DALTON_EMBEDDING_TASK_TYPE_DOC: null,
+            DALTON_EMBEDDING_TASK_TYPE_QUERY: null,
+            DALTON_EMBED_MAX_CONCURRENCY: null,
+          },
+        ],
+        [
+          'whisper save',
+          () => {
+            type('input-DALTON_WHISPER_MODEL', ' ');
+            type('input-DALTON_WHISPER_API_KEY', 'wk');
+            click('save-whisper-asr-btn');
+          },
+          { DALTON_WHISPER_API_KEY: 'wk', DALTON_WHISPER_MODEL: null },
+        ],
+        [
+          'whisper clear',
+          () => click('clear-whisper-asr-btn'),
+          {
+            DALTON_WHISPER_API_KEY: null,
+            DALTON_WHISPER_MODEL: null,
+            DALTON_WHISPER_RESPONSE_FORMAT: null,
+            DALTON_WHISPER_ALLOW_NO_AUTH: null,
+          },
+        ],
+        [
+          'policy switch',
+          () => flip('switch-row-DALTON_BUDGET_GATE'),
+          { DALTON_BUDGET_GATE: '1' },
+        ],
+        [
+          'channel switch drafts',
+          () => {
+            flip('switch-row-DALTON_CAP_CHANNEL_WEIXIN');
+            click('save-channel-caps-btn');
+          },
+          { DALTON_CAP_CHANNEL_WEIXIN: 'false' },
+        ],
+        [
+          'capability draft',
+          () => {
+            flip(`switch-row-DALTON_CAP_CONVERSATION_ARCHIVE`);
+            click('save-switch-draft-DALTON_CAP_CONVERSATION_ARCHIVE');
+          },
+          { DALTON_CAP_CONVERSATION_ARCHIVE: 'false' },
+        ],
+      ];
+      const results: Array<[string, string]> = [];
+      for (const [name, act] of cases) {
+        results.push([name, await sent(act)]);
+      }
+      expect(results).toEqual(cases.map(([name, , values]) => [name, body(values)]));
+    }, 120_000);
+
+    function visibleControls(container: HTMLElement): string[] {
+      return Array.from(container.querySelectorAll('[data-testid]'))
+        .map((el) => el.getAttribute('data-testid') ?? '')
+        .filter((id) => /^(input|select|switch-row|save|clear|test|reset-switch)-/.test(id));
+    }
+
+    it('shows the same rows in the same order on Everflow', async () => {
+      useEverflow();
+      mocks.fetchMock.mockResolvedValue(everflowResponse());
+      const { container } = renderPanel();
+      await screen.findByTestId('channels-card');
+      expect(visibleControls(container)).toEqual(EVERFLOW_CONTROLS);
+    });
+
+    it('shows the same rows in the same order on a core install', async () => {
+      mocks.fetchMock.mockResolvedValue(coreResponse());
+      const { container } = renderPanel();
+      await screen.findByTestId('llm-embedding-asr-card');
+      expect(screen.queryByTestId('channels-card')).not.toBeInTheDocument();
+      expect(visibleControls(container)).toEqual(CORE_CONTROLS);
+    });
+  });
 });
+
+// Every input, switch row and save / clear / test button, in page order.
+const EVERFLOW_CONTROLS: string[] = [
+  'input-google-client-id',
+  'input-google-client-secret',
+  'save-google-oauth-btn',
+  'test-google-oauth-btn',
+  'clear-google-oauth-btn',
+  'input-feishu-app-id',
+  'input-feishu-app-secret',
+  'save-feishu-app-btn',
+  'test-feishu-app-btn',
+  'clear-feishu-app-btn',
+  'input-feishu-encrypt-key',
+  'input-feishu-verify-token',
+  'save-feishu-event-btn',
+  'clear-feishu-event-btn',
+  'input-SEC_USER_AGENT',
+  'save-SEC_USER_AGENT-btn',
+  'clear-SEC_USER_AGENT-btn',
+  'input-FMP_API_KEY',
+  'save-FMP_API_KEY-btn',
+  'test-FMP_API_KEY-btn',
+  'clear-FMP_API_KEY-btn',
+  'input-TAVILY_API_KEY',
+  'save-TAVILY_API_KEY-btn',
+  'test-TAVILY_API_KEY-btn',
+  'clear-TAVILY_API_KEY-btn',
+  'input-SERPER_API_KEY',
+  'save-SERPER_API_KEY-btn',
+  'test-SERPER_API_KEY-btn',
+  'clear-SERPER_API_KEY-btn',
+  'input-EXA_API_KEY',
+  'save-EXA_API_KEY-btn',
+  'test-EXA_API_KEY-btn',
+  'clear-EXA_API_KEY-btn',
+  'input-BOCHA_API_KEY',
+  'save-BOCHA_API_KEY-btn',
+  'test-BOCHA_API_KEY-btn',
+  'clear-BOCHA_API_KEY-btn',
+  'input-PARALLEL_API_KEY',
+  'save-PARALLEL_API_KEY-btn',
+  'test-PARALLEL_API_KEY-btn',
+  'clear-PARALLEL_API_KEY-btn',
+  'select-SANDBOX_PROVIDER',
+  'save-SANDBOX_PROVIDER-btn',
+  'clear-SANDBOX_PROVIDER-btn',
+  'input-DAYTONA_API_KEY',
+  'save-DAYTONA_API_KEY-btn',
+  'test-DAYTONA_API_KEY-btn',
+  'clear-DAYTONA_API_KEY-btn',
+  'input-E2B_API_KEY',
+  'save-E2B_API_KEY-btn',
+  'test-E2B_API_KEY-btn',
+  'clear-E2B_API_KEY-btn',
+  'input-BRAND_NAME',
+  'save-BRAND_NAME-btn',
+  'clear-BRAND_NAME-btn',
+  'input-DALTON_TIMEZONE',
+  'save-DALTON_TIMEZONE-btn',
+  'clear-DALTON_TIMEZONE-btn',
+  'input-DALTON_INVITE_EMAIL_DOMAIN',
+  'save-DALTON_INVITE_EMAIL_DOMAIN-btn',
+  'clear-DALTON_INVITE_EMAIL_DOMAIN-btn',
+  'input-DALTON_DISABLED_PROVIDERS',
+  'save-DALTON_DISABLED_PROVIDERS-btn',
+  'clear-DALTON_DISABLED_PROVIDERS-btn',
+  'input-DALTON_ASSIST_FALLBACK_MODEL',
+  'save-DALTON_ASSIST_FALLBACK_MODEL-btn',
+  'clear-DALTON_ASSIST_FALLBACK_MODEL-btn',
+  'switch-row-DALTON_BUDGET_GATE',
+  'switch-row-DALTON_ARTIFACT_PUBLISHING_ENABLED',
+  'switch-row-DALTON_CAP_COLLEAGUE_SHARING',
+  'input-PLUGIN_MARKETPLACE_URL',
+  'input-PLUGIN_MARKETPLACE_TOKEN',
+  'save-plugin-marketplace-btn',
+  'test-plugin-marketplace-btn',
+  'clear-plugin-marketplace-btn',
+  'switch-row-DALTON_CAP_CHANNEL_GATEWAY',
+  'switch-row-DALTON_CAP_CHANNEL_FEISHU',
+  'switch-row-DALTON_CAP_CHANNEL_DISCORD',
+  'switch-row-DALTON_CAP_CHANNEL_WEIXIN',
+  'input-FEISHU_SEND_CARD_TIMEOUT_S',
+  'save-FEISHU_SEND_CARD_TIMEOUT_S-btn',
+  'clear-FEISHU_SEND_CARD_TIMEOUT_S-btn',
+  'input-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS',
+  'save-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS-btn',
+  'clear-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS-btn',
+  'input-DALTON_DISCORD_BOT_TOKEN',
+  'input-DALTON_DISCORD_APPLICATION_ID',
+  'save-discord-bot-btn',
+  'test-discord-bot-btn',
+  'clear-discord-bot-btn',
+  'input-WEB_BASE_URL',
+  'save-WEB_BASE_URL-btn',
+  'clear-WEB_BASE_URL-btn',
+  'switch-row-DALTON_FEISHU_ENABLED',
+  'switch-row-DALTON_DISCORD_ENABLED',
+  'switch-row-DALTON_WEIXIN_ENABLED',
+  'switch-row-DALTON_STATUS_FEEDBACK_ENABLED',
+  'switch-row-DALTON_FEISHU_STATUS_FEEDBACK_ENABLED',
+  'switch-row-DALTON_DISCORD_STATUS_FEEDBACK_ENABLED',
+  'switch-row-DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED',
+  'input-OPENAI_API_KEY',
+  'save-OPENAI_API_KEY-btn',
+  'test-OPENAI_API_KEY-btn',
+  'clear-OPENAI_API_KEY-btn',
+  'input-GEMINI_API_KEY',
+  'save-GEMINI_API_KEY-btn',
+  'test-GEMINI_API_KEY-btn',
+  'input-ACME_LLM_API_KEY',
+  'save-ACME_LLM_API_KEY-btn',
+  'test-ACME_LLM_API_KEY-btn',
+  'switch-row-DALTON_CAP_CONVERSATION_ARCHIVE',
+  'select-DALTON_EMBEDDING_PROVIDER',
+  'input-DALTON_EMBEDDING_DIMENSIONS',
+  'input-DALTON_EMBEDDING_MODEL',
+  'input-DALTON_EMBEDDING_API_MODEL',
+  'input-DALTON_EMBEDDING_API_KEY',
+  'input-DALTON_EMBED_MAX_CONCURRENCY',
+  'input-DALTON_EMBEDDING_TASK_TYPE_DOC',
+  'input-DALTON_EMBEDDING_TASK_TYPE_QUERY',
+  'save-embedding-btn',
+  'test-embedding-btn',
+  'clear-embedding-btn',
+  'switch-row-DALTON_CAP_TRANSCRIPTION',
+  'input-DALTON_WHISPER_API_KEY',
+  'input-DALTON_WHISPER_MODEL',
+  'input-DALTON_WHISPER_RESPONSE_FORMAT',
+  'switch-row-DALTON_WHISPER_ALLOW_NO_AUTH',
+  'save-whisper-asr-btn',
+  'test-whisper-asr-btn',
+  'clear-whisper-asr-btn',
+];
+const CORE_CONTROLS: string[] = [
+  'input-google-client-id',
+  'input-google-client-secret',
+  'save-google-oauth-btn',
+  'test-google-oauth-btn',
+  'clear-google-oauth-btn',
+  'input-feishu-app-id',
+  'input-feishu-app-secret',
+  'save-feishu-app-btn',
+  'test-feishu-app-btn',
+  'clear-feishu-app-btn',
+  'input-feishu-encrypt-key',
+  'input-feishu-verify-token',
+  'save-feishu-event-btn',
+  'clear-feishu-event-btn',
+  'input-SEC_USER_AGENT',
+  'save-SEC_USER_AGENT-btn',
+  'clear-SEC_USER_AGENT-btn',
+  'input-FMP_API_KEY',
+  'save-FMP_API_KEY-btn',
+  'test-FMP_API_KEY-btn',
+  'clear-FMP_API_KEY-btn',
+  'input-TAVILY_API_KEY',
+  'save-TAVILY_API_KEY-btn',
+  'test-TAVILY_API_KEY-btn',
+  'clear-TAVILY_API_KEY-btn',
+  'input-SERPER_API_KEY',
+  'save-SERPER_API_KEY-btn',
+  'test-SERPER_API_KEY-btn',
+  'clear-SERPER_API_KEY-btn',
+  'input-EXA_API_KEY',
+  'save-EXA_API_KEY-btn',
+  'test-EXA_API_KEY-btn',
+  'clear-EXA_API_KEY-btn',
+  'input-BOCHA_API_KEY',
+  'save-BOCHA_API_KEY-btn',
+  'test-BOCHA_API_KEY-btn',
+  'clear-BOCHA_API_KEY-btn',
+  'input-PARALLEL_API_KEY',
+  'save-PARALLEL_API_KEY-btn',
+  'test-PARALLEL_API_KEY-btn',
+  'clear-PARALLEL_API_KEY-btn',
+  'select-SANDBOX_PROVIDER',
+  'save-SANDBOX_PROVIDER-btn',
+  'clear-SANDBOX_PROVIDER-btn',
+  'input-DAYTONA_API_KEY',
+  'save-DAYTONA_API_KEY-btn',
+  'test-DAYTONA_API_KEY-btn',
+  'clear-DAYTONA_API_KEY-btn',
+  'input-E2B_API_KEY',
+  'save-E2B_API_KEY-btn',
+  'test-E2B_API_KEY-btn',
+  'clear-E2B_API_KEY-btn',
+  'input-BRAND_NAME',
+  'save-BRAND_NAME-btn',
+  'clear-BRAND_NAME-btn',
+  'input-DALTON_TIMEZONE',
+  'save-DALTON_TIMEZONE-btn',
+  'clear-DALTON_TIMEZONE-btn',
+  'input-DALTON_INVITE_EMAIL_DOMAIN',
+  'save-DALTON_INVITE_EMAIL_DOMAIN-btn',
+  'clear-DALTON_INVITE_EMAIL_DOMAIN-btn',
+  'input-DALTON_DISABLED_PROVIDERS',
+  'save-DALTON_DISABLED_PROVIDERS-btn',
+  'clear-DALTON_DISABLED_PROVIDERS-btn',
+  'input-DALTON_ASSIST_FALLBACK_MODEL',
+  'save-DALTON_ASSIST_FALLBACK_MODEL-btn',
+  'clear-DALTON_ASSIST_FALLBACK_MODEL-btn',
+  'switch-row-DALTON_BUDGET_GATE',
+  'switch-row-DALTON_ARTIFACT_PUBLISHING_ENABLED',
+  'switch-row-DALTON_CAP_COLLEAGUE_SHARING',
+  'input-PLUGIN_MARKETPLACE_URL',
+  'input-PLUGIN_MARKETPLACE_TOKEN',
+  'save-plugin-marketplace-btn',
+  'test-plugin-marketplace-btn',
+  'clear-plugin-marketplace-btn',
+  'input-OPENAI_API_KEY',
+  'save-OPENAI_API_KEY-btn',
+  'test-OPENAI_API_KEY-btn',
+  'clear-OPENAI_API_KEY-btn',
+  'input-GEMINI_API_KEY',
+  'save-GEMINI_API_KEY-btn',
+  'test-GEMINI_API_KEY-btn',
+  'input-ACME_LLM_API_KEY',
+  'save-ACME_LLM_API_KEY-btn',
+  'test-ACME_LLM_API_KEY-btn',
+  'switch-row-DALTON_CAP_CONVERSATION_ARCHIVE',
+  'select-DALTON_EMBEDDING_PROVIDER',
+  'input-DALTON_EMBEDDING_DIMENSIONS',
+  'input-DALTON_EMBEDDING_MODEL',
+  'input-DALTON_EMBEDDING_API_MODEL',
+  'input-DALTON_EMBEDDING_API_KEY',
+  'input-DALTON_EMBED_MAX_CONCURRENCY',
+  'input-DALTON_EMBEDDING_TASK_TYPE_DOC',
+  'input-DALTON_EMBEDDING_TASK_TYPE_QUERY',
+  'save-embedding-btn',
+  'test-embedding-btn',
+  'clear-embedding-btn',
+  'switch-row-DALTON_CAP_TRANSCRIPTION',
+  'input-DALTON_WHISPER_API_KEY',
+  'input-DALTON_WHISPER_MODEL',
+  'input-DALTON_WHISPER_RESPONSE_FORMAT',
+  'switch-row-DALTON_WHISPER_ALLOW_NO_AUTH',
+  'save-whisper-asr-btn',
+  'test-whisper-asr-btn',
+  'clear-whisper-asr-btn',
+];
