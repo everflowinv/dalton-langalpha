@@ -41,6 +41,7 @@ from src.dalton.mcp_gateway.server import (
     current_mcp_principal,
     require_mcp_principal,
 )
+from src.server.database import conversation as conv_db
 from src.server.database.pool import get_db_connection
 from src.server.database.runs import lifecycle as tl_db
 from src.utils.cache.redis_cache import _RELEASE_LOCK_LUA, get_cache_client
@@ -1365,6 +1366,36 @@ def _map_http_exception(exc: HTTPException) -> McpToolError:
     )
 
 
+_REFUSED_THREAD_CLEANUP_TIMEOUT_S = 3.0
+
+
+async def refused_dispatch(
+    thread_id: str, *, request_key: str, status_code: int, message: str
+) -> McpToolError:
+    """The send endpoint refused a dispatch whose thread the gateway made first.
+
+    Its own admission decides; this only removes the empty thread (upstream
+    ``delete_unused_thread`` keeps it if a copy under the same key was admitted)
+    and says why it was refused.
+    """
+    try:
+        # Bounded so a slow cleanup cannot turn the refusal into a tool timeout.
+        await asyncio.wait_for(
+            conv_db.delete_unused_thread(thread_id, request_key=request_key),
+            timeout=_REFUSED_THREAD_CLEANUP_TIMEOUT_S,
+        )
+    except Exception:
+        logger.warning("mcp dispatch: failed to remove refused thread %s", thread_id, exc_info=True)
+    if status_code in (403, 429, 503):
+        return _map_http_exception(HTTPException(status_code=status_code))
+    return McpToolError(
+        "dispatch_failed",
+        message,
+        retryable=status_code >= 500,
+        retry_after_s=10 if status_code >= 500 else None,
+    )
+
+
 async def run_tool(
     tool_name: str,
     *,
@@ -1562,6 +1593,7 @@ __all__ = [
     "flush_audit_tasks",
     "hash_text_for_audit",
     "make_tool_error",
+    "refused_dispatch",
     "run_tool",
     "sanitize_args_summary",
     "slice_text",

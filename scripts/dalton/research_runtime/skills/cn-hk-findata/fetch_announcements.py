@@ -248,8 +248,9 @@ def fetch_announcements(
             title = str(item.get("announcementTitle", "")).replace("<em>", "").replace("</em>", "")
             ts = float(item.get("announcementTime", 0) or 0) / 1000
             date_str = dt.datetime.fromtimestamp(ts, tz=CN_TZ).strftime("%Y-%m-%d") if ts else ""
-            adjunct_url = str(item.get("adjunctUrl", ""))
-            key = (date_str, title, adjunct_url)
+            adjunct_url = str(item.get("adjunctUrl") or "")
+            announcement_id = str(item.get("announcementId") or "")
+            key = (date_str, title, adjunct_url, announcement_id)
             if key in seen:
                 continue
             seen.add(key)
@@ -260,6 +261,7 @@ def fetch_announcements(
                 "category": classify_title(title),
                 "pdf_link": f"{STATIC_BASE}/{adjunct_url}" if adjunct_url else "",
                 "source": "cninfo",
+                "announcement_id": announcement_id,
             })
             # Single-day queries crawl complete pages up to page_budget so all filings on
             # that day are collected (or cleanly resumable by page number when budget runs out).
