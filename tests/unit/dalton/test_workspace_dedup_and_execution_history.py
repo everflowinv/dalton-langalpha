@@ -2086,7 +2086,8 @@ def _build_sqlite_execution_history_db(
             created_at TEXT NOT NULL,
             dismissed_at TEXT,
             wait_reason TEXT,
-            result_excerpt TEXT
+            result_excerpt TEXT,
+            data_gaps TEXT
         );
         """
     )

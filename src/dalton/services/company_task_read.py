@@ -794,6 +794,7 @@ def _script_run_model(row: Mapping[str, Any]) -> ScriptRunResponse:
         triggered_by_user_id=row.get("triggered_by_user_id"),
         log_tail=row.get("log_tail"),
         trigger_source=row.get("trigger_source"),
+        data_gaps=row.get("data_gaps"),
     )
     return ScriptRunResponse(
         automation_execution_id=execution.automation_execution_id,
@@ -807,6 +808,7 @@ def _script_run_model(row: Mapping[str, Any]) -> ScriptRunResponse:
         exit_code=execution.exit_code,
         failure_reason=execution.failure_reason,
         notify_status=execution.notify_status,
+        data_gaps=execution.data_gaps,
         triggered_by_user_id=execution.triggered_by_user_id,
         log_tail=execution.log_tail,
         trigger_source=execution.trigger_source,
@@ -833,6 +835,7 @@ def _script_execution(
         triggered_by_user_id=run.get("triggered_by_user_id"),
         log_tail=run.get("log_tail"),
         trigger_source=run.get("trigger_source"),
+        data_gaps=run.get("data_gaps"),
     )
 
 
@@ -851,6 +854,7 @@ def _script_execution_from_values(
     triggered_by_user_id: Any,
     log_tail: Any,
     trigger_source: Any,
+    data_gaps: Any = None,
 ) -> ScriptExecutionResponse:
     if run_id is None or status is None or scheduled_at is None or created_at is None:
         raise CompanyDataTaskReadError(
@@ -867,6 +871,7 @@ def _script_execution_from_values(
         exit_code=int(exit_code) if exit_code is not None else None,
         failure_reason=str(failure_reason) if failure_reason is not None else None,
         notify_status=str(notify_status) if notify_status is not None else None,
+        data_gaps=data_gaps,
         triggered_by_user_id=(
             str(triggered_by_user_id) if triggered_by_user_id is not None else None
         ),

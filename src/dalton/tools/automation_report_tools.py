@@ -28,11 +28,14 @@ from src.dalton.database.automation_reports import (
     report_card_sender,
     submit_automation_report,
 )
+from src.dalton.database.execution_data_gaps import (
+    append_automation_execution_data_gaps,
+)
 from src.dalton.notify.dispatch import dispatch_automation_report
 
 logger = logging.getLogger(__name__)
 
-ReportAction = Literal["submit", "status"]
+ReportAction = Literal["submit", "status", "gaps"]
 _DISPATCH_PENDING = "dispatch_pending"
 _UNCONFIRMED_STATUSES = frozenset({"pending", "unknown", "failed"})
 
@@ -52,27 +55,30 @@ def create_automation_report_tools() -> list[BaseTool]:
     @tool("automation_report")
     async def automation_report(
         action: ReportAction,
-        report_run_id: str,
+        report_run_id: str | None = None,
         material: str | None = None,
         cards: list[dict[str, Any]] | None = None,
         failure_text: str | None = None,
         text: str | None = None,
+        gaps: list[dict[str, Any]] | None = None,
         *,
         config: RunnableConfig,
     ) -> str:
-        """Submit Feishu Schema 2.0 cards, Markdown text, or failure text for this server-started automation, or check its delivery status.
+        """Submit Feishu Schema 2.0 cards, Markdown text, or failure text for this server-started automation, check its delivery status, or record missing data gaps.
         Available only to server-started automation runs for internal or admin members; in a chat, push cards with `dalton_card_push`. Reuse one report_run_id across retries of the same report.
+        某个数据源取不到、或某几家公司没取到时，用 gaps 记下来，报告照常发。
 
         Args:
-            action: "submit" or "status".
-            report_run_id: Stable ID for this report batch.
+            action: "submit", "status", or "gaps".
+            report_run_id: Stable ID for this report batch. Required for submit and status; optional for gaps.
             material: "yes" to save and send, or "no" / "no_change" / "no-change" to skip saving and sending. Required for submit.
             cards: Feishu Schema 2.0 cards. Provide exactly one of cards, text, or failure_text when material is "yes".
             failure_text: Plain-text failure notice. Mutually exclusive with cards and text.
             text: Markdown body up to 40,000 characters, delivered as plain text. Mutually exclusive with cards and failure_text.
+            gaps: List of `{item, reason, source?}` missing-data entries to append to this execution. Required for gaps.
 
         Returns:
-            JSON with batch status (`delivery_confirmed` is true only after all recipients succeed), or status "card_invalid" with element errors.
+            JSON with batch status (`delivery_confirmed` is true only after all recipients succeed), status "card_invalid" with element errors, or recorded `data_gaps` for action "gaps".
 
         When status is "card_invalid", nothing was saved or sent; fix the reported elements and resubmit with the same report_run_id. Commit seen-state only when delivery_confirmed is true.
         """
@@ -93,6 +99,41 @@ def create_automation_report_tools() -> list[BaseTool]:
                 chosen or "submit",
                 "not_allowed",
                 "This account cannot use automation reports.",
+            )
+        if chosen == "gaps":
+            try:
+                result = await append_automation_execution_data_gaps(
+                    user_id=identity["user_id"],
+                    workspace_id=identity["workspace_id"],
+                    thread_id=identity["thread_id"],
+                    run_id=identity["run_id"],
+                    automation_id=identity["turn_origin_automation_id"],
+                    execution_id=identity["automation_execution_id"],
+                    gaps=gaps,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "automation_report gaps failed: %s", type(exc).__name__
+                )
+                return _refuse(
+                    "gaps",
+                    "gaps_unavailable",
+                    "The data gaps could not be recorded.",
+                )
+            return _dump(result, action="gaps")
+        if chosen not in ("submit", "status"):
+            return _refuse(
+                chosen or "submit",
+                "invalid_action",
+                "action must be submit, status, or gaps.",
+            )
+        if not isinstance(report_run_id, str) or not report_run_id.strip():
+            return _refuse(
+                chosen,
+                "invalid_report_run_id",
+                "report_run_id is required for submit and status.",
             )
         if chosen == "status":
             try:
@@ -118,12 +159,6 @@ def create_automation_report_tools() -> list[BaseTool]:
                     "The saved report could not be read.",
                 )
             return _dump(result, action="status")
-        if chosen != "submit":
-            return _refuse(
-                chosen or "submit",
-                "invalid_action",
-                "action must be submit or status.",
-            )
         refusal = await outbound_refusal(config, identity["thread_id"])
         if refusal is not None:
             return _refuse("submit", *refusal)

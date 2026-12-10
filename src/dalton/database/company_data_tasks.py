@@ -208,7 +208,8 @@ async def list_company_attention_script_rows(
                 r.scheduled_slot_utc,
                 r.started_at,
                 r.completed_at,
-                r.created_at
+                r.created_at,
+                r.data_gaps
             FROM dalton_data_task_runs r
             WHERE r.job_key = d.job_key
             ORDER BY r.created_at DESC, r.run_id ASC
@@ -258,7 +259,8 @@ async def list_company_attention_script_rows(
                             'scheduled_slot_utc', lr.scheduled_slot_utc,
                             'started_at', lr.started_at,
                             'completed_at', lr.completed_at,
-                            'created_at', lr.created_at
+                            'created_at', lr.created_at,
+                            'data_gaps', lr.data_gaps
                         )
                     END AS latest_run
                 FROM dalton_data_task_defs d
@@ -614,7 +616,8 @@ async def list_latest_script_runs(
                     r.scheduled_slot_utc,
                     r.started_at,
                     r.completed_at,
-                    r.created_at
+                    r.created_at,
+                    r.data_gaps
                 FROM dalton_data_task_runs r
                 JOIN dalton_data_task_defs d ON d.job_key = r.job_key
                 WHERE d.deleted_at IS NULL
@@ -713,6 +716,7 @@ async def list_script_execution_window(
                     r.triggered_by_user_id,
                     r.log_tail,
                     r.trigger_source,
+                    r.data_gaps,
                     'script' AS engine_kind
                 FROM dalton_data_task_runs r
                 JOIN dalton_data_task_defs d ON d.job_key = r.job_key

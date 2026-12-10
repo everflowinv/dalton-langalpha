@@ -24,6 +24,8 @@ from pydantic import (
     model_validator,
 )
 
+# DALTON-HOOK(execution-data-gaps): share execution data_gaps type and parser from Dalton
+from src.dalton.automations.execution_data_gaps_types import OptionalExecutionDataGaps
 # DALTON-HOOK(automation-effort): share canonical reasoning effort literal with automation models
 from src.llms.reasoning import ReasoningLevel
 from src.server.utils.error_sanitization import validation_error_text
@@ -874,6 +876,8 @@ class AutomationExecutionResponse(BaseModel):
         default=None,
         exclude_if=_exclude_disabled_failure_notice,
     )
+    # DALTON-HOOK(execution-data-gaps): reported data gaps on this execution (None when complete)
+    data_gaps: OptionalExecutionDataGaps = None
     created_at: datetime
     # When the user took this failed run out of Needs attention.
     dismissed_at: Optional[datetime] = None
@@ -995,6 +999,8 @@ class ScriptExecutionResponse(BaseModel):
         default=None,
         exclude_if=_exclude_disabled_failure_notice,
     )
+    # DALTON-HOOK(execution-data-gaps): reported data gaps on this script run (None when complete)
+    data_gaps: OptionalExecutionDataGaps = None
     triggered_by_user_id: Optional[str] = None
     log_tail: Optional[str] = None
     trigger_source: Optional[str] = None
@@ -1083,6 +1089,8 @@ class ScriptRunResponse(BaseModel):
         default=None,
         exclude_if=_exclude_disabled_failure_notice,
     )
+    # DALTON-HOOK(execution-data-gaps): reported data gaps on this script run (None when complete)
+    data_gaps: OptionalExecutionDataGaps = None
     triggered_by_user_id: Optional[str] = None
     log_tail: Optional[str] = None
     trigger_source: Optional[str] = None
