@@ -103,6 +103,15 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 - 若 `workflow.enabled` 开启但工具列表暂未出现 `RunWorkflow`，先用 Read 工具读取 `.agents/skills/run-workflow/SKILL.md` 后重试。
 - 用户反馈冻结窗格或分节标题行底色问题时，可运行 `python3 .agents/skills/dalton-model/scripts/model_style.py fix-view <当前模型路径> --out <下一版本路径>` 生成下一版本。
 
+### 运行开头看模型是否落后
+
+引用本方数字的技能在启动时运行 `python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir . --latest-disclosed <最新已披露季度>`。`<最新已披露季度>` 是公司最近一份财报的财季，如 `3Q26`；拿不准时省略这个参数。返回的 `lagging`（模型实际值是否落后于最新已披露季度）为 `true`、`false` 或 `unknown`（无法判断）。`lagging` 为 `false` 或 `unknown` 时照常运行；为 `true` 时看两件事：本次运行剩下的时间够不够做完业绩后更新，能不能写工作区。
+
+- 时间够、能写工作区（如每周复盘、异动分析、财报前瞻）：先按上文「二、标准执行流程」以 `mode="update"` 完成业绩后更新，再按「三、收尾登记、完成核对与回复格式」第 1 条登记新版本并把 `current` 指向它，下一次运行读到的就是新版本；报告用新版本的数字。
+- 时间紧、能写工作区（如每日多空跟踪、财报快讯）：照常引用现有版本，报告里写明「<最新已披露季度> 实际值待更新」，并在议程 `open_questions` 写一条以「【模型】」开头的模型待办（写明待补实际值的季度；格式见下文「定点修改」末段，议程已有同一件事的模型待办时沿用那一条）。
+- 只读工作区或无写入权限时：照常引用现有版本，写明「<最新已披露季度> 实际值待更新」，跳过模型待办。
+- 业绩后更新未完成时，报告照常发出：沿用现有版本的数字，写明「<最新已披露季度> 实际值待更新」；能写工作区时再写一条模型待办。
+
 ### 定点修改（只改驱动假设格）
 
 已有登记模型、本轮新信息只改变几个驱动假设（模型里手填、其余行由公式算出的假设格，如增速、利润率）时，其他技能在本次运行里直接按下面顺序基于起点模型生成新版本（区别于上文第 4 步检查回路中的原地修复）。填新季度实际值、滚动加季度和新建模型按上文「二、标准执行流程（`company-model` 工作流）」执行。`<起点模型>` 是 `data/models.json` 当前版本的文件，`<R>` 是 `research/<YYYY-MM-DD>-fix-<TICKER>/`（与当天 `company-model` 的研究目录分开），`<脚本目录>` 是 `.agents/skills/dalton-model/scripts`。

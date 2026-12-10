@@ -335,8 +335,8 @@ def _finish(result: dict[str, Any]) -> dict[str, Any]:
             result["lagging"] = (at_key[0], at_key[1]) < (latest_key[0], latest_key[1])
             if result["lagging"]:
                 hints.append(
-                    f"模型实际值到 {period_label(at_key)}，最新已披露季度是 {period_label(latest_key)}："
-                    "时间够的运行先更新模型再写报告；时间紧的运行照常引用并标明落后，留一条模型待办。"
+                    f"模型实际值到 {period_label(at_key)}，落后于最新已披露季度 {period_label(latest_key)}："
+                    f"{period_label(latest_key)} 实际值待更新。"
                 )
         report = result["vs_consensus"]
         items = report.get("items") if isinstance(report, dict) else None

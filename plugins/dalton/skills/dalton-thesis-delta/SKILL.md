@@ -2,7 +2,7 @@
 name: dalton-thesis-delta
 description: "采集覆盖公司最新一致预期变化、新公告、内部研究库与卖方增量，对照现有知识层判断是否构成实质性变化，仅在有重要变化时写增量笔记并更新知识层。用于覆盖公司的日常增量跟踪或检查近期基本面有无边际变化；无实质变化时快速短路完成，有变化时需几分钟。"
 command: dalton-thesis-delta
-depends_on_skills: [dalton-conventions]
+depends_on_skills: [dalton-conventions, dalton-model]
 supersedes_upstream: [thesis-tracker, morning-note]
 ---
 
@@ -37,6 +37,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 | `internal` | `internal_material` |
 | `price` | `price_move` |
 | 手动触发（无 `<dalton_wake>`） | `manual` |
+
+   **先看本方模型**：运行 `python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir . --latest-disclosed <最新已披露季度>`，记下输出，按 `.agents/skills/dalton-model/SKILL.md`「运行开头看模型是否落后」安排。返回的 `lagging`（模型实际值是否落后于最新已披露季度）为 `true`、且按该规则本轮需先做业绩后更新时，本轮按「有重要变化」处理：跳过下面的快速短路，第 2 步判 `material=yes`（业绩披露本身就是重要变化），在分支 A 第 0 项完成更新；更新未完成、本轮又没有其他重要变化时，回到无重要变化的处理：照常走 `material=no` 短路，写明「<最新已披露季度> 实际值待更新」并写一条模型待办。
 
 <!-- DALTON_CAP:researchdata_bridge -->2. 运行采集脚本生成完整增量包（同时把本轮一致预期快照写入工作区 `data/consensus/<YYYY-MM-DD_HHMM>.json`）：
 
@@ -108,13 +110,15 @@ python3 .agents/skills/dalton-thesis-delta/scripts/collect.py collect \
 ### 第 3 步：分支处理（更新知识层 / 写增量笔记 / 决定是否推送）
 
 #### 分支 A：存在重要变化（`material=yes`）
+0. **模型落后时先更新模型**：第 1 步按 `.agents/skills/dalton-model/SKILL.md`「运行开头看模型是否落后」需要先做业绩后更新时，先完成更新并登记新版本，再用新版本的数字写下面的增量笔记；更新未完成时按同一条规则处理。
 1. **撰写增量笔记**：按 `.agents/skills/dalton-thesis-delta/templates/delta.md` 写入 `research/<YYYY-MM-DD>-delta.md`（日期统一用**美东业务日**——本轮运行开始时的美东日历日，与 `dalton_check_done` 口径一致）。写作前先读 `.agents/skills/dalton-conventions/references/writing.md` §2 与 `.agents/skills/dalton-conventions/references/event-verdicts.md` §1 并按其执行，以正文可读性规范和中文事件五词写清变化、一手与卖方证据、受影响支柱或分歧的具体内容及下一项验证。
    - **笔记正文必须回答一问（线性还是切换）**：这次是沿着旧叙事线性演进，还是叙事 / 倍数 regime（市场给这类资产的定价规则）可能在切换？答"可能在切换"时，必须点名是哪一个触发器、指向哪个方向（升级 / 降级），以及需要什么证据来确认（写作前先读 `.agents/skills/dalton-conventions/references/nonlinear.md` 并按其执行；若涉及赔率、情景或市场预期变化，同步更新 `thesis.underwriting`、`thesis.house_view` 与 `thesis.market_view`）。
+   - **本方模型一节**：按模板「本方模型」一行写本方模型的版本、实际值到哪个季度和关键数字，数字分来源标注（本方模型、一致预期、一致预期倒推、本轮估算），写法见 `.agents/skills/dalton-conventions/references/model-standards.md`「本方数字与来源标注」。本轮新信息改了某个驱动假设时，按 `.agents/skills/dalton-model/SKILL.md`「定点修改（只改驱动假设格）」改模型，笔记里写「本轮更新模型 v02 → v03：驱动 A 由 a1 到 a2；FY2027 EPS 由 x1 到 x2；与一致预期差异由 d1 到 d2，理由……」；未完成时沿用现有数字，写一句「模型待更新：……」，并在议程写一条模型待办。本轮已在第 0 项完成业绩后更新时，同一批新信息已经写进新版本，直接引用该新版本即可。
    - **反论点漂移自检（逐条标“有 / 无”）**：出现重要变化时，在增量笔记中按 `.agents/skills/dalton-earnings-deep/references/calibration.md` §二.5 的五种漂移模式逐条核对，并补查两项日常增量专有陷阱——① 选择性忽略与当前立场相左的新证据；② 核心假设已改却仍沿用旧目标价或旧估值倍数。
 2. **更新知识层**：调用 `knowledge_update` 更新受影响的文档（`thesis`〔含 `underwriting` 三情景赔率卡、`house_view` 方向/行动分类/限制变量/改判条件、`market_view` 市场预期观察；改支柱状态时按 `.agents/skills/dalton-knowledge/SKILL.md` §3.1 对齐支柱与合成状态；改 `thesis` 时先 `dry_run=True` 看赔率计算摘要，再正式写入〕/ `debate` / `drivers` / `management`）。
 3. **追加事件结论**：调用 `knowledge_append_verdict` 写入五词结论（`THESIS_STRENGTHENED` / `THESIS_WEAKENED` / `THESIS_BROKEN` / `NEW_THESIS` 或有实质新证据但维持原判的 `NO_CHANGE` + `progress="some"`（彻底解答问题时填 `"resolved"`）；`trigger.kind` 按第 1 步对照表与变化主要来源填 `consensus_change`、`internal_material`、`filing`、`earnings`、`indicator`、`price_move`、`due_validation`、`pm_question`、`agenda` 或 `manual`，`trigger.ref` 填 `<dalton_wake>` 信号 id）。
    - **`payoff_assessment` 必填**（本技能每条 `verdict` 都要带；完整细则见 `.agents/skills/dalton-conventions/references/event-verdicts.md` §5）：对照上一版三情景价带与所需胜率，回答"本轮增量之后，当前价格下的赔率变了吗"（尚无历史三情景基准，或 `underwriting` 存在但读不到摘要／摘要标了“不能写进正文”时，均按“没有价带基准”处理并如实写明，填 `{"changed": false, "reason": "none"}`；当摘要标明基准股价已过期时，照样拿价带比较，但在增量笔记和回复摘要/推送里写明“基准股价已过期，需要重估”，不用“现在可以行动”的措辞）。赔率没变（或仅因股价在原价带内波动产生差额、未触发下列五种情形之一）填 `{"changed": false, "reason": "none"}`；赔率变了填 `{"changed": true, "reason": "<枚举值>"}`，按主因五选一——`"price_crossed_band"`（我们的三情景假设未改，单纯股价越过上一版三情景或买点价带端点）、`"scenario_revised"`（我们依据本轮新证据重算并调整了三情景的 EPS 或估值倍数假设）、`"expectations_migrated"`（我们的三情景假设未改，但 Street consensus 或买方 bogey 明显上移或下移）、`"catalyst_expired"`（支撑该笔投资的催化剂已兑现、落空或过期，进入催化剂真空期）、`"protection_failed"`（生存、价值或路径任一下行保护条件失效）。论点没变但赔率变了时，`verdict` 仍填 `"NO_CHANGE"`、赔率变化只写进 `payoff_assessment`，不得把 `verdict` 改写成 `"THESIS_STRENGTHENED"` 等论点变化枚举。
-4. **回复摘要、升级触发与后续路由**：最后一条回复写不超过 10 行的精炼中文摘要（常规 delta 任务不发私信推送，PM 在对话里看到它；写作前先读 `.agents/skills/dalton-conventions/references/writing.md` §2 与 `.agents/skills/dalton-conventions/references/event-verdicts.md` §1 并按其执行，判断先行，写明中文五词结论、变化核心事实与带期间数字、受影响支柱或分歧的具体内容及下一项验证）。若本轮命中任一核心支柱证伪阈值或 `aggregate_status` 降至 `impaired` / `broken`，在回复首行显式标出【需 PM 复核】并给出具体行动建议。同时写明下一步技能路由：需重做多空重构或重覆走 `dalton-bullbear` 或 `dalton-full-coverage`，模型行受影响走 `dalton-model`，带日期触发项入账走 `dalton-agenda`。
+4. **回复摘要、升级触发与后续路由**：最后一条回复写不超过 10 行的精炼中文摘要（常规 delta 任务不发私信推送，PM 在对话里看到它；写作前先读 `.agents/skills/dalton-conventions/references/writing.md` §2 与 `.agents/skills/dalton-conventions/references/event-verdicts.md` §1 并按其执行，判断先行，写明中文五词结论、变化核心事实与带期间数字、受影响支柱或分歧的具体内容及下一项验证）。若本轮命中任一核心支柱证伪阈值或 `aggregate_status` 降至 `impaired` / `broken`，在回复首行显式标出【需 PM 复核】并给出具体行动建议。同时写明下一步技能路由：需重做多空重构或重覆走 `dalton-bullbear` 或 `dalton-full-coverage`，带日期触发项入账走 `dalton-agenda`；模型改动在本轮完成或写成模型待办。
 
 #### 分支 B：无重要变化（`material=no`）
 1. **只记结论**：调用 `knowledge_append_verdict` 写入一条 `NO_CHANGE`（`progress="none"`；`payoff_assessment`：若股价越过上一版三情景或买点价带填 `{"changed": true, "reason": "price_crossed_band"}`，若催化剂到期填 `{"changed": true, "reason": "catalyst_expired"}`，其余情况填 `{"changed": false, "reason": "none"}`；`trigger.kind` 按第 1 步对照表映射，`trigger.ref` 填唤醒信号 id）。
@@ -139,7 +143,7 @@ python3 .agents/skills/dalton-thesis-delta/scripts/collect.py commit \
 ### 收尾门禁：汇报完成前必须过完成契约（`dalton_check_done`）
 
 - <!-- DALTON_CAP:researchdata_bridge -->第 4 步 `commit` 成功后（无论 `material=yes` 还是 `no`，含第 1 步的快速短路分支），结束本轮前调用 `dalton_check_done(workflow="dalton-thesis-delta", params={"ticker": ..., "as_of": "<本轮美东业务日 YYYY-MM-DD，与增量笔记文件名一致>"})`；若笔记文件名日期与 `as_of` 不同（如跨了美东零点），再加 `"delta_note": "<本轮实际写入的笔记路径>"` 显式指给契约。
-- 契约按 `research/tracker/last_run.json` 判定：它须为本轮 `commit` 写入；`material=yes` 时还要求 `research/<本轮日期>-delta.md` 增量笔记（按本轮运行开始时间核对新近度；也接受本轮实际写入的同目录 `*-delta.md` 或 params 里显式给的 `delta_note` 路径），以及 `thesis`/`debate`/`drivers`/`management` 至少一份本轮 `knowledge_update` 新版本；`material=no` 时没有增量笔记是合法结果。两种情况都要求本轮 `verdict` 已写且带 `payoff_assessment`（契约只看本轮最新一条）。
+- 契约按 `research/tracker/last_run.json` 判定：它须为本轮 `commit` 写入；`material=yes` 时还要求 `research/<本轮日期>-delta.md` 增量笔记（按本轮运行开始时间核对新近度；也接受本轮实际写入的同目录 `*-delta.md` 或 params 里显式给的 `delta_note` 路径），以及 `thesis`/`debate`/`drivers`/`management`/`models` 至少一份本轮 `knowledge_update` 新版本（只登记了新模型版本也算）；`material=no` 时没有增量笔记是合法结果。两种情况都要求本轮 `verdict` 已写且带 `payoff_assessment`（契约只看本轮最新一条）。
 - `done=false` 时按 `missing` 先补齐再查（`commit` 未落盘就重跑 `commit`、增量笔记缺失就补写、`verdict` 未写或缺少 `payoff_assessment` 就按分支 A 第 3 点填法调用 `knowledge_append_verdict` **再追加一条**带 `payoff_assessment` 的 `verdict`、知识层缺本轮更新就 `knowledge_update`）；补不了的缺项只能汇报“未完成”并列出缺项与原因，不得汇报“完成”。<!-- DALTON_CAP_ELSE -->无论 `material=yes` 还是 `no`（含第 1 步的快速短路分支），结束本轮前调用 `dalton_check_done(workflow="dalton-thesis-delta", params={"ticker": ..., "as_of": "<本轮美东业务日 YYYY-MM-DD，与增量笔记文件名一致>"})`；若笔记文件名日期与 `as_of` 不同，再加 `"delta_note": "<本轮实际写入的笔记路径>"`。
-- 两种情况都要求本轮 `verdict` 已写且带 `payoff_assessment`；`material=yes` 时还应同步写入 `research/<本轮日期>-delta.md` 增量笔记并更新受影响的 `thesis`/`debate`/`drivers`/`management`。
+- 两种情况都要求本轮 `verdict` 已写且带 `payoff_assessment`；`material=yes` 时还应同步写入 `research/<本轮日期>-delta.md` 增量笔记并更新受影响的 `thesis`/`debate`/`drivers`/`management`（或登记新模型版本 `models`）。
 - `done=false` 时按 `missing` 先补齐再查；补不了的缺项只能汇报“未完成”并列出缺项与原因，不得汇报“完成”。<!-- /DALTON_CAP -->

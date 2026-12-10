@@ -483,3 +483,48 @@ def test_parse_period_accepts_calendar_quarter_labels() -> None:
     assert ms.parse_period("Q3 2026") == (2026, 3, False)
     assert ms.parse_period("FQ3 2026") == (2026, 3, False)
     assert ms.parse_period("FY26Q3") == ms.parse_period("3Q26")
+
+
+@pytest.mark.parametrize("all_caps", [False, True], ids=["core", "all-capabilities"])
+def test_lagging_fixture_sends_the_weekly_review_to_the_update_branch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], all_caps: bool
+) -> None:
+    """The weekly review runs ``dalton-thesis-delta``: with ``lagging=true`` it skips the
+    short-circuit, takes the material-change branch and updates the model first."""
+    from src.dalton.capabilities import CapabilityId
+    from src.dalton.content_assembly import assemble_markdown_text
+
+    _write_model(tmp_path)
+    _registry(
+        tmp_path,
+        _version(actuals_through={"period": "FY2026Q2", "period_end": "2026-06-30"}),
+    )
+    out = _run(tmp_path, "--latest-disclosed", "3Q26", capsys=capsys)
+    assert out["lagging"] is True
+
+    skills = REPO_ROOT / "plugins" / "dalton" / "skills"
+    caps = frozenset(CapabilityId) if all_caps else frozenset()
+    text = assemble_markdown_text(
+        (skills / "dalton-thesis-delta" / "SKILL.md").read_text(encoding="utf-8"), capabilities=caps
+    )
+    rule_ref = "`.agents/skills/dalton-model/SKILL.md`「运行开头看模型是否落后」"
+    step1 = text.index("### 第 1 步")
+    step2 = text.index("### 第 2 步")
+    branch_a = text.index("#### 分支 A")
+    branch_b = text.index("#### 分支 B")
+    check = text.index("**先看本方模型**", step1)
+    assert check < step2
+    assert rule_ref in text[check:step2]
+    assert "material=yes" in text[check:step2] and "跳过下面的快速短路" in text[check:step2]
+    first_item = text[branch_a:branch_b].split("\n")[1]
+    assert first_item.startswith("0. **模型落后时先更新模型**") and rule_ref in first_item
+    assert "dalton-model" in text.split("---", 2)[1]  # depends_on_skills keeps model_status.py installed
+
+    # The rule it points to: a run with time to spare and write access updates, then registers.
+    model_text = assemble_markdown_text(
+        (skills / "dalton-model" / "SKILL.md").read_text(encoding="utf-8"), capabilities=caps
+    )
+    rule = model_text[model_text.index("### 运行开头看模型是否落后") : model_text.index("### 定点修改")]
+    time_to_spare = next(line for line in rule.splitlines() if line.startswith("- 时间够、能写工作区"))
+    assert '`mode="update"`' in time_to_spare
+    assert "「三、收尾登记、完成核对与回复格式」第 1 条登记新版本" in time_to_spare
