@@ -50,6 +50,7 @@ from src.dalton.mcp_gateway.guards import (
     _release_redis_lock,
     extract_markdown_toc_and_section,
     hash_text_for_audit,
+    refused_dispatch,
     run_tool,
     slice_text,
     task_dispatch_admission,
@@ -1568,11 +1569,11 @@ def register_agent_tools(server: MCPServer) -> None:
 
                 if status_code >= 400:
                     dispatch_state = "before"
-                    raise McpToolError(
-                        "dispatch_failed",
-                        "后台任务派发失败，请稍后重试。",
-                        retryable=status_code >= 500,
-                        retry_after_s=10 if status_code >= 500 else None,
+                    raise await refused_dispatch(
+                        thread_id,
+                        request_key=dispatch_request_key,
+                        status_code=status_code,
+                        message="后台任务派发失败，请稍后重试。",
                     )
 
                 # Read authoritative run record by request_key so task_id and run_id

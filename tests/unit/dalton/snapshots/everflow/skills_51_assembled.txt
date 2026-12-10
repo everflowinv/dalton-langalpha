@@ -24065,6 +24065,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 4. 按问题需要读取：`drivers.md`（关键经营驱动变量与 House vs Street 对比）、`management.md`（管理层画像与指引记录）、`verdicts.md`（近 14 天事件结论）
 5. `published/INDEX.md`（近期已发布的深度报告与模型位置）与 `agenda.md`（当前开放问题与验证计划）
 
+回答中引用本方模型数字时，写明这些数字所属的模型版本与实际值期间。引用的是当前模型、而已读材料里缺少这两项时，再对该公司的工作区运行 `python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir <该公司工作区> --md` 取得。引用的是较早版本的材料时，标明那个版本；也可以改用当前版本的数字并标明当前版本。模型落后或没有模型时，在「依据」里说明。
+
 ---
 
 ## 2. 第二步：按问题类型分流（3-Way Triage）
@@ -24514,7 +24516,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ### Step 1：拉取全覆盖看板（`dalton_coverage_board`）
 调用 `dalton_coverage_board()` 获取全覆盖公司实时状态与服务端已算好的优先级候选列表，返回结构包括：
-- `companies`：各公司的 `workspace_id`、`ticker`、`company_name`、`tier`（小写 `"core"` / `"watch"`）、`sector`、`aggregate_status`、`house_view`（`{stance, conviction}`）、`stance`、`conviction`、`one_liner`、`thesis_version`、`official_version`、`last_verdict`（`{id, verdict_id, word, verdict, at, event_date, summary, thread_id}`）、`open_questions`（每项 `{id, question, value, urgency, backoff_until, waiting_pm, decision_impact}`）、`open_signals`（每项 `{id, kind, summary}`）、`next_events`（每项 `{type, title, date, date_status}`）、`next_catalyst`、`waiting_pm`（每项 `{id, what, since}`）、`publish_awaiting_pm`（每项 `{request_id, title}`）、`last_publication`（`{publication_id, title, report_type, published_at}`）、`last_scan_at`（最近扫描）、`last_revaluation_at`（最近投资重估）、`scan_staleness`（最近扫描权重）、`revaluation_staleness`（最近投资重估权重）、`scan_only_stale`（仅扫描而长期未投资重估；已用最近扫描与最近投资重估替代旧版混在一起的 `last_research_at`）、`pending_signals`、`sec_probe_degraded`。
+- `companies`：各公司的 `workspace_id`、`ticker`、`company_name`、`tier`（小写 `"core"` / `"watch"`）、`sector`、`aggregate_status`、`house_view`（`{stance, conviction}`）、`stance`、`conviction`、`one_liner`、`thesis_version`、`official_version`、`last_verdict`（`{id, verdict_id, word, verdict, at, event_date, summary, thread_id}`）、`open_questions`（每项 `{id, question, value, urgency, backoff_until, waiting_pm, decision_impact}`）、`open_signals`（每项 `{id, kind, summary}`）、`next_events`（每项 `{type, title, date, date_status}`）、`next_catalyst`、`waiting_pm`（每项 `{id, what, since}`）、`publish_awaiting_pm`（每项 `{request_id, title}`）、`last_publication`（`{publication_id, title, report_type, published_at}`）、`last_scan_at`（最近扫描）、`last_revaluation_at`（最近投资重估）、`scan_staleness`（最近扫描权重）、`revaluation_staleness`（最近投资重估权重）、`scan_only_stale`（仅扫描而长期未投资重估；已用最近扫描与最近投资重估替代旧版混在一起的 `last_research_at`）、`pending_signals`、`sec_probe_degraded`、`model`（本方模型状态，见下）。
+  - **本方模型（`model`）**：`{has_model, version, actuals_through, lagging, age_days}`。`has_model` 表示知识层登记了当前模型版本；`version` 是当前模型版本号（如 `v02`）；`actuals_through` 是模型里实际值已到的期间；`lagging=true` 表示模型实际值落后于财报日历里最新已披露的季度，`null` 表示无法判断；`age_days` 是当前版本登记距今天数。`model` 为 `null` 时表示这次没读到模型登记，按其他字段照常排期。
   - **最近扫描（`last_scan_at`）**：该公司最近一次有任何研究运行落下 `verdict`（含 `NO_CHANGE`）或 `thesis` 的 `underwriting.scenario_version` 递增的时间（`dalton-thesis-delta` 每条分支都会写 `verdict`，已覆盖在内）。
   - **最近投资重估（`last_revaluation_at`）**：最近一次 `thesis` 的 `underwriting.scenario_version` 递增的时间，或者最近一次五词结论不是 `NO_CHANGE`（`NEW_THESIS`、`THESIS_STRENGTHENED`、`THESIS_WEAKENED`、`THESIS_BROKEN`）的时间，取两者较晚的；不含 `underwriting` 块的旧版 `thesis` 只看五词结论。
   - **仅扫描而长期未投资重估（`scan_only_stale`）**：看板和排期都分别使用最近扫描（`last_scan_at`）与最近投资重估（`last_revaluation_at`），不再用一个混在一起的“最近更新”；只做扫描（连续 `NO_CHANGE`）、长期未投资重估的公司（`scan_only_stale=true`）会被单独标出并抬高最近投资重估权重（`revaluation_staleness`）。
@@ -24526,13 +24529,14 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ### Step 2：按 `candidates` 的 `score` / `rank` 与“这个问题解决后会改变哪个决定”选择任务
 直接使用 `dalton_coverage_board()` 返回的 `candidates` 列表（已综合未消费信号 `event_note`、到期验证节点 `validation_check`、待验证问题 `open_question` 与最近扫描权重 `scan_staleness` / 最近投资重估权重 `revaluation_staleness` 算出 `score` 并按 `rank` 排序；无需也不应自行手算 `days_since_last_verdict` 等不存在的字段）：
 - 按 `candidates` 的 `rank`（`score` 从高到低）依次评估，重点关注 `scan_only_stale=true`（最近扫描新、但最近投资重估旧）的公司。
+- `companies[].model.lagging=true` 的公司也要在同一轮考虑：更新模型实际值的任务不在 `candidates` 里，也没有 `rank`，与 `candidates` 的优先级和预算规则对照取舍，同样写明「这个问题解决后会改变哪个决定」；`open_questions` 里以「【模型】」开头的模型待办按普通待验证问题排期。巡检摘要里列出没有模型（`has_model=false`）和模型落后（`lagging=true`）的公司。
 - **排期里每个待办必须写明“这个问题解决后会改变哪个决定”**（`decision_impact`，例如会不会改变方向 `stance`、可执行度 `actionability` 或仓位）；未写明“这个问题解决后会改变哪个决定”的待办不排入计划。
 
 ### Step 3：预算与并发约束（Budget & Concurrency）
 每次自主巡检按以下原则排程，防止无效空转与费用失控：
 1. **每日常规巡检（Daily Run）**：
    - 受当天的现金额度（`budget.allocatable_usd`）约束；优先派发 `candidates` 中高分紧迫任务（如未消费信号、到期验证节点、高优待验证问题），累计预估花费（`est_usd`）不超过当日可分配额度；拿不到并发槽位的任务记入 `skipped`，稍后再派。
-   - 若 `candidates` 为空（或无紧迫候选任务），当日记录无派单计划并安静退出（不推送噪音消息）。
+   - 若 `candidates` 为空（或无紧迫候选任务），且没有 `model.lagging=true` 的公司、也没有「【模型】」开头的模型待办，当日记录无派单计划并安静退出（不推送噪音消息）。
    - 深度重型工作流（`full-coverage`、`initial-coverage`）仅在明确立项或 `THESIS_BROKEN` 重构、且当日现金额度充足时触发。
 2. **财报季排程优先级**：若当日有多家 `tier="core"` 公司同日发榜（`T+0` / `T+1`），优先保障财报快评/深评的现金额度与并发槽位，非财报日常巡检排在其后。
 
@@ -30837,7 +30841,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 1. **先读 `run-workflow`**：执行本 skill 第一步必须先用 Read 工具读取 `.agents/skills/run-workflow/SKILL.md` 了解 workflow 规范（workflow 启用时，加载本 skill 会自动解锁 `RunWorkflow`）。
 2. **在 Home 运行**：周会是跨公司的全局复盘，在 `Home` 工作区由研究总监（Chief of Staff）运行（对应每周末自动任务 `dalton-director-weekly.json`）。
 3. **只读兄弟工作区、只写周会目录**：
-   - 子智能体通过相对路径读取各公司工作区的知识层（如 `../META/thesis.md`、`../META/debate.md`、`../META/verdicts.md`、`../META/data/consensus/`；批量概览可先调 `dalton_coverage_board`）；
+   - 子智能体通过相对路径读取各公司工作区的知识层（如 `../<TICKER>/thesis.md`、`../<TICKER>/debate.md`、`../<TICKER>/verdicts.md`、`../<TICKER>/data/consensus/`；批量概览可先调 `dalton_coverage_board`）；
    - 所有过程产物只写入 `Home/dalton/research/weekly-<end>/`，最终周会稿写入 `Home/dalton/drafts/<end>-weekly.md`；
    - **严禁直接跨工作区修改各公司的知识层文件**：对各公司知识层（如 `drivers` 的周度股价驱动记录、`debate`、`thesis`）的修改建议，一律写成提案文件 `Home/dalton/research/weekly-<end>/proposals/<TICKER>.json`。
 
@@ -30858,6 +30862,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - `base`：上周同一工作日收盘日期（默认 `end` 往前 7–8 个自然日，对齐 1W 完整交易周）；
    - 港股、A 股或美股休市日在周会稿开头注明，休市市场不参与当周横截面比较；港股与 A 股覆盖标的全量接入深度检索（除内部研究库、AlphaEngine、新闻与 X 外，统一通过 `researchdata.finance(route="cn-hk", operation="filings"|"ask", ...)` 检索巨潮/港股公告、资金流、两融、龙虎榜、回购分红与 AH 溢价，港股披露易未覆盖时用 `WebSearch` 查 HKEXnews 原文链接；平台财务表仅作二手初值，核心财务数回公告核实，回报核对复权、分红、拆股与币种）。
 2. **覆盖名单路径**：`Home/dalton/coverage.yaml`（工作区内相对路径 `dalton/coverage.yaml`）。
+3. **看板快照**：调用一次 `dalton_coverage_board()`，把返回的 JSON 原样写入 `dalton/research/weekly-<end>/board.json`，供周会稿取各公司的本方模型状态；调用失败就跳过这一步，照常继续。
 
 ### 第 2 步：启动 `weekly-coverage-review` Workflow
 
@@ -30894,6 +30899,7 @@ Workflow 不可用时：
 4. **阶段 4：汇总与 Conviction Call（`汇总与 call`）**：
    - **周报开头先写“市场状态”小段**：调用 `macro(route="market-regime", operation="snapshot")` 以及 `macro(route="market-regime", operation="crowding", top=5, order="high")`、`macro(route="market-regime", operation="crowding", top=5, order="low")`，在周会稿开头增加“市场状态”一小段，概述美股顶部/底部阶段与提醒、动量、A 股/港股/亚洲读数以及指数拥挤度最高/最低的前 5 个板块（标明数据日期；若 `stale=true` 则在周会稿文末“口径与缺口”节〔承担报告 `## 附注` 的作用〕或推送稿 `## 来源` 节注明数据滞后，正文不写 `stale=true` 或 `as_of` 字段名）；
    - 对 Core 中标记 `call_candidate: true` 的公司（最多 3 家）按 `.agents/skills/dalton-call/SKILL.md` 做六条证据门禁与 `thesis.underwriting` 赔率核对，输出 `call-<TICKER>.md`（不过门槛即输出《门禁未通过声明》：缺口 + 已完成的赔率卡与三层保护）；
+   - 每家 Core 公司写一行本方模型状态：`dalton/research/weekly-<end>/board.json` 存在时取其中的 `companies[].model`，写当前版本、实际值期间、是否落后（`lagging=true` 写「落后」，`false` 写「未落后」，`null` 写「待判断」）；没有模型（`has_model=false`）时写「尚未建立」；`model` 为 `null` 或没有快照时写「本周未读到」；
    - 按 `.agents/skills/dalton-weekly-review/templates/weekly.md` 汇总全部材料、各公司本周 `verdicts.md` 与 `proposals/`，生成周会稿 `dalton/drafts/<end>-weekly.md`；**若本月触发了月度复盘（判断标准见下方"每月第一期周报附月度复盘"），本阶段负责把复盘一节追加到周会稿末尾，并单独写入归档文件 `dalton/drafts/<YYYY-MM>-monthly-review.md`**。
 
 ### 第 3 步：提案交办（`delegate_to_analyst`）与议程批注（`dalton_agenda_note`）

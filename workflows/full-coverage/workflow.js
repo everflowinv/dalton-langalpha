@@ -332,7 +332,7 @@ const memoSha = shaOf(memo)
 const memoOk = memo !== null && memoSha !== null
 
 phase('语言审查')
-const checkMemoCmd = `跑 python ${S}/scripts/validate_memo.py --mode full ${memoPath} --research-dir ${R} 确认 0 FAIL`
+const checkMemoCmd = `运行 python ${S}/scripts/validate_memo.py --mode full ${memoPath} --research-dir ${R} 确认 0 FAIL`
 const lang1 = !memoOk ? null : await runDraftLang1(memoPath, DRAFT_OUT, checkMemoCmd)
 const lang1Sha = lang1 === null ? null : shaOf(lang1)
 const lang1Failed = memoOk && lang1Sha === null
@@ -505,43 +505,33 @@ const loop = await runReviewLoop({
     `第 ${r} 轮复审结果未覆盖 1–9 项检查或未完整声明检查文件，按复审失败处理，流程终止`,
 })
 if (loop.earlyReturn !== null) return loop.earlyReturn
-const { review, lang2Done } = loop
+const { review } = loop
 let { fix, rounds, finalReview, currentSha: currentMemoSha, lang2Sha, reviewPassed } = loop
 
 // 笔记两轮：支线与底稿笔记做两轮语言审查；model_dump/ 下机器报告免审。
 const notesReview =
   !memoOk || !reviewPassed
     ? null
-    : await runNotesLangReview([`${R}/facts.md`, `${R}/questions.md`, `${R}/ea.md`, `${R}/eb.md`, `${R}/ec.md`, `${R}/ed.md`], memoPath, '修订', OUT, { excludeNote: 'model_dump/ 下的全部机器报告、json/xlsx 等机器文件与 .audit/.annotated/.language 侧车跳过不审' })
+    : await runNotesLangReview([`${R}/facts.md`, `${R}/questions.md`, `${R}/ea.md`, `${R}/eb.md`, `${R}/ec.md`, `${R}/ed.md`], memoPath, '修订', OUT, { excludeNote: 'model_dump/ 下的全部机器报告、json/xlsx 等机器文件与 .audit/.annotated/.language 附属文件均跳过' })
 if (memoOk && reviewPassed && notesReview === null) {
   incomplete.push('笔记语言审查失败（支线/底稿笔记未完成两轮语言审查）')
 }
 
-const preLang2Sha = currentMemoSha
-const lang2 = !memoOk || !reviewPassed || lang2Done ? null : await runLang2(currentMemoSha)
-if (!lang2Done) lang2Sha = lang2 === null ? null : shaOf(lang2)
-if (memoOk && reviewPassed && lang2Sha === null) {
-  incomplete.push('语言审查第 2 轮失败（结果或其 sha256 缺失/非法），未做终稿语言修改')
-  reviewPassed = false
-} else if (memoOk && reviewPassed && !lang2Done && lang2Sha !== preLang2Sha && !reviewTracker.capReached()) {
-  currentMemoSha = lang2Sha
-  const finalRes = await loop.runFinalReviewCheck({
-    runFinalReview: () =>
-      agent(
-        `终稿审稿（语言修改后）：审阅 ${memoPath}（被审草稿 sha256：${lang2Sha}；模型 ${modelPath}${modelCheckPath ? `，模型检查报告 ${modelCheckPath}` : ''}；${W}/model/*.xlsx 只读不改）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 must_fix 仍全部解决，validate_memo 仍 0 FAIL。按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${JSON.stringify(reviewExpectedFiles())}\`；verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
-        { agentType: 'dalton-reviewer', label: '终稿审稿', phase: '修订', schema: VERDICT, reviewDraft: memoPath }
-      ),
-    currentSha: lang2Sha,
-    incompleteMsg: '终稿审稿结果未覆盖 1–9 项检查或未完整声明检查文件，按审稿失败处理',
-  })
-  if (finalRes.earlyReturn !== null) return finalRes.earlyReturn
-  finalReview = finalRes.finalReview
-  fix = finalRes.fix
-  rounds = finalRes.rounds
-  currentMemoSha = finalRes.currentSha
-  if ('lang2Sha' in finalRes) lang2Sha = finalRes.lang2Sha
-  reviewPassed = finalRes.reviewPassed
-}
+const closing = await runClosingReview({
+  ok: memoOk,
+  loop,
+  state: { currentSha: currentMemoSha, lang2Sha, reviewPassed, finalReview, rounds, fix },
+  runLang2,
+  runFinalReview: (lang2Sha) =>
+    agent(
+      `终稿审稿（语言修改后）：审阅 ${memoPath}（被审草稿 sha256：${lang2Sha}；模型 ${modelPath}${modelCheckPath ? `，模型检查报告 ${modelCheckPath}` : ''}；${W}/model/*.xlsx 只读不改）。${REVIEW_FOLLOWUP_RULE}重点：语言修改未动事实与数字，上一轮 must_fix 仍全部解决，validate_memo 仍 0 FAIL。按 dalton-reviewer 规范输出 JSON（\`files\` 必须声明实际检查的全部文件 \`${JSON.stringify(reviewExpectedFiles())}\`；verdict ∈ pass/revise/block；items 逐项覆盖 1–9 项检查）。`,
+      { agentType: 'dalton-reviewer', label: '终稿审稿', phase: '修订', schema: VERDICT, reviewDraft: memoPath }
+    ),
+  reviewTracker,
+  incomplete,
+})
+if (closing.earlyReturn !== null) return closing.earlyReturn
+;({ currentSha: currentMemoSha, lang2Sha, reviewPassed, finalReview, rounds, fix } = closing)
 
 const kp =
   !memoOk

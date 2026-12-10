@@ -1252,6 +1252,7 @@ def test_r3_standalone_compose_backup_summary_caps_at_10_and_host_backup_persist
     (work_dir / "scripts" / "standalone").mkdir(parents=True)
     for rel in (
         "scripts/standalone/backup.sh",
+        "scripts/standalone/_compose_env.sh",
         "scripts/standalone/storage_config.py",
         "scripts/standalone/consistent_backup.py",
     ):

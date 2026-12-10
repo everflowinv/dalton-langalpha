@@ -245,7 +245,7 @@ def _resolve_host_direct_library_sources() -> list[str]:
             _parse_explicit_cap_env,
             is_capability_control_env_key,
         )
-        from src.dalton.profile import DeploymentProfile, resolve_profile
+        from src.dalton.profile import DeploymentProfile, parse_env_bool, resolve_profile
 
         proc_env = dict(os.environ)
         cap_env: dict[str, str] = {
@@ -302,7 +302,7 @@ def _resolve_host_direct_library_sources() -> list[str]:
             yaml_caps.update(core_caps)
 
         if "DALTON_ENABLED" in cap_env:
-            dalton_on = cap_env["DALTON_ENABLED"].strip().lower() in ("1", "true", "yes")
+            dalton_on = parse_env_bool(cap_env["DALTON_ENABLED"])
         else:
             dalton_on = True if yaml_enabled is None else bool(yaml_enabled)
         if not dalton_on:

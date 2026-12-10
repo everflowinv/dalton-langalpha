@@ -1,7 +1,7 @@
 import i18n, { type BackendModule, type Resource, type ResourceKey } from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import packNamespaces from 'virtual:packs/locales';
-import { BRAND_NAME, getBrandName } from './config/brand'; // DALTON-HOOK(brand-name)
+import { BRAND_NAME, getBotName, getBrandName } from './config/brand'; // DALTON-HOOK(brand-name)
 import { subscribePublicConfig } from './config/publicConfig'; // DALTON-HOOK(deployment-credentials)
 import { detectLocale, isSupported, type Locale } from './lib/locale';
 
@@ -101,7 +101,8 @@ export async function initI18n(resources?: Resource): Promise<void> {
       // `{{brand}}` resolves in every string without each call passing it, and
       // a call's own variables still win (react-i18next's <Trans> reverses
       // that, so no call passes `brand`).
-      interpolation: { escapeValue: false, defaultVariables: { brand: BRAND_NAME } },
+      // DALTON-HOOK(brand-name): `{{botName}}` is the chat bot's name the same way
+      interpolation: { escapeValue: false, defaultVariables: { brand: BRAND_NAME, botName: getBotName() } },
       maxRetries: 0,
       // The default reads ten namespaces at a time, and the chat page alone
       // loads twelve, so the rest waited a round trip behind the first ten.
@@ -142,15 +143,16 @@ export function withCopy<T>(load: () => Promise<T>, namespaces: readonly string[
   return () => Promise.all([load(), loadCopy(namespaces)]).then(([m]) => m);
 }
 
-// DALTON-HOOK(brand-name): keep i18next {{brand}} interpolation in sync with runtime brand updates
+// DALTON-HOOK(brand-name): keep i18next {{brand}} and {{botName}} interpolation in sync with runtime brand updates
 export function setI18nBrandName(brand: string): void {
   const next = brand.trim();
   if (!next) return;
   const interpolation = i18n.options.interpolation;
   if (!interpolation) return;
-  const prev = (interpolation.defaultVariables as Record<string, unknown> | undefined)?.brand;
-  if (prev === next) return;
-  interpolation.defaultVariables = { ...interpolation.defaultVariables, brand: next };
+  const vars = (interpolation.defaultVariables ?? {}) as Record<string, unknown>;
+  const botName = getBotName();
+  if (vars.brand === next && vars.botName === botName) return;
+  interpolation.defaultVariables = { ...vars, brand: next, botName };
   if (i18n.isInitialized && i18n.language) {
     i18n.emit('languageChanged', i18n.language);
   }

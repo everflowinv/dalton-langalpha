@@ -44,17 +44,18 @@ from src.dalton.services.member_removal_state import (
     unregister_revocation_wake_event,
 )
 from src.dalton.settings import (
+    MAX_SESSION_RECHECK_SECONDS,
     get_dalton_auth_mode,
+    get_dalton_trusted_app_origins,
+    get_sse_session_recheck_seconds,
+    get_ws_session_recheck_seconds,
     is_dalton_local_auth_enabled,
     is_dalton_supabase_auth_enabled,
-    parse_env_bool,
+    is_ws_query_token_allowed,
 )
 
 logger = logging.getLogger(__name__)
 
-MAX_SESSION_RECHECK_SECONDS = 30.0
-DEFAULT_WS_SESSION_RECHECK_SECONDS = 30.0
-DEFAULT_SSE_SESSION_RECHECK_SECONDS = 30.0
 WS_TICKET_JTI_REDIS_PREFIX = "dalton:local:ws_ticket:jti:"
 
 # Dedicated Redis client/pool for one-time WS ticket replay protection,
@@ -225,31 +226,6 @@ def _read_local_session_from_request(request: Request | None) -> str | None:
     req_state = getattr(request, "state", None)
     sid = getattr(req_state, "dalton_local_session_id", None) if req_state is not None else None
     return str(sid).strip() if isinstance(sid, str) and sid.strip() else None
-
-
-def _allow_ws_query_token() -> bool:
-    """Return True ONLY when ``DALTON_WS_ALLOW_QUERY_TOKEN`` is explicitly enabled (default False)."""
-    return parse_env_bool(os.getenv("DALTON_WS_ALLOW_QUERY_TOKEN"))
-
-
-def get_ws_session_recheck_seconds() -> float:
-    raw = os.getenv("DALTON_WS_SESSION_RECHECK_SECONDS", "").strip()
-    if raw:
-        try:
-            return min(MAX_SESSION_RECHECK_SECONDS, max(1.0, float(raw)))
-        except ValueError:
-            pass
-    return DEFAULT_WS_SESSION_RECHECK_SECONDS
-
-
-def get_sse_session_recheck_seconds() -> float:
-    raw = os.getenv("DALTON_SSE_SESSION_RECHECK_SECONDS", "").strip()
-    if raw:
-        try:
-            return min(MAX_SESSION_RECHECK_SECONDS, max(0.05, float(raw)))
-        except ValueError:
-            pass
-    return DEFAULT_SSE_SESSION_RECHECK_SECONDS
 
 
 def is_cli_auth_required(*, host_mode: str) -> bool:
@@ -779,7 +755,7 @@ def _trusted_app_origins_for_loopback() -> frozenset[str]:
         getattr(env, "PUBLIC_APP_URL", ""),
         getattr(env, "SERVER_BASE_URL", ""),
         *(get_allowed_origins() or ()),
-        *(os.getenv("DALTON_TRUSTED_APP_ORIGINS", "").split(",")),
+        *get_dalton_trusted_app_origins(),
     ):
         cand = str(candidate or "").strip()
         if not cand or "*" in cand:
@@ -1105,7 +1081,7 @@ async def dispatch_oss_websocket(
         token = auth_header[7:].strip()
     if not token:
         ticket = (websocket.query_params.get("ticket") or "").strip() or None
-    if not token and not ticket and _allow_ws_query_token():
+    if not token and not ticket and is_ws_query_token_allowed():
         token = (websocket.query_params.get("token") or "").strip() or None
 
     if not token and not ticket:

@@ -2007,7 +2007,7 @@ async def test_notes_get_two_rounds_after_final_review_before_deliverables_check
         assert note in prompt, note
     # Machine outputs are not listed for review; the exclusion sentence stands.
     assert "comps.xlsx" not in prompt and "knowledge-proposal.json" not in prompt
-    assert "不审" in prompt
+    assert "附属文件均跳过" in prompt
     assert result["ok"] is True
     assert result["language_done"] is True
 
@@ -2478,6 +2478,7 @@ async def test_weekly_off_disk_core_counts_failed_and_gets_no_call() -> None:
     assert not any(label.startswith("call ") for label in labels), "a failed core gets no call"
     assert "周会稿" in labels, "a single failed company does not block the whole sweep"
     assert "Core 失败的公司：META" in view.prompt_of("周会稿")
+    assert "dalton/research/weekly-2026-10-23/board.json" in view.prompt_of("周会稿")
     assert any("Core 逐家失败：META" in item for item in result["incomplete"])
     assert result["core_done"] == 0 and result["watch_done"] == 1
 
@@ -3231,7 +3232,7 @@ async def test_review_loop_three_revise_rounds_hands_off_to_pm(
     assert open_items_path in open_prompt
     assert "终轮未决项 1" in open_prompt and "终轮未决项 2" in open_prompt
     assert "一次列全所有 must_fix" in host.prompts[labels.index(r1_label)]
-    assert "只核对上一轮 must_fix 是否全部解决" in host.prompts[labels.index(r2_label)]
+    assert "只核对上一轮 must_fix（必改项）是否全部解决" in host.prompts[labels.index(r2_label)]
     assert "笔记语言审查" not in labels
     assert "产物核验" not in labels
 
@@ -3277,9 +3278,8 @@ async def test_review_loop_lang2_before_round3_pass_no_fourth_review(
     assert lang2_sha in host.prompts[labels.index(r2_label)], "round-2 review must review the lang2 draft hash"
     assert lang2_sha in host.prompts[labels.index(r3_label)], "round-3 review must review the lang2 draft hash"
     notes_prompt = host.prompts[labels.index("笔记语言审查")]
-    assert "明确排除报告正文" in notes_prompt
-    assert draft_path in notes_prompt
-    assert "正文只由送审前的正文语言步骤修改" in notes_prompt
+    assert f"报告正文 {draft_path} 跳过" in notes_prompt
+    assert "正文由送审前的正文语言步骤处理" in notes_prompt
 
 
 @pytest.mark.asyncio
@@ -3318,7 +3318,7 @@ async def test_review_loop_revise_then_pass_runs_lang2_before_rereview_no_extra_
     assert lang2_sha in host.prompts[labels.index(r2_label)]
     assert "终稿审稿" not in labels
     notes_prompt = host.prompts[labels.index("笔记语言审查")]
-    assert "明确排除报告正文" in notes_prompt and draft_path in notes_prompt
+    assert f"报告正文 {draft_path} 跳过" in notes_prompt
 
 
 @pytest.mark.asyncio
@@ -3455,7 +3455,7 @@ async def test_initial_coverage_notes_review_runs_after_post_lang2_revision_befo
     assert rev1_idx < rerev1_idx < notes_idx < check_idx, labels
     notes_prompt = host.prompts[notes_idx]
     assert "./research/2026-10-23-ic/questions.md" in notes_prompt
-    assert "明确排除报告正文 ./drafts/2026-10-23-initial-coverage.md" in notes_prompt
+    assert "报告正文 ./drafts/2026-10-23-initial-coverage.md 跳过" in notes_prompt
 
 
 @pytest.mark.asyncio

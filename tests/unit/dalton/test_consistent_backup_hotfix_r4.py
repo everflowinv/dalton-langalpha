@@ -695,6 +695,7 @@ def _setup_standalone_backup_harness(tmp_path: Path) -> tuple[Path, Path]:
     (work_dir / "scripts" / "standalone").mkdir(parents=True)
     for rel in (
         "scripts/standalone/backup.sh",
+        "scripts/standalone/_compose_env.sh",
         "scripts/standalone/storage_config.py",
         "scripts/standalone/consistent_backup.py",
     ):

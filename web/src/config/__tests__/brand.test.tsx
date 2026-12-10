@@ -5,7 +5,7 @@ import { Trans } from 'react-i18next';
 import { MemoryRouter } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import i18n from '@/i18n';
-import { BRAND_NAME } from '@/config/brand';
+import { BRAND_NAME, getBotName } from '@/config/brand'; // DALTON-HOOK(brand-name)
 import { kitStrings } from '@/lib/appBridge/hostContext';
 import { resources as catalogs } from '@/test/catalogs';
 import { rewordCatalog } from '../../../scripts/vite-plugins/packLocales';
@@ -346,7 +346,7 @@ describe('the brand module', () => {
   });
 
   it('is what the app instance fills {{brand}} with', () => {
-    expect(filled()).toEqual({ brand: BRAND_NAME });
+    expect(filled()).toEqual({ brand: BRAND_NAME, botName: getBotName() }); // DALTON-HOOK(brand-name)
   });
 });
 

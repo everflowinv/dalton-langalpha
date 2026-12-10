@@ -110,9 +110,13 @@ def _cnhk_filing_digest(
     filing_date: str,
     title: str,
     pdf_link: str,
+    announcement_id: str = "",
 ) -> str | None:
     if pdf_link:
         raw = f"pdf:{pdf_link}"
+    elif announcement_id:
+        # Same-day filings with the same title and no PDF would otherwise share an id.
+        raw = f"id:{announcement_id}"
     elif title:
         raw = f"{filing_date}|{title}"
     else:
@@ -120,7 +124,10 @@ def _cnhk_filing_digest(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
-def _build_cnhk_doc_id(ticker: str, item: dict[str, Any]) -> str | None:
+def _build_cnhk_doc_id(
+    ticker: str, item: dict[str, Any], *, legacy: bool = False
+) -> str | None:
+    """``legacy=True`` ignores ``announcement_id`` so ids saved before it existed still resolve."""
     existing = str(item.get("doc_id") or "").strip()
     if existing.lower().startswith("cnhk:"):
         parts = existing.split(":")
@@ -133,7 +140,8 @@ def _build_cnhk_doc_id(ticker: str, item: dict[str, Any]) -> str | None:
     date_part = filing_date if _ISO_DATE_RE.fullmatch(filing_date) else "undated"
     title = str(item.get("title") or item.get("name") or "").strip()
     pdf_link = str(item.get("pdf_link") or item.get("url") or "").strip()
-    digest = _cnhk_filing_digest(filing_date, title, pdf_link)
+    announcement_id = "" if legacy else str(item.get("announcement_id") or "").strip()
+    digest = _cnhk_filing_digest(filing_date, title, pdf_link, announcement_id)
     if not digest:
         return None
     return f"cnhk:{clean_ticker}:{date_part}:{digest}"
@@ -670,16 +678,29 @@ def register_mcp_gateway_tools(
                     )
                     _raise_if_upstream_error(payload, "读取港 A 公告信息失败。")
                     candidates = _extract_cnhk_raw_items(payload)
-                    matched: dict[str, Any] | None = None
-                    for it in candidates:
-                        it_doc_id = _build_cnhk_doc_id(target_ticker, it)
-                        if not it_doc_id:
-                            continue
-                        if it_doc_id == clean_doc_id or it_doc_id.endswith(
-                            f":{target_digest}"
-                        ):
-                            matched = it
-                            break
+                    # Compare the hash part (what the parser accepts beyond the full
+                    # cnhk:<ticker>:<date>:<hash> form). Current ids win; an id saved
+                    # before announcement_id existed is only used when it is unique.
+                    def _digest_matches(it: dict[str, Any], *, legacy: bool) -> bool:
+                        built = _build_cnhk_doc_id(target_ticker, it, legacy=legacy)
+                        return bool(built) and built.rsplit(":", 1)[-1] == target_digest
+
+                    matched: dict[str, Any] | None = next(
+                        (it for it in candidates if _digest_matches(it, legacy=False)),
+                        None,
+                    )
+                    if matched is None:
+                        legacy_hits = [
+                            it for it in candidates if _digest_matches(it, legacy=True)
+                        ]
+                        if len(legacy_hits) > 1:
+                            raise McpToolError(
+                                "conflict",
+                                f"标识 {clean_doc_id} 对应同日多条同名公告，无法确定是哪一条；请重新调用 action='search' 获取当前 doc_id。",
+                                retryable=False,
+                            )
+                        if legacy_hits:
+                            matched = legacy_hits[0]
                     if matched is None:
                         if _is_cnhk_partial_or_page_error(payload):
                             raise McpToolError(

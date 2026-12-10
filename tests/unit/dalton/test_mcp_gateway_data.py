@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -2283,6 +2284,89 @@ async def test_r4_cnhk_doc_id_stable_across_index_changes_and_rejects_index_look
             assert res_idx["error"] == "invalid_argument"
 
     assert mock_client.call_tool.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_cnhk_doc_id_uses_announcement_id_and_keeps_old_ids_readable(
+    monkeypatch: pytest.MonkeyPatch,
+    patched_guards: tuple[_FakeRedisClient, list[dict[str, Any]]],
+) -> None:
+    """Same-day same-title filings without a PDF get distinct ids; PDF ids and saved old ids still resolve."""
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
+
+    with_pdf = {
+        "title": "腾讯控股 2026年第三季度业绩公告",
+        "date": "2026-11-12",
+        "pdf_link": "https://www.hkexnews.hk/00700_2026q3.pdf",
+        "announcement_id": "1200000001",
+    }
+    twin_a = {"title": "董事会会议通告", "date": "2026-11-12", "pdf_link": "", "announcement_id": "1200000002", "content": "正文甲"}
+    twin_b = {"title": "董事会会议通告", "date": "2026-11-12", "pdf_link": "", "announcement_id": "1200000003", "content": "正文乙"}
+    no_upstream_id = {"title": "翌日披露报表", "date": "2026-11-12", "pdf_link": ""}
+    unique_no_pdf = {
+        "title": "股份发行人的证券变动月报表",
+        "date": "2026-11-12",
+        "pdf_link": "",
+        "announcement_id": "1200000004",
+        "content": "正文丙",
+    }
+    payload = {"ok": True, "rows": [with_pdf, twin_a, twin_b, no_upstream_id, unique_no_pdf]}
+
+    mock_client = create_autospec(research_client.ResearchHostClient, instance=True)
+    mock_client.call_tool.return_value = payload
+
+    server = MCPServer(name="test-dalton")
+    data_tools.register_data_tools(server, research_client=mock_client, load_plugins=True)
+
+    old_title_digest = hashlib.sha256("2026-11-12|翌日披露报表".encode()).hexdigest()[:12]
+
+    with _bind_principal(_make_principal(user_id="ext-cnhk-annid")):
+        err_s, res_s = await _call_tool(
+            server,
+            "cnhk_filings",
+            {"action": "search", "symbol_or_code": "700.HK", "market": "HK"},
+        )
+        assert err_s is False
+        ids = [f["doc_id"] for f in res_s["filings"]]
+        # PDF-linked filing keeps the id the old formula produced.
+        assert ids[0] == "cnhk:00700:2026-11-12:0d3faad05215"
+        # Twins get distinct ids and each reads back as itself.
+        assert ids[1] != ids[2]
+        for doc_id, twin in ((ids[1], twin_a), (ids[2], twin_b)):
+            err_r, res_r = await _call_tool(
+                server, "cnhk_filings", {"action": "read", "doc_id": doc_id}
+            )
+            assert err_r is False
+            assert res_r["content_slice"] == twin["content"]
+        # Without an upstream id the date|title fallback is unchanged.
+        assert ids[3] == f"cnhk:00700:2026-11-12:{old_title_digest}"
+
+        # An id saved before announcement_id existed (date|title hash) still resolves
+        # when exactly one announcement carries it.
+        legacy_unique_id = (
+            "cnhk:00700:2026-11-12:"
+            + hashlib.sha256("2026-11-12|股份发行人的证券变动月报表".encode()).hexdigest()[:12]
+        )
+        assert legacy_unique_id not in ids
+        err_l, res_l = await _call_tool(
+            server, "cnhk_filings", {"action": "read", "doc_id": legacy_unique_id}
+        )
+        assert err_l is False
+        assert res_l["content_slice"] == unique_no_pdf["content"]
+
+        # The twins share one old id: never pick one by upstream order, ask to search again.
+        legacy_twin_id = (
+            "cnhk:00700:2026-11-12:"
+            + hashlib.sha256("2026-11-12|董事会会议通告".encode()).hexdigest()[:12]
+        )
+        err_a, res_a = await _call_tool(
+            server, "cnhk_filings", {"action": "read", "doc_id": legacy_twin_id}
+        )
+        assert err_a is True
+        assert res_a["error"] == "conflict"
+        assert "search" in res_a["message"]
 
 
 @pytest.mark.asyncio

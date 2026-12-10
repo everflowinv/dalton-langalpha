@@ -7,6 +7,8 @@ timezone: "Asia/Shanghai"
 brand:
   name: "Everflow"
   mark: "everflow"
+  # Name of the chat bot (Feishu / Discord) in UI copy; empty follows the brand name.
+  bot_name: "Dalton"
 
 credentials:
   sharing: team

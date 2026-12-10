@@ -25,6 +25,7 @@ from src.dalton.autonomy.backoff import (
 from src.dalton.autonomy.board import build_coverage_board
 from src.dalton.autonomy.preflight import (
     _check_budget_available,
+    _determine_kind,
     format_wake_directive,
     is_dalton_automation,
     is_direct_wake_signal,
@@ -348,6 +349,8 @@ async def test_automation_naming_templates_and_schedule_helper(monkeypatch):
     )
     assert res_once["ok"] is True
     assert store[-1]["next_run_at"].tzinfo == ZoneInfo("Asia/Shanghai")
+    # Creating an earnings task writes its own stage kind; preflight reads it from there.
+    assert store[-1]["metadata"]["dalton_kind"] == "earnings_t0"
 
     res_update = await schedule_dalton_automation_helper(
         user_id="user-1",
@@ -971,7 +974,8 @@ async def test_schedule_wake_dedup_key_includes_automation_id(monkeypatch: pytes
     The shared watch-state dedup key is ``{kind}:{automation_id}:{date}``.
     An old ``{kind}:{date}`` entry already in that state does not count as seen.
     A second run of the same automation on the same day still skips.
-    weekly_delta and earnings_window use the same key shape.
+    weekly_delta and the earnings kinds use the same key shape (earnings keep the
+    ``earnings_window`` prefix).
     """
     user_id = "local-dev-user"
     workspace_id = "22222222-2222-2222-2222-222222222222"
@@ -985,18 +989,19 @@ async def test_schedule_wake_dedup_key_includes_automation_id(monkeypatch: pytes
         "_woken_signal_keys": [["schedule", f"custom_dalton:{day}"]],
     }
 
-    def _auto(automation_id: str, name: str) -> dict[str, Any]:
+    def _auto(automation_id: str, name: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         return {
             "automation_id": automation_id,
             "name": name,
             "trigger_type": "cron",
             "user_id": user_id,
             "workspace_id": workspace_id,
+            "metadata": metadata or {},
         }
 
-    async def _run(automation_id: str, name: str, execution_id: str):
+    async def _run(automation_id: str, name: str, execution_id: str, metadata: dict[str, Any] | None = None):
         return await preflight_check(
-            _auto(automation_id, name),
+            _auto(automation_id, name, metadata),
             execution_id,
             watch_state_override=state,
             persist=False,
@@ -1024,10 +1029,12 @@ async def test_schedule_wake_dedup_key_includes_automation_id(monkeypatch: pytes
     assert delta.signals[0]["signal_key"] == f"weekly_delta:{delta_id}:{day}"
     assert delta.signals[0]["payload"]["kind"] == "weekly_delta"
 
-    earn = await _run(earn_id, "dalton-ta-earn-2026q3-t0", "exec-earn")
+    earn = await _run(
+        earn_id, "dalton-ta-earn-2026q3-t0", "exec-earn", {"dalton_kind": "earnings_t0"}
+    )
     assert earn.should_wake is True, earn
     assert earn.signals[0]["signal_key"] == f"earnings_window:{earn_id}:{day}"
-    assert earn.signals[0]["payload"]["kind"] == "earnings_window"
+    assert earn.signals[0]["payload"]["kind"] == "earnings_t0"
 
     seen = {tuple(item) for item in state.get("_woken_signal_keys") or []}
     assert ("schedule", f"custom_dalton:{day}") in seen
@@ -1035,6 +1042,46 @@ async def test_schedule_wake_dedup_key_includes_automation_id(monkeypatch: pytes
     assert ("schedule", f"custom_dalton:{pm_id}:{day}") in seen
     assert ("schedule", f"weekly_delta:{delta_id}:{day}") in seen
     assert ("schedule", f"earnings_window:{earn_id}:{day}") in seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stage", "kind"),
+    [("tm3", "earnings_tm3"), ("t0", "earnings_t0"), ("tp1", "earnings_tp1")],
+)
+async def test_earnings_kinds_get_scheduled_wake(
+    monkeypatch: pytest.MonkeyPatch, stage: str, kind: str
+) -> None:
+    """Each earnings task is opened by its declared ``dalton_kind`` on its run day.
+
+    Without the scheduled-wake branch these kinds fell into the company-watch
+    probes and were skipped unless a probe happened to find something.
+    """
+    user_id = "local-dev-user"
+    workspace_id = "22222222-2222-2222-2222-222222222222"
+    _mock_preflight_workspace(monkeypatch, user_id=user_id, workspace_id=workspace_id)
+    day = _schedule_day()
+    automation_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1"
+    automation = {
+        "automation_id": automation_id,
+        "name": f"dalton-zqx-earn-fy27q1-{stage}",
+        "trigger_type": "once",
+        "user_id": user_id,
+        "workspace_id": workspace_id,
+        "metadata": {"dalton_kind": kind, "ticker": "ZQX"},
+    }
+    assert _determine_kind(automation) == kind
+
+    result = await preflight_check(
+        automation, f"exec-{stage}", watch_state_override={}, persist=False
+    )
+
+    assert result.should_wake is True, result
+    assert result.decision == "wake"
+    assert [s["probe"] for s in result.signals] == ["schedule"]
+    # Key prefix stays earnings_window so a run earlier the same day still dedups.
+    assert result.signals[0]["signal_key"] == f"earnings_window:{automation_id}:{day}"
+    assert result.signals[0]["payload"]["kind"] == kind
 
 
 @pytest.mark.asyncio
@@ -6077,6 +6124,7 @@ async def test_cnhk_31_filings_detected_as_truncated_across_script_and_probe(
             "announcementTitle": f"例行公告-{i:02d}",
             "announcementTime": ts_ms,
             "adjunctUrl": f"finalpage/2026-10-22/{i:02d}.PDF",
+            "announcementId": f"12000000{i:02d}",
         }
         for i in range(1, 31)
     ]
@@ -6106,6 +6154,7 @@ async def test_cnhk_31_filings_detected_as_truncated_across_script_and_probe(
     )
     assert script_out["ok"] is True
     assert script_out["count"] == 30
+    assert script_out["rows"][0]["announcement_id"] == "1200000001"
     assert script_out["page_size"] == 30
     assert script_out["pages_fetched"] == 1
     assert script_out["total_count"] == 31
@@ -6308,6 +6357,55 @@ def _load_cnhk_runtime_modules(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, An
     dg_mod = importlib.util.module_from_spec(dg_spec)
     dg_spec.loader.exec_module(dg_mod)
     return fa_mod, dg_mod
+
+
+def test_cnhk_null_attachments_keep_distinct_rows_and_doc_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """adjunctUrl=null means no PDF; same-day same-title rows with different upstream ids stay apart."""
+    import importlib.util
+
+    fa_mod, _dg_mod = _load_cnhk_runtime_modules(monkeypatch)
+    real_resp_cls = fa_mod.requests.Response
+    ts_ms = int(datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    items = [
+        {
+            "announcementTitle": "董事会会议通告",
+            "announcementTime": ts_ms,
+            "adjunctUrl": None,
+            "announcementId": ann_id,
+        }
+        for ann_id in ("1200000101", "1200000102")
+    ]
+
+    def _fake_post(url: str, data: dict[str, Any] | None = None, headers: Any = None, timeout: float = 20) -> Any:
+        resp = create_autospec(real_resp_cls, instance=True)
+        resp.raise_for_status.return_value = None
+        if "topSearch" in url:
+            resp.json.return_value = [{"orgId": "9900000700"}]
+        else:
+            resp.json.return_value = {"announcements": items, "hasMore": False, "totalAnnouncement": 2}
+        return resp
+
+    monkeypatch.setattr(
+        fa_mod.requests, "post", create_autospec(fa_mod.requests.post, side_effect=_fake_post)
+    )
+    out = fa_mod.fetch_announcements(
+        "00700", limit=10, max_pages=1, date_from="2026-10-22", date_to="2026-10-22"
+    )
+    assert out["count"] == 2
+    assert [r["pdf_link"] for r in out["rows"]] == ["", ""]
+
+    ct_path = (
+        Path(__file__).resolve().parents[3]
+        / "scripts/dalton/research_runtime/extra_plugins/dalton-mcp-gateway/connector_tools.py"
+    )
+    ct_spec = importlib.util.spec_from_file_location("test_cnhk_connector_tools_null_pdf", ct_path)
+    assert ct_spec is not None and ct_spec.loader is not None
+    ct_mod = importlib.util.module_from_spec(ct_spec)
+    ct_spec.loader.exec_module(ct_mod)
+    doc_ids = [ct_mod._build_cnhk_doc_id("00700", r) for r in out["rows"]]
+    assert doc_ids[0] and doc_ids[1] and doc_ids[0] != doc_ids[1]
 
 
 @pytest.mark.asyncio

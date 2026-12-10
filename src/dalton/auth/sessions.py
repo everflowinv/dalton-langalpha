@@ -22,7 +22,6 @@ import hashlib
 import ipaddress
 import logging
 import math
-import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -57,24 +56,13 @@ from src.dalton.services.member_removal_state import (
 from src.dalton.settings import (
     get_dalton_trusted_proxies,
     get_dalton_trusted_proxy_hops,
+    get_refresh_concurrent_grace_seconds,
 )
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
 
 ATTEMPT_WINDOW_SECONDS = 15 * 60  # 15 minutes
-DEFAULT_REFRESH_CONCURRENT_GRACE_SECONDS = 10
-
-
-def get_refresh_concurrent_grace_seconds() -> int:
-    """Return grace window (seconds) where a just-rotated refresh token is treated as concurrent refresh (HTTP 409)."""
-    raw = os.getenv("DALTON_REFRESH_GRACE_SECONDS", "").strip()
-    if raw:
-        try:
-            return max(0, min(60, int(raw)))
-        except ValueError:
-            pass
-    return DEFAULT_REFRESH_CONCURRENT_GRACE_SECONDS
 
 
 async def _read_post_lock_clock(cur: Any, override_now: datetime | None = None) -> datetime:

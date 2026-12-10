@@ -13,7 +13,6 @@ import hmac
 import ipaddress
 import json
 import logging
-import os
 import re
 import secrets
 import time
@@ -46,6 +45,10 @@ from src.dalton.capabilities import CapabilityId, has_capability
 from src.dalton.company_identity import is_company_system_user
 from src.dalton.settings import (
     get_dalton_public_app_url,
+    get_mcp_allowed_redirect_uris_raw,
+    get_mcp_oauth_prev_public_key_pem,
+    get_mcp_oauth_private_key_pem,
+    get_mcp_public_url_override,
     is_dalton_single_user_oss_mode,
 )
 from src.server.auth import oauth_resource
@@ -271,7 +274,7 @@ def _normalize_https_origin(raw: str) -> str:
 
 def validate_mcp_public_base_url() -> str:
     """Return canonical ``https://<host>`` origin or raise ``ValueError`` if misconfigured/HTTP."""
-    explicit = os.getenv("DALTON_PUBLIC_URL", "").strip()
+    explicit = get_mcp_public_url_override()
     raw = explicit if explicit else get_dalton_public_app_url().strip()
     return _normalize_https_origin(raw)
 
@@ -296,7 +299,7 @@ def get_mcp_allowed_redirect_uris() -> frozenset[str] | None:
     Default is ``None`` (no extra global allowlist restriction; clients use their
     own verified CIMD/DCR redirect URIs under the generic HTTPS / RFC 8252 rules).
     """
-    extra = os.getenv("DALTON_MCP_ALLOWED_REDIRECT_URIS", "").strip()
+    extra = get_mcp_allowed_redirect_uris_raw()
     if not extra:
         return None
     allowed = {item.strip() for item in extra.split(",") if item.strip()}
@@ -337,7 +340,7 @@ def _rsa_public_kid_and_jwk(public_key: rsa.RSAPublicKey) -> tuple[str, dict[str
 def load_signing_key() -> tuple[rsa.RSAPrivateKey, str, dict[str, Any]]:
     """Load the RS256 private signing key from ``DALTON_MCP_OAUTH_PRIVATE_KEY_PEM``."""
     global _cached_priv_key_pair
-    raw = os.getenv("DALTON_MCP_OAUTH_PRIVATE_KEY_PEM", "").strip()
+    raw = get_mcp_oauth_private_key_pem()
     if not raw:
         raise RuntimeError("DALTON_MCP_OAUTH_PRIVATE_KEY_PEM is not configured")
     if _cached_priv_key_pair is not None and _cached_priv_key_pair[0] == raw:
@@ -358,7 +361,7 @@ def load_signing_key() -> tuple[rsa.RSAPrivateKey, str, dict[str, Any]]:
 def _load_prev_public_jwk() -> tuple[str, dict[str, Any]] | None:
     """Optionally load previous public key PEM for rotation overlap."""
     global _cached_prev_pub_pair
-    raw = os.getenv("DALTON_MCP_OAUTH_PREV_PUBLIC_KEY_PEM", "").strip()
+    raw = get_mcp_oauth_prev_public_key_pem()
     if not raw:
         return None
     if _cached_prev_pub_pair is not None and _cached_prev_pub_pair[0] == raw:
@@ -375,7 +378,7 @@ def _load_prev_public_jwk() -> tuple[str, dict[str, Any]] | None:
 
 
 def has_local_signing_key() -> bool:
-    return bool(os.getenv("DALTON_MCP_OAUTH_PRIVATE_KEY_PEM", "").strip())
+    return bool(get_mcp_oauth_private_key_pem())
 
 
 def get_public_jwks() -> dict[str, list[dict[str, Any]]]:

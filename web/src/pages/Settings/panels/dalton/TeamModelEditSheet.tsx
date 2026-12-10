@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
 import { ToggleSwitch } from '@/components/ui/switch';
 import { DaltonInlineNotice, DaltonStatusBadge } from '@/components/dalton/primitives';
+import { curatedEmptyMeansNoModels } from '@/config/publicConfig';
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { useDialogA11y } from '@/hooks/useDialogA11y';
 import { useIsMobile } from '@/hooks/useIsMobile';
@@ -303,9 +304,9 @@ export function TeamModelEditSheet({
   const { t } = useTranslation();
   const labelId = useId();
   const isMobile = useIsMobile();
-  const { hasCapability, profile } = useCapabilities();
+  const { hasCapability } = useCapabilities();
   const oauthSyncEnabled = hasCapability('native_oauth_sync');
-  const isCoreProfile = profile === 'core';
+  const curatedEmptyLeavesNoModels = curatedEmptyMeansNoModels();
 
   const createModelMutation = useCreateTeamCatalogModel();
   const updateModelMutation = useUpdateTeamCatalogModel();
@@ -988,7 +989,7 @@ export function TeamModelEditSheet({
 
     // Last visible curated model risk confirmation (covers hiding OR un-curating from the EditSheet)
     const removesLastVisibleCuratedModel =
-      !isCoreProfile &&
+      curatedEmptyLeavesNoModels &&
       mode === 'edit' &&
       model !== null &&
       effectiveCuratedCandidates.includes(cleanKey) &&

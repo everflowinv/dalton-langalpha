@@ -874,6 +874,151 @@ class TestSubmitResearchTaskAndIdempotency:
         assert created_threads[0]["title"].startswith("[MCP] ")
         ws_guard.assert_awaited_once()
 
+    async def _submit_with_dispatch(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        dispatch_result: tuple[int, dict[str, Any]] | None = None,
+        dispatch_exc: BaseException | None = None,
+        delete_side_effect: Any = None,
+    ) -> tuple[CallToolResult, Any, list[dict[str, Any]]]:
+        ws_id = str(uuid4())
+        created_threads: list[dict[str, Any]] = []
+
+        async def _capture_thread(**kwargs: Any) -> dict[str, Any]:
+            created_threads.append(kwargs)
+            return {"conversation_thread_id": kwargs["conversation_thread_id"]}
+
+        monkeypatch.setattr(
+            agent_tools,
+            "require_workspace_access",
+            create_autospec(
+                agent_tools.require_workspace_access,
+                spec_set=True,
+                return_value={"workspace_id": ws_id, "user_id": "ext-user-1"},
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools,
+            "_db_get_grant",
+            create_autospec(agent_tools._db_get_grant, spec_set=True, return_value=None),
+        )
+        monkeypatch.setattr(
+            agent_tools.tl_db,
+            "find_run_by_request_key",
+            create_autospec(
+                agent_tools.tl_db.find_run_by_request_key, spec_set=True, return_value=None
+            ),
+        )
+        monkeypatch.setattr(
+            agent_tools.conv_db,
+            "create_thread",
+            create_autospec(
+                agent_tools.conv_db.create_thread, spec_set=True, side_effect=_capture_thread
+            ),
+        )
+        delete_mock = create_autospec(
+            agent_tools.conv_db.delete_unused_thread,
+            spec_set=True,
+            return_value=True,
+            side_effect=delete_side_effect,
+        )
+        monkeypatch.setattr(agent_tools.conv_db, "delete_unused_thread", delete_mock)
+        dispatch_mock = create_autospec(
+            agent_tools._dispatch_thread_message_asgi,
+            spec_set=True,
+            return_value=dispatch_result,
+            side_effect=dispatch_exc,
+        )
+        monkeypatch.setattr(agent_tools, "_dispatch_thread_message_asgi", dispatch_mock)
+
+        tokens = _bind_principal(user_id="ext-user-1")
+        try:
+            res = await mcp_env["server"].call_tool(
+                "submit_research_task",
+                {"prompt": "更新季度营收拆解", "workspace_id": ws_id},
+            )
+        finally:
+            _unbind_principal(tokens)
+        return res, delete_mock, created_threads
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status_code", "expected_error"),
+        [
+            (403, "forbidden"),
+            (429, "rate_limited"),
+            (503, "service_unavailable"),
+            (500, "dispatch_failed"),
+            (400, "dispatch_failed"),
+        ],
+    )
+    async def test_refused_dispatch_removes_empty_thread_and_maps_error(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        status_code: int,
+        expected_error: str,
+    ) -> None:
+        res, delete_mock, created_threads = await self._submit_with_dispatch(
+            mcp_env, monkeypatch, dispatch_result=(status_code, {"detail": "refused"})
+        )
+
+        assert res.is_error is True
+        assert _decode_result(res)["error"] == expected_error
+        assert len(created_threads) == 1
+        delete_mock.assert_awaited_once()
+        assert delete_mock.await_args.args == (created_threads[0]["conversation_thread_id"],)
+        assert delete_mock.await_args.kwargs["request_key"]
+
+    @pytest.mark.asyncio
+    async def test_hanging_cleanup_still_returns_mapped_refusal(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(guards, "_REFUSED_THREAD_CLEANUP_TIMEOUT_S", 0.05)
+
+        async def _hang(conversation_thread_id: str, *, request_key: str) -> bool:
+            await asyncio.Event().wait()
+            return True
+
+        res, delete_mock, _ = await self._submit_with_dispatch(
+            mcp_env,
+            monkeypatch,
+            dispatch_result=(403, {"detail": "no model source"}),
+            delete_side_effect=_hang,
+        )
+        assert res.is_error is True
+        assert _decode_result(res)["error"] == "forbidden"
+        delete_mock.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_409_keeps_thread(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        res, delete_mock, _ = await self._submit_with_dispatch(
+            mcp_env, monkeypatch, dispatch_result=(409, {"detail": "busy"})
+        )
+        assert res.is_error is True
+        assert _decode_result(res)["error"] == "conflict"
+        delete_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_timeout_keeps_thread(
+        self,
+        mcp_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        res, delete_mock, _ = await self._submit_with_dispatch(
+            mcp_env, monkeypatch, dispatch_exc=httpx.ReadTimeout("slow")
+        )
+        assert res.is_error is True
+        delete_mock.assert_not_awaited()
+
 
 # ---------------------------------------------------------------------------
 # 4. Long Text Pagination (offset_chars, section) & 24,000-char Response Cap

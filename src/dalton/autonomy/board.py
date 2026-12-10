@@ -11,6 +11,10 @@ from psycopg.rows import dict_row
 
 from src.dalton.access_tiers import is_internal_or_admin
 from src.dalton.autonomy.due import ticker_market_timezone, validation_is_due
+from src.dalton.autonomy.model_freshness import (
+    company_model_status,
+    latest_disclosed_by_ticker,
+)
 from src.dalton.autonomy.units_view import (
     _repeatable_read_conn,
     _savepoint,
@@ -23,6 +27,7 @@ from src.dalton.company_identity import is_company_system_user
 from src.dalton.coverage import get_company_coverage, get_user_coverage, infer_market
 from src.dalton.coverage.identity import (
     is_historical_duplicate_workspace,
+    normalize_ticker_key,
     resolve_workspace_coverage_identity,
 )
 from src.dalton.database.coverage_units import load_active_units_by_workspace
@@ -497,11 +502,40 @@ async def build_coverage_board(
                            workspace_id, doc_key, version_no, content, created_at
                     FROM dalton_knowledge_versions
                     WHERE schema_valid = TRUE
-                      AND doc_key IN ('thesis', 'agenda', 'company')
+                      AND doc_key IN ('thesis', 'agenda', 'company', 'models')
                     ORDER BY workspace_id, doc_key, version_no DESC
                     """
                 )
                 kv_rows = await cur.fetchall()
+
+                # 模型新鲜度：最新已披露季度先取工作区主人自己的财报日历镜像，
+                # 主人没有这只 ticker 时再取调用者的（按人与 ticker 查，不混用
+                # 第三人的日历）；读不到时各公司 model.lagging 为 null，看板照常。
+                latest_disclosed: dict[tuple[str, str], str] = {}
+                owner_ids = sorted(
+                    {str(r["user_id"]) for r in ws_rows if r.get("user_id")}
+                    | ({str(user_id)} if user_id else set())
+                )
+                if ws_rows and owner_ids:
+                    try:
+                        async with _savepoint(conn):
+                            await cur.execute(
+                                """
+                                SELECT user_id, ledger
+                                FROM dalton_earnings_calendar_mirror
+                                WHERE user_id = ANY(%s)
+                                """,
+                                (owner_ids,),
+                            )
+                            for mr in await cur.fetchall() or []:
+                                owner = str(mr.get("user_id") or "")
+                                for t, q in latest_disclosed_by_ticker([mr.get("ledger")]).items():
+                                    latest_disclosed[(owner, t)] = q
+                    except Exception as exc:
+                        logger.warning(
+                            "[DALTON_BOARD] earnings calendar lookup failed: %s", exc
+                        )
+                        latest_disclosed = {}
 
                 sv_rows: list[dict[str, Any]] = []
                 if ws_rows:
@@ -899,6 +933,17 @@ async def build_coverage_board(
                     }
                 )
 
+            try:
+                ticker_key = normalize_ticker_key(ticker) or ticker.upper()
+                model_status = company_model_status(
+                    (docs.get("models") or {}).get("content") if "models" in docs else None,
+                    latest_disclosed.get((str(ws.get("user_id") or ""), ticker_key))
+                    or latest_disclosed.get((str(user_id or ""), ticker_key)),
+                )
+            except Exception as exc:
+                logger.warning("[DALTON_BOARD] model status failed for %s: %s", ws_id, exc)
+                model_status = None
+
             v_payload = (last_verdict or {}).get("payload") or {}
             companies.append(
                 {
@@ -978,6 +1023,7 @@ async def build_coverage_board(
                     "sec_probe_degraded": bool(
                         (watch_state_by_ws.get(ws_id) or {}).get("sec_probe_degraded")
                     ),
+                    "model": model_status,
                 }
             )
     except Exception as e:

@@ -27,6 +27,8 @@ export const DALTON_NOTIFY_APPROVAL_TYPES = new Set([
   'dalton_card_push',
   // DALTON-HOOK(cos-workspace-switches): workspace auto-filing / team memory switch card reuses the approval card & confirm_token flow.
   'dalton_workspace_setting',
+  // DALTON-HOOK(account-defaults): account default model / effort / search engine card (before → after) reuses the approval card & confirm_token flow.
+  'dalton_account_defaults',
 ]);
 
 // DALTON-HOOK(personal-integrations): personal calendar/mail writes & Google MCP form elicitation cards.

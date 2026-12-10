@@ -25,6 +25,8 @@ set -euo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/standalone/_compose_env.sh
+source "${SCRIPT_DIR}/_compose_env.sh"
 WORK_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 OUTPUT_DIR=""
 RETAIN=7
@@ -158,30 +160,8 @@ fmt_cmd() {
   printf '%s' "$out"
 }
 
-validate_project_name() {
-  local name="$1"
-  local source_label="${2:---project-name}"
-  local LC_ALL=C
-  if [[ -z "$name" || "$name" == *$'\n'* || ! "$name" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
-    err "Invalid ${source_label} '${name}': must match ^[a-z0-9][a-z0-9_-]*$ (lowercase ASCII letters, digits, hyphens, underscores; must start with a letter or digit)."
-    exit 2
-  fi
-}
-
-normalize_env_project_name() {
-  local raw="$1"
-  printf '%s' "$raw" | LC_ALL=C tr '[:upper:]' '[:lower:]'
-}
-
-sanitize_project_name() {
-  local raw="$1"
-  local cleaned
-  cleaned="$(printf '%s' "$raw" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's/[^a-z0-9_-]+/-/g; s/^[^a-z0-9]+//; s/[-_]+$//')"
-  printf '%s' "${cleaned:-dalton-core}"
-}
-
 if [[ "$PROJECT_NAME_EXPLICIT" -eq 1 ]]; then
-  validate_project_name "$PROJECT_NAME_ARG" "--project-name"
+  standalone_validate_project_name "$PROJECT_NAME_ARG" "--project-name" || exit $?
 fi
 
 if ! [[ "$RETAIN" =~ ^[0-9]+$ ]]; then
@@ -209,44 +189,7 @@ if [[ ! -f "$ENV_FILE" ]]; then
 fi
 
 read_env_file_var() {
-  local env_path="$1" key="$2" default_val="${3:-}"
-  if [[ ! -f "$env_path" ]]; then
-    printf '%s' "$default_val"
-    return 0
-  fi
-  local val
-  val="$(python3 - "$env_path" "$key" <<'PY'
-import re, sys
-
-env_path, target_key = sys.argv[1], sys.argv[2]
-line_re = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*([=:])(.*)$")
-found = None
-with open(env_path, encoding="utf-8") as fh:
-    for raw in fh:
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        m = line_re.match(raw.rstrip("\r\n"))
-        if not m or m.group(1) != target_key:
-            continue
-        val = m.group(3).strip()
-        if val and val[0] in ("'", '"'):
-            # Quoted value, possibly followed by an inline comment: keep what is
-            # inside the quotes, as Compose does.
-            end = val.find(val[0], 1)
-            val = val[1:end] if end > 0 else val[1:]
-        elif val:
-            val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
-        found = val
-if found is not None:
-    sys.stdout.write(found)
-PY
-)"
-  if [[ -n "$val" ]]; then
-    printf '%s' "$val"
-  else
-    printf '%s' "$default_val"
-  fi
+  standalone_read_env_file_var "$@"
 }
 
 # External PostgreSQL & conflict guard: strictly read from .env via stdlib resolver (never shell env).
@@ -283,20 +226,7 @@ DB_USER="$(printf '%s\n' "$EARLY_PG_LINES" | sed -n '2p')"
 DB_NAME="$(printf '%s\n' "$EARLY_PG_LINES" | sed -n '3p')"
 DB_USER="${DB_USER:-postgres}"
 DB_NAME="${DB_NAME:-postgres}"
-if [[ "$PROJECT_NAME_EXPLICIT" -eq 1 ]]; then
-  PROJECT_NAME="$PROJECT_NAME_ARG"
-else
-  RAW_ENV_PROJECT="$(read_env_file_var "$ENV_FILE" "COMPOSE_PROJECT_NAME" "")"
-  if [[ -n "$RAW_ENV_PROJECT" ]]; then
-    PROJECT_NAME="$(normalize_env_project_name "$RAW_ENV_PROJECT")"
-    validate_project_name "$PROJECT_NAME" "COMPOSE_PROJECT_NAME"
-  else
-    PROJECT_NAME="$(sanitize_project_name "$(basename "$WORK_DIR")")"
-    validate_project_name "$PROJECT_NAME" "COMPOSE_PROJECT_NAME"
-  fi
-fi
-DOMAIN="$(read_env_file_var "$ENV_FILE" "DOMAIN" "localhost")"
-TLS_MODE="$(read_env_file_var "$ENV_FILE" "DALTON_TLS_MODE" "loopback")"
+standalone_load_compose_env "$WORK_DIR" "$ENV_FILE" "$PROJECT_NAME_ARG" "$COMPOSE_FILES_RAW" || exit $?
 
 if [[ -z "$OUTPUT_DIR" ]]; then
   OUTPUT_DIR="${WORK_DIR}/backups"
@@ -307,41 +237,12 @@ if [[ ! -d "$OUTPUT_DIR" ]]; then
 fi
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 
-if [[ -z "$COMPOSE_FILES_RAW" ]]; then
-  env_compose_file="$(read_env_file_var "$ENV_FILE" "COMPOSE_FILE" "")"
-  if [[ -n "$env_compose_file" ]]; then
-    COMPOSE_FILES_RAW="$env_compose_file"
-  elif [[ "$TLS_MODE" != "loopback" && "$DOMAIN" == *:* && -f "${WORK_DIR}/deploy/standalone/docker-compose.tls.ipv6.yml" ]]; then
-    COMPOSE_FILES_RAW="${WORK_DIR}/docker-compose.yml:${WORK_DIR}/docker-compose.core.yml:${WORK_DIR}/deploy/standalone/docker-compose.tls.ipv6.yml"
-  elif [[ "$TLS_MODE" != "loopback" && -f "${WORK_DIR}/deploy/standalone/docker-compose.tls.yml" ]]; then
-    COMPOSE_FILES_RAW="${WORK_DIR}/docker-compose.yml:${WORK_DIR}/docker-compose.core.yml:${WORK_DIR}/deploy/standalone/docker-compose.tls.yml"
-  else
-    COMPOSE_FILES_RAW="${WORK_DIR}/docker-compose.yml:${WORK_DIR}/docker-compose.core.yml"
-  fi
-fi
-
-IFS=':' read -r -a COMPOSE_FILES_ARR <<< "$COMPOSE_FILES_RAW"
-COMPOSE_FILE_ARGS=()
-RESOLVED_COMPOSE_FILES=()
-for cf in "${COMPOSE_FILES_ARR[@]}"; do
-  [[ -z "$cf" ]] && continue
-  if [[ "$cf" != /* ]]; then
-    cf="${WORK_DIR}/${cf}"
-  fi
-  if [[ ! -f "$cf" ]]; then
-    err "Compose file not found: ${cf}"
-    exit 1
-  fi
-  COMPOSE_FILE_ARGS+=(-f "$cf")
-  RESOLVED_COMPOSE_FILES+=("$cf")
-done
-
 # Unset .env keys, compose-interpolated keys, and COMPOSE_* variables so shell
 # exports never shadow .env or shift project/DB selection.
 ENV_UNSET_ARGS=()
 while IFS= read -r env_key; do
   [[ -n "$env_key" ]] && ENV_UNSET_ARGS+=(-u "$env_key")
-done < <(python3 - "$ENV_FILE" "${RESOLVED_COMPOSE_FILES[@]}" <<'PY'
+done < <(python3 - "$ENV_FILE" "${NORMALIZED_COMPOSE_FILES[@]}" <<'PY'
 import re, sys
 
 env_path = sys.argv[1]

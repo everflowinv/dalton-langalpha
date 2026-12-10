@@ -478,6 +478,13 @@ def test_model_todos_from_agenda(
     assert any("2 条模型待办" in h for h in out["hints"])
 
 
+def test_parse_period_accepts_calendar_quarter_labels() -> None:
+    """The earnings calendar writes `Q3 2026` / `FQ3 2026`; they read as fiscal 3Q26."""
+    assert ms.parse_period("Q3 2026") == (2026, 3, False)
+    assert ms.parse_period("FQ3 2026") == (2026, 3, False)
+    assert ms.parse_period("FY26Q3") == ms.parse_period("3Q26")
+
+
 @pytest.mark.parametrize("all_caps", [False, True], ids=["core", "all-capabilities"])
 def test_lagging_fixture_sends_the_weekly_review_to_the_update_branch(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], all_caps: bool

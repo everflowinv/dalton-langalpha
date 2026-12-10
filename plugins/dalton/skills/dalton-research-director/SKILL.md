@@ -26,7 +26,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ### Step 1：拉取全覆盖看板（`dalton_coverage_board`）
 调用 `dalton_coverage_board()` 获取全覆盖公司实时状态与服务端已算好的优先级候选列表，返回结构包括：
-- `companies`：各公司的 `workspace_id`、`ticker`、`company_name`、`tier`（小写 `"core"` / `"watch"`）、`sector`、`aggregate_status`、`house_view`（`{stance, conviction}`）、`stance`、`conviction`、`one_liner`、`thesis_version`、`official_version`、`last_verdict`（`{id, verdict_id, word, verdict, at, event_date, summary, thread_id}`）、`open_questions`（每项 `{id, question, value, urgency, backoff_until, waiting_pm, decision_impact}`）、`open_signals`（每项 `{id, kind, summary}`）、`next_events`（每项 `{type, title, date, date_status}`）、`next_catalyst`、`waiting_pm`（每项 `{id, what, since}`）、`publish_awaiting_pm`（每项 `{request_id, title}`）、`last_publication`（`{publication_id, title, report_type, published_at}`）、`last_scan_at`（最近扫描）、`last_revaluation_at`（最近投资重估）、`scan_staleness`（最近扫描权重）、`revaluation_staleness`（最近投资重估权重）、`scan_only_stale`（仅扫描而长期未投资重估；已用最近扫描与最近投资重估替代旧版混在一起的 `last_research_at`）、`pending_signals`、`sec_probe_degraded`。
+- `companies`：各公司的 `workspace_id`、`ticker`、`company_name`、`tier`（小写 `"core"` / `"watch"`）、`sector`、`aggregate_status`、`house_view`（`{stance, conviction}`）、`stance`、`conviction`、`one_liner`、`thesis_version`、`official_version`、`last_verdict`（`{id, verdict_id, word, verdict, at, event_date, summary, thread_id}`）、`open_questions`（每项 `{id, question, value, urgency, backoff_until, waiting_pm, decision_impact}`）、`open_signals`（每项 `{id, kind, summary}`）、`next_events`（每项 `{type, title, date, date_status}`）、`next_catalyst`、`waiting_pm`（每项 `{id, what, since}`）、`publish_awaiting_pm`（每项 `{request_id, title}`）、`last_publication`（`{publication_id, title, report_type, published_at}`）、`last_scan_at`（最近扫描）、`last_revaluation_at`（最近投资重估）、`scan_staleness`（最近扫描权重）、`revaluation_staleness`（最近投资重估权重）、`scan_only_stale`（仅扫描而长期未投资重估；已用最近扫描与最近投资重估替代旧版混在一起的 `last_research_at`）、`pending_signals`、`sec_probe_degraded`、`model`（本方模型状态，见下）。
+  - **本方模型（`model`）**：`{has_model, version, actuals_through, lagging, age_days}`。`has_model` 表示知识层登记了当前模型版本；`version` 是当前模型版本号（如 `v02`）；`actuals_through` 是模型里实际值已到的期间；`lagging=true` 表示模型实际值落后于财报日历里最新已披露的季度，`null` 表示无法判断；`age_days` 是当前版本登记距今天数。`model` 为 `null` 时表示这次没读到模型登记，按其他字段照常排期。
   - **最近扫描（`last_scan_at`）**：该公司最近一次有任何研究运行落下 `verdict`（含 `NO_CHANGE`）或 `thesis` 的 `underwriting.scenario_version` 递增的时间（`dalton-thesis-delta` 每条分支都会写 `verdict`，已覆盖在内）。
   - **最近投资重估（`last_revaluation_at`）**：最近一次 `thesis` 的 `underwriting.scenario_version` 递增的时间，或者最近一次五词结论不是 `NO_CHANGE`（`NEW_THESIS`、`THESIS_STRENGTHENED`、`THESIS_WEAKENED`、`THESIS_BROKEN`）的时间，取两者较晚的；不含 `underwriting` 块的旧版 `thesis` 只看五词结论。
   - **仅扫描而长期未投资重估（`scan_only_stale`）**：看板和排期都分别使用最近扫描（`last_scan_at`）与最近投资重估（`last_revaluation_at`），不再用一个混在一起的“最近更新”；只做扫描（连续 `NO_CHANGE`）、长期未投资重估的公司（`scan_only_stale=true`）会被单独标出并抬高最近投资重估权重（`revaluation_staleness`）。
@@ -38,13 +39,14 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ### Step 2：按 `candidates` 的 `score` / `rank` 与“这个问题解决后会改变哪个决定”选择任务
 直接使用 `dalton_coverage_board()` 返回的 `candidates` 列表（已综合未消费信号 `event_note`、到期验证节点 `validation_check`、待验证问题 `open_question` 与最近扫描权重 `scan_staleness` / 最近投资重估权重 `revaluation_staleness` 算出 `score` 并按 `rank` 排序；无需也不应自行手算 `days_since_last_verdict` 等不存在的字段）：
 - 按 `candidates` 的 `rank`（`score` 从高到低）依次评估，重点关注 `scan_only_stale=true`（最近扫描新、但最近投资重估旧）的公司。
+- `companies[].model.lagging=true` 的公司也要在同一轮考虑：更新模型实际值的任务不在 `candidates` 里，也没有 `rank`，与 `candidates` 的优先级和预算规则对照取舍，同样写明「这个问题解决后会改变哪个决定」；`open_questions` 里以「【模型】」开头的模型待办按普通待验证问题排期。巡检摘要里列出没有模型（`has_model=false`）和模型落后（`lagging=true`）的公司。
 - **排期里每个待办必须写明“这个问题解决后会改变哪个决定”**（`decision_impact`，例如会不会改变方向 `stance`、可执行度 `actionability` 或仓位）；未写明“这个问题解决后会改变哪个决定”的待办不排入计划。
 
 ### Step 3：预算与并发约束（Budget & Concurrency）
 每次自主巡检按以下原则排程，防止无效空转与费用失控：
 1. **每日常规巡检（Daily Run）**：
    - 受当天的现金额度（`budget.allocatable_usd`）约束；优先派发 `candidates` 中高分紧迫任务（如未消费信号、到期验证节点、高优待验证问题），累计预估花费（`est_usd`）不超过当日可分配额度；拿不到并发槽位的任务记入 `skipped`，稍后再派。
-   - 若 `candidates` 为空（或无紧迫候选任务），当日记录无派单计划并安静退出（不推送噪音消息）。
+   - 若 `candidates` 为空（或无紧迫候选任务），且没有 `model.lagging=true` 的公司、也没有「【模型】」开头的模型待办，当日记录无派单计划并安静退出（不推送噪音消息）。
    - 深度重型工作流（`full-coverage`、`initial-coverage`）仅在明确立项或 `THESIS_BROKEN` 重构、且当日现金额度充足时触发。
 2. **财报季排程优先级**：若当日有多家 `tier="core"` 公司同日发榜（`T+0` / `T+1`），优先保障财报快评/深评的现金额度与并发槽位，非财报日常巡检排在其后。
 

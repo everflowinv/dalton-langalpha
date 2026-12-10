@@ -38,6 +38,24 @@ def _esc(val: Any) -> str:
     return html.escape(str(val if val is not None else ""))
 
 
+def _model_line(model: Any) -> str:
+    """One muted line for ``companies[].model``; empty when the board has no model data."""
+    if not isinstance(model, dict):
+        return ""
+    if not model.get("has_model"):
+        return '<br><span class="muted">无模型</span>'
+    parts = [f"模型 {_esc(model.get('version') or '-')}"]
+    at = model.get("actuals_through")
+    if isinstance(at, dict) and at.get("period"):
+        parts.append(f"实际值到 {_esc(at['period'])}")
+    lagging = model.get("lagging")
+    if lagging is True:
+        parts.append('<span style="color:#d97706">落后</span>')
+    else:
+        parts.append("未落后" if lagging is False else "待判断")
+    return '<br><span class="muted">' + " · ".join(parts) + "</span>"
+
+
 def render_coverage_html(board: dict[str, Any]) -> str:
     b_date = _esc(board.get("date") or "")
     raw_tz = board.get("tz")
@@ -83,10 +101,11 @@ def render_coverage_html(board: dict[str, Any]) -> str:
             else ""
         )
         rel_link = f"../{ticker}/thesis.md"
+        model_line = _model_line(c.get("model"))
 
         rows_html.append(
             f"""<tr>
-  <td><strong><a href="{rel_link}">{ticker}</a></strong> <span class="badge">{tier}</span>{stale_badge}</td>
+  <td><strong><a href="{rel_link}">{ticker}</a></strong> <span class="badge">{tier}</span>{stale_badge}{model_line}</td>
   <td><span class="dot" style="background:{dot_color}"></span>{dot_label} · {stance}/{conviction}</td>
   <td>{one_liner}</td>
   <td><code>{_esc(v_word)}</code> <span class="muted">({v_date})</span></td>

@@ -19,6 +19,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 4. 按问题需要读取：`drivers.md`（关键经营驱动变量与 House vs Street 对比）、`management.md`（管理层画像与指引记录）、`verdicts.md`（近 14 天事件结论）
 5. `published/INDEX.md`（近期已发布的深度报告与模型位置）与 `agenda.md`（当前开放问题与验证计划）
 
+回答中引用本方模型数字时，写明这些数字所属的模型版本与实际值期间。引用的是当前模型、而已读材料里缺少这两项时，再对该公司的工作区运行 `python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir <该公司工作区> --md` 取得。引用的是较早版本的材料时，标明那个版本；也可以改用当前版本的数字并标明当前版本。模型落后或没有模型时，在「依据」里说明。
+
 ---
 
 ## 2. 第二步：按问题类型分流（3-Way Triage）

@@ -213,7 +213,7 @@ describe('locale interpolation (src-wide)', () => {
 
   it('finds call sites to check (sanity check)', () => {
     expect(sites.filter((s) => s.passed.size > 0).length).toBeGreaterThan(50);
-    expect([...FILLED]).toEqual(['brand']);
+    expect([...FILLED]).toEqual(['brand', 'botName']); // DALTON-HOOK(brand-name)
   });
 
   it('every {{variable}} in a key is passed where the key is used', () => {

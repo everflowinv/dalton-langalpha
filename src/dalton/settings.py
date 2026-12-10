@@ -572,6 +572,11 @@ def get_brand_name() -> str:
     return get_default_brand_name()
 
 
+def get_bot_name() -> str:
+    """Return the chat bot's name in UI copy (``brand.bot_name`` in the profile YAML); ``""`` follows the brand name."""
+    return _yaml_brand_value("bot_name")
+
+
 def get_brand_mark() -> str:
     """Return the logo key the frontend shows (``brand.mark`` in the profile YAML)."""
     return _yaml_brand_value("mark") or _NEUTRAL_BRAND_MARK
@@ -2871,3 +2876,206 @@ def is_channel_quota_fallback_enabled(*, platform: str | None = None) -> bool:
         default=default_val,
     )
 
+
+
+# ---------------------------------------------------------------------------
+# Readers moved here from feature modules; each keeps the module's previous
+# default, clamping and type.
+# ---------------------------------------------------------------------------
+
+
+def _env_stripped(name: str) -> str:
+    return (os.getenv(name) or "").strip()
+
+
+def get_asr_storage_env() -> dict[str, str]:
+    """Trimmed ``DALTON_ASR_STORAGE_*`` values, ``""`` when unset; callers apply defaults."""
+    return {
+        "endpoint_url": _env_stripped("DALTON_ASR_STORAGE_ENDPOINT_URL"),
+        "s3_public_endpoint": _env_stripped("DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT"),
+        "signing_endpoint_url": _env_stripped("DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL"),
+        "bucket_name": _env_stripped("DALTON_ASR_STORAGE_BUCKET_NAME"),
+        "access_key_id": _env_stripped("DALTON_ASR_STORAGE_ACCESS_KEY_ID"),
+        "secret_access_key": _env_stripped("DALTON_ASR_STORAGE_SECRET_ACCESS_KEY"),
+        "region": _env_stripped("DALTON_ASR_STORAGE_REGION"),
+        "addressing_style": _env_stripped("DALTON_ASR_STORAGE_ADDRESSING_STYLE"),
+        "key_prefix": _env_stripped("DALTON_ASR_STORAGE_KEY_PREFIX"),
+        "public_url_base": _env_stripped("DALTON_ASR_STORAGE_PUBLIC_URL_BASE"),
+    }
+
+
+def get_chat_upload_storage_env() -> dict[str, str]:
+    """Trimmed ``DALTON_CHAT_UPLOAD_STORAGE_*`` values, ``""`` when unset; callers apply defaults."""
+    return {
+        "endpoint_url": _env_stripped("DALTON_CHAT_UPLOAD_STORAGE_ENDPOINT_URL"),
+        "signing_endpoint_url": _env_stripped("DALTON_CHAT_UPLOAD_STORAGE_SIGNING_ENDPOINT_URL"),
+        "bucket_name": _env_stripped("DALTON_CHAT_UPLOAD_STORAGE_BUCKET_NAME"),
+        "access_key_id": _env_stripped("DALTON_CHAT_UPLOAD_STORAGE_ACCESS_KEY_ID"),
+        "secret_access_key": _env_stripped("DALTON_CHAT_UPLOAD_STORAGE_SECRET_ACCESS_KEY"),
+        "region": _env_stripped("DALTON_CHAT_UPLOAD_STORAGE_REGION"),
+        "addressing_style": _env_stripped("DALTON_CHAT_UPLOAD_STORAGE_ADDRESSING_STYLE"),
+        "key_prefix": _env_stripped("DALTON_CHAT_UPLOAD_STORAGE_KEY_PREFIX"),
+        "public_url_base": _env_stripped("DALTON_CHAT_UPLOAD_STORAGE_PUBLIC_URL_BASE"),
+    }
+
+
+def get_storage_object_acl_env_mode() -> Literal["auto", "on", "off"]:
+    """Object ACL policy from env: ``DALTON_STORAGE_OBJECT_ACL=auto|on|off`` (default ``auto``).
+
+    Legacy ``DALTON_STORAGE_DISABLE_OBJECT_ACL`` / ``STORAGE_DISABLE_OBJECT_ACL`` act as ``off``.
+    """
+    for env_name in ("DALTON_STORAGE_DISABLE_OBJECT_ACL", "STORAGE_DISABLE_OBJECT_ACL"):
+        if parse_env_bool(os.getenv(env_name)):
+            return "off"
+    mode = (os.getenv("DALTON_STORAGE_OBJECT_ACL") or "auto").strip().lower()
+    if mode in ("off", "0", "false", "no"):
+        return "off"
+    if parse_env_bool(mode):
+        return "on"
+    return "auto"
+
+
+def get_dalton_media_signing_secret() -> str:
+    """Return ``DALTON_MEDIA_SIGNING_SECRET`` (trimmed, empty if unset)."""
+    return _env_stripped("DALTON_MEDIA_SIGNING_SECRET")
+
+
+def get_dalton_chat_upload_signing_secret() -> str:
+    """Return ``DALTON_CHAT_UPLOAD_SIGNING_SECRET`` (trimmed, empty if unset)."""
+    return _env_stripped("DALTON_CHAT_UPLOAD_SIGNING_SECRET")
+
+
+def get_dalton_trusted_app_origins() -> list[str]:
+    """Raw comma-separated items of ``DALTON_TRUSTED_APP_ORIGINS``; callers trim and normalize."""
+    return os.getenv("DALTON_TRUSTED_APP_ORIGINS", "").split(",")
+
+
+def is_ws_query_token_allowed() -> bool:
+    """True only when ``DALTON_WS_ALLOW_QUERY_TOKEN`` is explicitly enabled (default False)."""
+    return parse_env_bool(os.getenv("DALTON_WS_ALLOW_QUERY_TOKEN"))
+
+
+MAX_SESSION_RECHECK_SECONDS = 30.0
+DEFAULT_WS_SESSION_RECHECK_SECONDS = 30.0
+DEFAULT_SSE_SESSION_RECHECK_SECONDS = 30.0
+
+
+def get_ws_session_recheck_seconds() -> float:
+    """``DALTON_WS_SESSION_RECHECK_SECONDS`` clamped to 1..30 (default 30)."""
+    raw = os.getenv("DALTON_WS_SESSION_RECHECK_SECONDS", "").strip()
+    if raw:
+        try:
+            return min(MAX_SESSION_RECHECK_SECONDS, max(1.0, float(raw)))
+        except ValueError:
+            pass
+    return DEFAULT_WS_SESSION_RECHECK_SECONDS
+
+
+def get_sse_session_recheck_seconds() -> float:
+    """``DALTON_SSE_SESSION_RECHECK_SECONDS`` clamped to 0.05..30 (default 30)."""
+    raw = os.getenv("DALTON_SSE_SESSION_RECHECK_SECONDS", "").strip()
+    if raw:
+        try:
+            return min(MAX_SESSION_RECHECK_SECONDS, max(0.05, float(raw)))
+        except ValueError:
+            pass
+    return DEFAULT_SSE_SESSION_RECHECK_SECONDS
+
+
+DEFAULT_REFRESH_SESSION_TTL_DAYS = 14
+DEFAULT_REFRESH_CONCURRENT_GRACE_SECONDS = 10
+
+
+def get_refresh_session_ttl_seconds() -> int:
+    """Refresh session TTL in seconds from ``DALTON_LOCAL_SESSION_TTL_DAYS`` (clamped to 1..90 days)."""
+    raw = os.getenv("DALTON_LOCAL_SESSION_TTL_DAYS", "").strip()
+    days = DEFAULT_REFRESH_SESSION_TTL_DAYS
+    if raw:
+        try:
+            days = max(1, min(90, int(raw)))
+        except ValueError:
+            days = DEFAULT_REFRESH_SESSION_TTL_DAYS
+    return days * 24 * 60 * 60
+
+
+def get_refresh_concurrent_grace_seconds() -> int:
+    """Grace window (seconds) where a just-rotated refresh token is treated as concurrent refresh (HTTP 409)."""
+    raw = os.getenv("DALTON_REFRESH_GRACE_SECONDS", "").strip()
+    if raw:
+        try:
+            return max(0, min(60, int(raw)))
+        except ValueError:
+            pass
+    return DEFAULT_REFRESH_CONCURRENT_GRACE_SECONDS
+
+
+def get_mcp_public_url_override() -> str:
+    """Return ``DALTON_PUBLIC_URL`` (trimmed, empty if unset)."""
+    return os.getenv("DALTON_PUBLIC_URL", "").strip()
+
+
+def get_mcp_allowed_redirect_uris_raw() -> str:
+    """Return ``DALTON_MCP_ALLOWED_REDIRECT_URIS`` (trimmed, empty if unset)."""
+    return os.getenv("DALTON_MCP_ALLOWED_REDIRECT_URIS", "").strip()
+
+
+def get_mcp_oauth_private_key_pem() -> str:
+    """Return ``DALTON_MCP_OAUTH_PRIVATE_KEY_PEM`` (trimmed, empty if unset)."""
+    return os.getenv("DALTON_MCP_OAUTH_PRIVATE_KEY_PEM", "").strip()
+
+
+def get_mcp_oauth_prev_public_key_pem() -> str:
+    """Return ``DALTON_MCP_OAUTH_PREV_PUBLIC_KEY_PEM`` (trimmed, empty if unset)."""
+    return os.getenv("DALTON_MCP_OAUTH_PREV_PUBLIC_KEY_PEM", "").strip()
+
+
+def is_ops_jobs_via_bridge_enabled() -> bool:
+    """Return True when the ``DALTON_OPS_JOBS_VIA_BRIDGE`` rollback switch is enabled."""
+    return parse_env_bool(os.getenv("DALTON_OPS_JOBS_VIA_BRIDGE"))
+
+
+def get_ops_status_file_override() -> str:
+    """Return ``DALTON_OPS_STATUS_FILE`` (trimmed, empty if unset)."""
+    return os.getenv("DALTON_OPS_STATUS_FILE", "").strip()
+
+
+DEFAULT_OPS_STATUS_MAX_AGE_SECONDS = 300
+
+
+def get_ops_status_max_age_seconds() -> int:
+    """Maximum allowed age (seconds) for ``ops_jobs_status.json`` (``DALTON_OPS_STATUS_MAX_AGE_SECONDS``, >= 1)."""
+    raw = os.getenv("DALTON_OPS_STATUS_MAX_AGE_SECONDS", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            pass
+        logger.warning(
+            "[DALTON_SYSTEM_JOBS] Ignoring invalid DALTON_OPS_STATUS_MAX_AGE_SECONDS=%r; using %ds",
+            raw,
+            DEFAULT_OPS_STATUS_MAX_AGE_SECONDS,
+        )
+    return DEFAULT_OPS_STATUS_MAX_AGE_SECONDS
+
+
+def is_transcription_reconcile_env_enabled() -> bool:
+    """``DALTON_TRANSCRIPTION_RECONCILE_ENABLED`` (default on; ``0/false/no/off`` turns it off)."""
+    env_flag = os.getenv("DALTON_TRANSCRIPTION_RECONCILE_ENABLED", "1").strip().lower()
+    return env_flag not in ("0", "false", "no", "off")
+
+
+def is_health_on_startup_enabled() -> bool:
+    """``DALTON_HEALTH_ON_STARTUP`` (default on; ``0/false/no`` turns it off)."""
+    return os.getenv("DALTON_HEALTH_ON_STARTUP", "1").strip().lower() not in ("0", "false", "no")
+
+
+def is_workspace_file_gc_disabled() -> bool:
+    """True only when ``DALTON_WORKSPACE_FILE_GC_DISABLED`` is exactly ``1``."""
+    return os.environ.get("DALTON_WORKSPACE_FILE_GC_DISABLED") == "1"
+
+
+def get_dalton_drain_target_env() -> str:
+    """Return ``DALTON_DRAIN_TARGET`` (trimmed, empty if unset)."""
+    return (os.getenv("DALTON_DRAIN_TARGET") or "").strip()

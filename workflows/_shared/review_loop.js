@@ -50,7 +50,7 @@ async function verifyDeliverables(files, shouldRun, incomplete, strictList = fal
   const check = !shouldRun
     ? null
     : await agent(
-        `只读核对以下文件是否存在并计算 sha256（用 bash 的 test -e 与 sha256sum，不写任何文件）${strictList ? '。只返回下面列出的文件，一个不能少、不能多、不能夹带其他条目' : ''}：\n${files.map((p) => '- ' + p).join('\n')}\n返回 files 字符串数组：存在的文件写 “<路径>|<sha256>”，不存在的只写 “<路径>”（不带竖线）。`,
+        `只读核验以下文件是否存在并计算 sha256（仅用 bash 的 test -e 与 sha256sum 读取，保持文件不变）${strictList ? '，返回条目须与下方清单完全一一对应' : ''}：\n${files.map((p) => '- ' + p).join('\n')}\n返回 files 字符串数组：存在的文件写 “<路径>|<sha256>”，缺失的文件只写 “<路径>”。`,
         { agentType: 'dalton-evidence', label: '产物核验', phase: '产物核验', schema: HASH, checkFiles: false }
       )
   const exp = new Set(files)
@@ -74,19 +74,19 @@ const _langRule = (ex = '') =>
   `（只改语言表达，保持事实、数字、术语、引用编号与判断强度原样${ex}；工具报错则保持原稿并在 summary 里原样汇报错误）`
 const runDraftLang1 = (draftPath, schema, postCmd = '', extra = '') =>
   _langAgent(
-    `对 ${draftPath} 做第 1 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=1)（只标问题），读 ${draftPath}.language.md 清单，按清单逐条修改 ${draftPath}${_langRule(extra)}。${postCmd ? `改完${postCmd}，并` : '改完'}返回 ${draftPath} 的 sha256。`,
+    `对 ${draftPath} 做第 1 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=1)，读 ${draftPath}.language.md 问题清单，按清单逐条修改 ${draftPath}${_langRule(extra)}。${postCmd ? `改完${postCmd}，并` : '改完'}返回 ${draftPath} 的 sha256。`,
     '语言审查 1', '语言审查', schema
   )
 const runDraftLang2 = (draftPath, sha, phaseName, schema, postCmd = '', extra = '') =>
   _langAgent(
-    `对 ${draftPath}${sha ? `（当前草稿 sha256：${sha}）` : ''} 做第 2 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=2)，读 ${draftPath}.language.md 清单，按清单逐条完成终稿语言修改${_langRule(extra)}。若草稿有改动，再调用一次 check_language(draft_path="${draftPath}", round=2) 对终稿复核（记录追加在同一 json）${postCmd ? `，并${postCmd}` : ''}。返回 ${draftPath} 最终 sha256。`,
+    `对 ${draftPath}${sha ? `（当前草稿 sha256：${sha}）` : ''} 做第 2 轮语言审查：调用工具 check_language(draft_path="${draftPath}", round=2)，读 ${draftPath}.language.md 问题清单，按清单逐条修改 ${draftPath}${_langRule(extra)}。若本轮有改动，再调用一次 check_language(draft_path="${draftPath}", round=2) 复核（记录追加在同一 .language.json）${postCmd ? `，并${postCmd}` : ''}。返回 ${draftPath} 的最终 sha256。`,
     '语言审查 2', phaseName, schema
   )
 const runNotesLangReview = (noteFiles, draftPath, phaseName, schema, opts = {}) => {
   const pre = opts.skipChecked ? '每个文件先检查 <文件>.language.json 是否已有绑定当前文件 sha256 的 round=2 记录，已有则跳过；否则依次：' : '每个文件依次：'
-  const excl = opts.excludeNote || 'json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 侧车跳过不审'
+  const excl = opts.excludeNote || 'json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的文件、知识层渲染文件与 .audit/.annotated/.language 附属文件均跳过'
   return _langAgent(
-    `对本次运行产出、给人读的 .md 笔记逐一做两轮语言审查（规则见 .agents/skills/dalton-language/SKILL.md，只标问题）。${pre}1) 调用工具 check_language(draft_path="<文件>", round=1)，读 <文件>.language.md 清单并按清单修改${_langRule(opts.extra)}；2) 调用 check_language(draft_path="<文件>", round=2) 复核；若第 1 轮后改过稿，改完再调用一次 round=2 确认（记录追加在同一 json）。\n文件清单：\n${noteFiles.map((p) => `- ${p}`).join('\n')}\n清单之外本次运行写的其他给人读的 .md 笔记一并同法处理；明确排除报告正文 ${draftPath}（正文只由送审前的正文语言步骤修改），${excl}。返回处理过的文件列表与摘要。`,
+    `对本次运行产出、给人读的 .md 笔记逐一做两轮语言审查（规则见 .agents/skills/dalton-language/SKILL.md）。${pre}1) 调用工具 check_language(draft_path="<文件>", round=1)，读 <文件>.language.md 问题清单并按清单修改${_langRule(opts.extra)}；2) 调用工具 check_language(draft_path="<文件>", round=2) 复核；若第 1 轮按清单改过该文件，改完后再调用一次 check_language(draft_path="<文件>", round=2) 确认（记录追加在同一 .language.json）。\n文件清单：\n${noteFiles.map((p) => `- ${p}`).join('\n')}\n清单之外本次运行写的其他给人读的 .md 笔记一并同法处理；报告正文 ${draftPath} 跳过（正文由送审前的正文语言步骤处理），${excl}。返回处理过的文件列表与摘要。`,
     '笔记语言审查', phaseName, schema
   )
 }
@@ -94,9 +94,9 @@ const runNotesLangReview = (noteFiles, draftPath, phaseName, schema, opts = {}) 
 const MAX_IN_RUN_REVISE_ROUNDS = 2
 const MAX_REVIEW_ROUNDS = 3
 const REVIEW_ROUND1_RULE =
-  '首轮审稿请一次列全所有 must_fix（必改项）；后续轮次只核对上轮 must_fix 是否解决、只对新改动处提出新问题。'
+  '首轮审稿请一次列全所有 must_fix（必改项）；后续轮次只核对上一轮 must_fix 是否全部解决，并只对新改动处提出新问题。'
 const REVIEW_FOLLOWUP_RULE =
-  '本轮复审只核对上一轮 must_fix 是否全部解决，并仅对新改动处提出新问题（不对未改动旧段落重新发散新增 must_fix）。'
+  '本轮复审只核对上一轮 must_fix（必改项）是否全部解决，并只对新改动处提出新问题。'
 
 const _REVIEW_OPEN_ITEMS_SCHEMA = {
   type: 'object',
@@ -151,11 +151,11 @@ async function writeReviewOpenItems({ openItemsPath, workflowName, draftPath, re
     review && typeof review.summary === 'string' && review.summary.trim() ? review.summary.trim() : '审稿未通过'
   const checklist = items.length ? items.map((x, i) => `${i + 1}. [ ] ${x}`).join('\n') : `1. [ ] ${summaryText}`
   const written = await agent(
-    `将以下审稿剩余问题清单写入 ${openItemsPath}（只写该文件，不修改报告草稿或其他文件）：\n\n` +
+    `将以下审稿剩余问题清单写入 ${openItemsPath}（仅写入该文件，保持报告草稿和其他文件不变）：\n\n` +
       `# 审稿剩余问题清单（交 PM 处理）\n\n` +
       `- 工作流：${workflowName}\n- 草稿：${draftPath}\n` +
       `- 本次运行终审轮数：${reviewRounds} / ${MAX_REVIEW_ROUNDS}（已达上限）\n` +
-      `- 最后一轮审稿摘要：${summaryText}\n\n## 剩余未决问题（来自最后一轮 must_fix）\n\n${checklist}\n\n` +
+      `- 最后一轮审稿摘要：${summaryText}\n\n## 剩余问题（来自最后一轮必改项 must_fix）\n\n${checklist}\n\n` +
       `写完后返回 JSON：files 固定为 ["${openItemsPath}"]，summary 简述写入条数。`,
     { agentType: 'dalton-evidence', label: '审稿未决清单', phase: phaseName, schema: _REVIEW_OPEN_ITEMS_SCHEMA }
   )
@@ -166,12 +166,12 @@ async function writeReviewOpenItems({ openItemsPath, workflowName, draftPath, re
 function pmHandoffInstruction(savedPath, reviewRounds) {
   if (savedPath) {
     return (
-      `终审已达上限（${reviewRounds}/${MAX_REVIEW_ROUNDS} 轮）仍未通过，已将剩余问题清单写入 ${savedPath} 并以交 PM 结束。` +
+      `终审已达上限（${reviewRounds}/${MAX_REVIEW_ROUNDS} 轮）仍未通过，已将剩余问题清单写入 ${savedPath}，剩余问题待 PM 处理。` +
       `不要再续跑，向用户报告剩余问题（读取 ${savedPath} 并附在汇报中）。`
     )
   }
   return (
-    `终审已达上限（${reviewRounds}/${MAX_REVIEW_ROUNDS} 轮）仍未通过，剩余问题清单写入失败，已直接在返回值 open_items 中附带剩余问题并以交 PM 结束。` +
+    `终审已达上限（${reviewRounds}/${MAX_REVIEW_ROUNDS} 轮）仍未通过，剩余问题清单写入失败，已在返回值 open_items 中附带剩余问题，剩余问题待 PM 处理。` +
     `不要再续跑，按返回值 open_items 向用户报告剩余问题。`
   )
 }
@@ -442,4 +442,46 @@ async function runFinalReviewCheck({
     }
   }
   return { finalReview: finalCheck, fix, rounds, currentSha, reviewPassed: false, earlyReturn: null }
+}
+
+// 收尾段（5 个出稿工作流共用）：首审直接通过、尚未润色时在此做第 2 轮语言审查；
+// 改了稿且未达 3 轮上限时补一次终稿审稿（revise 则进入正常修订分支）。
+// runFinalReview(sha) 收到语言修改后的草稿哈希。beforeFinalReview（可选）在语言审查成功后、终稿审稿前运行，返回 null 继续，
+// 或返回 { earlyReturn } / { reviewPassed: false } 合入结果。
+async function runClosingReview({
+  ok, loop, state, runLang2, runFinalReview, beforeFinalReview = null, reviewTracker, incomplete,
+}) {
+  const s = { ...state, earlyReturn: null }
+  const preLang2Sha = s.currentSha
+  const lang2 = !ok || !s.reviewPassed || loop.lang2Done ? null : await runLang2(s.currentSha)
+  if (!loop.lang2Done) s.lang2Sha = lang2 === null ? null : shaOf(lang2)
+  if (!ok || !s.reviewPassed) return s
+  if (s.lang2Sha === null) {
+    incomplete.push('语言审查第 2 轮失败（结果或其 sha256 缺失/非法），未做终稿语言修改')
+    s.reviewPassed = false
+    return s
+  }
+  s.currentSha = s.lang2Sha
+  if (typeof beforeFinalReview === 'function') {
+    const pre = await beforeFinalReview()
+    if (pre) Object.assign(s, pre)
+    if (s.earlyReturn !== null || !s.reviewPassed) return s
+  }
+  if (loop.lang2Done || s.lang2Sha === preLang2Sha || reviewTracker.capReached()) return s
+  const finalRes = await loop.runFinalReviewCheck({
+    runFinalReview: () => runFinalReview(s.lang2Sha),
+    currentSha: s.lang2Sha,
+    incompleteMsg: '终稿审稿结果未覆盖 1–9 项检查或未完整声明检查文件，按审稿失败处理',
+  })
+  if (finalRes.earlyReturn !== null) {
+    s.earlyReturn = finalRes.earlyReturn
+    return s
+  }
+  s.finalReview = finalRes.finalReview
+  s.fix = finalRes.fix
+  s.rounds = finalRes.rounds
+  s.currentSha = finalRes.currentSha
+  if ('lang2Sha' in finalRes) s.lang2Sha = finalRes.lang2Sha
+  s.reviewPassed = finalRes.reviewPassed
+  return s
 }

@@ -1,13 +1,18 @@
 """`switch_thread_model`: let the main agent change the current thread's model,
 reasoning effort and fast mode when explicitly asked by the user in a
-user-initiated turn.
+user-initiated turn, or, after the user confirms a card, the account defaults
+(default and Background models, reasoning effort, search engine) the Settings
+page writes through ``PUT /users/me/preferences``.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import logging
 from collections.abc import Sequence
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from fastapi import HTTPException
 from langchain_core.messages import BaseMessage
@@ -15,6 +20,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from langgraph.prebuilt import InjectedState
 
+from src.dalton.confirm_tokens import extract_decision_confirm_token
 from src.dalton.llm.providers import ProviderDisabledError, ensure_provider_enabled
 from src.dalton.llm.thread_model_dalton import (
     refuse_shared_workspace_thread,
@@ -26,11 +32,17 @@ from src.llms.preferences import custom_model, custom_model_names
 from src.llms.reasoning import REASONING_LEVELS
 from src.server.services.llm import user_models
 from src.server.services.llm.claude_code import is_claude_code_model, rows_available
+from src.tools.secretary._commands import InjectedToolCallId, hitl_confirm
 from src.tools.wakeups.quiet import _last_boundary, _user_steer
 
 logger = logging.getLogger(__name__)
 
 _MAX_LISTED_CANDIDATES = 40
+
+#: The card type of an account-defaults change; web, channels and the gateway match it.
+ACCOUNT_DEFAULTS_ACTION_TYPE = "dalton_account_defaults"
+
+_UNSET = "未设置（使用系统默认）"
 
 
 def _running_model(config: Any) -> str | None:
@@ -124,6 +136,19 @@ def _is_direct_user_turn(
     if (cfg.get("metadata") or {}).get("origin") == "user":
         return True
     return bool(messages) and _user_steered(messages, cfg)
+
+
+def _user_started_run(config: RunnableConfig | None) -> bool:
+    """Whether the user started this run itself. Account settings ask for this:
+    a steer into an automation, wakeup or delegated turn does not count."""
+    cfg = config or {}
+    configurable = cfg.get("configurable") or {}
+    if str(configurable.get("checkpoint_ns") or "").split("|", 1)[0].startswith("task:"):
+        return False
+    retried_origin = configurable.get("retried_origin")
+    if retried_origin is not None and retried_origin not in ("user", "turn"):
+        return False
+    return (cfg.get("metadata") or {}).get("origin") == "user"
 
 
 def _model_provider_pair(
@@ -327,38 +352,289 @@ def _resolve_model_target(
     )
 
 
+def _search_engines() -> dict[str, str]:
+    """``{name: display_name}`` of the search engines the Settings page offers."""
+    from src.tools.web.manifest import CAPABILITY_SEARCH, providers_with_capability
+
+    return {
+        name: spec.display_name or name
+        for name, spec in providers_with_capability(CAPABILITY_SEARCH).items()
+    }
+
+
+def _resolve_search_engine(raw: str) -> tuple[str | None, str | None]:
+    """A search engine name or display name to ``(name, error)``."""
+    engines = _search_engines()
+    needle = raw.strip().casefold()
+    for name, label in engines.items():
+        if needle in (name.casefold(), label.casefold()):
+            return name, None
+    options = "，".join(f"{label} ({name})" for name, label in engines.items())
+    return None, f"修改失败：搜索引擎 '{raw}' 无效，可选：{options}，或 default（恢复系统默认）。"
+
+
+def _account_confirm_token(
+    user_id: str,
+    tool_call_id: str,
+    model_patch: dict,
+    other_patch: dict,
+    apply_default_to: str | None,
+    before: dict,
+) -> str:
+    """Binds the card: its call, the values it shows before and after, and
+    its answer for existing threads. A value changed elsewhere before the
+    click gives a different token, so the old card writes nothing."""
+    payload = json.dumps(
+        {
+            "action": "set_account_default",
+            "user_id": user_id,
+            "tool_call_id": tool_call_id,
+            "before": before,
+            "model_preference": model_patch,
+            "other_preference": other_patch,
+            "apply_default_to": apply_default_to,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+async def _set_account_defaults(
+    user_id: str,
+    *,
+    model: str | None,
+    background_model: str | None,
+    reasoning_effort: str | None,
+    search_engine: str | None,
+    tool_call_id: str,
+) -> str:
+    """Change the account defaults after the user confirms a card showing each
+    value before and after; the write is the Settings page's own handler."""
+    from src.dalton.llm.account_defaults import validate_account_defaults
+    from src.server.database.user import get_user_preferences
+
+    row = await get_user_preferences(user_id, cached=False) or {}
+    pref = user_models.without_removed_providers(user_models.model_preference_of(row))
+    other = row.get("other_preference") or {}
+    model_patch: dict[str, Any] = {}
+    other_patch: dict[str, Any] = {}
+    changes: list[tuple[str, str, str]] = []
+
+    def _before_text(pref_key: str) -> str:
+        key = pref.get(pref_key)
+        if key:
+            return _display_label(pref, key)
+        if pref_key == "preferred_background_model":
+            from src.server.services.llm.config import saved_default_model
+
+            followed = saved_default_model(pref, "background")
+            if followed:
+                return f"未设置（跟随默认模型 {_display_label(pref, followed)}）"
+        return _UNSET
+
+    for pref_key, raw, label in (
+        ("preferred_model", model, "默认模型"),
+        ("preferred_background_model", background_model, "后台模型"),
+    ):
+        if raw is None:
+            continue
+        key, display, err = _resolve_model_target(raw, pref)
+        if err is not None or key is None or display is None:
+            return f"修改失败：{err or f'未找到模型 {raw!r}。'}"
+        if not _is_runtime_enabled(key, pref=pref):
+            candidates = _format_candidates(_selectable_entries(pref))
+            return f"修改失败：模型 {display} 在当前服务中未启用。可选模型：{candidates}。"
+        if pref_key == "preferred_background_model" and is_claude_code_model(key):
+            return f"修改失败：{display} 是 Claude Code 模型，后台模型只支持常规对话模型，请换一个模型。"
+        if pref.get(pref_key) != key:
+            model_patch[pref_key] = key
+            if pref_key == "preferred_background_model":
+                # As the Settings page does: a chosen Background model stops following.
+                model_patch["background_follows"] = None
+            changes.append((label, _before_text(pref_key), display))
+
+    if reasoning_effort is not None:
+        effort = reasoning_effort.strip().lower()
+        if effort != "default" and effort not in REASONING_LEVELS:
+            return (
+                f"修改失败：思考强度 '{reasoning_effort}' 无效，可选："
+                f"{', '.join(REASONING_LEVELS)}，或 default（恢复各模型自己的默认值）。"
+            )
+        value = None if effort == "default" else effort
+        if pref.get("reasoning_effort") != value:
+            model_patch["reasoning_effort"] = value
+            changes.append(
+                ("默认思考强度", pref.get("reasoning_effort") or "未设置（各模型默认）", value or "清除账户默认值（按模型保存的设置仍优先）")
+            )
+
+    if search_engine is not None:
+        if search_engine.strip().lower() == "default":
+            engine = None
+        else:
+            engine, err = _resolve_search_engine(search_engine)
+            if err is not None:
+                return err
+        if other.get("search_provider") != engine:
+            other_patch["search_provider"] = engine
+            engines = _search_engines()
+            before = other.get("search_provider")
+            changes.append(
+                (
+                    "默认搜索引擎",
+                    engines.get(before, before) if before else _UNSET,
+                    engines.get(engine, engine) if engine else _UNSET,
+                )
+            )
+
+    if not changes:
+        return "账户默认设置已是所要求的值，无需修改。"
+
+    try:
+        validate_account_defaults(
+            model_patch or None,
+            other_patch or None,
+            stored_model_pref=row.get("model_preference") or {},
+        )
+    except HTTPException as exc:
+        return f"修改失败：{http_error_text(exc)}"
+
+    card_args = {label: f"{before} → {after}" for label, before, after in changes}
+    # The card's answer for existing threads is the one written, so a scope
+    # changed in another tab before the click moves nothing the card kept.
+    apply_default_to: str | None = None
+    if "preferred_model" in model_patch:
+        apply_default_to = (
+            "existing_threads"
+            if pref.get("default_model_scope") == "existing_threads"
+            else "new_threads"
+        )
+        card_args["现有对话"] = (
+            "仍在用原默认模型的对话一并改用新模型"
+            if apply_default_to == "existing_threads"
+            else "单独选过模型的对话保持原模型。跟随账户默认的对话改用新默认模型。"
+        )
+    summary = "修改账户默认设置：" + "，".join(
+        f"{label}改为 {after}" for label, _before, after in changes
+    )
+    # What the card shows as "before" (a followed default included) and the
+    # saved values under it.
+    before = {
+        "shown": {label: shown for label, shown, _after in changes},
+        "model_preference": {key: pref.get(key) for key in model_patch},
+        "other_preference": {key: other.get(key) for key in other_patch},
+    }
+    token = _account_confirm_token(
+        user_id, tool_call_id, model_patch, other_patch, apply_default_to, before
+    )
+    approved, response = hitl_confirm(
+        ACCOUNT_DEFAULTS_ACTION_TYPE,
+        {
+            "name": "修改账户默认设置",
+            "args": card_args,
+            "summary": summary,
+            "description": f"请核对下方改前与改后的设置，确认{summary}（可能影响之后对话的花费）",
+            "tool_call_id": tool_call_id,
+            "confirm_token": token,
+        },
+    )
+    if not approved:
+        return "用户取消了账户默认设置的修改，没有改动。"
+    returned = extract_decision_confirm_token(response)
+    if returned is None or not hmac.compare_digest(returned, token):
+        return "确认校验未通过，没有修改。如需继续请重新发起。"
+
+    from src.server.app.users import update_preferences
+    from src.server.models.user import UserPreferencesUpdate
+
+    try:
+        result = await update_preferences(
+            UserPreferencesUpdate(
+                model_preference=model_patch or None,
+                other_preference=other_patch or None,
+                apply_default_to=apply_default_to,
+            ),
+            user_id,
+        )
+    except HTTPException as exc:
+        if exc.status_code >= 500:
+            return "修改账户默认设置失败，请稍后再试。"
+        return f"修改失败：{http_error_text(exc)}"
+    moved = getattr(result, "threads_reassigned", 0) or 0
+    done = "，".join(f"{label}改为 {after}" for label, _before, after in changes)
+    note = f"另有 {moved} 个仍在用原默认模型的对话已改用新模型。" if moved else ""
+    return f"账户默认设置已更新：{done}。{note}"
+
+
 def create_thread_model_tools() -> list[BaseTool]:
     """Build `[switch_thread_model]`, mounted for main agents only."""
 
     @tool("switch_thread_model")
     async def _switch_thread_model(
         config: RunnableConfig,
+        action: Literal["switch", "set_account_default"] = "switch",
         model: str | None = None,
         reasoning_effort: str | None = None,
         fast_mode: bool | None = None,
+        background_model: str | None = None,
+        search_engine: str | None = None,
         state: Annotated[Optional[dict[str, Any]], InjectedState] = None,
+        tool_call_id: Annotated[str, InjectedToolCallId] = "",
     ) -> str:
-        """Change the current thread's model, reasoning effort or fast mode when the user explicitly asks for it.
-        Call it on a turn the user started, or after the user asked for the change in a steering message on this turn; automated, scheduled, wakeup, report-back and delegated turns are refused. When only a subagent or delegated task needs a different model, pass `model` on that call instead.
+        """Change the current thread's model, reasoning effort or fast mode, or the account defaults, when the user explicitly asks for it.
+        With "switch", call it on a turn the user started, or after the user asked for the change in a steering message on this turn. With "set_account_default", call it only on a turn the user started: automated, scheduled, wakeup, report-back and delegated turns are refused, even after a steering message. When only a subagent or delegated task needs a different model, pass `model` on that call instead.
 
         Args:
-            model: Available model ID or the exact display name of a single model entry (case-insensitive). Built-in Antigravity models use effort-suffixed IDs (e.g. `gemini-4-neon-high-oauth`); if the user gives only a series name (such as `Gemini 4 Neon`) without an effort level, confirm the effort level first. Leave it out to keep the current model.
-            reasoning_effort: The thread's reasoning effort: "none", "minimal", "low", "medium", "high", "xhigh" or "max"; "default" returns the thread to the user's Settings. A level the model lacks runs at the nearest level it offers. Leave it out to keep the current setting.
-            fast_mode: True turns the thread's fast mode on, False turns it off. Leave it out to keep the current setting.
+            action: "switch" (default) changes the current thread. "set_account_default" changes the defaults in Settings (new threads and background tasks use them); the user confirms a card showing each value before and after, and the change applies once they confirm. Use it only when the user asks to change the default, not just this thread, and only on a turn the user started (a steering message is not enough); it is refused in shared-workspace threads.
+            model: Available model ID or the exact display name of a single model entry (case-insensitive). Built-in Antigravity models use effort-suffixed IDs (e.g. `gemini-4-neon-high-oauth`); if the user gives only a series name (such as `Gemini 4 Neon`) without an effort level, confirm the effort level first. With "set_account_default" it sets the default model. Leave it out to keep the current model.
+            reasoning_effort: "none", "minimal", "low", "medium", "high", "xhigh" or "max"; "default" returns the thread to the user's Settings, or, with "set_account_default", clears only the account-level setting (a setting saved for a single model still wins). A level the model lacks runs at the nearest level it offers. Leave it out to keep the current setting.
+            fast_mode: True turns the thread's fast mode on, False turns it off; "switch" only. Leave it out to keep the current setting.
+            background_model: "set_account_default" only: the model background tasks use, given like `model`; Claude Code models are not allowed.
+            search_engine: "set_account_default" only: the default web search engine, by name or display name; "default" returns to the system default.
 
         Returns:
-            Short status confirmation of what changed and when it takes effect, or an error explaining why (listing available models or valid effort levels when relevant).
+            Short status confirmation of what changed and when it takes effect, or an error explaining why (listing available models, valid effort levels or search engines when relevant).
 
-        Pass at least one of the three. Tell the user the change applies from their next message onward and this reply still finishes on the current settings.
+        With "switch", pass at least one of `model`, `reasoning_effort`, `fast_mode`, and tell the user the change applies from their next message onward and this reply still finishes on the current settings.
         """
+        user_id, thread_id = _extract_run_identity(config)
+        if action == "set_account_default":
+            if not _user_started_run(config):
+                return (
+                    "拒绝修改：账户默认设置只能在用户自己发起的对话轮次中修改"
+                    "（自动任务、定时唤醒、任务汇报、助手派发和子智能体轮次除外，即使用户中途插话）。"
+                )
+            if not user_id:
+                return "修改失败：缺少用户标识，无法确定账户。"
+            if fast_mode is not None:
+                return "修改失败：fast_mode 只用于当前对话（action=\"switch\"）。"
+            if model is None and background_model is None and reasoning_effort is None and search_engine is None:
+                return "修改失败：请至少传入 model、background_model、reasoning_effort 或 search_engine 之一。"
+            if thread_id:
+                try:
+                    await refuse_shared_workspace_thread(thread_id)
+                except HTTPException as exc:
+                    detail = exc.detail
+                    if isinstance(detail, dict) and detail.get("type") == "shared_thread_setting":
+                        return "修改失败：账户默认设置请在自己的 Home 对话或「设置」页面修改。"
+                    return f"修改失败：{http_error_text(exc)}"
+            return await _set_account_defaults(
+                user_id,
+                model=model,
+                background_model=background_model,
+                reasoning_effort=reasoning_effort,
+                search_engine=search_engine,
+                tool_call_id=tool_call_id,
+            )
+
         messages = list((state or {}).get("messages") or [])
         if not _is_direct_user_turn(config, messages):
             return (
                 "拒绝修改：仅在用户本轮明确要求时可修改当前对话的模型、思考强度或快速模式"
                 "（自动任务、定时唤醒、任务汇报、助手派发和子智能体轮次除外）。"
             )
-
-        user_id, thread_id = _extract_run_identity(config)
+        if background_model is not None or search_engine is not None:
+            return "修改失败：background_model 与 search_engine 只用于账户默认设置（action=\"set_account_default\"）。"
         if not user_id or not thread_id:
             return "修改失败：缺少用户标识或对话标识，无法确定目标对话。"
 

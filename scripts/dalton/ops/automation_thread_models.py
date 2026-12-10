@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -182,15 +183,16 @@ def _read_database_url(explicit_url: str | None = None) -> str:
     env_url = os.environ.get("DATABASE_URL", "").strip()
     if env_url:
         return env_url
-    env_file = Path(__file__).resolve().parents[3] / ".env"
+    repo_root = Path(__file__).resolve().parents[3]
+    env_file = repo_root / ".env"
     if env_file.is_file():
-        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, val = line.split("=", 1)
-            if key.strip() == "DATABASE_URL":
-                return val.strip().strip('"').strip("'")
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        from src.dalton.config_env import parse_and_resolve_dotenv
+
+        file_vals = parse_and_resolve_dotenv(env_file, base_env={}, override=True)
+        if "DATABASE_URL" in file_vals:
+            return file_vals["DATABASE_URL"].strip()
     raise RuntimeError("DATABASE_URL is required (via --database-url, env, or .env)")
 
 

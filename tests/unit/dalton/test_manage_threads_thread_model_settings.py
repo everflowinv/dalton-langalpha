@@ -193,9 +193,12 @@ async def _switch(args: dict, endpoint, cfg=None, meta=None) -> str:
             ),
         ),
     ):
-        return await create_thread_model_tools()[0].ainvoke(
-            args, config=cfg or _user_cfg()
-        )
+        return (
+            await create_thread_model_tools()[0].ainvoke(
+                {"name": "switch_thread_model", "args": args, "id": "call_1", "type": "tool_call"},
+                config=cfg or _user_cfg(),
+            )
+        ).content
 
 
 @pytest.mark.asyncio
@@ -347,9 +350,17 @@ async def test_the_reply_reports_the_effort_the_switch_left(row_effort, said):
             ),
         ),
     ):
-        result = await create_thread_model_tools()[0].ainvoke(
-            {"model": key, "reasoning_effort": "high"}, config=_user_cfg()
-        )
+        result = (
+            await create_thread_model_tools()[0].ainvoke(
+                {
+                    "name": "switch_thread_model",
+                    "args": {"model": key, "reasoning_effort": "high"},
+                    "id": "call_1",
+                    "type": "tool_call",
+                },
+                config=_user_cfg(),
+            )
+        ).content
 
     assert result.startswith(said) and f"模型切换到 {key}" in result
 
