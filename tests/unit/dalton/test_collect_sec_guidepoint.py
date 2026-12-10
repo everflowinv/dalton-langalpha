@@ -1,18 +1,16 @@
 """collect.py 的来源结果解析（batch 5 / F 线）：SEC 嵌套桥接响应解包、桥接
 "没有匹配"分类、Form 4 目录写法与 Guidepoint 问答正文保留。
 
-全部用桥接的真实 HTTP 响应形状在内存重放（_call_bridge_http →
-_normalize_dict_result → 采集函数），不调用真实桥接。
+全部用连接器的真实响应形状在内存重放（沙箱 mcp_client 调用 →
+_normalize_dict_result → 采集函数），不调用真实服务。
 """
 
 from __future__ import annotations
 
 import importlib.util
-import io
 import json
 import sys
 import types
-import urllib.request
 from pathlib import Path
 from typing import Any
 from unittest.mock import create_autospec
@@ -26,10 +24,6 @@ COLLECT_SCRIPT_PATH = (
     REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-thesis-delta" / "scripts" / "collect.py"
 )
 
-# Captured at import, before any monkeypatch replaces the module attribute:
-# create_autospec needs the real function, not another mock.
-_REAL_URLOPEN = urllib.request.urlopen
-
 
 def _load_collect_module():
     spec = importlib.util.spec_from_file_location("dalton_thesis_delta_collect", COLLECT_SCRIPT_PATH)
@@ -39,49 +33,33 @@ def _load_collect_module():
     return mod
 
 
-class _FakeHTTPResponse(io.BytesIO):
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-
-def _bridge_http_body(payload: dict[str, Any]) -> bytes:
-    """桥接 _make_tool_result_response 的真实 HTTP 响应体：content 文本块即
-    enriched payload（_sources/_declared_sources 前置 + MCP 服务器 payload）。"""
-    return json.dumps(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": {
-                "content": [
-                    {"type": "text", "text": json.dumps(payload, ensure_ascii=False)}
-                ],
-                "structuredContent": dict(payload),
-                "isError": not bool(payload.get("ok", True)),
-            },
-        }
-    ).encode("utf-8")
+# Real function captured once for create_autospec (repeat installs must not spec a mock).
+_REAL_RESOLVE_TRANSPORT = _load_collect_module().resolve_researchdata_transport
 
 
 def _install_bridge_http(
-    monkeypatch: pytest.MonkeyPatch, route_payloads: dict[str, dict[str, Any]]
+    collect_mod: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    route_payloads: dict[str, dict[str, Any]],
 ) -> None:
-    """按 route 分发内存桥接响应；未给出的 route 一律答成功空结果。"""
+    """按 route 分发内存连接器响应；未给出的 route 一律答成功空结果。"""
 
-    def _urlopen(req: urllib.request.Request, timeout: int | None = None) -> _FakeHTTPResponse:
-        body = json.loads(req.data.decode("utf-8"))
-        arguments = (body.get("params") or {}).get("arguments") or {}
+    def _flagged(server_name: str, tool_name: str, arguments: dict[str, Any]) -> tuple[bool, Any]:
         route = str(arguments.get("route") or "")
         payload = route_payloads.get(
             route, {"ok": True, "status": "ok", "data": {"results": []}}
         )
-        return _FakeHTTPResponse(_bridge_http_body(payload))
+        return not bool(payload.get("ok", True)), dict(payload)
 
-    fake_urlopen = create_autospec(_REAL_URLOPEN, side_effect=_urlopen)
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://127.0.0.1:8961/rpc")
+    fake_call = create_autospec(mcp_client_runtime.call_mcp_tool_with_error_flag, side_effect=_flagged)
+    monkeypatch.setattr(
+        collect_mod,
+        "resolve_researchdata_transport",
+        create_autospec(
+            _REAL_RESOLVE_TRANSPORT,
+            return_value={"mode": "wrapper", "call": fake_call, "error": ""},
+        ),
+    )
 
 
 _META = {"ticker": "META", "name": "Meta", "aliases": ["META"], "sec_forms": ["8-K"]}
@@ -97,6 +75,7 @@ def test_sec_nested_bridge_payload_collects_the_filing(monkeypatch: pytest.Monke
     res["data"]["data"]["rows"]）：采集必须拿到那 1 条 8-K，而不是计成 0 条。"""
     collect_mod = _load_collect_module()
     _install_bridge_http(
+        collect_mod,
         monkeypatch,
         {
             "sec": {
@@ -142,6 +121,7 @@ def test_sec_top_level_rows_payload_still_collects(monkeypatch: pytest.MonkeyPat
     """桥接 SEC return_shape 的另一分支（顶层 rows）同样解包成功。"""
     collect_mod = _load_collect_module()
     _install_bridge_http(
+        collect_mod,
         monkeypatch,
         {
             "sec": {
@@ -178,6 +158,7 @@ def test_sec_classified_no_match_is_a_successful_empty_result(
     "SEC 数据缺口"。"""
     collect_mod = _load_collect_module()
     _install_bridge_http(
+        collect_mod,
         monkeypatch,
         {
             "sec": {
@@ -221,6 +202,7 @@ def test_sec_confirmed_empty_reason_stays_a_success(
     """桥接确认空结果契约（ok=true + empty_reason）：保持成功空结果并记录原因。"""
     collect_mod = _load_collect_module()
     _install_bridge_http(
+        collect_mod,
         monkeypatch,
         {
             "sec": {
@@ -249,6 +231,7 @@ def test_sec_real_failures_stay_failures(monkeypatch: pytest.MonkeyPatch) -> Non
         ("[权限或额度] sec: quota exceeded", "权限或额度"),
     ):
         _install_bridge_http(
+            collect_mod,
             monkeypatch,
             {
                 "sec": {
@@ -391,7 +374,6 @@ def _install_dedicated_connectors(
         ),
         encoding="utf-8",
     )
-    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
     monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg_file))
 
     recorded: list[tuple[str, str, dict[str, Any]]] = []

@@ -7,8 +7,8 @@ Resolves dedicated Batch 3b + Batch 4 MCP connectors (`dalton_sec`, `dalton_macr
 `dalton_office`, `dalton_estimates`, `dalton_cnhk`, `dalton_market_regime`,
 `dalton_community`, `dalton_discord_history`) at highest priority whenever mounted
 in the workspace MCP config **and** exposing the requested tool and parameters,
-falling back to the legacy `researchdata` wrapper or explicit `DALTON_RESEARCHDATA_URL`
-HTTP bridge only when the dedicated connector is absent (e.g. `b3b_steady` or rollback).
+falling back to the legacy `researchdata` wrapper only when the dedicated connector is
+absent (e.g. `b3b_steady` or rollback).
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ from __future__ import annotations
 import inspect
 import json
 import os
-import urllib.request
 from typing import Any
 
 ROUTE_TO_DEDICATED_SERVER: dict[str, str] = {
@@ -510,14 +509,7 @@ def _resolve_mcp_callable(server_name: str) -> tuple[Any, str]:
     flagged = getattr(mcp_client_module, "call_mcp_tool_with_error_flag", None)
     if callable(flagged):
         return flagged, ""
-    try:
-        wrapper = __import__(f"tools.{server_name}", fromlist=["_call_mcp_tool"])
-    except Exception as exc:  # noqa: BLE001
-        return None, f"无法导入沙箱包装模块 tools.{server_name}（{str(exc)[:200]}）"
-    call_fn = getattr(wrapper, "_call_mcp_tool", None)
-    if not callable(call_fn):
-        return None, f"tools.{server_name} 模块缺少 _call_mcp_tool"
-    return call_fn, ""
+    return None, f"沙箱 mcp_client 运行时缺少 call_mcp_tool_with_error_flag，无法调用 {server_name}"
 
 
 def resolve_connector_transport(
@@ -530,14 +522,12 @@ def resolve_connector_transport(
 ) -> dict[str, Any]:
     """Resolve the active transport for a logical research/finance/macro/community route.
 
-    Priority (§3.1 #1 — dedicated connectors always win over env bridge overrides):
+    Priority:
       1. When `prefer_dedicated=True` and the route's dedicated MCP server is mounted in
          `.agents/tools/mcp_client_config.json` AND exposes `tool_name` + `required_params`
          -> `mode="dedicated"`.
-      2. Explicit `DALTON_RESEARCHDATA_URL` HTTP fallback (only when dedicated connector is
-         absent/unsupported, e.g. `b3b_steady` or rollback) -> `mode="bridge"`.
-      3. Legacy `researchdata` MCP server when mounted -> `mode="legacy"`, `server="researchdata"`.
-      4. Dedicated server fallback if `prefer_dedicated=False` and `researchdata` is absent.
+      2. Legacy `researchdata` MCP server when mounted -> `mode="legacy"`, `server="researchdata"`.
+      3. Dedicated server fallback if `prefer_dedicated=False` and `researchdata` is absent.
     """
     servers_cfg, err = load_mcp_servers_config(config_path=config_path)
     dedicated_server = ROUTE_TO_DEDICATED_SERVER.get(route)
@@ -568,26 +558,16 @@ def resolve_connector_transport(
             reasons.append(call_err)
         return None
 
-    # 1. Dedicated connector has highest priority (cannot be hijacked by DALTON_RESEARCHDATA_URL).
+    # 1. Dedicated connector has highest priority.
     if prefer_dedicated:
         ded_hit = _try_dedicated()
         if ded_hit is not None:
             return ded_hit
 
-    # 2. Explicit DALTON_RESEARCHDATA_URL HTTP bridge fallback (pre-cutover / rollback / tests).
-    bridge_url = os.environ.get("DALTON_RESEARCHDATA_URL", "").strip()
-    if bridge_url:
-        return {
-            "mode": "bridge",
-            "server": LEGACY_SERVER,
-            "call": bridge_url,
-            "error": "",
-        }
-
     if servers_cfg is None:
         return {"mode": None, "server": None, "call": None, "error": err}
 
-    # 3. Legacy `researchdata` MCP wrapper fallback when mounted (`b3b_steady` / rollback).
+    # 2. Legacy `researchdata` MCP wrapper fallback when mounted (`b3b_steady` / rollback).
     if LEGACY_SERVER in servers_cfg:
         call_fn, call_err = _resolve_mcp_callable(LEGACY_SERVER)
         if callable(call_fn):
@@ -600,7 +580,7 @@ def resolve_connector_transport(
         if call_err:
             reasons.append(call_err)
 
-    # 4. Dedicated server fallback when `prefer_dedicated=False` and `researchdata` is absent.
+    # 3. Dedicated server fallback when `prefer_dedicated=False` and `researchdata` is absent.
     if not prefer_dedicated:
         ded_hit = _try_dedicated()
         if ded_hit is not None:
@@ -658,38 +638,6 @@ def _normalize_wrapper_output(result: Any) -> dict[str, Any]:
         "error": None if is_ok else str(err_val or value.get("message") or "connector_call_failed"),
         "data": value,
     }
-
-
-def _call_bridge_http(
-    bridge_url: str,
-    tool_name: str,
-    arguments: dict[str, Any],
-    timeout: int = 120,
-) -> dict[str, Any]:
-    payload = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {"name": tool_name, "arguments": arguments},
-    }
-    req = urllib.request.Request(
-        bridge_url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = json.loads(resp.read().decode("utf-8", "replace"))
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "status": "exception", "error": str(exc)[:300]}
-    if isinstance(raw, dict) and raw.get("error"):
-        return {"ok": False, "status": "rpc_error", "error": str(raw.get("error"))}
-    res = raw.get("result") or {}
-    content = res.get("content") or []
-    if content and isinstance(content[0], dict) and content[0].get("text"):
-        return _normalize_wrapper_output((bool(res.get("isError", False)), content[0]["text"]))
-    return _normalize_wrapper_output((bool(res.get("isError", False)), res))
 
 
 def call_connector_tool(
@@ -986,8 +934,6 @@ def call_sec_operation(
             return {"ok": False, "status": "exception", "error": str(exc)[:300]}
         return _normalize_wrapper_output(raw)
     legacy_args = {"route": "sec", "operation": operation, **arguments}
-    if transport["mode"] == "bridge":
-        return _call_bridge_http(transport["call"], "finance", legacy_args, timeout=timeout)
     if transport["mode"] == "legacy":
         try:
             raw = transport["call"](LEGACY_SERVER, "finance", legacy_args)
@@ -1033,8 +979,6 @@ def call_macro_operation(
         legacy_args["operation"] = "treasury"
         if op_clean in ("tga", "debt") and "dataset" not in legacy_args:
             legacy_args["dataset"] = op_clean
-    if transport["mode"] == "bridge":
-        return _call_bridge_http(transport["call"], "macro", legacy_args, timeout=timeout)
     if transport["mode"] == "legacy":
         try:
             raw = transport["call"](LEGACY_SERVER, "macro", legacy_args)
@@ -1070,8 +1014,6 @@ def call_research_route(
             return {"ok": False, "status": "exception", "error": str(exc)[:300]}
         return _normalize_wrapper_output(raw)
     legacy_args = {"route": route, "operation": operation, **args_in}
-    if transport["mode"] == "bridge":
-        return _call_bridge_http(transport["call"], "research", legacy_args, timeout=timeout)
     if transport["mode"] == "legacy":
         try:
             raw = transport["call"](LEGACY_SERVER, "research", legacy_args)
@@ -1115,8 +1057,6 @@ def call_finance_route(
             return {"ok": False, "status": "exception", "error": str(exc)[:300]}
         return _normalize_wrapper_output(raw)
     legacy_args = {"route": route, "operation": operation, **args_in}
-    if transport["mode"] == "bridge":
-        return _call_bridge_http(transport["call"], "finance", legacy_args, timeout=timeout)
     if transport["mode"] == "legacy":
         try:
             raw = transport["call"](LEGACY_SERVER, "finance", legacy_args)
@@ -1154,8 +1094,6 @@ def call_community_route(
     legacy_args: dict[str, Any] = {"route": route, **args_in}
     if operation:
         legacy_args.setdefault("operation", operation)
-    if transport["mode"] == "bridge":
-        return _call_bridge_http(transport["call"], "community", legacy_args, timeout=timeout)
     if transport["mode"] == "legacy":
         try:
             raw = transport["call"](LEGACY_SERVER, "community", legacy_args)
@@ -1211,8 +1149,6 @@ def call_market_regime_route(
             return {"ok": False, "status": "exception", "error": str(exc)[:300]}
         return _normalize_wrapper_output(raw)
     legacy_args = {"route": "market-regime", "operation": tool_name, **ded_args}
-    if transport["mode"] == "bridge":
-        return _call_bridge_http(transport["call"], "macro", legacy_args, timeout=timeout)
     if transport["mode"] == "legacy":
         try:
             raw = transport["call"](LEGACY_SERVER, "macro", legacy_args)

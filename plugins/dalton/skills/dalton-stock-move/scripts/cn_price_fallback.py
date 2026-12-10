@@ -27,10 +27,7 @@
 
 from __future__ import annotations
 
-import json
 import math
-import os
-import urllib.request
 from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -226,29 +223,6 @@ def parse_cn_hk_quote(payload: Any) -> dict[str, Any] | None:
     return None
 
 
-def _http_bridge_call(bridge_url: str, tool: str, arguments: dict[str, Any]) -> Any:
-    request = urllib.request.Request(
-        bridge_url,
-        data=json.dumps(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": tool, "arguments": arguments},
-            }
-        ).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=60) as resp:
-        raw = json.loads(resp.read().decode("utf-8", "replace"))
-    result = (raw or {}).get("result") or {}
-    content = result.get("content") or []
-    if content and isinstance(content[0], dict) and content[0].get("text"):
-        return json.loads(content[0]["text"])
-    return result.get("structuredContent")
-
-
 def _load_connector_transport() -> Any | None:
     import importlib.util
     from pathlib import Path
@@ -303,11 +277,7 @@ def call_cn_hk_quote(ticker: str) -> dict[str, Any] | None:
             wrapped = ct.call_finance_route("cn-hk", op, call_args)
             payload = wrapped.get("data") if isinstance(wrapped, dict) and isinstance(wrapped.get("data"), dict) else wrapped
         else:
-            bridge_url = os.environ.get("DALTON_RESEARCHDATA_URL", "").strip()  # b3b_steady-compat
-            if bridge_url:
-                payload = _http_bridge_call(bridge_url, tool_name, arguments)
-            else:
-                payload = _wrapper_call(tool_name, arguments)
+            payload = _wrapper_call(tool_name, arguments)
     except Exception:
         return None
     if not isinstance(payload, dict) or payload.get("ok") is False:

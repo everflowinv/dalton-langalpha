@@ -5,13 +5,11 @@ Copied from plugins/dalton/skills/dalton-thesis-delta/scripts/collect.py:
 the sandbox wrapper resolver and callers, and the route item extraction
 (about lines 1000-1060). This directory does not import that file.
 
-The HTTP bridge path has been removed. There is no bridge URL override and no
-_call_bridge_http. The only call path is dedicated MCP connectors or the
-sandbox wrapper module tools.researchdata plus mcp_client.
+The only call path is MCP connectors through the sandbox mcp_client runtime.
 
 Bash exports PYTHONPATH and PTC_WORKSPACE_CONFIG before it runs this skill's
-script, so `from tools import researchdata` works the same way it does inside
-an ExecuteCode cell.
+script, so `import mcp_client` works the same way it does inside an
+ExecuteCode cell.
 """
 
 from __future__ import annotations
@@ -23,9 +21,8 @@ from datetime import date, datetime
 from typing import Any
 
 RESEARCHDATA_SERVER = "researchdata"
-# The only call path is the sandbox wrapper module tools.researchdata (the same
-# module ExecuteCode uses). If it is missing, collect reports
-# researchdata_transport_unconfigured once at startup.
+# If no connector is callable, collect reports researchdata_transport_unconfigured
+# once at startup.
 RESEARCHDATA_TRANSPORT_UNCONFIGURED = "researchdata_transport_unconfigured"
 _ITEM_KEYS = ("results", "items", "documents", "rows")
 
@@ -48,7 +45,7 @@ def clean_val(value: Any) -> Any:
 
 
 def resolve_researchdata_transport() -> dict[str, Any]:
-    """Pick the active connector or legacy sandbox wrapper call path.
+    """Pick the active connector call path.
 
     Prefers dedicated Batch 3b/4 MCP connectors when mounted in `.agents/tools/mcp_client_config.json`;
     falls back to the legacy `researchdata` wrapper only in `b3b_steady` / rollback.
@@ -99,30 +96,19 @@ def resolve_researchdata_transport() -> dict[str, Any]:
     }
     if (enabled & dedicated_servers) and callable(flagged):
         return {"mode": "wrapper", "call": flagged, "error": ""}
+    if not callable(flagged):
+        return {
+            "mode": None,
+            "call": None,
+            "error": "沙箱 mcp_client 运行时缺少 call_mcp_tool_with_error_flag",
+        }
     if RESEARCHDATA_SERVER not in enabled:
         return {
             "mode": None,
             "call": None,
             "error": f"工作区未启用专用研究连接器或 {RESEARCHDATA_SERVER} MCP 服务器（{config_path}）",
         }
-    if callable(flagged):
-        return {"mode": "wrapper", "call": flagged, "error": ""}
-    try:
-        from tools import researchdata as wrapper  # type: ignore  # b3b_steady-compat
-    except Exception as exc:  # noqa: BLE001 - any import failure means the wrapper is unavailable
-        return {
-            "mode": None,
-            "call": None,
-            "error": f"无法导入沙箱包装模块 tools.{RESEARCHDATA_SERVER}（{str(exc)[:200]}）",
-        }
-    call_fn = getattr(wrapper, "_call_mcp_tool", None)
-    if not callable(call_fn):
-        return {
-            "mode": None,
-            "call": None,
-            "error": f"tools.{RESEARCHDATA_SERVER} 模块缺少 _call_mcp_tool",
-        }
-    return {"mode": "wrapper", "call": call_fn, "error": ""}
+    return {"mode": "wrapper", "call": flagged, "error": ""}
 
 
 def _extract_non_empty_error(obj: dict[str, Any]) -> str | None:

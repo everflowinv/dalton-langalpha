@@ -3854,7 +3854,8 @@ async def test_bz3_discovered_tool_selection_unimportable_wrapper_health_missing
     assert "tools" in tr_unverified["error"]
 
     # 1b. Mixed workspace where dedicated server passes config `tools`, mcp_client lacks flagged helper,
-    #     and `tools.dalton_company_wiki` fails to import -> MUST fall back to `researchdata`!
+    #     and `tools.dalton_company_wiki` fails to import -> clear error naming the missing entry
+    #     point; the `tools.researchdata` wrapper module is never used.
     cfg_mixed_broken = tmp_path / "mcp_mixed_broken.json"
     cfg_mixed_broken.write_text(
         json.dumps(
@@ -3882,8 +3883,8 @@ async def test_bz3_discovered_tool_selection_unimportable_wrapper_health_missing
     monkeypatch.delitem(sys.modules, "tools.dalton_company_wiki", raising=False)
 
     tr_fb = ct_mod.resolve_connector_transport("company-wiki", tool_name="search")
-    assert tr_fb["mode"] == "legacy", f"Expected fallback to legacy researchdata when wrapper unimportable: {tr_fb}"
-    assert tr_fb["server"] == "researchdata"
+    assert tr_fb["mode"] is None, f"Expected a clear error without the flagged entry point: {tr_fb}"
+    assert "call_mcp_tool_with_error_flag" in tr_fb["error"]
 
     # 2. data_map/health.py: tools/list response missing `tools` MUST fail closed and never invoke tools/call
     _clean_profile_env(monkeypatch, profile="core")

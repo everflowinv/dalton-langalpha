@@ -41,7 +41,6 @@ import math
 import os
 import re
 import sys
-import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -682,19 +681,18 @@ def compute_consensus_deltas(
 
 
 RESEARCHDATA_SERVER = "researchdata"
-# researchdata 的两条调用路：HTTP 桥（DALTON_RESEARCHDATA_URL，显式覆盖）与沙箱内
-# PTC 生成的包装模块 tools.researchdata（ExecuteCode 调 researchdata 的同一模块；
-# Bash 工具在运行本脚本前会 export PYTHONPATH 与 PTC_WORKSPACE_CONFIG，所以这里
-# 的 import 与代码单元里一样成立）。两条都不可用是配置错误，collect 启动时应报
+# 调用路：工作区已挂载的专用连接器（dalton_*），经沙箱 mcp_client 运行时调用
+# （Bash 工具在运行本脚本前会 export PYTHONPATH 与 PTC_WORKSPACE_CONFIG，所以这里
+# 的 import 与代码单元里一样成立）。无可用调用路是配置错误，collect 启动时应报
 # 一次 researchdata_transport_unconfigured，而不是让每个来源各失败一次。
 RESEARCHDATA_TRANSPORT_UNCONFIGURED = "researchdata_transport_unconfigured"
 
 
 def resolve_researchdata_transport() -> dict[str, Any]:
-    """选定采集传输路：工作区已挂载专用连接器时直接就绪，否则回退至 DALTON_RESEARCHDATA_URL 或 legacy tools.researchdata。
+    """选定采集传输路：工作区已挂载专用连接器时直接就绪，否则回退至已挂载的 legacy `researchdata` 服务器。
 
     Returns:
-        {"mode": "dedicated"|"bridge"|"wrapper"|None, "call": url或callable, "error": 不可用原因}。
+        {"mode": "dedicated"|"wrapper"|None, "call": callable, "error": 不可用原因}。
     """
     config_path = os.environ.get(
         "PTC_WORKSPACE_CONFIG", ".agents/tools/mcp_client_config.json"
@@ -739,23 +737,11 @@ def resolve_researchdata_transport() -> dict[str, Any]:
     except (OSError, ValueError):
         pass
 
-    bridge_url = os.environ.get("DALTON_RESEARCHDATA_URL", "").strip()
-    if bridge_url:
-        return {"mode": "bridge", "call": bridge_url, "error": ""}
-
-    try:
-        from tools import researchdata as wrapper  # type: ignore
-    except Exception as e:  # noqa: BLE001 - import 失败的任何形态都是"包装模块不可用"
-        return {
-            "mode": None,
-            "call": None,
-            "error": f"无法导入沙箱包装模块 tools.{RESEARCHDATA_SERVER}（{str(e)[:200]}）",
-        }
     if mcp_client_module is None:
         return {
             "mode": None,
             "call": None,
-            "error": "沙箱缺少 mcp_client 运行时，包装模块无法调用 MCP",
+            "error": "沙箱缺少 mcp_client 运行时，无法调用 MCP",
         }
     # 配置读不到时不能认为包装模块可用：没有它，启用集合未知、每次调用都会
     # 在运行时里失败——启动即报配置错误，而不是 7 个来源各失败一次。
@@ -786,25 +772,19 @@ def resolve_researchdata_transport() -> dict[str, Any]:
             ),
         }
     enabled = set((cfg.get("servers") or {}).keys())
+    if not callable(flagged):
+        return {
+            "mode": None,
+            "call": None,
+            "error": "沙箱 mcp_client 运行时缺少 call_mcp_tool_with_error_flag",
+        }
     if RESEARCHDATA_SERVER not in enabled:
         return {
             "mode": None,
             "call": None,
-            "error": f"工作区未启用 {RESEARCHDATA_SERVER} MCP 服务器（{config_path}）",
+            "error": f"工作区未启用专用研究连接器或 {RESEARCHDATA_SERVER} MCP 服务器（{config_path}）",
         }
-    # 优先用保留 MCP isError 标志的入口（运行时随本仓库发布）；旧运行时里没有
-    # 它时退回 _call_mcp_tool（值里看不到错误标志，只能靠 error 字段判错）。
-    flagged = getattr(mcp_client_module, "call_mcp_tool_with_error_flag", None)
-    if callable(flagged):
-        return {"mode": "wrapper", "call": flagged, "error": ""}
-    call_fn = getattr(wrapper, "_call_mcp_tool", None)
-    if not callable(call_fn):
-        return {
-            "mode": None,
-            "call": None,
-            "error": f"tools.{RESEARCHDATA_SERVER} 模块缺少 _call_mcp_tool",
-        }
-    return {"mode": "wrapper", "call": call_fn, "error": ""}
+    return {"mode": "wrapper", "call": flagged, "error": ""}
 
 
 def _extract_non_empty_error(obj: dict[str, Any]) -> str | None:
@@ -941,64 +921,6 @@ def _call_wrapper(call_fn: Any, tool_name: str, arguments: dict[str, Any]) -> di
     }
 
 
-def _call_bridge_http(
-    bridge_url: str,
-    tool_name: str,
-    arguments: dict[str, Any],
-    timeout: int,
-) -> dict[str, Any]:
-    """经 DALTON_RESEARCHDATA_URL 指向的 HTTP 桥调用 researchdata 工具。"""
-    payload = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": tool_name,
-            "arguments": arguments,
-        },
-    }
-    req = urllib.request.Request(
-        bridge_url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = json.loads(resp.read().decode("utf-8", "replace"))
-        if isinstance(raw, dict) and raw.get("error"):
-            return {"ok": False, "status": "rpc_error", "error": str(raw.get("error"))}
-        res = raw.get("result") or {}
-        content = res.get("content") or []
-        if content and isinstance(content[0], dict) and content[0].get("text"):
-            data = json.loads(content[0]["text"])
-            if isinstance(data, dict):
-                return _normalize_dict_result(
-                    data,
-                    outer_is_error=bool(res.get("isError", False)),
-                    default_error="bridge_call_failed",
-                )
-            return {
-                "ok": False,
-                "status": "invalid_format",
-                "error": f"bridge returned non-dict result ({type(data).__name__})",
-                "data": clean_val(data),
-            }
-        if isinstance(res, dict) and (
-            res.get("isError") is True
-            or isinstance(res.get("structuredContent"), dict)
-            or _extract_non_empty_error(res)
-        ):
-            return _normalize_dict_result(
-                res,
-                outer_is_error=bool(res.get("isError", False)),
-                default_error="bridge_call_failed",
-            )
-        return {"ok": False, "status": "empty_bridge_content", "error": str(raw.get("error") or "empty_bridge_content")}
-    except Exception as e:
-        return {"ok": False, "status": "exception", "error": str(e)[:300]}
-
-
 def _load_connector_transport_helper() -> Any | None:
     import importlib.util
 
@@ -1127,20 +1049,15 @@ def _call_dedicated_connector(
 
 
 def call_bridge_jsonrpc(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
-    """按来源选择实际入口：专用连接器最高优先（`<server>.<tool>` 或 `connector_transport` 映射），仅在专用连接器缺席时回退至 `DALTON_RESEARCHDATA_URL` 或 legacy `researchdata`。"""
+    """按来源选择实际入口：专用连接器最高优先（`<server>.<tool>` 或 `connector_transport` 映射），仅在专用连接器缺席时回退至 legacy `researchdata`。"""
     if "." in tool_name:
         server_name, mcp_tool = tool_name.split(".", 1)
         return _call_dedicated_connector(server_name, mcp_tool, arguments)
     dedicated_res = _try_dedicated_connector_call(tool_name, arguments)
     if dedicated_res is not None:
         return dedicated_res
-    if os.environ.get("DALTON_RESEARCHDATA_URL", "").strip():
-        return _call_bridge_http(
-            os.environ["DALTON_RESEARCHDATA_URL"].strip(), tool_name, arguments, timeout
-        )
+    del timeout
     transport = resolve_researchdata_transport()
-    if transport["mode"] == "bridge":
-        return _call_bridge_http(transport["call"], tool_name, arguments, timeout)
     if transport["mode"] == "wrapper":
         return _call_wrapper(transport["call"], tool_name, arguments)
     return {
@@ -3149,7 +3066,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
     P = tracker_paths(ws_dir)
     ticker = args.ticker.upper().strip()
 
-    # 启动即核 researchdata 调用路；两条都不可用是配置错误，一次性返回，不逐来源失败。
+    # 启动即核 researchdata 调用路；不可用是配置错误，一次性返回，不逐来源失败。
     transport = resolve_researchdata_transport()
     if transport["mode"] is None:
         print(
@@ -3160,8 +3077,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
                     "ticker": ticker,
                     "error": transport["error"],
                     "hint": (
-                        "沙箱内应经 PTC 包装模块（tools.researchdata）调用，或设 "
-                        "DALTON_RESEARCHDATA_URL 走 HTTP 桥；两者皆不可用，本轮未采集任何来源，"
+                        "沙箱内应经已挂载的专用研究连接器（dalton_*）调用；"
+                        "当前无可用连接器，本轮未采集任何来源，"
                         "按取数失败如实汇报，不要当成“本轮无新文档”"
                     ),
                 },

@@ -351,8 +351,6 @@ def test_connector_transport_dedicated_highest_priority_and_b3b_fallback(
         ),
         encoding="utf-8",
     )
-    # Even when DALTON_RESEARCHDATA_URL is set, dedicated connectors MUST win!
-    monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://127.0.0.1:8960/mcp")
     monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(b4_cfg))
 
     calls: list[tuple[str, str, dict[str, Any]]] = []
@@ -381,7 +379,7 @@ def test_connector_transport_dedicated_highest_priority_and_b3b_fallback(
     ]
     for route_id, expected_server in expected_routes:
         t = ct.resolve_connector_transport(route_id)
-        assert t["mode"] == "dedicated", f"{route_id} must resolve dedicated even with DALTON_RESEARCHDATA_URL"
+        assert t["mode"] == "dedicated", f"{route_id} must resolve dedicated"
         assert t["server"] == expected_server
 
     # Exercise Batch 4 call helpers
@@ -401,13 +399,10 @@ def test_connector_transport_dedicated_highest_priority_and_b3b_fallback(
     assert calls[-1][:2] == ("dalton_discord_history", "research")
     assert calls[-1][2]["route"] == "discord-history"
 
-    # Rollback / b3b_steady: Batch 4 servers absent -> falls back cleanly to bridge / legacy
+    # Rollback / b3b_steady: Batch 4 servers absent -> falls back cleanly to legacy
     b3b_cfg = tmp_path / "mcp_b3b.json"
     b3b_cfg.write_text(json.dumps({"servers": {"researchdata": {"enabled": True}}}), encoding="utf-8")
     monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(b3b_cfg))
-    t_rb = ct.resolve_connector_transport("alphaengine")
-    assert t_rb["mode"] == "bridge"
-    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
     t_rb_legacy = ct.resolve_connector_transport("alphaengine")
     assert t_rb_legacy["mode"] == "legacy"
     assert t_rb_legacy["server"] == "researchdata"
@@ -1896,7 +1891,8 @@ def test_r2_item1_content_assembly_python_examples_compile_and_match_mounted_too
         "dalton_discord_history",
     }
 
-    for state_name in ("b3b_steady", "b4_forwarding", "b4_discord_only", "rollback_to_b3b"):
+    # Legacy bridge retirement: these skills only carry the Batch 4 connector form.
+    for state_name in ("b4_forwarding", "b4_discord_only"):
         _set_state_env(monkeypatch, state_name)
         caps = effective_capabilities()
         for skill_path in target_skills:
@@ -1928,11 +1924,7 @@ def test_r2_item1_content_assembly_python_examples_compile_and_match_mounted_too
                 assert is_mcp_server_enabled_by_capability(srv, capabilities=caps), (
                     f"{skill_path.name} in {state_name} references unmounted server {srv!r}"
                 )
-            if state_name in ("b3b_steady", "rollback_to_b3b"):
-                assert "dalton_alphaengine" not in referenced_servers
-                assert "dalton_cnhk" not in referenced_servers
-            else:
-                assert "researchdata" not in referenced_servers
+            assert "researchdata" not in referenced_servers
 
 
 def test_r2_item2_weekly_plan_scripts_output_cutover_aware_json(
@@ -2643,14 +2635,6 @@ def test_r2_item9_daily_filing_alert_core_capability_gate_and_package_export(
     assert "DALTON_CAP" not in core_rendered
     assert "cninfo.com.cn" in core_rendered and "hkexnews.hk" in core_rendered
 
-    # 2. Everflow b3b_steady & rollback -> verbatim main `from tools.researchdata import finance`
-    for st in ("b3b_steady", "rollback_to_b3b"):
-        _set_state_env(monkeypatch, st)
-        ev_caps = effective_capabilities()
-        ev_rendered = ca_mod.assemble_text(raw, path=skill_path, capabilities=ev_caps)
-        assert "from tools.researchdata import finance" in ev_rendered
-        assert "dalton_cnhk" not in ev_rendered
-
     # 3. Everflow b4_forwarding / b4_discord_only -> `from tools import dalton_cnhk`
     for st in ("b4_forwarding", "b4_discord_only"):
         _set_state_env(monkeypatch, st)
@@ -3299,15 +3283,10 @@ def test_r3_daily_filing_alert_and_humanoid_robot_prose_cutover_and_core_clean(
     assert "公开公告通道" in dfa_core
     assert "公开公告检索" in dfa_core
 
-    # 3. b3b_steady & rollback: prose preserves original `finance` / `community` wording
+    # 3. b3b_steady & rollback: humanoid-robot prose preserves original `community` wording
     for st in ("b3b_steady", "rollback_to_b3b"):
         _set_state_env(monkeypatch, st)
         ev_caps = effective_capabilities(profile=DeploymentProfile.EVERFLOW)
-        dfa_leg = ca_mod.assemble_text(dfa_raw, path=dfa_path, capabilities=ev_caps)
-        assert "用同样的 `route`、`operation`、`ticker`、`limit` 再调用" in dfa_leg
-        assert "A 股和港股列表来自 `finance` 的 `cn-hk` `filings`" in dfa_leg
-        assert "dalton_cnhk" not in dfa_leg
-
         hrw_leg = ca_mod.assemble_text(hrw_raw, path=hrw_path, capabilities=ev_caps)
         assert "时间线用 `community`" in hrw_leg
         assert "dalton_community" not in hrw_leg
