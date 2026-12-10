@@ -1143,12 +1143,18 @@ async def test_execution_summary_first_line_includes_model_and_charge_usd(
 
 
 @pytest.mark.asyncio
-async def test_cos_tool_dalton_system_jobs_reads_and_updates_cash_fallback_cap():
-    """Chief of Staff can read/update personal and company cash fallback daily cap immediately via dalton_system_jobs."""
-    from src.dalton.tools.director_tools import build_director_tools
+async def test_cos_tool_dalton_system_jobs_reads_cash_fallback_cap_and_points_writes_to_settings():
+    """Chief of Staff reads the cash fallback caps; a write request answers with the settings page location."""
+    from src.dalton.budget import service as budget_service
+    from src.dalton.tools.director_tools import (
+        CASH_CAP_SETTINGS_PAGE_MESSAGE,
+        build_director_tools,
+    )
 
     tools_by_name = {t.name: t for t in build_director_tools(role="chief_of_staff")}
     sys_jobs = tools_by_name["dalton_system_jobs"]
+    assert "set_cash_fallback_cap" not in (sys_jobs.description or "")
+    assert "cap_usd" not in sys_jobs.args
 
     with (
         patch("src.dalton.settings.is_dalton_auth_enabled", return_value=True),
@@ -1164,7 +1170,7 @@ async def test_cos_tool_dalton_system_jobs_reads_and_updates_cash_fallback_cap()
         ),
         patch(
             "src.dalton.budget.service.update_unattended_cash_daily_cap",
-            new=AsyncMock(return_value={"unattended_cash_daily_cap_usd": 15.0}),
+            new=create_autospec(budget_service.update_unattended_cash_daily_cap),
         ) as mock_update,
     ):
         got = json.loads(
@@ -1176,31 +1182,18 @@ async def test_cos_tool_dalton_system_jobs_reads_and_updates_cash_fallback_cap()
         assert got["ok"] is True
         assert got["unattended_cash_daily_cap_usd"] == 2.0
         assert got["company_unattended_cash_daily_cap_usd"] == 10.0
+        assert got["where_to_change"] == CASH_CAP_SETTINGS_PAGE_MESSAGE
 
-        updated = json.loads(
+        refused = json.loads(
             await sys_jobs.ainvoke(
-                {"action": "set_cash_fallback_cap", "scope": "company", "cap_usd": 15.0},
+                {"action": "set_cash_fallback_cap"},
                 config={"configurable": {"user_id": "admin-1"}},
             )
         )
-        assert updated["ok"] is True
-        assert updated["scope"] == "company"
-        assert updated["unattended_cash_daily_cap_usd"] == 15.0
-        mock_update.assert_awaited_once_with(COMPANY_SYSTEM_USER_ID, 15.0)
-
-    # Non-admin refused on company scope
-    with (
-        patch("src.dalton.settings.is_dalton_auth_enabled", return_value=True),
-        patch("src.dalton.access_tiers.is_admin_user", new=AsyncMock(return_value=False)),
-    ):
-        denied = json.loads(
-            await sys_jobs.ainvoke(
-                {"action": "set_cash_fallback_cap", "scope": "company", "cap_usd": 20.0},
-                config={"configurable": {"user_id": "member-1"}},
-            )
-        )
-        assert denied["ok"] is False
-        assert denied["error"] == "forbidden"
+        assert refused["ok"] is False
+        assert refused["error"] == "settings_page_only"
+        assert "设置 → 用量与预算" in refused["message"]
+        mock_update.assert_not_called()
 
 
 @pytest.mark.asyncio

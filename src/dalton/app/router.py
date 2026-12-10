@@ -81,10 +81,13 @@ class ProviderProbeRequest(BaseModel):
 
 
 class BudgetSettingsUpdateRequest(BaseModel):
-    daily_cap_usd: float = Field(..., ge=0.0)
+    """Fields left out of the request keep their saved values."""
+
+    daily_cap_usd: float | None = Field(default=None, ge=0.0)
     default_task_cap_usd: float | None = Field(default=None, gt=0.0)
     unattended_cash_daily_cap_usd: float | None = Field(default=None, ge=0.0)
     company_unattended_cash_daily_cap_usd: float | None = Field(default=None, ge=0.0)
+    new_member_daily_cap_usd: float | None = Field(default=None, ge=0.0)
 
 
 class TaskCapUpdateRequest(BaseModel):
@@ -969,17 +972,34 @@ async def update_budget_endpoint(
         if not caller_is_admin:
             raise HTTPException(
                 status_code=403,
-                detail="仅管理员可修改公司主体现金保底每日上限",
+                detail="仅管理员可修改公司自动任务的每日现金上限",
             )
         company_ucash_arg = body.company_unattended_cash_daily_cap_usd
+    new_member_cap_arg: Any = _UNSET
+    if "new_member_daily_cap_usd" in fields_set:
+        if not caller_is_admin:
+            raise HTTPException(
+                status_code=403,
+                detail="新成员默认日预算由管理员在设置 → 用量与预算修改",
+            )
+        new_member_cap_arg = body.new_member_daily_cap_usd
 
     try:
         return await save_budget_settings(
             user_id,
-            daily_cap_usd=body.daily_cap_usd,
-            default_task_cap_usd=body.default_task_cap_usd,
+            daily_cap_usd=(
+                body.daily_cap_usd
+                if "daily_cap_usd" in fields_set and body.daily_cap_usd is not None
+                else _UNSET
+            ),
+            default_task_cap_usd=(
+                body.default_task_cap_usd
+                if "default_task_cap_usd" in fields_set
+                else _UNSET
+            ),
             unattended_cash_daily_cap_usd=ucash_arg,
             company_unattended_cash_daily_cap_usd=company_ucash_arg,
+            new_member_daily_cap_usd=new_member_cap_arg,
             include_company=caller_is_admin,
         )
     except HTTPException:

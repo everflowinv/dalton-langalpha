@@ -366,13 +366,6 @@ settings:
     cos: missing
     profiles: [everflow, core]
 
-  - key: user_preferences.model_preference.dalton_extract_model
-    stored_in: user_preferences.model_preference.dalton_extract_model（默认见 src/dalton/dalton.yaml conversations.extractor_model）
-    web_entry: 设置 → 模型 → 高级模型设置 → 后台任务使用的模型 → 研究记忆整理模型
-    cos: excluded:即将随对话卡片抽取一起删除
-    profiles: [everflow]
-    capability: conversation_archive
-
   - key: user_preferences.model_preference.dalton_notify_enabled
     stored_in: user_preferences.model_preference.dalton_notify_enabled
     web_entry: 设置 → 消息与渠道 → 自动推送与接收账号 → 自动推送总开关
@@ -425,7 +418,7 @@ settings:
   - key: user_preferences.other_preference.reply_scroll
     stored_in: user_preferences.other_preference.reply_scroll
     web_entry: 设置 → 对话与助手 → 回复生成时
-    cos: missing
+    cos: excluded:界面滚动偏好，由用户在设置页切换
     profiles: [everflow, core]
 
   - key: user_preferences.other_preference.search_provider
@@ -906,43 +899,43 @@ settings:
 
   - key: computer.name
     stored_in: computers.name
-    web_entry: 设置 → 电脑 → 重命名电脑（Dalton 构建隐藏电脑页）
+    web_entry: 工作区列表 → 管理计算机… → 重命名计算机
     cos: excluded:电脑设备标识与运行时管理，由所有者在设备面板操作
     profiles: [everflow, core]
 
   - key: computer.resource_tier
     stored_in: computers.resource_tier
-    web_entry: 设置 → 电脑 / 沙箱设置面板 → 算力规格
+    web_entry: 工作区列表 → 管理计算机… → 规格 → 更改
     cos: excluded:涉及云端沙箱算力档位与成本配额，由所有者在网页端操作
     profiles: [everflow, core]
 
   - key: computer.is_always_on
     stored_in: computers.is_always_on
-    web_entry: 设置 → 电脑 / 沙箱设置面板 → 保持运行（Always-On）
+    web_entry: 工作区列表 → 管理计算机… → 常驻
     cos: excluded:涉及常驻沙箱配额与成本计费，由所有者在网页端操作
     profiles: [everflow, core]
 
   - key: computer.files_backup
     stored_in: computers.files_backup
-    web_entry: 设置 → 电脑 → 自动备份工作区文件
+    web_entry: 工作区列表 → 管理计算机… → 备份文件
     cos: excluded:宿主机文件备份与云端存储策略，由所有者在设备面板操作
     profiles: [everflow, core]
 
   - key: computer.browser.quality
     stored_in: computers.config.browser_quality
-    web_entry: 设置 → 电脑 → 浏览器实时画面清晰度
+    web_entry: 工作区列表 → 管理计算机… → 实时画面清晰度
     cos: excluded:沙箱浏览器视频流编码画质配置，由所有者在设备面板操作
     profiles: [everflow, core]
 
   - key: computer.browser.window
     stored_in: computers.config.browser_window
-    web_entry: 设置 → 电脑 → 在 Mac 屏幕显示浏览器窗口
+    web_entry: 工作区列表 → 管理计算机… → 显示为窗口
     cos: excluded:本机桌面窗口显示选项，由本机所有者在桌面端操作
     profiles: [everflow, core]
 
   - key: computer.browser.signins
     stored_in: computers.config.browser_signins
-    web_entry: 设置 → 电脑 → 保留浏览器登录态 / 退出全部站点
+    web_entry: 工作区列表 → 管理计算机… → 保留登录状态
     cos: excluded:涉及浏览器 Cookie 与第三方站点登录凭据保留，由本人在网页端管理
     profiles: [everflow, core]
 
@@ -962,14 +955,25 @@ settings:
 
   - key: dalton.budget.unattended_cash_daily_cap
     stored_in: dalton_budget_config（unattended_cash_daily_cap_usd；个人与公司主体 system:dalton-company）
-    web_entry: 设置 → 用量与预算 → 无人值守现金保底每日上限
-    cos: tool:dalton_system_jobs
+    web_entry: 设置 → 用量与预算 → 个人每日美元预算 → 订阅额度用完后，自动任务每天最多花多少现金
+    cos: excluded:涉及现金花费，由本人在设置页修改（公司自动任务的上限由管理员修改）
+    note: 研究总监用 dalton_system_jobs(action="get_cash_fallback_cap") 只读查看，修改时告诉用户设置页位置
     profiles: [everflow, core]
     routes:
       - PUT /api/v1/dalton/budget
     route_fields:
       - unattended_cash_daily_cap_usd
       - company_unattended_cash_daily_cap_usd
+
+  - key: dalton.budget.new_member_daily_cap
+    stored_in: deployment_settings（DALTON_BUDGET_NEW_MEMBER_DAILY_CAP_USD；未保存时用 src/dalton/dalton.yaml budget.default_daily_cap_usd）
+    web_entry: 设置 → 用量与预算 → 个人每日美元预算 → 新成员默认日预算（仅管理员可见）
+    cos: excluded:涉及团队花费上限，由管理员在设置页修改
+    profiles: [everflow, core]
+    routes:
+      - PUT /api/v1/dalton/budget
+    route_fields:
+      - new_member_daily_cap_usd
 
   - key: dalton.budget.task_caps
     stored_in: dalton_budget_task_caps（scope_kind / scope_id / cap_usd）
@@ -1244,7 +1248,7 @@ settings:
 
   - key: dalton.coverage_unit
     stored_in: dalton_coverage_units（行业/公司覆盖单元与工作区绑定）
-    web_entry: 设置 → 覆盖结构 → 团队覆盖结构
+    web_entry: 设置 → 覆盖结构 → 覆盖结构管理
     cos: tool:dalton_coverage_unit
     profiles: [everflow]
     capability: colleague_sharing
@@ -1354,7 +1358,7 @@ settings:
 
   - key: channels.weixin.binding
     stored_in: dalton_channel_weixin_accounts（个人微信 iLink 扫码绑定，令牌存于 dalton_channel_weixin_account_tokens）
-    web_entry: 设置 → 消息与渠道 → 我的微信绑定
+    web_entry: 设置 → 消息与渠道 → 我的微信
     cos: excluded:涉及个人微信扫码鉴权与会话令牌，由本人在网页端扫码绑定或解绑
     profiles: [everflow]
     capability: channel_weixin
