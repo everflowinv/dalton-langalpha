@@ -23,12 +23,15 @@ from src.server.database.wakeups.arm import WakeupSpec
 from src.server.models.automation import SCHEDULE_FIELD
 from src.server.services.automations import lifecycle as auto_lifecycle
 from src.tools.wakeups import kinds as wakeup_kinds
+from tests.unit.packs.deployment import runs
 
 _M158_SHAPE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 # Complete inventory of values Dalton writes / propagates into each table.
-DALTON_AUTOMATION_TRIGGER_TYPES = ("cron", "once", "price")
-DALTON_WAKEUP_KINDS = ("at", "cron", "price", "order")
+# ``price`` and ``order`` are the finance pack's, offered only where it runs.
+_FINANCE = runs("finance")
+DALTON_AUTOMATION_TRIGGER_TYPES = ("cron", "once") + (("price",) if _FINANCE else ())
+DALTON_WAKEUP_KINDS = ("at", "cron") + (("price", "order") if _FINANCE else ())
 DALTON_QUERY_TYPES = (
     "initial",
     "follow_up",

@@ -3133,6 +3133,7 @@ class TestUpstreamResearchSkillsGate:
         "dalton-market-watch",
     )
 
+    @pytest.mark.pack("finance")
     @pytest.mark.asyncio
     async def test_everflow_hides_upstream_research_bundle_and_onboarding_while_keeping_service_and_dalton(
         self,
@@ -3199,6 +3200,7 @@ class TestUpstreamResearchSkillsGate:
             assert dalton_name in listed_names, dalton_name
             assert dalton_name not in outside, dalton_name
 
+    @pytest.mark.pack("finance")
     def test_core_and_explicit_override_enable_upstream_research_skills(
         self,
         monkeypatch: pytest.MonkeyPatch,

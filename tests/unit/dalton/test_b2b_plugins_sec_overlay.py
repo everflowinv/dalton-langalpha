@@ -55,6 +55,7 @@ from src.server.database import user_skills as user_skills_db
 from src.server.services import mcp_config as mcp_config_svc
 from src.server.services.mcp_oauth import lifecycle as oauth_lifecycle_mod
 from tests.conftest import create_test_app
+from tests.unit.packs.deployment import runs
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -812,7 +813,8 @@ class TestMcpConfigMergeFiltering:
         names = {s.name for s in cfg.servers}
         assert "researchdata" not in names
         assert "dalton_sec" in names
-        assert "price_data" in names
+        # price_data ships with the finance pack's market-data bundle.
+        assert ("price_data" in names) is runs("finance")
 
     def test_partial_yaml_override_for_capability_disabled_server_does_not_fail(
         self,

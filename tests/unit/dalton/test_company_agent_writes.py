@@ -723,10 +723,11 @@ async def test_update_does_not_write_notification_columns(monkeypatch):
 async def test_pause_and_resume_record_caller_actor_and_company_owner(monkeypatch):
     with monkeypatch.context() as pause_patch:
         pause_harness = _Harness()
+        pause_harness.locked = _company_row(status="active", trigger_type="cron", cron_expression="0 9 * * 1-5")
         _, pause_prepare, _, pause_get = _install(
             pause_patch,
             pause_harness,
-            current=_company_row(status="active", trigger_type="price"),
+            current=pause_harness.locked,
         )
         paused = await writes.pause_company_agent(
             _principal(INTERNAL_ID),
@@ -747,7 +748,7 @@ async def test_pause_and_resume_record_caller_actor_and_company_owner(monkeypatc
         assert pause_harness.context.expected_config_version == 5
 
     resume_harness = _Harness()
-    paused_row = _company_row(status="paused", trigger_type="price")
+    paused_row = _company_row(status="paused", trigger_type="cron", cron_expression="0 9 * * 1-5")
     resume_harness.locked = paused_row
     _, resume_prepare, _, resume_get = _install(
         monkeypatch,
@@ -785,28 +786,28 @@ def test_lifecycle_signatures_accept_company_write_calls():
     )
     update = AutomationUpdate.model_validate(
         {"description": "new"},
-        context={"trigger_type": "price"},
+        context={"trigger_type": "cron"},
     )
     inspect.signature(lifecycle.recheck_locked_automation_update).bind(
         user_id=COMPANY_SYSTEM_USER_ID,
         update=update,
-        current={"trigger_type": "price"},
+        current={"trigger_type": "cron"},
         stored_in=None,
         stored_pin=None,
         new_cron=None,
         new_tz=None,
         pref_for_lock=None,
-        locked_row={"trigger_type": "price", "status": "active"},
+        locked_row={"trigger_type": "cron", "status": "active"},
         effective_kwargs={"description": "new"},
         locked_conn=None,
     )
-    active = {"status": "active", "trigger_type": "price"}
+    active = {"status": "active", "trigger_type": "cron"}
     inspect.signature(lifecycle.pause_update_fields).bind(active)
     pause_fields = lifecycle.pause_update_fields(active)
     inspect.signature(lifecycle.apply_locked_pause_schedule).bind(
         active, dict(pause_fields)
     )
-    paused = {"status": "paused", "trigger_type": "price"}
+    paused = {"status": "paused", "trigger_type": "cron"}
     inspect.signature(lifecycle.resume_update_fields).bind(paused)
     resume_fields = lifecycle.resume_update_fields(paused)
     inspect.signature(lifecycle.apply_locked_resume_schedule).bind(

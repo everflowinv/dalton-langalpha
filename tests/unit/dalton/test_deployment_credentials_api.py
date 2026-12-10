@@ -49,6 +49,7 @@ from src.server.services.setup_settings.catalog import key_specs
 from src.server.utils.secret_redactor import SecretRedactor
 
 from harness.config import file_utils as ptc_file_utils
+from tests.unit.packs.deployment import runs
 
 _ORIG_CREATE_PROBE_HTTP_CLIENT = dc_probes.create_probe_http_client
 _ORIG_PIN_PUBLIC_URL = dc_probes.pin_public_url
@@ -563,8 +564,8 @@ class TestReadWriteValidationAndConflicts:
             # Everflow:
             # 10 B1 (6 creds + 4 personal connector caps) + 25 B2 (excludes Core-only DALTON_INVITE_EMAIL_DOMAIN) + 16 B3
             # + 13 default active LLM + 1 archive cap + 8 embedding (archive default ON in Everflow)
-            # + 1 transcription cap = 74
-            assert len(data0["fields"]) == 74
+            # + 1 transcription cap = 74; FMP_API_KEY comes with the finance pack
+            assert len(data0["fields"]) == (74 if runs("finance") else 73)
             assert all(f["owner_enabled"] is True and isinstance(f["owner"], dict) for f in data0["fields"])
 
             # Write all 6 B1 credentials in one atomic request
@@ -2046,7 +2047,7 @@ class TestBatch2DeploymentCredentials:
         assert "DALTON_CAP_GOOGLE_CALENDAR" in field_names
         assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in field_names
         assert "DALTON_FEISHU_ENCRYPT_KEY" in field_names
-        assert "FMP_API_KEY" in field_names
+        assert ("FMP_API_KEY" in field_names) is runs("finance")
         assert "DALTON_INVITE_EMAIL_DOMAIN" in field_names
         assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" not in field_names
 
@@ -2081,7 +2082,7 @@ class TestBatch2DeploymentCredentials:
         assert "DALTON_INVITE_EMAIL_DOMAIN" not in ef_names
         assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" in ef_names
         assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in ef_names
-        assert len(ef_names) == 74
+        assert len(ef_names) == (74 if runs("finance") else 73)
 
     def test_batch2_local_validators_and_apns_pem_check(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2647,39 +2648,40 @@ class TestBatch2DeploymentCredentials:
 
         client, _ = self._setup_batch2_env(monkeypatch, profile="core")
 
-        # 1. FMP: non-empty list ok, empty list invalid, 200 Limit Reach rate_limited, 401 invalid
-        self._patch_probe_http_client(
-            monkeypatch, response=httpx.Response(200, json=[{"symbol": "AAPL", "price": 190.0}])
-        )
-        r = client.post(
-            f"{ENDPOINT}/test",
-            json={"target": "fmp", "values": {"FMP_API_KEY": "test-fmp-probe-0001"}},
-        )
-        assert r.status_code == 200 and r.json()["ok"] is True
+        # 1. FMP (the finance pack's market-data bundle): non-empty list ok, empty list invalid, 200 Limit Reach rate_limited, 401 invalid
+        if runs("finance"):
+            self._patch_probe_http_client(
+                monkeypatch, response=httpx.Response(200, json=[{"symbol": "AAPL", "price": 190.0}])
+            )
+            r = client.post(
+                f"{ENDPOINT}/test",
+                json={"target": "fmp", "values": {"FMP_API_KEY": "test-fmp-probe-0001"}},
+            )
+            assert r.status_code == 200 and r.json()["ok"] is True
 
-        self._patch_probe_http_client(monkeypatch, response=httpx.Response(200, json=[]))
-        r = client.post(
-            f"{ENDPOINT}/test",
-            json={"target": "fmp", "values": {"FMP_API_KEY": "test-fmp-probe-0001"}},
-        )
-        assert r.json()["ok"] is False and r.json()["verdict"] == "invalid_credentials"
+            self._patch_probe_http_client(monkeypatch, response=httpx.Response(200, json=[]))
+            r = client.post(
+                f"{ENDPOINT}/test",
+                json={"target": "fmp", "values": {"FMP_API_KEY": "test-fmp-probe-0001"}},
+            )
+            assert r.json()["ok"] is False and r.json()["verdict"] == "invalid_credentials"
 
-        self._patch_probe_http_client(
-            monkeypatch,
-            response=httpx.Response(200, json={"Error Message": "Limit Reach. Please upgrade."}),
-        )
-        r = client.post(
-            f"{ENDPOINT}/test",
-            json={"target": "fmp", "values": {"FMP_API_KEY": "test-fmp-probe-0001"}},
-        )
-        assert r.json()["ok"] is False and r.json()["verdict"] == "rate_limited"
+            self._patch_probe_http_client(
+                monkeypatch,
+                response=httpx.Response(200, json={"Error Message": "Limit Reach. Please upgrade."}),
+            )
+            r = client.post(
+                f"{ENDPOINT}/test",
+                json={"target": "fmp", "values": {"FMP_API_KEY": "test-fmp-probe-0001"}},
+            )
+            assert r.json()["ok"] is False and r.json()["verdict"] == "rate_limited"
 
-        self._patch_probe_http_client(monkeypatch, response=httpx.Response(401, json={}))
-        r = client.post(
-            f"{ENDPOINT}/test",
-            json={"target": "fmp", "values": {"FMP_API_KEY": "test-fmp-probe-0001"}},
-        )
-        assert r.json()["ok"] is False and r.json()["verdict"] == "invalid_credentials"
+            self._patch_probe_http_client(monkeypatch, response=httpx.Response(401, json={}))
+            r = client.post(
+                f"{ENDPOINT}/test",
+                json={"target": "fmp", "values": {"FMP_API_KEY": "test-fmp-probe-0001"}},
+            )
+            assert r.json()["ok"] is False and r.json()["verdict"] == "invalid_credentials"
 
         # 2. Bocha: code == 200 ok, non-200 invalid, 429 rate_limited
         self._patch_probe_http_client(
@@ -7082,19 +7084,19 @@ class TestStep4cPrimeOwnerGating:
             cold_names = {f["name"] for f in cold_body["fields"]}
             assert "DEEPSEEK_API_KEY" not in cold_names
             assert "OPENAI_API_KEY" not in cold_names
-            assert "FMP_API_KEY" in cold_names
+            assert ("FMP_API_KEY" in cold_names) is runs("finance")
             assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in cold_names
             assert "DALTON_CAP_GOOGLE_CALENDAR" in cold_names
             assert "DALTON_FEISHU_APP_ID" in cold_names
 
             # Non-LLM PUT succeeds with 200; LLM PUT returns 503 team_model_catalog_unavailable.
-            r_put_fmp = client.put(
+            r_put_brand = client.put(
                 ENDPOINT,
                 headers={"Authorization": "Bearer local-jwt"},
-                json={"expected_revision": 3, "values": {"FMP_API_KEY": "fmp-cold-ok-0001"}},
+                json={"expected_revision": 3, "values": {"BRAND_NAME": "AcmeCold"}},
             )
-            assert r_put_fmp.status_code == 200
-            assert fake_db.rows["FMP_API_KEY"] == "fmp-cold-ok-0001"
+            assert r_put_brand.status_code == 200
+            assert fake_db.rows["BRAND_NAME"] == "AcmeCold"
 
             r_put_llm = client.put(
                 ENDPOINT,
@@ -7596,6 +7598,7 @@ class TestStep4cPrimeOwnerGating:
 class TestStep4gPluginAndWebProviderBlueprints:
     """Step 4g: Class c plugin deployment_blueprints and web_providers dynamic summarization."""
 
+    @pytest.mark.pack("finance")
     def test_plugin_deployment_blueprints_parsed_and_isolated_from_personal_vault(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -7666,6 +7669,7 @@ class TestStep4gPluginAndWebProviderBlueprints:
             ),
         )
 
+    @pytest.mark.pack("finance")
     def test_disabling_plugin_hides_fmp_and_sec_preserves_saved_read_and_probe_contract(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -8100,11 +8104,11 @@ class TestStep4gPluginAndWebProviderBlueprints:
             for non_web_key in (
                 "DALTON_GOOGLE_OAUTH_CLIENT_ID",
                 "SEC_USER_AGENT",
-                "FMP_API_KEY",
                 "SANDBOX_PROVIDER",
                 "BRAND_NAME",
             ):
                 assert non_web_key in names
+            assert ("FMP_API_KEY" in names) is runs("finance")
             assert body["search_routing"]["providers"] == {}
             assert any(
                 "web providers manifest" in rec.getMessage().lower()
@@ -8206,6 +8210,7 @@ class TestStep4gPluginAndWebProviderBlueprints:
         )
         assert t_resp.status_code == 422
 
+    @pytest.mark.pack("finance")
     def test_fmp_field_follows_agent_config_mcp_server_enabled_switches(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -8551,7 +8556,7 @@ class TestStep4gPluginAndWebProviderBlueprints:
         )
         assert spy.call_count == 1
         names = {s.name for s in specs}
-        assert "FMP_API_KEY" in names
+        assert ("FMP_API_KEY" in names) is runs("finance")
         assert "SEC_USER_AGENT" in names
 
         # Replacing the single entry point also drives owner filtering cleanly.
@@ -8607,7 +8612,9 @@ class TestStep4gPluginAndWebProviderBlueprints:
         assert resp.status_code == 200
         assert spy.call_count == 1
         by_name = {f["name"]: f for f in resp.json()["fields"]}
-        assert by_name["FMP_API_KEY"]["owner_enabled"] is True
+        assert ("FMP_API_KEY" in by_name) is runs("finance")
+        if runs("finance"):
+            assert by_name["FMP_API_KEY"]["owner_enabled"] is True
         assert by_name["SEC_USER_AGENT"]["owner_enabled"] is True
 
 

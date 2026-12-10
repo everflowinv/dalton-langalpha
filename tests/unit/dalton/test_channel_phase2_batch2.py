@@ -642,6 +642,7 @@ def test_render_process_crash_leaves_pending_and_10min_cleanup_marks_failed(
     asyncio.run(_run())
 
 
+@pytest.mark.pack("finance")
 def test_sync_publish_and_settle_survive_render_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
