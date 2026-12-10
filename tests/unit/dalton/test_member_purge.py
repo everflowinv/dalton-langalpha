@@ -798,6 +798,8 @@ async def test_full_three_step_purge_cleans_identity_and_preserves_all_content(
     skill_key = f"user-skills/{TARGET_ID}/abc.zip"
     db.personal_tables["user_skills"].append({"user_id": TARGET_ID, "archive_key": skill_key})
     db.personal_tables["user_skills"].append({"user_id": TARGET_ID, "archive_key": None})
+    db.personal_tables["user_subagents"].append({"user_id": TARGET_ID, "name": "custom-sa"})
+    db.personal_tables["mcp_description_jobs"].append({"user_id": TARGET_ID, "scope_key": f"user:{TARGET_ID}:srv:h"})
     db.personal_tables["user_plugins"].append({"user_id": TARGET_ID})
     db.personal_tables["dalton_user_settings"].append({"user_id": TARGET_ID})
     db.personal_tables["dalton_channel_identities"].append(
@@ -1817,3 +1819,42 @@ async def test_lease_running_out_while_a_write_waits_on_its_lock_rolls_it_back(
     assert db.preserved_tables["computers"][0]["is_primary"] is True
     assert all(c[0] != "remove_computer" for c in world.calls)
     assert db.removals[rid]["step"] == "purge_sandboxes"
+
+
+@pytest.mark.asyncio
+async def test_execute_purge_db_covers_user_subagents_and_mcp_description_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expired-member DB purge deletes per-user rows in ``user_subagents`` and ``mcp_description_jobs``."""
+    assert ("user_subagents", "user_id") in purge_sql._PERSONAL_IDENTITY_AND_CONFIG_TABLES_IN_ORDER
+    assert ("mcp_description_jobs", "user_id") in purge_sql._PERSONAL_IDENTITY_AND_CONFIG_TABLES_IN_ORDER
+
+    db = FakePurgeDB()
+    _wire_db(monkeypatch, db)
+    db.add_user(TARGET_ID, SHARED_EMAIL)
+
+    other_uid = "99999999-ffff-4999-8999-999999999999"
+    db.personal_tables["user_subagents"].extend(
+        [
+            {"user_id": TARGET_ID, "name": "target-custom"},
+            {"user_id": other_uid, "name": "other-custom"},
+        ]
+    )
+    db.personal_tables["mcp_description_jobs"].extend(
+        [
+            {"user_id": TARGET_ID, "scope_key": f"user:{TARGET_ID}:srv:1"},
+            {"user_id": other_uid, "scope_key": f"user:{other_uid}:srv:1"},
+            {"user_id": None, "scope_key": "brokerage:shared:default"},
+        ]
+    )
+
+    async with purge_sql.get_db_connection() as conn:
+        await purge_sql.execute_purge_db_in_tx(conn, target_user_id=TARGET_ID)
+
+    assert "DELETE FROM user_subagents WHERE user_id = %s" in db.executed_sqls
+    assert "DELETE FROM mcp_description_jobs WHERE user_id = %s" in db.executed_sqls
+    assert db.personal_tables["user_subagents"] == [{"user_id": other_uid, "name": "other-custom"}]
+    assert db.personal_tables["mcp_description_jobs"] == [
+        {"user_id": other_uid, "scope_key": f"user:{other_uid}:srv:1"},
+        {"user_id": None, "scope_key": "brokerage:shared:default"},
+    ]

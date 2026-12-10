@@ -384,18 +384,18 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     baseline_total = sum(len(inv[c]) for c in categories)  # lane 467 dropped DALTON_SEC_USER_AGENT
     assert baseline_total == 461, f"Expected 461 baseline env keys across A/B/C/D, got {baseline_total}"
 
-    # §1.7 incremental ledger: 29 standalone A6 + 173 ops C3 (+3 incremental-backup deploy keys, lane 174) + 57 src/gateway/plugin additions (+6 MCP gateway lane 187, +3 Whisper tuning & +4 alias-scan fallback keys lane 236, +2 Discord history gateway lane 277) = 261; +3 host-daemon restart deploy keys (lane 330); +2 long-task wait deploy keys (lane 366)
+    # §1.7 incremental ledger: 29 standalone A6 + 180 ops C3 (lane 484 dropped 4 keys from deleted usage_collector_switch.sh / generate_minio_inline_fixture.sh) + 63 src/gateway/plugin additions = 272
     assert len(inv["1_7_2_a6"]) == 29, f"Expected 29 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
-    assert len(inv["1_7_2_c3"]) == 184, f"Expected 184 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
+    assert len(inv["1_7_2_c3"]) == 180, f"Expected 180 §1.7.2 C3 keys, got {len(inv['1_7_2_c3'])}"
     assert len(inv["1_7_3"]) == 63, f"Expected 63 §1.7.3 src/gateway/plugin keys, got {len(inv['1_7_3'])}"
     assert inv["1_7_2_a6"] & inv["1_7_2_c3"] == set()
     assert (inv["1_7_2_a6"] | inv["1_7_2_c3"]) & inv["1_7_3"] == set()
-    assert len(inv["1_7"]) == 276, f"Expected 276 §1.7 archived keys, got {len(inv['1_7'])}"
+    assert len(inv["1_7"]) == 272, f"Expected 272 §1.7 archived keys, got {len(inv['1_7'])}"
 
     baseline_all = inv["A"] | inv["B"] | inv["C"] | inv["D"]
     overlap_17 = baseline_all & inv["1_7"]
     assert overlap_17 == set(), f"§1.7 overlaps §1.2-§1.5 baseline: {sorted(overlap_17)}"
-    assert len(baseline_all | inv["1_7"]) == 737
+    assert len(baseline_all | inv["1_7"]) == 733
 
     b1_catalog_names = {spec.name for spec in BATCH1_FIELD_SPECS}
     assert len(b1_catalog_names) == 10

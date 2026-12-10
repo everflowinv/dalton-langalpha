@@ -8,13 +8,11 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
-import psycopg
 import pytest
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from harness.config.agent import CredentialSource
-from scripts.dalton.ops import automation_thread_models
 from src.dalton.services import automation_thread_model
 from src.server.database import automation as auto_db
 from src.server.database import automation_executions as exec_db
@@ -801,65 +799,6 @@ async def test_query_exception_logs_warning_and_falls_back_cleanly(caplog):
         if rec.levelno == logging.WARNING and rec.name == automation_thread_model.logger.name
     ]
     assert len(warnings) == 1
-
-
-def test_ops_script_restricts_to_in_execution_notification_turns_and_metadata_first_turn():
-    """Ops script filters out post-completion and user turns and avoids conversation_response_id."""
-    fake_cur = MagicMock()
-    fake_cur.__enter__ = MagicMock(return_value=fake_cur)
-    fake_cur.__exit__ = MagicMock(return_value=False)
-    fake_cur.fetchone.return_value = {"skipped_count": 2}
-    fake_cur.fetchall.return_value = [
-        {
-            "thread_id": _THREAD,
-            "execution_id": _EXEC_1,
-            "automation_id": _AUTO_ID,
-            "automation_name": "AlphaEngine 机构会议增量整理入库",
-            "automation_deleted": True,
-            "automation_deleted_at": "2026-11-18T02:00:00Z",
-            "execution_status": "completed",
-            "execution_completed_at": "2026-11-18T01:20:00Z",
-            "thread_strategy": "new",
-            "automation_llm_model": "gpt-6.1-sol-oauth",
-            "thread_llm_model": None,
-            "first_turn_index": 0,
-            "first_model": "gpt-6.1-sol-oauth",
-            "first_turn_at": "2026-11-18T01:00:00Z",
-            "later_turn_index": 1,
-            "later_query_type": "system",
-            "later_model": "claude-opus-5-5-oauth",
-            "later_turn_at": "2026-11-18T01:10:00Z",
-        }
-    ]
-    fake_conn = create_autospec(psycopg.Connection, instance=True)
-    fake_conn.cursor.return_value = fake_cur
-
-    result = automation_thread_models.fetch_model_audit(days=7, conn=fake_conn)
-    assert result.skipped_missing_first_model == 2
-    assert len(result.mismatches) == 1
-
-    assert fake_cur.execute.call_args_list[0].args == (
-        automation_thread_models.READ_ONLY_SQL,
-    )
-    skip_sql, skip_params = fake_cur.execute.call_args_list[1].args
-    assert "e.conversation_response_id" not in skip_sql
-    assert "ft.first_model IS NULL" in skip_sql
-    assert skip_params == {"days": 7}
-
-    mismatch_sql, mismatch_params = fake_cur.execute.call_args_list[2].args
-    assert "e.conversation_response_id" not in mismatch_sql
-    assert "r.metadata->>'automation_execution_id' = e.automation_execution_id::text" in mismatch_sql
-    assert "q.metadata->'origin'->>'type' = 'automation'" in mismatch_sql
-    assert "q.type IN ('system', 'wakeup', 'market_target')" in mismatch_sql
-    assert "wt.later_turn_at <= eb.execution_completed_at" in mismatch_sql
-    assert "a.deleted_at IS NOT NULL" in mismatch_sql
-    assert mismatch_params == {"days": 7}
-
-    report = automation_thread_models.format_report(result, days=7)
-    assert "Skipped executions with missing first-turn llm_model: 2" in report
-    assert "[SOFT-DELETED]" in report
-    assert "gpt-6.1-sol-oauth" in report
-    assert "claude-opus-5-5-oauth" in report
 
 
 @pytest.mark.asyncio

@@ -1080,7 +1080,17 @@ async def test_third_party_plugin_appears_in_sources_list_with_default_off(
         await rt.shutdown()
 
     # 8b. Backend local discovery also lists the third-party plugin with default OFF
-    discovered = rsa.discover_local_research_sources(profile=DeploymentProfile.EVERFLOW, environ=env)
+    real_read_overrides = rsa.read_research_source_overrides
+    monkeypatch.setattr(
+        rsa,
+        "read_research_source_overrides",
+        create_autospec(real_read_overrides, return_value=(0, {}, None)),
+    )
+    _rev, discovered = await rsa.list_research_sources_with_overrides(
+        profile=DeploymentProfile.EVERFLOW,
+        environ=env,
+        fetch_live=False,
+    )
     disc_by_id = {s.source_id: s for s in discovered}
     assert "acme-notes" in disc_by_id
     assert disc_by_id["acme-notes"].default_external_readable is False
@@ -2552,9 +2562,13 @@ async def test_write_overrides_aborts_on_decrypt_failure_and_office_copy_mention
     # 1. Item 5: Office source copy (declared on OfficeConnector) mentions creating/deleting calendar events in ZH & EN
     assert not hasattr(rsa, "_SHIPPED_SOURCES")
     assert not hasattr(rsa, "_SHIPPED_BY_ID")
-    everflow_sources = {
-        s.source_id: s
-        for s in rsa.discover_local_research_sources(
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            rsa,
+            "read_research_source_overrides",
+            create_autospec(rsa.read_research_source_overrides, return_value=(0, {}, None)),
+        )
+        _rev, everflow_list = await rsa.list_research_sources_with_overrides(
             profile=DeploymentProfile.EVERFLOW,
             environ={
                 "DALTON_ENABLED": "true",
@@ -2563,8 +2577,9 @@ async def test_write_overrides_aborts_on_decrypt_failure_and_office_copy_mention
                 "DALTON_BATCH4_CONNECTORS_ENABLED": "true",
                 "DALTON_BRIDGE_MCP_MODE": "forward_migrated",
             },
+            fetch_live=False,
         )
-    }
+    everflow_sources = {s.source_id: s for s in everflow_list}
     office_meta = everflow_sources["office"]
     assert "打开后同时包含日历的新增和删除" in office_meta.description_zh
     assert "creating and deleting calendar events" in office_meta.description_en.lower()
@@ -2654,9 +2669,16 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
         "DALTON_RESEARCH_HOST_URL": "http://127.0.0.1:8951",
         "DALTON_EXTRA_PLUGINS_DIR": "",
     }
-    core_sources = rsa.discover_local_research_sources(
+    real_read_overrides = rsa.read_research_source_overrides
+    monkeypatch.setattr(
+        rsa,
+        "read_research_source_overrides",
+        create_autospec(real_read_overrides, return_value=(0, {}, None)),
+    )
+    _rev, core_sources = await rsa.list_research_sources_with_overrides(
         profile=DeploymentProfile.CORE,
         environ=core_env_wiki_on,
+        fetch_live=False,
     )
     assert [s.source_id for s in core_sources] == ["company-wiki"]
     assert core_sources[0].default_external_readable is False
@@ -2667,13 +2689,12 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
         **core_env_wiki_on,
         "DALTON_CAP_COMPANY_WIKI": "false",
     }
-    assert (
-        rsa.discover_local_research_sources(
-            profile=DeploymentProfile.CORE,
-            environ=core_env_wiki_off,
-        )
-        == []
+    _rev, core_sources_off = await rsa.list_research_sources_with_overrides(
+        profile=DeploymentProfile.CORE,
+        environ=core_env_wiki_off,
+        fetch_live=False,
     )
+    assert core_sources_off == []
 
     # Also when host_connectors directory is absent on disk, Everflow profile lists only core company-wiki
     real_default_rt_dir = rsa._default_extra_connector_runtime_dir
@@ -2682,7 +2703,7 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
         "_default_extra_connector_runtime_dir",
         create_autospec(real_default_rt_dir, return_value=None),
     )
-    no_runtime_sources = rsa.discover_local_research_sources(
+    _rev, no_runtime_sources = await rsa.list_research_sources_with_overrides(
         profile=DeploymentProfile.EVERFLOW,
         environ={
             "DALTON_ENABLED": "true",
@@ -2690,6 +2711,7 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
             "DALTON_PROFILE": "everflow",
             "DALTON_EXTRA_PLUGINS_DIR": "",
         },
+        fetch_live=False,
     )
     assert [s.source_id for s in no_runtime_sources] == ["company-wiki"]
     monkeypatch.setattr(rsa, "_default_extra_connector_runtime_dir", real_default_rt_dir)
@@ -2705,9 +2727,10 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
         "DALTON_BRIDGE_MCP_MODE": "forward_migrated",
         "DALTON_EXTRA_PLUGINS_DIR": "",
     }
-    ef_sources = rsa.discover_local_research_sources(
+    _rev, ef_sources = await rsa.list_research_sources_with_overrides(
         profile=DeploymentProfile.EVERFLOW,
         environ=everflow_env,
+        fetch_live=False,
     )
     expected_ef_defaults = {
         "company-wiki": ("dalton_company_wiki", False),
@@ -2734,7 +2757,7 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
         assert item.description_zh and item.description_en
 
     # Including Everflow extra_plugins adds wechat-mp with bilingual copy and default True
-    ef_with_plugins = rsa.discover_local_research_sources(
+    _rev, ef_with_plugins = await rsa.list_research_sources_with_overrides(
         profile=DeploymentProfile.EVERFLOW,
         environ={
             **everflow_env,
@@ -2743,6 +2766,7 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
             ),
             "DALTON_PLUGIN_WECHAT_MP_ENABLED": "true",
         },
+        fetch_live=False,
     )
     ef_plug_by_id = {s.source_id: s for s in ef_with_plugins}
     assert "wechat-mp" in ef_plug_by_id
@@ -2817,17 +2841,16 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
         "    registry.register_connector(PartnerFeedConnector())\n",
         encoding="utf-8",
     )
-    tp_sources = {
-        s.source_id: s
-        for s in rsa.discover_local_research_sources(
-            profile=DeploymentProfile.CORE,
-            environ={
-                **core_env_wiki_on,
-                "DALTON_EXTRA_PLUGINS_DIR": str(third_party_root),
-                "DALTON_PLUGIN_PARTNER_FEED_ENABLED": "true",
-            },
-        )
-    }
+    _rev, tp_list = await rsa.list_research_sources_with_overrides(
+        profile=DeploymentProfile.CORE,
+        environ={
+            **core_env_wiki_on,
+            "DALTON_EXTRA_PLUGINS_DIR": str(third_party_root),
+            "DALTON_PLUGIN_PARTNER_FEED_ENABLED": "true",
+        },
+        fetch_live=False,
+    )
+    tp_sources = {s.source_id: s for s in tp_list}
     assert set(tp_sources.keys()) == {"company-wiki", "partner-feed"}
     pf = tp_sources["partner-feed"]
     assert pf.default_external_readable is True
@@ -2891,7 +2914,7 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
     monkeypatch.setattr(
         rsa,
         "read_research_source_overrides",
-        create_autospec(rsa.read_research_source_overrides, return_value=(1, {}, None)),
+        create_autospec(real_read_overrides, return_value=(1, {}, None)),
     )
 
     _rev, settings_sources = await rsa.list_research_sources_with_overrides(profile=DeploymentProfile.CORE)
@@ -2988,7 +3011,13 @@ async def test_discord_history_hidden_for_external_users_without_changing_settin
     rsa.get_backend_external_access_cache().update_overrides({})
 
     # 1. Settings page 12 commercial sources list stays unchanged (no discord-history entry)
-    ef_sources = rsa.discover_local_research_sources(
+    real_read_overrides = rsa.read_research_source_overrides
+    monkeypatch.setattr(
+        rsa,
+        "read_research_source_overrides",
+        create_autospec(real_read_overrides, return_value=(0, {}, None)),
+    )
+    _rev, ef_sources = await rsa.list_research_sources_with_overrides(
         profile=DeploymentProfile.EVERFLOW,
         environ={
             "DALTON_ENABLED": "true",
@@ -3000,6 +3029,7 @@ async def test_discord_history_hidden_for_external_users_without_changing_settin
             "DALTON_BRIDGE_MCP_MODE": "forward_migrated",
             "DALTON_EXTRA_PLUGINS_DIR": "",
         },
+        fetch_live=False,
     )
     ef_ids = {s.source_id for s in ef_sources}
     assert len(ef_ids) == 12

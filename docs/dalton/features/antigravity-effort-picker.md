@@ -35,7 +35,7 @@
   - **新用户引导（Onboarding）**：仅按系列展示推荐模型且不出现强度选择器，提交时保存带后缀 ID（主模型 `gemini-4-neon-high-oauth`，后台模型 `gemini-4-hydrogen-low-oauth`）；详见 [external-onboarding.md](./external-onboarding.md)。
 - **对话内切模型工具（`switch_thread_model`，`src/dalton/tools/thread_model_tools.py`）**：仅支持用户本轮明确要求时调用，参数仅接收单个 `model`（模型 ID 或精确显示名），**不接收独立的 `reasoning_effort` 参数，也不自动把裸系列名展开为默认强度**；若用户只说系列名（如 `Gemini 4 Neon`），工具说明要求先确认具体强度档位后再传入对应带后缀模型 ID。
 
-## 3. 定时任务思考强度（`d042`）与 Opus 回填脚本
+## 3. 定时任务思考强度（`d042`）
 
 - **表结构与写入规则（迁移 `d042_automation_reasoning_effort.py`）**：
   - `automations` 新增可空列 `reasoning_effort VARCHAR(16)`，校验约束限定为 `NULL` 或 `('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')`。
@@ -43,27 +43,10 @@
   - **Antigravity 带后缀任务列值固定存 `NULL`**：强度已由带后缀 `llm_model` 锁档，避免双字段矛盾；把已有任务从其他模型切到内置 Antigravity 模型而未传 `reasoning_effort` 时，服务端自动清空旧值。
 - **执行与续跑继承（`automation_executor.py`、`automation_thread_model.py`）**：
   - 定时任务首轮执行在 `conversation_responses.metadata` 写入任务级强度配置，后续续跑、关联唤醒（经 `wakeups.created_by_run_id` 精确定位源执行，避免同对话多任务串台）、重试及订阅失败回退到备用模型时一致继承该强度（多档备用模型按自身阶梯裁剪，单档 Antigravity 模型保持自身档位）。
-- **存量 Opus 定时任务一次性回填脚本（`scripts/dalton/ops/backfill_opus_automation_effort.py`）**：
-  - **严格限定范围**：仅处理未删除（`deleted_at IS NULL`）、`llm_model` 严格等于 `claude-opus-5-5-oauth` 或 `claude-opus-5-5`、未被用户同名自定义模型遮蔽、`reasoning_effort IS NULL` 且 `audit_history` 中没有未回滚的 `backfill_opus_medium` 记录的任务（不处理 `llm_model IS NULL` 的账户默认任务，也不重复覆盖已被用户清空的任务）。
-  - **用法**：
-    ```bash
-    # 1. 只读预演并导出计划清单（权限 0600）
-    .venv/bin/python scripts/dalton/ops/backfill_opus_automation_effort.py \
-      --dry-run --out var/dalton/operator-records/opus-effort-plan.json
-
-    # 2. 按确认后的清单单事务写入（写前落盘归档至 var/dalton/operator-records/opus-effort-backfill-<batch_id>.json）
-    .venv/bin/python scripts/dalton/ops/backfill_opus_automation_effort.py \
-      --apply --plan var/dalton/operator-records/opus-effort-plan.json
-
-    # 3. 按批次号安全回退（跳过回填后已被用户二次修改的行）
-    .venv/bin/python scripts/dalton/ops/backfill_opus_automation_effort.py \
-      --rollback <batch_id>
-    ```
 - **`d042` 降级与恢复规程**：将数据库从 `d042` 降级回 `d041` 会执行 `DROP COLUMN reasoning_effort`，影响所有显式设置过思考强度的自动化任务。降级前按顺序操作：
-  1. 若已执行过 Opus 回填脚本且需撤销，先按上文 `--rollback <batch_id>` 回退回填值；
-  2. 全量停写并完成备份后，从数据库导出所有 `reasoning_effort IS NOT NULL` 的任务记录（至少包含 `automation_id`、`config_version`、`llm_model`、`reasoning_effort`）保存到 `var/dalton/operator-records/d042-downgrade-export-<UTC时间戳>.json`（权限 `0600`）；
-  3. 保留宿主机 `src/dalton/migrations/versions/d042_automation_reasoning_effort.py` 迁移文件，在维护容器中执行 `uv run alembic -c src/dalton/alembic.ini downgrade d041` 并核对 `alembic_version_dalton = d041`，再复位宿主机代码；
-  4. 后续重新升级至 `d042` 后，逐条核对导出记录中的 `llm_model` 与 `config_version`，仅对降级期间模型与版本均未变动的任务写回原 `reasoning_effort`（降级期间被编辑过的任务保持 `NULL`，避免套用过时强度）。
+  1. 全量停写并完成备份后，从数据库导出所有 `reasoning_effort IS NOT NULL` 的任务记录（至少包含 `automation_id`、`config_version`、`llm_model`、`reasoning_effort`）保存到 `var/dalton/operator-records/d042-downgrade-export-<UTC时间戳>.json`（权限 `0600`）；
+  2. 保留宿主机 `src/dalton/migrations/versions/d042_automation_reasoning_effort.py` 迁移文件，在维护容器中执行 `uv run alembic -c src/dalton/alembic.ini downgrade d041` 并核对 `alembic_version_dalton = d041`，再复位宿主机代码；
+  3. 后续重新升级至 `d042` 后，逐条核对导出记录中的 `llm_model` 与 `config_version`，仅对降级期间模型与版本均未变动的任务写回原 `reasoning_effort`（降级期间被编辑过的任务保持 `NULL`，避免套用过时强度）。
 
 ## 4. 厂商级额度冷却
 

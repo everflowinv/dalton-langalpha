@@ -67,7 +67,7 @@ def _parse_url_fields(
     }
 
 
-def _build_dsn(
+def build_pg_dsn(
     *,
     host: str,
     port: str,
@@ -158,7 +158,7 @@ def resolve_pg_config(
         db_user = (em.get("DB_USER") or "").strip() or "postgres"
         db_password = em["DB_PASSWORD"] if "DB_PASSWORD" in em else "postgres"
         db_sslmode = (em.get("DB_SSLMODE") or "").strip() or eff_default_sslmode
-        dsn = _build_dsn(
+        dsn = build_pg_dsn(
             host=db_host,
             port=db_port,
             dbname=db_name,
@@ -218,7 +218,7 @@ def resolve_pg_config(
         }
 
     db_password = em["DB_PASSWORD"] if "DB_PASSWORD" in em else "postgres"
-    dsn = _build_dsn(
+    dsn = build_pg_dsn(
         host=default_host,
         port="5432",
         dbname="postgres",
