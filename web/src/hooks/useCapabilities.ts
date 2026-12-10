@@ -95,7 +95,15 @@ export interface CapabilitiesApiResponse {
   artifact_comments?: boolean;
   /** Whether completed-run delivery failures can be dismissed on the server. */
   delivery_dismiss_supported?: boolean;
+  /** The skill the chat's market-watch toggle sends (`null`: none is on). */
+  market_watch_skill?: string | null;
 }
+
+/** The deployment switches saved beside the capability list. */
+type SavedSwitches = Pick<
+  CapabilitiesApiResponse,
+  'ticker_logos' | 'market_enabled' | 'artifact_comments' | 'delivery_dismiss_supported' | 'market_watch_skill'
+>;
 
 export async function fetchDaltonCapabilities(): Promise<CapabilitiesApiResponse> {
   const { data } = await api.get<CapabilitiesApiResponse>('/api/v1/dalton/capabilities');
@@ -125,13 +133,14 @@ const CACHE_POINTER_KEY = 'dalton.capabilities.last';
 const cacheEntryKey = (fingerprint: string) => `dalton.capabilities.${fingerprint}`;
 
 /**
- * Only the capability set is saved: profile and brand come from brand.ts or this
- * session's server answer, so a saved entry from another deployment on the same
- * origin never changes the deployment form.
+ * The capability set and the deployment switches are saved: profile and brand come
+ * from brand.ts or this session's server answer, so a saved entry from another
+ * deployment on the same origin never changes the deployment form.
  */
 interface SavedCapabilities {
   capabilities: CapabilityId[];
   fingerprint: string;
+  switches?: SavedSwitches;
 }
 
 let savedCapabilities: SavedCapabilities | null | undefined;
@@ -144,14 +153,18 @@ function readSavedCapabilities(): SavedCapabilities | null {
     const raw = fingerprint ? window.localStorage.getItem(cacheEntryKey(fingerprint)) : null;
     const parsed: unknown = raw ? JSON.parse(raw) : null;
     if (parsed && typeof parsed === 'object') {
-      const { capabilities, fingerprint: savedFingerprint } = parsed as Record<string, unknown>;
+      const { capabilities, fingerprint: savedFingerprint, switches } = parsed as Record<string, unknown>;
       if (
         fingerprint &&
         savedFingerprint === fingerprint &&
         Array.isArray(capabilities) &&
         capabilities.every((cap) => typeof cap === 'string')
       ) {
-        found = { capabilities: capabilities as CapabilityId[], fingerprint };
+        found = {
+          capabilities: capabilities as CapabilityId[],
+          fingerprint,
+          switches: switches && typeof switches === 'object' ? (switches as SavedSwitches) : undefined,
+        };
       }
     }
   } catch {
@@ -164,7 +177,17 @@ function readSavedCapabilities(): SavedCapabilities | null {
 function saveCapabilities(data: CapabilitiesApiResponse): void {
   const fingerprint = data.fingerprint;
   if (!fingerprint || !Array.isArray(data.capabilities)) return;
-  const entry: SavedCapabilities = { capabilities: data.capabilities, fingerprint };
+  const entry: SavedCapabilities = {
+    capabilities: data.capabilities,
+    fingerprint,
+    switches: {
+      ticker_logos: data.ticker_logos,
+      market_enabled: data.market_enabled,
+      artifact_comments: data.artifact_comments,
+      delivery_dismiss_supported: data.delivery_dismiss_supported,
+      market_watch_skill: data.market_watch_skill,
+    },
+  };
   savedCapabilities = entry;
   try {
     const previous = window.localStorage.getItem(CACHE_POINTER_KEY);
@@ -204,6 +227,11 @@ export interface UseCapabilitiesResult {
   /** Whether the server supports dismissing completed runs whose delivery failed. */
   deliveryDismissSupported?: boolean;
   /**
+   * The skill the market-watch toggle sends: the server's `market_watch_skill`,
+   * `null` when it names none, `undefined` while nothing is known.
+   */
+  marketWatchSkill?: string | null;
+  /**
    * True while the first request is in flight with nothing saved to show
    * (`status === 'loading'`), so views can hold a placeholder rather than
    * flash capability-gated cards in or out.
@@ -242,8 +270,8 @@ export function useCapabilities(options: { enabled?: boolean } = {}): UseCapabil
   );
 
   const saved = upstream ? null : readSavedCapabilities();
-  // The saved set only stands in for the capability list; everything else below
-  // reads this session's answer or the build values, as before.
+  // The saved entry stands in for the capability list and the deployment switches;
+  // profile and brand read this session's answer or the build values.
   const knownCapabilities: readonly CapabilityId[] | undefined =
     query.data?.capabilities ?? saved?.capabilities;
 
@@ -276,18 +304,15 @@ export function useCapabilities(options: { enabled?: boolean } = {}): UseCapabil
     setRuntimeBrandName(serverBrandName);
     syncDocumentTitle(serverBrandName);
   }, [isLoaded, serverBrandName]);
-  const tickerLogosEnabled = isLoaded
-    ? query.data.ticker_logos === true
-    : !isCoreProfileBuild;
-  const marketEnabled = isLoaded ? query.data.market_enabled !== false : true;
-  // Off until the deployment says so in a Core build; Everflow ships it on.
-  const artifactCommentsEnabled = isLoaded
-    ? query.data.artifact_comments !== false
-    : !isCoreProfileBuild;
-  // Only offer delivery-failure dismiss when the server confirms support (or Everflow default).
-  const deliveryDismissSupported = isLoaded
-    ? query.data.delivery_dismiss_supported === true
-    : !isCoreProfileBuild;
+  // This session's answer, else the last one saved; with neither, each switch takes
+  // the value its absent field means in the server's answer.
+  const switches: SavedSwitches = query.data ?? saved?.switches ?? {};
+  // An upstream build has no Dalton answer and keeps its logos on.
+  const tickerLogosEnabled = upstream || switches.ticker_logos === true;
+  const marketEnabled = switches.market_enabled !== false;
+  const artifactCommentsEnabled = switches.artifact_comments !== false;
+  const deliveryDismissSupported = switches.delivery_dismiss_supported === true;
+  const marketWatchSkill = query.data || saved?.switches ? switches.market_watch_skill : undefined;
 
   const hasCapability = useMemo(
     () => (required: CapabilityRequirement) => hasRequiredCapability(capabilities, required),
@@ -321,6 +346,7 @@ export function useCapabilities(options: { enabled?: boolean } = {}): UseCapabil
     marketEnabled,
     artifactCommentsEnabled,
     deliveryDismissSupported,
+    marketWatchSkill,
     isLoading,
     isLoaded,
     isCoreBuild: isCoreProfileBuild,

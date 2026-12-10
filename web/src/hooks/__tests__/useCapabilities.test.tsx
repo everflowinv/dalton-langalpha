@@ -147,7 +147,7 @@ describe('useCapabilities build-time initial state and server authority', () => 
     });
   });
 
-  it('defaults tickerLogosEnabled by build profile before load and follows server ticker_logos after load', async () => {
+  it('keeps tickerLogosEnabled off before load in every build and follows server ticker_logos after load', async () => {
     // 1. Core build: false before load, follows server true once loaded.
     vi.stubEnv('VITE_DALTON_PROFILE', 'core');
     vi.stubEnv('VITE_BRAND_NAME', '');
@@ -184,7 +184,7 @@ describe('useCapabilities build-time initial state and server authority', () => 
     });
     coreView.unmount();
 
-    // 2. Everflow build: true before load, follows server value (false when false or omitted) once loaded.
+    // 2. Everflow build: off before load too (no guess from the build), then follows the server.
     vi.stubEnv('VITE_DALTON_PROFILE', 'everflow');
     vi.stubEnv('VITE_BRAND_NAME', 'Everflow');
     vi.stubEnv('VITE_BRAND_MARK', 'everflow');
@@ -206,17 +206,17 @@ describe('useCapabilities build-time initial state and server authority', () => 
     }
 
     render(<EfProbe />, { wrapper: createWrapper() });
-    expect(screen.getByTestId('ticker-logos')).toHaveTextContent('true');
+    expect(screen.getByTestId('ticker-logos')).toHaveTextContent('false');
 
     resolveEverflow({
       data: {
         profile: 'everflow',
         capabilities: [],
-        ticker_logos: false,
+        ticker_logos: true,
       },
     });
     await waitFor(() => {
-      expect(screen.getByTestId('ticker-logos')).toHaveTextContent('false');
+      expect(screen.getByTestId('ticker-logos')).toHaveTextContent('true');
     });
   });
 
@@ -390,7 +390,69 @@ describe('useCapabilities status, capabilityState and saved answer', () => {
     expect(JSON.parse(window.localStorage.getItem('dalton.capabilities.fpA') ?? '{}')).toEqual({
       capabilities: ['transcription'],
       fingerprint: 'fpA',
+      switches: {},
     });
+  });
+
+  it('uses the saved deployment switches before the server answers, and the absent-field values with nothing saved', async () => {
+    vi.stubEnv('VITE_DALTON_UI', 'true');
+    vi.stubEnv('VITE_DALTON_PROFILE', 'core');
+    vi.resetModules();
+    mockApiGet.mockImplementation(() => new Promise(() => {}) as ReturnType<typeof api.get>);
+    const { useCapabilities } = await import('../useCapabilities');
+
+    function SwitchProbe() {
+      const caps = useCapabilities();
+      return (
+        <span data-testid="switches">
+          {JSON.stringify([
+            caps.tickerLogosEnabled,
+            caps.marketEnabled,
+            caps.artifactCommentsEnabled,
+            caps.deliveryDismissSupported,
+            caps.marketWatchSkill ?? 'unknown',
+          ])}
+        </span>
+      );
+    }
+
+    const first = render(<SwitchProbe />, { wrapper: createWrapper() });
+    expect(screen.getByTestId('switches')).toHaveTextContent('[false,true,true,false,"unknown"]');
+    first.unmount();
+
+    window.localStorage.setItem('dalton.capabilities.last', 'fpS');
+    window.localStorage.setItem(
+      'dalton.capabilities.fpS',
+      JSON.stringify({
+        capabilities: [],
+        fingerprint: 'fpS',
+        switches: {
+          ticker_logos: true,
+          market_enabled: false,
+          artifact_comments: false,
+          delivery_dismiss_supported: true,
+          market_watch_skill: 'watch-skill',
+        },
+      }),
+    );
+    vi.resetModules();
+    const fresh = await import('../useCapabilities');
+    function SavedSwitchProbe() {
+      const caps = fresh.useCapabilities();
+      return (
+        <span data-testid="switches">
+          {JSON.stringify([
+            caps.tickerLogosEnabled,
+            caps.marketEnabled,
+            caps.artifactCommentsEnabled,
+            caps.deliveryDismissSupported,
+            caps.marketWatchSkill,
+          ])}
+        </span>
+      );
+    }
+    render(<SavedSwitchProbe />, { wrapper: createWrapper() });
+    expect(screen.getByTestId('switches')).toHaveTextContent('[true,false,false,true,"watch-skill"]');
   });
 
   it('uses the saved answer at once and keeps it when the refresh fails', async () => {
@@ -437,6 +499,18 @@ describe('useCapabilities status, capabilityState and saved answer', () => {
     expect(probe.current.has('data_jobs')).toBe(false);
     probe.current.retry();
     await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mockApiGet).not.toHaveBeenCalled();
+  });
+
+  it('keeps ticker logos on in an upstream build, which sends no request', async () => {
+    vi.stubEnv('VITE_DALTON_UI', 'false');
+    vi.resetModules();
+    const { useCapabilities } = await import('../useCapabilities');
+    function UpstreamProbe() {
+      return <span data-testid="ticker">{String(useCapabilities().tickerLogosEnabled)}</span>;
+    }
+    render(<UpstreamProbe />, { wrapper: createWrapper() });
+    expect(screen.getByTestId('ticker')).toHaveTextContent('true');
     expect(mockApiGet).not.toHaveBeenCalled();
   });
 

@@ -95,9 +95,9 @@ export default function MoreOptions({
   const reportProfileCatalog = useReportProfileCatalog(); // DALTON-HOOK(report-profiles)
   // DALTON-HOOK(report-delivery): gate report_profile configuration on channel_gateway capability
   const { hasCapability } = useCapabilities();
-  // DALTON-HOOK(dalton-notify): built-in dalton-* tasks and routed custom tasks manage delivery via Dalton notify settings
+  // DALTON-HOOK(dalton-notify): tasks the server puts in a built-in notify category, and routed custom tasks, manage delivery via Dalton notify settings
   const daltonNotifyManaged =
-    hasCapability('channel_gateway') && isDaltonNotifyManagedTask(form.name, automation);
+    hasCapability('channel_gateway') && isDaltonNotifyManagedTask(automation);
   const uid = useId();
   const MoreRows = triggerView(form.trigger_type)?.MoreRows;
   const ids = {

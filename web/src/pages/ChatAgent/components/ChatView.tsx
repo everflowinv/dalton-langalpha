@@ -262,7 +262,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
     ? null
     : (identity.status === 'ready' && !identity.isConfirming ? identity.tier : 'unknown');
   // DALTON-HOOK(workspace-share-entry): capabilities kept for skill gating (workspace sharing entry moved to sidebar menu)
-  const { hasCapability, capabilityState, isLoaded: capabilitiesLoaded } = useCapabilities();
+  const { marketWatchSkill } = useCapabilities();
   // DALTON-HOOK(colleague-dispatch): current user for thread ownership check
   const { user: currentUser } = useUser({ enabled: Boolean(workspaceId) });
 
@@ -986,15 +986,11 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
   }, [isCompacting, isLoading, handleStop, stableStopCompaction]);
 
   const [sendContext] = useState(createSendContext);
-  // DALTON-HOOK(skills-registry): send dalton-market-watch when upstream research skills are hidden
-  const marketWatchSkillName =
-    (isDaltonBuild || capabilitiesLoaded) && !hasCapability('upstream_research_skills')
-      ? 'dalton-market-watch'
-      : 'market-watch';
-  // DALTON-HOOK(skills-registry): while capabilities are unknown neither watch skill is picked, so no turn locks in the wrong one
-  const marketWatchSkillKnown = capabilityState('upstream_research_skills') !== 'unknown';
+  // DALTON-HOOK(skills-registry): send the watch skill the server names (`market_watch_skill`);
+  // until it is known the generic one goes, and the server swaps in the deployment's skill
+  const marketWatchSkillName = marketWatchSkill || 'market-watch';
   const pageSendParts = useStableHandler((marketWatch: boolean | null | undefined, present: Record<string, unknown>[]) =>
-    hostSendParts(!!marketWatch && marketWatchEnabled && marketWatchSkillKnown, present, sendContext.collect(), marketWatchSkillName));
+    hostSendParts(!!marketWatch && marketWatchEnabled, present, sendContext.collect(), marketWatchSkillName));
 
   // Wrapper: converts ChatInput's send into handleSendMessage(message,
   // additionalContext, attachmentMeta), the send itself the draft it gives back.
