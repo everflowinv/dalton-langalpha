@@ -220,7 +220,7 @@ def family_of(model_key: str | None) -> str:
     if "deepseek" in key:
         return "deepseek"
     if any(t in key for t in ("glm", "z-ai", "zhipu")):
-        return "zhipu-glm"
+        return "zai-glm"  # same name as src/dalton/llm/model_family.py
     if "qwen" in key:
         return "alibaba-qwen"
     if "kimi" in key or "moonshot" in key:

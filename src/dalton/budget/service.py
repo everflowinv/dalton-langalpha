@@ -17,6 +17,7 @@ from psycopg.rows import dict_row
 from src.config.env import USD_TO_CREDITS_RATE
 from src.dalton.database.budget import (
     _UNSET,
+    _conservative_pricing_floor_usd,
     acquire_budget_advisory_lock,
     delete_task_cap,
     fetch_budget_config,
@@ -116,17 +117,6 @@ def _is_subscription_model(
         ):
             return False
     return is_sub
-
-
-def _conservative_pricing_floor_usd() -> Decimal:
-    """Return the conservative USD floor retained when a cash call's pricing cannot be resolved."""
-    try:
-        floor = get_dalton_settings().budget.admission_floor_usd
-        if floor is not None and Decimal(str(floor)) > Decimal("0"):
-            return Decimal(str(floor)).quantize(Decimal("0.000001"))
-    except Exception:
-        pass
-    return Decimal("0.250000")
 
 
 def _call_pricing_failed(call: dict[str, Any], token_usage: dict[str, Any]) -> bool:
