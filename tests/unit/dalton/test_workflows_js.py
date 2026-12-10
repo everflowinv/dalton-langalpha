@@ -1643,6 +1643,13 @@ async def test_deep_report_only_revision_keeps_the_updated_model(tmp_path: Path)
     assert result["ok"] is True, result["incomplete"]
     assert result["model_file"] == final
     assert _evidence_models(host) == [final]
+    # The update branch ran: a missing candidate gets the generic manual follow-up, never the rebuild item.
+    kp_prompt = host.prompts[host.labels().index("知识层修订草案")]
+    assert (
+        "lessons（前瞻错判的原因）；`updates` 同时覆盖 models（按 .agents/skills/dalton-model/SKILL.md "
+        "登记新模型版本与关键输出单元格；若模型未产出可读的新模型文件则写“模型未更新”并在 `agenda_ops` 排入人工跟进待办）；"
+    ) in kp_prompt
+    assert "补建模型" not in kp_prompt
 
 
 @pytest.mark.asyncio
@@ -1676,6 +1683,78 @@ async def test_deep_without_model_path_never_resolves() -> None:
     assert "模型联动修订" not in host.labels()
     assert result["model_file"] is None
     assert result["model_status"] == "skipped_no_model"
+    assert result["ok"] is True, result["incomplete"]
+
+
+_DEEP_REPORT_DELIVERABLES = [
+    "./drafts/2026-10-28-deep-FY26Q3.md",
+    "./drafts/2026-10-28-deep-FY26Q3.md.language.json",
+    "./research/2026-10-28-deep-FY26Q3/reconcile.md",
+    "./research/2026-10-28-deep-FY26Q3/reconcile.md.language.json",
+    "./research/2026-10-28-deep-FY26Q3/reconcile.json",
+    "./research/2026-10-28-deep-FY26Q3/thesis-calibration.md",
+    "./research/2026-10-28-deep-FY26Q3/thesis-calibration.md.language.json",
+    "./research/2026-10-28-deep-FY26Q3/management-delta.md",
+    "./research/2026-10-28-deep-FY26Q3/management-delta.md.language.json",
+    "./research/2026-10-28-deep-FY26Q3/knowledge-revision.json",
+]
+
+
+def _verified_files(host: ScriptedHost) -> list[str]:
+    prompt = host.prompts[host.labels().index("产物核验")]
+    return [line[2:].strip() for line in prompt.splitlines() if line.startswith("- ")]
+
+
+@pytest.mark.asyncio
+async def test_deep_without_model_adds_one_rebuild_todo_and_keeps_the_report_artifacts() -> None:
+    """model_path=null: the knowledge revision gets exactly one extra agenda item to
+    rebuild the model with this quarter's actuals; the report artifacts are unchanged."""
+    params = {**DEEP_PARAMS, "ticker": "QZX", "model_path": None}
+    host = ScriptedHost(by_label={"审稿": REVISE, "复审 1": PASS})
+    result = await _run("earnings-deep-update", params, host)
+
+    kp_prompt = host.prompts[host.labels().index("知识层修订草案")]
+    assert (
+        "models 不登记（本工作区还没有本方模型），模型方面在 `agenda_ops` 中只追加一条待办 "
+        '`{"op": "append_item", "path": "/open_questions", "value": {"question": '
+        '"【模型】补建模型，含 FY26Q3 实际值", "why": "2026-10-28 财报深度链运行时没有本方模型", '
+        '"value": "medium", "urgency": "this_week", "origin": "analyst", "owner": "analyst", '
+        '"status": "open"}}`（data/agenda.json 已有同一季度的这条待办时沿用那一条、不再追加）'
+    ) in kp_prompt
+    assert kp_prompt.count("补建模型") == 1
+    assert "模型未更新" not in kp_prompt and "人工跟进待办" not in kp_prompt
+    assert _verified_files(host) == _DEEP_REPORT_DELIVERABLES
+    assert result["model_status"] == "skipped_no_model"
+    assert result["ok"] is True, result["incomplete"]
+
+
+@pytest.mark.asyncio
+async def test_deep_model_already_updated_to_the_quarter_skips_the_update() -> None:
+    """current_model_path (model already holds this quarter's actuals): no modeling
+    dispatch, the model is read-only material for reconciliation, no models registration."""
+    params = {
+        **DEEP_PARAMS,
+        "ticker": "QZX",
+        "model_path": None,
+        "current_model_path": "model/QZX-model-v02.xlsx",
+    }
+    host = ScriptedHost(by_label={"审稿": REVISE, "复审 1": PASS})
+    result = await _run("earnings-deep-update", params, host)
+
+    labels = host.labels()
+    assert "建模准备" not in labels and "模型联动修订" not in labels
+    assert result["model_status"] == "skipped_up_to_date"
+    assert result["model_file"] is None
+    calib_prompt = host.prompts[labels.index("校准与对账")]
+    assert "；本方模型 " in calib_prompt and "model/QZX-model-v02.xlsx（已含本季实际值，只读）" in calib_prompt
+    assert "model/QZX-model-v02.xlsx 已含本季实际值（只读）" in host.prompts[labels.index("八节点评")]
+    kp_prompt = host.prompts[labels.index("知识层修订草案")]
+    assert (
+        "跳过 models 登记与模型待办（本方模型 "
+    ) in kp_prompt
+    assert "model/QZX-model-v02.xlsx 已含 FY26Q3 实际值，本次跳过模型更新）" in kp_prompt
+    assert "补建模型" not in kp_prompt and "模型未更新" not in kp_prompt
+    assert _verified_files(host) == _DEEP_REPORT_DELIVERABLES
     assert result["ok"] is True, result["incomplete"]
 
 

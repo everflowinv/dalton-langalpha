@@ -9431,13 +9431,21 @@ const DRAFT_OUT = { ...OUT, required: ['files', 'summary', 'sha256'] }
 const normPath = (p) => _mNormPath(p, W)
 const hasArtifact = (list, target) => _mHasPath(list, target, W)
 
+// 模型已含本季实际值时，启动方 model_path 传 null、current_model_path 传当前模型：跳过模型更新，只读引用它写点评与对账。
+const currentModel =
+  !hasModelPath && typeof args.current_model_path === 'string' && args.current_model_path.trim()
+    ? normPath(args.current_model_path.trim())
+    : null
+
 phase('深度点评与模型')
 const [report, modelResult] = await parallel([
   () =>
     agent(
       `${base} 按 ${S}/templates/deep.md（首个二级标题为「## 摘要」，后接「业绩与指引」「投资逻辑的验证」「赔率与行动」「跟踪」、按需「附注」及文末「引用」，对账与校准的逐条表格留内部文件、不在正文展开；改判条件只在「跟踪」完整列一次，「赔率与行动」和「摘要」只写决定行动的那一个条件；成稿后通读全文，同一缺口、同一限定、同一改判条件只保留最合适的一处）与 ${S}/references/eight-sections.md${
         args.sector_overlay === 'hardware' ? ` 与 ${S}/references/hardware-overlay.md` : ''
-      } 写深度点评到 ${W}/drafts/${D}-deep-${Q}.md；价格反应用 python ${S}/scripts/price_reaction.py；卖方窗口为发布到发布后 3 个交易日。返回成稿路径与 sha256。`,
+      } 写深度点评到 ${W}/drafts/${D}-deep-${Q}.md；价格反应用 python ${S}/scripts/price_reaction.py；卖方窗口为发布到发布后 3 个交易日。${
+        currentModel ? `本方模型 ${currentModel} 已含本季实际值（只读）。` : ''
+      }返回成稿路径与 sha256。`,
       { agentType: 'general-purpose', label: '八节点评', phase: '深度点评与模型', schema: DRAFT_OUT }
     ),
   () =>
@@ -9477,6 +9485,14 @@ let remainingIssuesPath =
     ? (modelResult && modelResult.remaining_issues_path) || `${R}/model_dump/remaining-issues.md`
     : null
 const modelVerificationPath = args.model_path ? `${R}/model_dump/model-verification.json` : null
+if (currentModel) modelStatus = 'skipped_up_to_date'
+// models 登记与模型待办按三种情况写：更新支线跑了 / 没有模型 / 模型已含本季实际值。
+const modelsClause =
+  modelStatus === 'skipped_no_model'
+    ? `models 不登记（本工作区还没有本方模型），模型方面在 \`agenda_ops\` 中只追加一条待办 \`{"op": "append_item", "path": "/open_questions", "value": {"question": "【模型】补建模型，含 ${Q} 实际值", "why": "${D} 财报深度链运行时没有本方模型", "value": "medium", "urgency": "this_week", "origin": "analyst", "owner": "analyst", "status": "open"}}\`（data/agenda.json 已有同一季度的这条待办时沿用那一条、不再追加）`
+    : modelStatus === 'skipped_up_to_date'
+      ? `跳过 models 登记与模型待办（本方模型 ${currentModel} 已含 ${Q} 实际值，本次跳过模型更新）`
+      : `\`updates\` 同时覆盖 models（按 .agents/skills/dalton-model/SKILL.md 登记新模型版本与关键输出单元格；若模型未产出可读的新模型文件则写“模型未更新”并在 \`agenda_ops\` 排入人工跟进待办）`
 
 // 第 1 轮语言审查：八节点评写完之后、校准与第一次独立审稿之前（改稿会换哈希，必须先改再送审）。
 const reportPath = `${W}/drafts/${D}-deep-${Q}.md`
@@ -9504,7 +9520,7 @@ const calib =
 3) 更新指引兑现记录：本季实际 vs 上季给的指引，判断管理层指引风格是否延续，写 ${R}/management-delta.md；
 4) 把 ${R}/reconcile.md、${R}/thesis-calibration.md、${R}/management-delta.md 的结论各用一两句话写进 ${reportPath} 正文「投资逻辑的验证」节（逐条表格留在内部文件），改完返回 ${reportPath} 新的 sha256。
 材料：${W}/drafts/${D}-deep-${Q}.md${hasModelDelta ? `，${R}/model-delta.md` : ''}${
-          modelPath ? `；最终模型 ${modelPath}（只读）` : ''
+          modelPath ? `；最终模型 ${modelPath}（只读）` : currentModel ? `；本方模型 ${currentModel}（已含本季实际值，只读）` : ''
         }。`,
         { agentType: 'general-purpose', label: '校准与对账', phase: '校准与对账', schema: DRAFT_OUT }
       )
@@ -9722,7 +9738,7 @@ const kp = await agent(
     currentSha || '修订后记录值'
   }）一致。${modelPath ? `最终模型为 ${modelPath}（终态：${modelStatus}，账本：${modelVerificationPath}）。` : ''}然后汇总 ${R}/ 全部文件与审稿意见（${
     finalReview ? '见下' : '审稿缺席：只写 NO_CHANGE 以外结论为待审说明，不改核心支柱状态'
-  }），按 .agents/skills/dalton-earnings-deep/references/calibration.md 第四节规范写知识层修订草案 ${R}/knowledge-revision.json（含顶层 \`verdict\`、\`agenda_ops\` 与 \`updates: {doc: {ops, reason, evidence_refs}}\`）：\`updates\` 覆盖 thesis 支柱信号与证据行、debate 变化、drivers 新读数、management 指引兑现行、lessons（前瞻错判的原因）、models（按 .agents/skills/dalton-model/SKILL.md 登记新模型版本与关键输出单元格；若模型未产出可读候选则写“模型未更新”并在 \`agenda_ops\` 排入人工跟进待办）；\`agenda_ops\` 读取工作区 data/agenda.json 中前瞻登记的 \`next_validations\` / \`open_questions\` 验证项 ID，仅对本季财报与电话会已给出明确证据的条目按 ID 结案，跨季或本季尚无法验证的条目保持未结案并按需改期，同时写入下季新增验证项；\`verdict\` 填事件五词终判。\n${
+  }），按 .agents/skills/dalton-earnings-deep/references/calibration.md 第四节规范写知识层修订草案 ${R}/knowledge-revision.json（含顶层 \`verdict\`、\`agenda_ops\` 与 \`updates: {doc: {ops, reason, evidence_refs}}\`）：\`updates\` 覆盖 thesis 支柱信号与证据行、debate 变化、drivers 新读数、management 指引兑现行、lessons（前瞻错判的原因）；${modelsClause}；\`agenda_ops\` 读取工作区 data/agenda.json 中前瞻登记的 \`next_validations\` / \`open_questions\` 验证项 ID，仅对本季财报与电话会已给出明确证据的条目按 ID 结案，跨季或本季尚无法验证的条目保持未结案并按需改期，同时写入下季新增验证项；\`verdict\` 填事件五词终判。\n${
     finalReview ? JSON.stringify(finalReview) : ''
   }`,
   { agentType: 'general-purpose', label: '知识层修订草案', phase: '审稿', schema: OUT }

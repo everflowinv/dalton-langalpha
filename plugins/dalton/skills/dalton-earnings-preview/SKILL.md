@@ -2,7 +2,7 @@
 name: dalton-earnings-preview
 description: "产出财报前瞻报告与可对账的结构化预测清单：厘清五类预期门槛（含买方 bogey）与高频数据、EPS 质量与指引隐含门槛、核心分歧及三情景反应框架。公司临近发榜、用户想明确预期门槛与看点时使用；需多源检索，几分钟内可完成。"
 command: dalton-earnings-preview
-depends_on_skills: [dalton-conventions]
+depends_on_skills: [dalton-conventions, dalton-model]
 supersedes_upstream: [earnings-preview]
 ---
 
@@ -38,6 +38,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 4. **基线快照**：
    - 读取工作区 `thesis.md`、`debate.md`、`drivers.md`、`management.md`；
    - 取公司上一季财报给出的最新官方指引作为比较基线；
+   - 看本方模型：实时前瞻运行 `python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir . --latest-disclosed <最新已披露季度>`（财报前即上一季），按 `.agents/skills/dalton-model/SKILL.md`「运行开头看模型是否落后」安排，再用当前版本作本方基线；历史回测前瞻跳过这个脚本，直接读 `data/models.json` 里 `as-of` 截止时间之前登记的最后一个版本作本方基线。本方数字与一致预期分开写来源。
 <!-- DALTON_CAP:batch4_connectors -->   - <!-- DALTON_CAP:estimates -->调用 `dalton_estimates.consensus(ticker=T)` 获取一致预期快照<!-- DALTON_CAP_ELSE -->通过公开市场数据与一致预期工具（如 Yahoo Finance 与公开行情接口）获取一致预期快照<!-- /DALTON_CAP -->，并按 P0-D.6 规范落盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`；同步通过流通股与空头数据工具拉取财报前流通股与空头持仓数据，写明目标财季、数据公开时点与检索时点并冻结写入 `research/<D>-preview-<季度>/positioning.json`（供财报后深度点评归因持仓拥挤度；历史回测仅采信 `as-of` 前已公开的版本，拿不到合格历史快照时如实记为缺口，不写入事后数据）。
 <!-- DALTON_CAP_ELSE -->   - <!-- DALTON_CAP:researchdata_bridge -->调用 `researchdata.finance(route="estimates", ticker=T)` 获取一致预期快照<!-- DALTON_CAP_ELSE -->通过公开市场数据与一致预期工具（如 Yahoo Finance 与公开行情接口）获取一致预期快照<!-- /DALTON_CAP -->，并按 P0-D.6 规范落盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`；同步通过流通股与空头数据工具拉取财报前流通股与空头持仓数据，写明目标财季、数据公开时点与检索时点并冻结写入 `research/<D>-preview-<季度>/positioning.json`（供财报后深度点评归因持仓拥挤度；历史回测仅采信 `as-of` 前已公开的版本，拿不到合格历史快照时如实记为缺口，不写入事后数据）。
 <!-- /DALTON_CAP -->

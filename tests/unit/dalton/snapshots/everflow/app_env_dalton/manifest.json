@@ -383,7 +383,8 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions"
+        "dalton-conventions",
+        "dalton-model"
       ]
     },
     "dalton-earnings-preview": {
@@ -393,7 +394,8 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions"
+        "dalton-conventions",
+        "dalton-model"
       ]
     },
     "dalton-filing-review": {
@@ -665,7 +667,8 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions"
+        "dalton-conventions",
+        "dalton-model"
       ]
     },
     "dalton-thesis-delta": {
@@ -675,7 +678,8 @@
       "in_list_skills": true,
       "in_sandbox": true,
       "requires": [
-        "dalton-conventions"
+        "dalton-conventions",
+        "dalton-model"
       ]
     },
     "dalton-tmeet-weekly-minutes": {

@@ -3441,6 +3441,14 @@ async def test_thesis_delta_material_yes_needs_note_and_knowledge(
     )
     assert result["done"] is True, result["missing"]
 
+    # A lagging-model run whose only knowledge write is the new model version is done too.
+    _patch_knowledge(monkeypatch, ["models"])
+    result = await run_check_done(
+        workflow="dalton-thesis-delta", params=DELTA_PARAMS,
+        backend=_make_backend(_delta_files("yes", with_note=True)), workspace_id=WS,
+    )
+    assert result["done"] is True, result["missing"]
+
 
 @pytest.mark.asyncio
 async def test_thesis_delta_stale_or_unreadable_last_run_is_missing(

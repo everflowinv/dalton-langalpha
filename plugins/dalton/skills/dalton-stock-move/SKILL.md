@@ -2,7 +2,7 @@
 name: dalton-stock-move
 description: "解释某只股票一段时间内的大幅涨跌：先量化分解、读 thesis / debate 并冻结竞争解释，再查一手公告、新闻、同业与卖方，最后查社媒，给出对投资逻辑的含义与五词结论。用户想知道股票为什么涨跌时使用，不要求先有覆盖工作区。"
 command: dalton-stock-move
-depends_on_skills: [dalton-conventions]
+depends_on_skills: [dalton-conventions, dalton-model]
 ---
 
 # Dalton 股价异动归因（`dalton-stock-move`）
@@ -73,6 +73,7 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
      - **按 `benchmark` 写准对比基准**：`benchmark == "peers"` 时才是同组口径；`benchmark == "sector_etf"`（无同组公司，`peers` 为空、`peer_median` 与 `alpha_vs_peers` 为 `null`）时只能写“**相对板块 ETF**”；`benchmark == "futures"`（盘前 / 盘后且板块 ETF 数据缺失）时只能写“**相对指数期货**”；都不能写成“相对同组”或“对同组超额”，也不要和手算的同组数字混用。两类时段输出的指标不同：**日线窗口（`--session regular`）**按所选基准统一计算 `sigma_60d_pct`、`day_z`、`window_z` 与 `assessment`；**盘前 / 盘后（`--session pre|post`）**不输出 `sigma_60d_pct`、`day_z`、`window_z`，只按所选基准的超额收益（`alpha_vs_peers` / `alpha_vs_sector` / `alpha_vs_futures`）判定 `assessment`。
      - **更换同组后必须重跑**：用 `--peers A,B,C` 指定新同组后重新运行脚本，超额收益、`sigma_60d_pct`、`day_z`、`window_z` 与 `assessment` 一律采用**新输出的全部数字**；不要把新同组的手算超额和旧输出的 σ、z 值拼在一起用，两者基准不同，不可比。
 2. **读公司知识层**：按 `.agents/skills/dalton-knowledge/SKILL.md` 的读序读取本工作区的 `agent.md` 托管块、`thesis.md`、`debate.md`（及按需 `drivers.md`、`verdicts.md`、`agenda.md`），明确当前支柱与关键 debate 的确认 / 警告 / 证伪阈值，后续判断异动是否触及这些阈值。
+   - **看本方模型**（在公司工作区做正式归因时）：运行 `python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir . --latest-disclosed <最新已披露季度>`，按 `.agents/skills/dalton-model/SKILL.md`「运行开头看模型是否落后」安排；第 6 步用当前版本的数字判断预期是否变了。
    - **大盘普跌/普涨防重**：若当天由价格触发唤醒，先读本工作区 `verdicts.md`（及必要时查兄弟工作区当日结论）看今天是否已有同类宏观/板块归因；若有则直接引用宏观背景，聚焦排查本公司有无独立个股事件。
 3. **冻结 2–3 个竞争解释**：结合量化结果与知识层，写下 2–3 个竞争解释（如：板块 / 宏观 beta、公司个别事件、资金面 / 仓位挤压、数据或流动性因素），**每个解释各写一个可证伪点**（“出现 / 不出现什么证据就排除它”）。第 1–3 步的检索按这些解释逐一取证；竞争解释的逐条核验记在内部底稿，报告正文只写主要归因以及会改变结论的竞争解释。
 

@@ -2,7 +2,7 @@
 name: dalton-earnings-flash
 description: "在财报发布后快速产出业绩快讯：对比头条业绩与上季增速、关键 KPI、指引变化、电话会 Q&A 要点、卖方初评与交易台反馈，并对照前瞻给出事件五词初判。刚出财报、用户急需知道业绩成色与初步结论时使用；几分钟内可完成。"
 command: dalton-earnings-flash
-depends_on_skills: [dalton-conventions]
+depends_on_skills: [dalton-conventions, dalton-model]
 supersedes_upstream: [earnings-analysis]
 ---
 
@@ -29,6 +29,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ### Step 1：确认报告期间、读取事前冻结门槛与三期对比基线
 - 核实最新发布的财年与财季标签（沿用公司自身命名，如 `FY26Q3`，严格区分财季与自然季）。
 - **先读事前冻结条目（`frozen_pre_event=true`）**：读取工作区 `data/debate.json`（`debate.md`）各分歧 `debates[].expectations[]` 中本次财报事件（`event_id`）对应的 `frozen_pre_event == true` 冻结条目，以及 `research/` 下最新的 `preview-<季度>/predictions.json`，锁定财报前已冻结的买方 bogey / 我方预期门槛与卖方一致预期。**严禁拿财报发布后（`published_at >= t0` 或 `acquired_at >= t0`）的卖方点评或 sales 邮件去倒推或改写事前预期门槛**；若财报前未冻结某项买方 bogey，写明“无事前冻结买方门槛”，只比较实际 vs Street。
+- **看本方模型**：运行 `python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir . --latest-disclosed <最新已披露季度>`（即本次财季）。返回的 `has_model`（是否有可读的登记模型）为 `true`、`lagging`（模型实际值是否落后于最新已披露季度）为 `true` 时，照常引用现有版本的本方数字，写明「<最新已披露季度> 实际值待更新」；业绩后更新由 Step 11 确认的次日深度链完成。
 - 准备三组对比期间：**当季（Current Quarter）、上一季（Prior Quarter）、去年同期（Year-Ago Quarter）**。
 <!-- DALTON_CAP:batch4_connectors -->- 若美股正式 `10-Q` / `10-K` 尚未提交，使用财报 `8-K EX-99.1`（外国私人发行人用 `6-K` 业绩附件）；港股与 A 股使用<!-- DALTON_CAP:cn_hk --> `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=..., end=..., limit=20)` 调取的巨潮资讯（cninfo）定期报告/业绩公告或港交所披露易（HKEXnews）官方业绩公告<!-- DALTON_CAP_ELSE -->通过 `WebSearch` 检索港交所披露易（`site:hkexnews.hk`）或巨潮资讯（cninfo）获取的法定定期报告与官方业绩公告<!-- /DALTON_CAP -->，并在 `## 来源` 中明确注明。
 
@@ -108,6 +109,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ### Step 11：确认或补建 T+1 深度链自动任务
 - 检查本工作区 `.agents/user/automations/dalton-<t>-earn-<period>-tp1.json`（T+1 交易日 20:00 当地市场时区）是否已由 `dalton-earnings-calendar` 建立、处于激活状态（`"active"`）且时间正确。
 - 若该文件不存在或时间有误（针对 Core 公司或 PM 要求深度跟踪的公司），立即按 `.agents/skills/dalton-earnings-calendar/SKILL.md` 里的 `tp1` 模板在本工作区直接写文件补建（分析师对本工作区 `dalton-*` 自动任务有常设授权，无需询问 PM）。
+- Step 1 的 `lagging` 为 `true`、而本工作区最终没有次日深度链任务时，按 `.agents/skills/dalton-model/SKILL.md`「运行开头看模型是否落后」写一条模型待办。
 
 ### Step 12：交付前 14 项数据质量门自检（Data-Quality Gate）
 
