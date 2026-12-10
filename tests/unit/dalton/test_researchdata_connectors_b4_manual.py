@@ -26,6 +26,9 @@ from unittest.mock import create_autospec
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+# Fake `launchctl`: only the legacy researchdata-bridge is loaded (check_bridge.sh runs its :8960 checks).
+_FAKE_LAUNCHCTL_BRIDGE_LOADED = "#!/bin/sh\ncase \"$*\" in *com.dalton.researchdata-bridge*) exit 0;; esac\nexit 113\n"
 PROD_OPS = REPO_ROOT / "scripts" / "dalton" / "ops" / "prod"
 PREFLIGHT_PY = PROD_OPS / "preflight.py"
 SNAPSHOT_SH = PROD_OPS / "snapshot_research_host.sh"
@@ -2298,7 +2301,7 @@ def test_check_bridge_sh_staged_assertions_offline(tmp_path: Path, mode: str) ->
     fake_lctl_bin = tmp_path / "fake_launchctl_bin"
     fake_lctl_bin.mkdir(exist_ok=True)
     fake_lctl = fake_lctl_bin / "launchctl"
-    fake_lctl.write_text("#!/bin/sh\nexit 113\n", encoding="utf-8")
+    fake_lctl.write_text(_FAKE_LAUNCHCTL_BRIDGE_LOADED, encoding="utf-8")
     fake_lctl.chmod(0o755)
     urlopen_double = create_autospec(urllib.request.urlopen, side_effect=_fake_urlopen)
     orig_argv = sys.argv
@@ -4551,7 +4554,7 @@ def test_check_bridge_sh_forward_migrated_requires_admin_tokens_and_prints_alpha
     fake_lctl_bin = tmp_path / "fake_launchctl_bin"
     fake_lctl_bin.mkdir(exist_ok=True)
     fake_lctl = fake_lctl_bin / "launchctl"
-    fake_lctl.write_text("#!/bin/sh\nexit 113\n", encoding="utf-8")
+    fake_lctl.write_text(_FAKE_LAUNCHCTL_BRIDGE_LOADED, encoding="utf-8")
     fake_lctl.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake_lctl_bin}:{os.environ.get('PATH', '')}")
     monkeypatch.setattr(urllib.request, "urlopen", fake_open)
@@ -5952,7 +5955,7 @@ def test_check_bridge_sh_b3b_steady_inline_comment_precedence_and_docker_ps_fail
     fake_lctl_bin = tmp_path / "fake_launchctl_bin"
     fake_lctl_bin.mkdir(exist_ok=True)
     fake_lctl = fake_lctl_bin / "launchctl"
-    fake_lctl.write_text("#!/bin/sh\nexit 113\n", encoding="utf-8")
+    fake_lctl.write_text(_FAKE_LAUNCHCTL_BRIDGE_LOADED, encoding="utf-8")
     fake_lctl.chmod(0o755)
     buf = io.StringIO()
     with monkeypatch.context() as mp:

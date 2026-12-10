@@ -2675,7 +2675,10 @@ exit 0
     res_running = _run_deploy(ctx, tmp_path / "dep")
     assert res_running.returncode == 0, res_running.stdout + res_running.stderr
     assert Path(ctx["incr_trace"]).read_text(encoding="utf-8").splitlines() == ["--incremental --tag deploy"]
-    assert not Path(ctx["launchctl_trace"]).exists()
+    # deploy_main may ask launchd whether host services are loaded, but never touches pg-backup.
+    launchctl_trace = Path(ctx["launchctl_trace"])
+    launchctl_calls = launchctl_trace.read_text(encoding="utf-8") if launchctl_trace.exists() else ""
+    assert "com.dalton.pg-backup" not in launchctl_calls
 
 
 # ---------------------------------------------------------------------------

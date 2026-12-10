@@ -51,6 +51,7 @@ def _setup_host_task_daemon_deploy_env(
     tmp_path: Path,
     *,
     daemon_loaded: bool = True,
+    bridge_loaded: bool = True,
     daemon_env_content: str | None = None,
     plist_env_file: Path | None = None,
     expected_daemon_token: str = _TEST_DAEMON_TOKEN,
@@ -59,6 +60,7 @@ def _setup_host_task_daemon_deploy_env(
     drain_mode: str = "ok",  # ok | 409 | 401 | 403 | curl_fail
     daemon_kickstart_fail: bool = False,
     revert_uv_sync_fail: bool = False,
+    forward_uv_sync_fail: bool = False,
     with_migration_change: bool = False,
     forward_healthz: dict[str, Any] | None = None,
     revert_healthz: dict[str, Any] | None = None,
@@ -363,6 +365,10 @@ case "${{1:-}}" in
       fi
       exit 113
     fi
+    if [[ "$*" == *"com.dalton.researchdata-bridge"* ]]; then
+      [ "{1 if bridge_loaded else 0}" = "1" ] && {{ echo "state = running"; exit 0; }}
+      exit 113
+    fi
     if [[ "$*" == *"com.dalton.research-host"* ]] || [[ "$*" == *"com.dalton.alphaengine-mcp"* ]]; then
       exit 113
     fi
@@ -604,6 +610,10 @@ if [ "{1 if revert_uv_sync_fail else 0}" = "1" ] && [ -f "{reverted_flag}" ]; th
   echo "uv:revert_fail" >> "{events_trace}"
   exit 1
 fi
+if [ "{1 if forward_uv_sync_fail else 0}" = "1" ] && [ ! -f "{reverted_flag}" ]; then
+  echo "uv:forward_fail" >> "{events_trace}"
+  exit 1
+fi
 exit 0
 """,
         encoding="utf-8",
@@ -688,6 +698,45 @@ def test_bridge_deploy_skips_host_task_daemon_when_not_loaded(tmp_path: Path) ->
     assert "host-task-daemon (com.dalton.host-task-daemon) is not loaded in launchd" in res.stdout
     assert "host_task_daemon_touched=0" in res.stdout
     assert "host_task_daemon_skipped=0" in res.stdout
+
+
+def test_bridge_deploy_skips_legacy_bridge_with_notice_when_not_loaded(tmp_path: Path) -> None:
+    env_info = _setup_host_task_daemon_deploy_env(tmp_path, daemon_loaded=True, bridge_loaded=False)
+    res = _run_deploy(env_info)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    events = env_info["events_trace"].read_text(encoding="utf-8").splitlines()
+    assert "self_test:bridge" not in events
+    assert not any(ev.startswith("launchctl:kickstart:bridge") for ev in events), events
+    assert "launchctl:kickstart:host-task-daemon:#1" in events
+    assert ":8960" not in env_info["curl_argv_trace"].read_text(encoding="utf-8")
+    assert "skipping its pre-deploy self-test" in res.stdout
+    assert "NOTE: --bridge: 旧研究数据桥 com.dalton.researchdata-bridge 未在 launchd 加载" in res.stdout
+    assert "bridge_touched=0" in res.stdout
+    assert "host_task_daemon_touched=1" in res.stdout
+
+
+def test_bridge_deploy_uv_sync_failure_warns_when_no_host_service_loaded(tmp_path: Path) -> None:
+    env_info = _setup_host_task_daemon_deploy_env(
+        tmp_path, daemon_loaded=False, bridge_loaded=False, forward_uv_sync_fail=True
+    )
+    res = _run_deploy(env_info)
+    assert res.returncode == 0, res.stdout + res.stderr
+    events = env_info["events_trace"].read_text(encoding="utf-8").splitlines()
+    assert "uv:forward_fail" in events
+    assert "WARN: host venv sync failed (host jobs may break)" in res.stdout
+    assert "host venv sync failed (exit=1): reverting" not in res.stderr
+
+
+def test_bridge_deploy_uv_sync_failure_reverts_when_bridge_loaded(tmp_path: Path) -> None:
+    env_info = _setup_host_task_daemon_deploy_env(
+        tmp_path, daemon_loaded=False, bridge_loaded=True, forward_uv_sync_fail=True
+    )
+    res = _run_deploy(env_info)
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "ERROR: host venv sync failed (exit=1): reverting (backend not restarted)" in res.stderr
+    events = env_info["events_trace"].read_text(encoding="utf-8").splitlines()
+    assert not any(ev.startswith("launchctl:kickstart:bridge") for ev in events), events
 
 
 def test_bridge_deploy_loaded_order_plist_env_file_and_token_never_in_argv(tmp_path: Path) -> None:
@@ -1000,6 +1049,7 @@ def _run_check_bridge_embedded(
     daemon_loaded: bool,
     daemon_healthz: dict[str, Any] | None = None,
     daemon_port_env: str | None = None,
+    bridge_loaded: bool = True,
 ) -> list[str]:
     sh_text = _CHECK_BRIDGE_SCRIPT.read_text(encoding="utf-8")
     match = re.search(r"<<'PY'\n(.*?)\nPY\s*$", sh_text, re.DOTALL)
@@ -1039,7 +1089,11 @@ def _run_check_bridge_embedded(
     fake_lctl_bin = tmp_path / "fake_launchctl_bin"
     fake_lctl_bin.mkdir(exist_ok=True)
     fake_lctl = fake_lctl_bin / "launchctl"
-    fake_lctl.write_text(f"#!/bin/sh\nexit {0 if daemon_loaded else 113}\n", encoding="utf-8")
+    fake_lctl.write_text(
+        f"#!/bin/sh\ncase \"$*\" in *com.dalton.researchdata-bridge*) exit {0 if bridge_loaded else 113};; esac\n"
+        f"exit {0 if daemon_loaded else 113}\n",
+        encoding="utf-8",
+    )
     fake_lctl.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake_lctl_bin}:{os.environ.get('PATH', '')}")
 
@@ -1140,6 +1194,22 @@ def test_check_bridge_sh_skips_host_task_daemon_when_unloaded_even_with_invalid_
     assert "http://127.0.0.1:8952/healthz" not in seen_urls
     out = capsys.readouterr().out
     assert "com.dalton.host-task-daemon is not loaded in launchd; skipping host-task-daemon /healthz check" in out
+
+
+def test_check_bridge_sh_skips_legacy_bridge_when_unloaded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("DALTON_BRIDGE_PORT", "abc")  # leftover invalid value must not matter when unloaded
+    seen_urls = _run_check_bridge_embedded(tmp_path, monkeypatch, daemon_loaded=True, bridge_loaded=False)
+    assert not any(":8960/" in u for u in seen_urls)
+    assert "http://127.0.0.1:8951/healthz" in seen_urls
+    assert "http://127.0.0.1:8952/healthz" in seen_urls
+    assert any(u.startswith("http://127.0.0.1:8951/mcp/") for u in seen_urls)
+    out = capsys.readouterr().out
+    assert "com.dalton.researchdata-bridge is not loaded in launchd; skipping legacy bridge checks" in out
+    assert "ALL RESEARCH-HOST CHECKS PASSED (legacy bridge not loaded, skipped)" in out
 
 
 def test_check_bridge_sh_probes_host_task_daemon_when_loaded(

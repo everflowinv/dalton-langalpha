@@ -465,6 +465,10 @@ exec "{real_git}" "$@"
 set -euo pipefail
 case "${{1:-}}" in
   print)
+    if [[ "$*" == *"com.dalton.researchdata-bridge"* ]]; then
+      echo "state = running"
+      exit 0
+    fi
     if [[ "$*" == *"com.dalton.pg-backup"* ]]; then
       if [ -n "{launchctl_print_secret}" ]; then
         echo "environment = {{"

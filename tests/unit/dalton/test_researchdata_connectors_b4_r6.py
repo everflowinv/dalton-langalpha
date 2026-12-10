@@ -425,11 +425,18 @@ def test_r6_item2_launchagent_script_entry_refreshes_short_obs_and_logs_errors_w
     stdio_file = tmp_path / "public_stdio_metrics.json"
     script_path = REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "export_ops_status.py"
 
+    # Fake `launchctl` reporting every label (including the legacy bridge) as loaded.
+    fake_launchctl = tmp_path / "fake_launchctl"
+    fake_launchctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_launchctl.chmod(0o755)
+    monkeypatch.setenv("LAUNCHCTL_BIN", str(fake_launchctl))
+
     # Build a clean environment matching LaunchAgent template (NO PYTHONPATH).
     sub_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(tmp_path),
         "DALTON_HOST_PLATFORM": "macos",
+        "LAUNCHCTL_BIN": str(fake_launchctl),
     }
     cmd = [
         sys.executable,
@@ -494,6 +501,22 @@ def test_r6_item2_launchagent_script_entry_refreshes_short_obs_and_logs_errors_w
     assert "short_observation sampling failed: RuntimeError" in captured.err
     assert secret_token not in caplog.text
     assert secret_token not in captured.err
+
+    # Legacy bridge not loaded in launchd: short observation sampling is skipped (no :8960 polling).
+    fake_launchctl.write_text("#!/bin/sh\nexit 113\n", encoding="utf-8")
+    failing_sampler.reset_mock()
+    payload = ops_status_mod.export_once(
+        output_path=tmp_path / "ops_unloaded.json",
+        pg_backup_log_file=tmp_path / "missing-pg.log",
+        pg_backup_plist_file=tmp_path / "missing-pg.plist",
+        backend_watchdog_plist_file=tmp_path / "missing-wd.plist",
+        watchdog_failures_file=tmp_path / "missing-wd.failures",
+        short_obs_output_path=tmp_path / "short_unloaded.json",
+        public_stdio_metrics_path=stdio_file,
+    )
+    assert payload["schema_version"] == ops_status_mod.OPS_STATUS_SCHEMA_VERSION
+    failing_sampler.assert_not_called()
+    assert not (tmp_path / "short_unloaded.json").exists()
 
 
 # ---------------------------------------------------------------------------

@@ -81,6 +81,7 @@ DEFAULT_PG_BASEBACKUP_ALERT_COOLDOWN_SECONDS = 6 * 3600
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:8962"
 DEFAULT_RESEARCH_HOST_HEALTH_URL = "http://127.0.0.1:8951/admin/health"
 DEFAULT_LEGACY_BRIDGE_HEALTH_URL = "http://127.0.0.1:8960/healthz"
+LEGACY_BRIDGE_LAUNCHD_LABEL = "com.dalton.researchdata-bridge"
 SHORT_OBS_SCHEMA_VERSION = 1
 SHORT_OBS_MAX_GAP_SECONDS = 300.0
 _RESEARCH_HOST_REQUIRED_COUNTER_FIELDS: tuple[str, ...] = (
@@ -2949,6 +2950,11 @@ def export_once(
         redis_diagnostics=redis_diag_summary,
     )
     write_ops_status_atomic(output_path, payload)
+    # The `:8951` + `:8960` short observation only applies while the legacy bridge is loaded in launchd.
+    if short_obs_output_path is not None and probe_launchd_label_status(
+        LEGACY_BRIDGE_LAUNCHD_LABEL, uid=uid, launchctl_bin=launchctl_bin
+    ) == "off":
+        short_obs_output_path = None
     if short_obs_output_path is not None:
         try:
             sample_short_observation_metrics(

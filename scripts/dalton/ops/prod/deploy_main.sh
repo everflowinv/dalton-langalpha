@@ -3,8 +3,8 @@
 # validate production .env via Python dotenv parser (without sourcing or printing values),
 # wait idle, fetch once and pin TARGET=origin/dalton/main, backup (fresh unless reused),
 # persist pending image state before ff when image build inputs change, ff to TARGET,
-# re-exec if updated, sync host .venv, run offline -B --self-test for bridge (and
-# research-host with --bridge), auto-rebuild backend candidate-<TARGET[:12]> when
+# re-exec if updated, sync host .venv, run offline -B --self-test for bridge when loaded in
+# launchd (and research-host with --bridge), auto-rebuild backend candidate-<TARGET[:12]> when
 # Python/Dockerfile/chart-render inputs change (state in <lock-dir>/deploy_pending_image.state,
 # rollback-<PRE_FF[:12]>, 45m/2m timeouts, explicit -f docker-compose.yml -f docker-compose.dalton.yml
 # JSON config check via stdin & force-recreate), build web/releases/<build-id>/ & gateway,
@@ -18,7 +18,7 @@
 # --bridge:   update com.dalton.research-host (:8951: -B --self-test, pin Guidepoint owner, drain,
 #             kickstart + new-PID check, :8951/healthz matching pinned owner), com.dalton.alphaengine-mcp
 #             (:8950: kickstart + read-only /mcp tools/list when loaded), then com.dalton.researchdata-bridge
-#             (:8960: -B --self-test, kickstart, :8960/healthz ok:true & server_version!=unknown, 35s/req,
+#             (:8960, when loaded in launchd; otherwise prints a skip notice: -B --self-test, kickstart, :8960/healthz ok:true & server_version!=unknown, 35s/req,
 #             120s budget), and com.dalton.host-task-daemon (:8952: -B --self-test, drain, kickstart,
 #             :8952/healthz when loaded), then re-check backend idle before backend restart/health.
 # --gateway:  build integrations/dalton-channel-gateway/ inside .deploy-releases/<id>/
@@ -139,8 +139,9 @@ Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [
   before backend restart, compares pre-deploy DB revisions against TARGET heads (dalton +
   upstream) for backup reuse, against post-ff HEAD for migrating status, and against PRE_FF
   before auto-revert (unreadable DB revisions are treated as migrating).
-  Syncs host .venv and runs offline -B --self-test for researchdata-bridge (and research-host
-  with host_connectors when --bridge is given and loaded in launchd) before backend restart.
+  Syncs host .venv and runs offline -B --self-test for researchdata-bridge when it is loaded in
+  launchd (and research-host with host_connectors when --bridge is given and loaded in launchd)
+  before backend restart.
   When pyproject.toml, uv.lock, scripts/dalton/Dockerfile.dalton, or Dockerfile build inputs
   (libs/*/pyproject.toml, web/package.json, web/pnpm-lock.yaml, web/pnpm-workspace.yaml,
   web/patches/, web/chart-render.html, web/vite.chart-render.config.js, web/postcss.config.js,
@@ -189,7 +190,8 @@ Usage: deploy_main.sh [--local-build] [--bridge] [--research-host] [--gateway] [
                             with confirmed new-PID check + /healthz matching pinned owner/lock/standby for both
                             research_host_8951 and legacy_proxy_8943), com.dalton.alphaengine-mcp (:8950, when
                             loaded in launchd: kickstart + read-only /mcp tools/list check),
-                            com.dalton.researchdata-bridge (kickstart + /healthz with 35s/req, 120s total budget
+                            com.dalton.researchdata-bridge (when loaded in launchd, otherwise skipped with a notice:
+                            kickstart + /healthz with 35s/req, 120s total budget
                             requiring ok:true and initialized server_version), and com.dalton.host-task-daemon
                             (:8952, when loaded in launchd: -B --self-test + /admin/drain + kickstart + /healthz),
                             then re-check backend idle before touching backend.
@@ -4811,10 +4813,10 @@ PY
 }
 
 _self_test_uses_repo_venv() {
-  if _service_uses_repo_venv "bridge"; then
+  if _is_bridge_loaded && _service_uses_repo_venv "bridge"; then
     return 0
   fi
-  if { [ "${BRIDGE:-0}" = "1" ] || [ "${RESEARCH_HOST:-0}" = "1" ]; } && _service_uses_repo_venv "research_host"; then
+  if { [ "${BRIDGE:-0}" = "1" ] || [ "${RESEARCH_HOST:-0}" = "1" ]; } && _is_research_host_loaded && _service_uses_repo_venv "research_host"; then
     return 0
   fi
   return 1
@@ -10839,14 +10841,16 @@ run_deploy_main() {
     exit 1
   fi
   # Host jobs (conversation archive) and host research services run on this checkout's .venv, not
-  # the container: keep it on the lockfile, and fail/revert when --bridge or self-test uses .venv.
+  # the container: keep it on the lockfile, and fail/revert when --bridge (with any host service loaded)
+  # or self-test uses .venv.
   local uv_sync_out="" uv_sync_rc=0 research_host_loaded=0 bridge_should_restart=0 host_task_daemon_loaded=0
   uv_sync_out=$(uv sync --frozen -q 2>&1) || uv_sync_rc=$?
   if [ -n "$uv_sync_out" ]; then
     printf '%s\n' "$uv_sync_out" | tail -2
   fi
   if [ "$uv_sync_rc" -ne 0 ]; then
-    if [ "$BRIDGE" = "1" ] || [ "$RESEARCH_HOST" = "1" ] \
+    if { [ "$BRIDGE" = "1" ] && { _is_bridge_loaded || _is_research_host_loaded || _is_host_task_daemon_loaded || _is_launchd_service_loaded "com.dalton.alphaengine-mcp"; }; } \
+       || [ "$RESEARCH_HOST" = "1" ] \
        || { [ "$AUTO_RESEARCH_HOST" = "1" ] && _is_research_host_loaded; } \
        || { [ "$AUTO_BRIDGE" = "1" ] && _is_bridge_loaded; } \
        || { [ "$AUTO_HOST_TASK_DAEMON" = "1" ] && _is_host_task_daemon_loaded; } \
@@ -10859,14 +10863,18 @@ run_deploy_main() {
       echo "WARN: host venv sync failed (host jobs may break)"
     fi
   fi
-  # Pre-deploy offline import & config self-test: always check researchdata-bridge (backend /health
-  # depends on it), and check research-host / host-task-daemon when requested via flags or affected
+  # Pre-deploy offline import & config self-test: check researchdata-bridge whenever it is loaded in
+  # launchd, and check research-host / host-task-daemon when requested via flags or affected
   # by PRE_FF..HEAD changes and loaded in launchd.
-  if ! run_bridge_self_test; then
-    echo "ERROR: researchdata-bridge pre-deploy self-test failed: reverting (backend not restarted)" >&2
-    revert_deploy
-    release_deploy_lock || true
-    exit 1
+  if _is_bridge_loaded; then
+    if ! run_bridge_self_test; then
+      echo "ERROR: researchdata-bridge pre-deploy self-test failed: reverting (backend not restarted)" >&2
+      revert_deploy
+      release_deploy_lock || true
+      exit 1
+    fi
+  else
+    echo "researchdata-bridge (com.dalton.researchdata-bridge) is not loaded in launchd; skipping its pre-deploy self-test"
   fi
   if [ "$BRIDGE" = "1" ] || [ "$RESEARCH_HOST" = "1" ] || [ "$AUTO_RESEARCH_HOST" = "1" ]; then
     if _is_research_host_loaded; then
@@ -10887,14 +10895,16 @@ run_deploy_main() {
       echo "research-host (com.dalton.research-host) is not loaded in launchd; skipping self-test and restart"
     fi
   fi
-  if [ "$BRIDGE" = "1" ]; then
-    bridge_should_restart=1
-  elif [ "$AUTO_BRIDGE" = "1" ]; then
+  if [ "$BRIDGE" = "1" ] || [ "$AUTO_BRIDGE" = "1" ]; then
     if _is_bridge_loaded; then
       bridge_should_restart=1
     else
       bridge_should_restart=0
-      echo "researchdata-bridge (com.dalton.researchdata-bridge) is not loaded in launchd; skipping restart"
+      if [ "$BRIDGE" = "1" ]; then
+        echo "NOTE: --bridge: 旧研究数据桥 com.dalton.researchdata-bridge 未在 launchd 加载（已停用），跳过它的重启；研究宿主、alphaengine-mcp、宿主任务守护进程照常处理"
+      else
+        echo "researchdata-bridge (com.dalton.researchdata-bridge) is not loaded in launchd; skipping restart"
+      fi
     fi
   fi
   if [ "$BRIDGE" = "1" ] || [ "$AUTO_HOST_TASK_DAEMON" = "1" ]; then
