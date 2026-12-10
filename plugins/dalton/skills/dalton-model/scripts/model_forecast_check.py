@@ -54,8 +54,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -66,6 +64,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+from model_shared import _cell_key, _finite_number as _num, _read_cells, _split_cell
 import model_status
 
 _REL_TOL = 1e-9
@@ -75,55 +74,6 @@ _REPORT_NAMES = ("forecast-vs-actual.json", "forecast-vs-actual.md")
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _num(val: Any) -> float | None:
-    if isinstance(val, bool) or not isinstance(val, int | float):
-        return None
-    return float(val) if math.isfinite(val) else None
-
-
-def _split_cell(ref: Any) -> tuple[str, str] | None:
-    """``"Model!F12"`` / ``"'P&L'!$F$12"`` -> ``("Model", "F12")``."""
-    text = str(ref or "").strip()
-    if "!" not in text:
-        return None
-    sheet, coord = text.rsplit("!", 1)
-    sheet = sheet.strip()
-    if len(sheet) >= 2 and sheet[0] == sheet[-1] == "'":
-        sheet = sheet[1:-1].replace("''", "'")
-    coord = coord.replace("$", "").strip().upper()
-    return (sheet, coord) if sheet and coord else None
-
-
-def _cell_key(ref: Any) -> tuple[str, str] | None:
-    parts = _split_cell(ref)
-    return (parts[0].lower(), parts[1]) if parts else None
-
-
-def _read_cells(
-    path: Path, cells: list[tuple[str, str]]
-) -> dict[tuple[str, str], tuple[float | None, bool]]:
-    """``(sheet_lower, coord) -> (cached number or None, percent-formatted)``."""
-    import openpyxl  # lazy: only needed when there is something to compare
-
-    out: dict[tuple[str, str], tuple[float | None, bool]] = {}
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    try:
-        sheets = {name.lower(): name for name in wb.sheetnames}
-        for key in cells:
-            value, is_pct = None, False
-            if key[0] in sheets:
-                try:
-                    cell = wb[sheets[key[0]]][key[1]]
-                    value = _num(cell.value)
-                    is_pct = _is_percent_format(getattr(cell, "number_format", ""))
-                except Exception:  # noqa: BLE001 - one bad coordinate skips one row
-                    value = None
-            out[key] = (value, is_pct)
-    finally:
-        wb.close()
-    return out
 
 
 def _formula_cells(path: Path, cells: list[tuple[str, str]]) -> set[tuple[str, str]]:
@@ -234,12 +184,6 @@ def _percent_storage(prior_path: Path, ticker: str, doc: dict[str, Any] | None) 
 def _col_row(coord: str) -> tuple[str, int]:
     col = "".join(ch for ch in coord if ch.isalpha())
     return col, int(coord[len(col) :])
-
-
-def _is_percent_format(fmt: Any) -> bool:
-    """Excel scales by 100 only for an unquoted, unescaped ``%`` (``0.0"%"`` is a literal)."""
-    text = re.sub(r'"[^"]*"|\\.', "", str(fmt or ""))
-    return "%" in text
 
 
 def _declared_percent_storage(

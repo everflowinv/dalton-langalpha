@@ -38,12 +38,22 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+from model_shared import (  # noqa: E402
+    _OPEN_STATUSES,
+    _current_version_from_doc,
+    _list_field,
+    _read_json,
+    summarize_shared_inputs,
+)
+
 _MODEL_TODO_PREFIX = "【模型】"
-_OPEN_STATUSES = ("open", "waiting_pm")
 _KEY_OUTPUT_FIELDS = ("name", "period", "value", "unit", "basis", "shared_id", "cell")
 _DIFF_HINT_CMD = (
     "python3 .agents/skills/dalton-model/scripts/model_consensus.py diff --model <当前模型路径> "
     "--ticker <TICKER> --research-dir <R> --consensus <比对文件>"
+)
+_SHARED_HINT_CMD = (
+    "python3 .agents/skills/dalton-model/scripts/model_shared.py --workspace ."
 )
 
 
@@ -99,14 +109,6 @@ def period_label(key: tuple[int, int, bool] | None) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def _read_json(path: Path) -> tuple[Any, str | None]:
-    try:
-        return json.loads(path.read_text(encoding="utf-8")), None
-    except (OSError, ValueError) as exc:
-        # Type only: the message can carry absolute paths, and hints are copied into reports.
-        return None, type(exc).__name__
-
-
 def _file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
@@ -128,21 +130,6 @@ def _age_days(created_at: Any) -> int | None:
 def _short_date(created_at: Any) -> str:
     text = str(created_at or "")
     return text[5:10] if re.match(r"^\d{4}-\d{2}-\d{2}", text) else text
-
-
-def _list_field(
-    version: dict[str, Any], field: str, hints: list[str]
-) -> list[dict[str, Any]]:
-    """Entries of an optional list field; anything else is skipped with a hint."""
-    raw = version.get(field)
-    if raw is None:
-        return []
-    if not isinstance(raw, list):
-        hints.append(
-            f"当前版本 {version.get('id')} 的 {field} 不是列表，本次跳过这一项。"
-        )
-        return []
-    return [x for x in raw if isinstance(x, dict)]
 
 
 def _report_consensus_path(doc: dict[str, Any], model_rel: str, ws: Path) -> Path | None:
@@ -254,11 +241,9 @@ def build_status(
             f"模型登记 data/models.json 无法解析（{err or '缺少 versions 列表'}）：本次按没有模型处理，数字来源写一致预期。"
         )
         return _finish(result)
-    cur_id = str(registry.get("current") or "")
-    version = next(
-        (v for v in versions if isinstance(v, dict) and v.get("id") == cur_id), None
-    )
+    version = _current_version_from_doc(registry)
     if version is None:
+        cur_id = registry.get("current")
         hints.append(
             f"模型登记里找不到当前版本 {cur_id or '（未设置 current）'}：本次按没有模型处理，数字来源写一致预期。"
         )
@@ -284,7 +269,7 @@ def build_status(
             f"当前版本 {version.get('id')} 的模型文件 {version.get('path')} 无法读取（{message}）："
             "本次按没有模型处理，数字来源写一致预期，并留一条模型待办。"
         )
-        return _finish(result)
+        return _finish(result, agenda_questions=questions)
     result["has_model"] = True
 
     for ko in key_outputs:
@@ -313,10 +298,32 @@ def build_status(
         hints.append(
             f"没有找到针对当前模型文件{which}的一致预期差异报告；需要本方与一致预期对照时，先运行 `{_DIFF_HINT_CMD}`。"
         )
-    return _finish(result)
+    return _finish(result, agenda_questions=questions)
 
 
-def _finish(result: dict[str, Any]) -> dict[str, Any]:
+def _shared_hint(result: dict[str, Any], agenda_questions: Any) -> str | None:
+    shared_inputs = result.get("shared_inputs") or []
+    if shared_inputs:
+        summary = summarize_shared_inputs(shared_inputs, agenda_questions)
+        parts = [
+            f"本模型引用 {summary['inputs']} 个共用假设，其中 {summary['pending_review']} 条待复核"
+        ]
+        if summary["pairs"]:
+            parts.append(f"{summary['pairs']} 个对账对里 {summary['off']} 个对不上")
+        return f"{'；'.join(parts)}；详情可运行 `{_SHARED_HINT_CMD}`。"
+    owned_count = sum(
+        1
+        for ko in (result.get("house") or []) + (result.get("drivers") or [])
+        if isinstance(ko, dict) and str(ko.get("shared_id") or "").strip()
+    )
+    if owned_count:
+        return f"本模型登记了 {owned_count} 项共用输出（shared_id）；详情可运行 `{_SHARED_HINT_CMD}`。"
+    return None
+
+
+def _finish(
+    result: dict[str, Any], *, agenda_questions: Any = None
+) -> dict[str, Any]:
     hints: list[str] = result["hints"]
     at_key = parse_period((result.get("actuals_through") or {}).get("period"))
     latest_key = parse_period((result.get("latest_disclosed") or {}).get("period"))
@@ -351,6 +358,9 @@ def _finish(result: dict[str, Any]) -> dict[str, Any]:
                 hints.append(
                     f"{row.get('period')} {row.get('metric')} 本方与{source}的差异超过 {row.get('threshold')} 阈值；{why}。"
                 )
+    shared_hint = _shared_hint(result, agenda_questions)
+    if shared_hint:
+        hints.append(shared_hint)
     if result["todos"]:
         hints.append(
             f"议程里有 {len(result['todos'])} 条模型待办：时间够就先处理并关闭，时间紧就保留。"

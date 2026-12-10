@@ -4527,3 +4527,45 @@ def test_models_shared_input_without_ref_is_rejected() -> None:
     doc = _models_doc_with_anchored_fields()
     del doc["versions"][1]["shared_inputs"][0]["ref"]
     assert validate_update("models", None, doc).ok is False
+
+
+def test_models_shared_input_pair_fields_validate_and_reject_invalid() -> None:
+    from src.dalton.knowledge.validate import validate_update
+
+    doc = _models_doc_with_anchored_fields()
+    # Old registration without pair_id / side / tolerance still passes.
+    assert validate_update("models", None, doc).ok is True
+
+    paired = copy.deepcopy(doc)
+    paired["versions"][1]["shared_inputs"][0].update(
+        {"pair_id": "aaa_bbb_supply", "side": "a", "tolerance": 0.5}
+    )
+    res = validate_update("models", None, paired)
+    assert res.ok is True, res.errors
+
+    # Zero tolerance is allowed (>= 0).
+    zero_tol = copy.deepcopy(paired)
+    zero_tol["versions"][1]["shared_inputs"][0]["tolerance"] = 0
+    assert validate_update("models", None, zero_tol).ok is True
+
+    for field, bad in (
+        ("pair_id", "Bad-Pair"),
+        ("pair_id", ""),
+        ("pair_id", "a" * 65),
+        ("side", "c"),
+        ("side", "long"),
+        ("tolerance", -0.1),
+        ("tolerance", "0.5"),
+    ):
+        broken = copy.deepcopy(paired)
+        broken["versions"][1]["shared_inputs"][0][field] = bad
+        assert validate_update("models", None, broken).ok is False, (field, bad)
+
+    for bad_ver in (" v2 ", "v1\n"):
+        bad_cur = copy.deepcopy(paired)
+        bad_cur["current"] = bad_ver
+        assert validate_update("models", None, bad_cur).ok is False, bad_ver
+
+    bad_id = copy.deepcopy(paired)
+    bad_id["versions"][0]["id"] = "v1\n"
+    assert validate_update("models", None, bad_id).ok is False
