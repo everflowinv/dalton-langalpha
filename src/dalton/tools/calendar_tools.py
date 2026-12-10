@@ -11,9 +11,8 @@ Security invariants:
   ``(auth_epoch, provider_account_id)`` verified under ``FOR UPDATE``.
 - First-touch privacy notice is persisted and deduplicated per thread, claimed only when
   a call succeeds so failures/interrupts never lose the notice.
-- Writes are open for Google only (Feishu writes come in a later step); they need the
-  explicit write authorization bit plus ``calendar.events``, and delete is limited to
-  events the member organizes.
+- Writes are open for Google and Feishu; they need the explicit write authorization bit
+  plus the provider's write scopes, and delete is limited to events the member organizes.
 - Write operations (create/update/delete) require L1 or L2 (external attendees) HITL
   confirmation via ``hitl_confirm(action_type, payload)``. On LangGraph resume, the tool
   restores and consumes ONLY the original approval row, executes the frozen normalized
@@ -24,7 +23,8 @@ Security invariants:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import json
 import logging
@@ -54,25 +54,44 @@ from src.dalton.database.user_integrations import (
 )
 from src.dalton.integrations.constants import (
     FEISHU_CALENDAR_SCOPES,
-    GOOGLE_SCOPE_CALENDAR_EVENTS,
-    GOOGLE_SCOPE_CALENDAR_EVENTS_RO,
-    GOOGLE_SCOPE_CALENDAR_LIST_RO,
+    get_connector_spec,
 )
 from src.dalton.integrations.feishu_calendar import (
+    FEISHU_CALENDAR_DISPLAY_NAME,
     FeishuCalendarAPIError,
     FeishuCalendarClientProtocol,
-    build_feishu_event_body,
+    build_feishu_write_spec,
+    execute_feishu_calendar_write,
+    feishu_event_version_marker,
+    feishu_reconcile_window_hints,
+    feishu_remote_event_matches_approved_update,
+    feishu_required_scopes_for,
+    fetch_feishu_event,
     get_feishu_calendar_client,
+    is_feishu_event_self_organized,
+    list_feishu_events_for_reconcile,
+    validate_feishu_write_fields,
 )
 from src.dalton.integrations.google_calendar import (
+    GOOGLE_CALENDAR_DISPLAY_NAME,
     GoogleCalendarAPIError,
     GoogleCalendarClientProtocol,
     GoogleMCPElicitationRequired,
-    build_google_event_write_args,
     build_google_list_events_args,
+    build_google_write_spec,
     compute_free_busy_slots,
+    execute_google_calendar_write,
+    fetch_google_event,
+    fetch_google_event_with_elicitation,
     get_google_calendar_client,
+    google_event_version_marker,
+    google_reconcile_window_hints,
+    google_remote_event_matches_approved_update,
+    google_required_scopes_for,
+    is_google_event_self_organized,
+    list_google_events_for_reconcile,
     normalize_google_event,
+    validate_google_write_fields,
 )
 from src.dalton.services.personal_integration_approval import (
     ELICITATION_APPROVAL_TTL_SECONDS,
@@ -140,13 +159,71 @@ _READ_ACTIONS: frozenset[str] = frozenset(
 _WRITE_ACTIONS: frozenset[str] = frozenset(
     {"create_event", "update_event", "delete_event"}
 )
-FEISHU_CALENDAR_WRITE_PENDING_MESSAGE = (
-    "飞书日历的新建、修改和删除即将开放。现在可以在对话中查看飞书日程；"
-    "需要改动日程时，请先在飞书客户端操作。"
-)
 _SETTINGS_INTEGRATIONS_PATH = "/settings?tab=integrations#dalton-personal-integrations"
 _MAX_ELICITATION_ROUNDS = 4
 _MAX_AVAILABILITY_PAGES = 20
+
+
+@dataclass(frozen=True, slots=True)
+class _CalendarProviderSpec:
+    display_name: str
+    required_scopes_for: Callable[[str], tuple[str, ...]]
+    validate_write_fields: Callable[..., tuple[str, str] | None]
+    build_write_spec: Callable[..., tuple[dict[str, Any] | None, tuple[str, str] | None]]
+    event_version_marker: Callable[[Mapping[str, Any]], str]
+    reconcile_window_hints: Callable[[Mapping[str, Any], Mapping[str, Any]], tuple[str, str]]
+    is_self_organized: Callable[..., bool]
+    matches_approved_update: Callable[..., tuple[int, bool]]
+    supports_elicitation: bool
+    fetch_event: Callable[..., Any]
+    list_events_for_reconcile: Callable[..., Any]
+    fetch_event_with_elicitation: Callable[..., Any] | None = None
+    execute_elicited_write: Callable[..., Any] | None = None
+    execute_direct_write: Callable[..., Any] | None = None
+
+
+_CALENDAR_PROVIDERS: dict[str, _CalendarProviderSpec] = {
+    "google": _CalendarProviderSpec(
+        display_name=GOOGLE_CALENDAR_DISPLAY_NAME,
+        required_scopes_for=google_required_scopes_for,
+        validate_write_fields=validate_google_write_fields,
+        build_write_spec=build_google_write_spec,
+        event_version_marker=google_event_version_marker,
+        reconcile_window_hints=google_reconcile_window_hints,
+        is_self_organized=is_google_event_self_organized,
+        matches_approved_update=google_remote_event_matches_approved_update,
+        supports_elicitation=True,
+        fetch_event=fetch_google_event,
+        list_events_for_reconcile=list_google_events_for_reconcile,
+        fetch_event_with_elicitation=fetch_google_event_with_elicitation,
+        execute_elicited_write=execute_google_calendar_write,
+    ),
+    "feishu": _CalendarProviderSpec(
+        display_name=FEISHU_CALENDAR_DISPLAY_NAME,
+        required_scopes_for=feishu_required_scopes_for,
+        validate_write_fields=validate_feishu_write_fields,
+        build_write_spec=build_feishu_write_spec,
+        event_version_marker=feishu_event_version_marker,
+        reconcile_window_hints=feishu_reconcile_window_hints,
+        is_self_organized=is_feishu_event_self_organized,
+        matches_approved_update=feishu_remote_event_matches_approved_update,
+        supports_elicitation=False,
+        fetch_event=fetch_feishu_event,
+        list_events_for_reconcile=list_feishu_events_for_reconcile,
+        execute_direct_write=execute_feishu_calendar_write,
+    ),
+}
+
+
+def _select_provider_client(
+    provider: str,
+    *,
+    google_cli: GoogleCalendarClientProtocol,
+    feishu_cli: FeishuCalendarClientProtocol,
+) -> Any:
+    """Select the injected calendar client by provider identity."""
+    clients: dict[str, Any] = {"google": google_cli, "feishu": feishu_cli}
+    return clients[provider]
 
 
 def _tool_command(payload: Mapping[str, Any], tool_call_id: str) -> Command:
@@ -289,15 +366,16 @@ def _is_unattended_automation_turn(config: RunnableConfig | None) -> bool:
 def _enabled_calendar_providers() -> list[str]:
     caps = effective_capabilities()
     providers: list[str] = []
-    if CapabilityId.GOOGLE_CALENDAR in caps:
-        providers.append("google")
-    if CapabilityId.FEISHU_CALENDAR in caps:
-        providers.append("feishu")
+    for provider in _CALENDAR_PROVIDERS:
+        spec = get_connector_spec(provider, "calendar")
+        if spec is not None and CapabilityId(spec.capability_id) in caps:
+            providers.append(provider)
     return providers
 
 
 def _provider_display_name(provider: str) -> str:
-    return "Google 日历" if provider == "google" else "飞书日历"
+    spec = _CALENDAR_PROVIDERS.get(provider)
+    return spec.display_name if spec is not None else FEISHU_CALENDAR_DISPLAY_NAME
 
 
 def _provider_not_ready_command(
@@ -340,22 +418,9 @@ def _provider_not_ready_command(
 
 
 def _required_scopes_for(provider: str, action: str) -> tuple[str, ...]:
-    if provider == "google":
-        if action == "list_calendars":
-            return (GOOGLE_SCOPE_CALENDAR_LIST_RO,)
-        if action in _WRITE_ACTIONS:
-            return (GOOGLE_SCOPE_CALENDAR_LIST_RO, GOOGLE_SCOPE_CALENDAR_EVENTS)
-        return (GOOGLE_SCOPE_CALENDAR_EVENTS_RO,)
-    if provider == "feishu":
-        if action == "list_calendars":
-            return ("calendar:calendar:readonly",)
-        if action == "create_event":
-            return ("calendar:calendar.event:create",)
-        if action == "update_event":
-            return ("calendar:calendar.event:update",)
-        if action == "delete_event":
-            return ("calendar:calendar.event:delete",)
-        return ("calendar:calendar.event:read",)
+    spec = _CALENDAR_PROVIDERS.get(provider)
+    if spec is not None:
+        return spec.required_scopes_for(action)
     return FEISHU_CALENDAR_SCOPES
 
 
@@ -373,22 +438,27 @@ def _extract_external_attendees(
     attendees: Sequence[Any] | None,
     *,
     owner_email: str | None,
+    owner_account_id: str | None = None,
 ) -> list[str]:
-    """Return external attendee emails (excluding the calendar owner's own email)."""
+    """Return external attendee identifiers from normalized attendee entries (excluding the owner)."""
     owner_norm = str(owner_email or "").strip().lower()
+    owner_id_norm = str(owner_account_id or "").strip().lower()
     external: list[str] = []
     seen: set[str] = set()
     for item in attendees or []:
         if isinstance(item, Mapping):
             if item.get("self"):
                 continue
-            email = str(item.get("email") or item.get("third_party_email") or "").strip()
+            acct = str(item.get("account_id") or "").strip()
+            if owner_id_norm and acct and acct.lower() == owner_id_norm:
+                continue
+            email = str(item.get("email") or "").strip()
         else:
             email = str(item or "").strip()
         if not email:
             continue
         low = email.lower()
-        if owner_norm and low == owner_norm:
+        if (owner_norm and low == owner_norm) or (owner_id_norm and low == owner_id_norm):
             continue
         if low not in seen:
             seen.add(low)
@@ -444,27 +514,23 @@ def _normalize_calendar_write_request(
     owner_email: str | None,
     account_email: str | None,
     idempotency_key: str | None = None,
+    owner_account_id: str | None = None,
 ) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
     """Build ONE canonical normalized write specification used for BOTH card rendering and execution.
 
-    Rejects provider-unsupported fields before any confirmation card is shown.
-    Returns ``(spec, None)`` or ``(None, (error_code, error_message))``.
+    Dispatches provider-specific field validation, payload construction, and card field extraction
+    to the provider module. Returns ``(spec, None)`` or ``(None, (error_code, error_message))``.
     """
-    if provider == "feishu" and action == "update_event" and attendees is not None:
-        return None, (
-            "unsupported_field_for_provider",
-            "飞书日历不支持在修改日程时变更参会人；如需调整参会人，请在飞书客户端修改或新建日程。",
-        )
-    if (
-        provider == "feishu"
-        and action in ("create_event", "update_event")
-        and use_default_reminders is not None
-        and reminders is None
-    ):
-        return None, (
-            "unsupported_field_for_provider",
-            "飞书日历不支持单独设置 use_default_reminders，请通过 reminders 指定具体提醒分钟数。",
-        )
+    del idempotency_key
+    prov_spec = _CALENDAR_PROVIDERS[provider]
+    field_err = prov_spec.validate_write_fields(
+        action=action,
+        attendees=attendees,
+        reminders=reminders,
+        use_default_reminders=use_default_reminders,
+    )
+    if field_err is not None:
+        return None, field_err
 
     eff_start = start_time.strip() if isinstance(start_time, str) and start_time.strip() else None
     eff_end = end_time.strip() if isinstance(end_time, str) and end_time.strip() else None
@@ -490,138 +556,79 @@ def _normalize_calendar_write_request(
         else None
     )
 
-    ext_attendees = _extract_external_attendees(
-        cleaned_attendees, owner_email=owner_email
+    before_attendees = (
+        _extract_external_attendees(
+            existing_event.get("attendees"),
+            owner_email=owner_email,
+            owner_account_id=owner_account_id,
+        )
+        if existing_event is not None
+        else []
     )
-    if existing_event is not None:
-        for email in _extract_external_attendees(
-            existing_event.get("attendees"), owner_email=owner_email
-        ):
-            if email.lower() not in {e.lower() for e in ext_attendees}:
-                ext_attendees.append(email)
+    target_external_attendees = _extract_external_attendees(
+        cleaned_attendees,
+        owner_email=owner_email,
+        owner_account_id=owner_account_id,
+    )
+    ext_attendees = list(target_external_attendees)
+    for email in before_attendees:
+        if email.lower() not in {e.lower() for e in ext_attendees}:
+            ext_attendees.append(email)
 
     requires_second_confirm = len(ext_attendees) > 0
     ev_id_clean = event_id.strip() if event_id else None
 
-    if provider == "google":
-        if action == "delete_event":
-            assert ev_id_clean is not None
-            write_payload: dict[str, Any] = {
-                "calendarId": calendar_id,
-                "eventId": ev_id_clean,
-                "notificationLevel": "ALL" if requires_second_confirm else "NONE",
-            }
-        else:
-            write_payload = build_google_event_write_args(
-                calendar_id=calendar_id,
-                event_id=ev_id_clean,
-                summary=summary,
-                description=description,
-                start_time=eff_start,
-                end_time=eff_end,
-                tz_name=tz_name,
-                all_day=eff_all_day,
-                location=location,
-                attendees=cleaned_attendees if action == "create_event" else None,
-                reminders=reminders,
-                use_default_reminders=use_default_reminders,
-            )
-            if action == "update_event" and cleaned_attendees is not None:
-                # Google MCP updates attendees by difference, not by a full list.
-                before_ext = _extract_external_attendees(
-                    (existing_event or {}).get("attendees"), owner_email=owner_email
-                )
-                before_low = {e.lower() for e in before_ext}
-                target_ext = _extract_external_attendees(
-                    cleaned_attendees, owner_email=owner_email
-                )
-                target_low = {e.lower() for e in target_ext}
-                added = [e for e in target_ext if e.lower() not in before_low]
-                removed = [e for e in before_ext if e.lower() not in target_low]
-                if added:
-                    write_payload["addedAttendees"] = [{"email": e} for e in added]
-                if removed:
-                    write_payload["removedAttendeeEmails"] = removed
-            if action == "update_event":
-                mutable_keys = set(write_payload.keys()) - {"calendarId", "eventId"}
-                if not mutable_keys:
-                    return None, (
-                        "empty_update",
-                        "未指定任何可修改的日程字段，请至少提供一个待更新字段。",
-                    )
-    else:
-        if action == "delete_event":
-            assert ev_id_clean is not None
-            write_payload = {
-                "calendar_id": calendar_id,
-                "event_id": ev_id_clean,
-                "need_notification": requires_second_confirm,
-            }
-        else:
-            write_payload = build_feishu_event_body(
-                summary=summary,
-                description=description,
-                start_time=eff_start,
-                end_time=eff_end,
-                tz_name=tz_name,
-                all_day=eff_all_day,
-                location=location,
-                reminders=reminders,
-                need_notification=requires_second_confirm,
-            )
-            if action == "update_event":
-                mutable_keys = set(write_payload.keys()) - {"need_notification"}
-                if not mutable_keys:
-                    return None, (
-                        "empty_update",
-                        "未指定任何可修改的日程字段，请至少提供一个待更新字段。",
-                    )
+    built, build_err = prov_spec.build_write_spec(
+        action=action,
+        calendar_id=calendar_id,
+        event_id=ev_id_clean,
+        summary=summary,
+        description=description,
+        start_time=eff_start,
+        end_time=eff_end,
+        tz_name=tz_name,
+        all_day=eff_all_day,
+        location=location,
+        attendees=cleaned_attendees,
+        reminders=reminders,
+        use_default_reminders=use_default_reminders,
+        before_attendees=before_attendees,
+        target_external_attendees=target_external_attendees,
+        requires_second_confirm=requires_second_confirm,
+    )
+    if build_err is not None or built is None:
+        return None, build_err
+
+    write_payload = built["write_payload"]
+    card_fields = built["card_fields"]
 
     # Derive card display fields STRICTLY from the normalized write payload that will execute
-    if provider == "google":
-        card_summary = write_payload.get("summary")
-        card_description = write_payload.get("description")
-        card_location = write_payload.get("location")
-        card_start = write_payload.get("startTime")
-        card_end = write_payload.get("endTime")
-        card_reminders = write_payload.get("overrideReminders")
-        card_use_default_rem = write_payload.get("useDefaultReminders")
-        card_attendees = cleaned_attendees
-        attendees_set = cleaned_attendees is not None
-        description_set = "description" in write_payload
-        location_set = "location" in write_payload
-        reminders_set = (
-            "overrideReminders" in write_payload or "useDefaultReminders" in write_payload
-        )
-    else:
-        card_summary = write_payload.get("summary")
-        card_description = write_payload.get("description")
-        loc_obj = write_payload.get("location")
-        card_location = loc_obj.get("name") if isinstance(loc_obj, Mapping) else None
-        card_start = eff_start if "start_time" in write_payload else None
-        card_end = eff_end if "end_time" in write_payload else None
-        card_reminders = write_payload.get("reminders")
-        card_use_default_rem = None
-        card_attendees = cleaned_attendees if action == "create_event" else None
-        attendees_set = action == "create_event" and cleaned_attendees is not None
-        description_set = "description" in write_payload
-        location_set = "location" in write_payload
-        reminders_set = "reminders" in write_payload
+    card_summary = card_fields["summary"]
+    card_description = card_fields["description"]
+    card_location = card_fields["location"]
+    card_start = card_fields["start_time"]
+    card_end = card_fields["end_time"]
+    card_reminders = card_fields["reminders"]
+    card_use_default_rem = card_fields["use_default_reminders"]
+    card_attendees = card_fields["attendees"]
+    attendees_set = bool(card_fields["attendees_set"])
+    description_set = bool(card_fields["description_set"])
+    location_set = bool(card_fields["location_set"])
+    reminders_set = bool(card_fields["reminders_set"])
 
-    before_attendees = (
-        _extract_external_attendees(existing_event.get("attendees"), owner_email=owner_email)
-        if existing_event is not None
-        else []
-    )
     target_attendees_clean = (
         [str(e).strip() for e in (card_attendees or []) if str(e).strip()]
         if attendees_set
         else []
     )
-    if attendees_set:
+    if "attendees_added" in card_fields:
+        attendees_added = list(card_fields["attendees_added"])
+        attendees_removed = list(card_fields["attendees_removed"])
+        attendees_cleared = bool(card_fields["attendees_cleared"])
+    elif attendees_set:
         if action == "create_event":
             attendees_added = list(target_attendees_clean)
-            attendees_removed: list[str] = []
+            attendees_removed = []
             attendees_cleared = False
         else:
             before_low = {e.lower() for e in before_attendees}
@@ -637,21 +644,6 @@ def _normalize_calendar_write_request(
         attendees_added = []
         attendees_removed = []
         attendees_cleared = False
-    if provider == "google" and action == "update_event" and attendees_set:
-        # Show exactly the difference that will be sent to Google.
-        attendees_added = [
-            str(a.get("email") or "")
-            for a in write_payload.get("addedAttendees") or []
-            if isinstance(a, Mapping)
-        ]
-        attendees_removed = list(write_payload.get("removedAttendeeEmails") or [])
-        # "Clear all" only when the request really removes everyone and adds no one.
-        removed_low = {e.lower() for e in attendees_removed}
-        attendees_cleared = bool(
-            attendees_removed
-            and not attendees_added
-            and all(e.lower() in removed_low for e in before_attendees)
-        )
 
     if action == "delete_event" and existing_event is not None:
         card_summary = existing_event.get("summary") or ""
@@ -1241,27 +1233,38 @@ async def _settle_elicitation_resume(
     return None, next_request_state, next_responses, active_token
 
 
-def _write_scope_missing_command(provider: str, tool_call_id: str) -> Command:
+def _write_scope_missing_reason(provider: str) -> tuple[str, str, dict[str, Any]]:
     pname = _provider_display_name(provider)
-    return _error_command(
+    return (
         "calendar_write_scope_missing",
         f"你的{pname}目前是只读连接。请到「设置 → 外部集成」（{_SETTINGS_INTEGRATIONS_PATH}）"
-        f"点击「允许新建 / 修改 / 删除日程」，完成授权后再说一次即可。",
-        tool_call_id,
-        provider=provider,
-        settings_path=_SETTINGS_INTEGRATIONS_PATH,
+        f"点击「允许新建 / 修改 / 删除日程」完成授权。",
+        {"provider": provider, "settings_path": _SETTINGS_INTEGRATIONS_PATH},
     )
 
 
-def _is_self_organized(event: Mapping[str, Any], owner_email: str | None) -> bool:
-    # ``organizer.self`` only says the organizer is the calendar this copy sits in (a
-    # shared calendar counts too), so only the connected account's email decides.
-    organizer = event.get("organizer")
-    if not isinstance(organizer, Mapping):
+def _write_scope_missing_command(provider: str, tool_call_id: str) -> Command:
+    # Nothing was written, so asking again after authorizing is safe here; partial-success
+    # receipts reuse the reason without this retry hint.
+    code, message, extra = _write_scope_missing_reason(provider)
+    return _error_command(code, f"{message}完成授权后再说一次即可。", tool_call_id, **extra)
+
+
+def _is_self_organized(
+    event: Mapping[str, Any],
+    owner_email: str | None,
+    *,
+    provider: str = "google",
+    owner_account_id: str | None = None,
+) -> bool:
+    spec = _CALENDAR_PROVIDERS.get(provider)
+    if spec is None:
         return False
-    email = str(organizer.get("email") or "").strip().lower()
-    owner = str(owner_email or "").strip().lower()
-    return bool(email and owner and email == owner)
+    return spec.is_self_organized(
+        event,
+        owner_account_id=owner_account_id,
+        owner_email=owner_email,
+    )
 
 
 def create_calendar_tools(
@@ -1307,19 +1310,19 @@ def create_calendar_tools(
         config: RunnableConfig = None,  # type: ignore[assignment]
         tool_call_id: Annotated[str, InjectedToolCallId] = "",
     ) -> Command:
-        """查看当前用户本人的个人日历（Google 日历与飞书日历），并在用户确认后新建、修改或删除 Google 日历中的日程。
+        """查看当前用户本人的个人日历（Google 日历与飞书日历），并在用户确认后新建、修改或删除日程。
 
         使用说明：
         - 适用场景：仅在当前用户本人的私人 Home 会话、一对一私聊，或仅本人可见的私密工作区中使用。首次在某个对话里访问个人日历时，系统会将私密提示保存为本轮会话事件并在界面展示与回放。
-        - 平台选择（`provider`）：默认 `"auto"`。仅连接一个日历平台时自动选用；同时连接 Google 日历与飞书日历时，列出日历、列出日程和查询空闲会自动合并两边结果并标注来源；按事件编号查询单个日程时，先向用户确认目标平台再指定 `"google"` 或 `"feishu"`。用户要新建、修改或删除日程且已说明是 Google 日历时，直接传 `"google"` 调用。
+        - 平台选择（`provider`）：默认 `"auto"`。仅连接一个日历平台时自动选用；同时连接 Google 日历与飞书日历时，列出日历、列出日程和查询空闲会自动合并两边结果并标注来源；按事件编号查询或新建、修改、删除日程时，若用户已说明平台则直接传 `"google"` 或 `"feishu"`，未说明且同时连接两家时先向用户确认目标平台。
         - 查看动作（`action`）：
           - `"list_calendars"`：列出当前用户有权限查看的日历列表。
           - `"list_events"`：查询指定时间范围（`time_min` 至 `time_max`，ISO 8601 国际标准时间格式，如 `2026-12-01T00:00:00+08:00`）内的日程，可附带 `query` 关键词筛选和 `timezone`（IANA 互联网号码分配局时区名，如 `Asia/Shanghai`、`America/New_York`）。若返回 `truncated=true`，说明时间窗内日程超出翻页上限未列全，需明确告知用户并建议缩小时间范围或加上关键词。
           - `"get_event"`：按 `event_id` 读取单个日程详情。
           - `"check_availability"`：查询 `time_min` 至 `time_max` 之间的忙碌时段与长度不少于 `duration_minutes` 分钟的空闲时段。当返回的 `availability.status` 为 `"unknown"` 时，需明确告知用户当前无法确认空闲（存在需重新授权、读取失败或分页截断的日历），并将空的 `free` 数组说明为状态未知而非没有空档。
-        - 写入动作只用于 Google 日历；飞书日历目前只能查看，用户要新建、修改或删除飞书日程时直接说明这一点，不必调用。写入只在用户本人发起的对话中进行，自动任务一律拒绝。调用后界面会弹出确认卡，用户点击确认才会写入，点击取消则不做任何改动；确认后 Google 可能再弹一次安全确认表单，请用户按表单完成。
-          - `"create_event"`：新建日程，必填 `summary`（标题）、`start_time`、`end_time`（ISO 8601 格式；全天日程设 `all_day=true` 并只写日期），可选 `description`（描述）、`location`（地点）、`attendees`（参会人邮箱列表）、`reminders`（自定义提醒，如 `[{"method": "popup", "minutes": 10}]`，`popup` 为弹窗提醒、`email` 为邮件提醒）、`use_default_reminders`（是否使用日历默认提醒）。有其他参会人时，确认后会向对方发送日程邀请。
-          - `"update_event"`：按 `event_id` 修改日程，只传需要改的字段；只改开始或结束时间时，另一端沿用原日程。
+        - 写入动作（支持 Google 日历与飞书日历）：写入只在用户本人发起的对话中进行，自动任务一律拒绝。调用后界面会弹出确认卡，用户点击确认才会写入，点击取消则不做任何改动；Google 日历确认后可能再弹一次安全确认表单，请用户按表单完成。
+          - `"create_event"`：新建日程，必填 `summary`（标题）、`start_time`、`end_time`（ISO 8601 格式；全天日程设 `all_day=true` 并只写日期），可选 `description`（描述）、`location`（地点）、`attendees`（参会人列表）、`reminders`（自定义提醒，如 `[{"method": "popup", "minutes": 10}]`，`popup` 为弹窗提醒、`email` 为邮件提醒）、`use_default_reminders`（Google 日历是否使用默认提醒）。有其他参会人时，确认后会向对方发送日程邀请。
+          - `"update_event"`：按 `event_id` 修改日程，只传需要改的字段；只改开始或结束时间时，另一端沿用原日程（飞书日历修改日程时如需调整参会人，请在飞书客户端操作）。
           - `"delete_event"`：按 `event_id` 删除日程，只能删除用户本人是组织者的日程。
           - 返回 `error="write_result_unconfirmed"` 时，写入请求已发出但结果不明：转告用户先去日历核对是否已生效，不要自动重试或重复提交。
           - 返回 `error="calendar_write_scope_missing"` 时，说明这个连接目前是只读连接：把返回的 `message` 和设置页链接直接转告用户，用户在设置页点击「允许新建 / 修改 / 删除日程」完成授权后再说一次即可。
@@ -1379,6 +1382,26 @@ def create_calendar_tools(
                 "无法识别当前用户身份，请在本人登录会话中使用个人日历。",
                 tool_call_id,
             )
+
+        if act in _WRITE_ACTIONS and thread_id and tool_call_id:
+            write_stage_key = f"tc:{tool_call_id}:write"
+            existing_write = await db.get_action_approval_by_stage_key(
+                caller_user_id,
+                thread_id,
+                write_stage_key,
+                decrypt_state=True,
+            )
+            if existing_write is not None and existing_write.elicitation_state:
+                return await _resume_frozen_calendar_write(
+                    existing_write=existing_write,
+                    caller_user_id=caller_user_id,
+                    thread_id=thread_id,
+                    tool_call_id=tool_call_id,
+                    config=config,
+                    google_cli=_google_cli(),
+                    feishu_cli=_feishu_cli(),
+                    attach_notice=_attach_persisted_notice,
+                )
 
         cfg = (config or {}).get("configurable") if isinstance(config, Mapping) else {}
         tz_name = str(
@@ -1472,14 +1495,6 @@ def create_calendar_tools(
                     provider=req_provider,
                 )
             target_providers = [req_provider]
-
-        if act in _WRITE_ACTIONS and target_providers[0] == "feishu":
-            return _error_command(
-                "feishu_write_coming_soon",
-                FEISHU_CALENDAR_WRITE_PENDING_MESSAGE,
-                tool_call_id,
-                provider="feishu",
-            )
 
         # Validate action-specific arguments before touching DB/upstream
         if act in ("list_events", "check_availability"):
@@ -1992,26 +2007,6 @@ def create_calendar_tools(
         config: RunnableConfig,
         tool_call_id: str,
     ) -> Command:
-        if thread_id and tool_call_id:
-            write_stage_key = f"tc:{tool_call_id}:write"
-            existing_write = await db.get_action_approval_by_stage_key(
-                caller_user_id,
-                thread_id,
-                write_stage_key,
-                decrypt_state=True,
-            )
-            if existing_write is not None and existing_write.elicitation_state:
-                return await _resume_frozen_calendar_write(
-                    existing_write=existing_write,
-                    caller_user_id=caller_user_id,
-                    thread_id=thread_id,
-                    tool_call_id=tool_call_id,
-                    config=config,
-                    google_cli=_google_cli(),
-                    feishu_cli=_feishu_cli(),
-                    attach_notice=_attach_persisted_notice,
-                )
-
         if _is_unattended_automation_turn(config):
             return _error_command(
                 "automation_turn_confirmation_forbidden",
@@ -2020,6 +2015,7 @@ def create_calendar_tools(
             )
 
         p = target_providers[0]
+        prov_spec = _CALENDAR_PROVIDERS[p]
         conn_row = connected_rows[p]
         surf = pre_surfaces[p]
         cal_id = _default_calendar_id(conn_row, calendar_id)
@@ -2029,23 +2025,14 @@ def create_calendar_tools(
             return _write_scope_missing_command(p, tool_call_id)
 
         # Early reject unsupported provider fields BEFORE acquiring tokens or pre-reading
-        if p == "feishu" and act == "update_event" and attendees is not None:
-            return _error_command(
-                "unsupported_field_for_provider",
-                "飞书日历不支持在修改日程时变更参会人；如需调整参会人，请在飞书客户端修改或新建日程。",
-                tool_call_id,
-            )
-        if (
-            p == "feishu"
-            and act in ("create_event", "update_event")
-            and use_default_reminders is not None
-            and reminders is None
-        ):
-            return _error_command(
-                "unsupported_field_for_provider",
-                "飞书日历不支持单独设置 use_default_reminders，请通过 reminders 指定具体提醒分钟数。",
-                tool_call_id,
-            )
+        field_err = prov_spec.validate_write_fields(
+            action=act,
+            attendees=attendees,
+            reminders=reminders,
+            use_default_reminders=use_default_reminders,
+        )
+        if field_err is not None:
+            return _error_command(field_err[0], field_err[1], tool_call_id)
 
         try:
             tok = await ensure_fresh_access_token(
@@ -2055,13 +2042,18 @@ def create_calendar_tools(
                 min_remaining_seconds=600,
                 required_scopes=req_scopes,
             )
+        except MissingRequiredScopesError:
+            return _write_scope_missing_command(p, tool_call_id)
         except (
-            MissingRequiredScopesError,
             IntegrationNeedsReauthError,
             IntegrationNotConnectedError,
             PersonalIntegrationError,
         ) as exc:
             return _auth_error_command(exc, provider=p, tool_call_id=tool_call_id)
+
+        # Re-check write scopes against the freshly refreshed token BEFORE showing any card.
+        if not is_calendar_write_authorized(conn_row, granted_scopes=tok.granted_scopes):
+            return _write_scope_missing_command(p, tool_call_id)
 
         if act == "create_event":
             # The card carries personal calendar content: re-verify the private surface
@@ -2103,38 +2095,63 @@ def create_calendar_tools(
                     expected_provider_account_id=tok.provider_account_id,
                     record_touch_now=True,
                 )
-                if p == "google":
-                    mcp_res, err_cmd = await _call_google_mcp_with_elicitation(
-                        google_client=_google_cli(),
-                        caller_user_id=caller_user_id,
-                        surface=surf,
-                        token=tok,
-                        tool_name="get_event",
-                        arguments={"calendarId": cal_id, "eventId": event_id.strip()},
-                        required_scopes=_required_scopes_for(p, "get_event"),
-                        tool_call_id=tool_call_id,
-                        config=config,
-                        stage_prefix=f"tc:{tool_call_id}:preread",
+                provider_cli = _select_provider_client(
+                    p, google_cli=_google_cli(), feishu_cli=_feishu_cli()
+                )
+                if prov_spec.fetch_event_with_elicitation is not None:
+                    async def _call_preread_tool(
+                        *,
+                        client: Any,
+                        tool_name: str,
+                        arguments: Mapping[str, Any],
+                    ) -> tuple[dict[str, Any] | None, Command | None]:
+                        return await _call_google_mcp_with_elicitation(
+                            google_client=client,
+                            caller_user_id=caller_user_id,
+                            surface=surf,
+                            token=tok,
+                            tool_name=tool_name,
+                            arguments=arguments,
+                            required_scopes=_required_scopes_for(p, tool_name),
+                            tool_call_id=tool_call_id,
+                            config=config,
+                            stage_prefix=f"tc:{tool_call_id}:preread",
+                        )
+
+                    existing_event, err_cmd = await prov_spec.fetch_event_with_elicitation(
+                        provider_cli,
+                        call_tool=_call_preread_tool,
+                        calendar_id=cal_id,
+                        event_id=event_id.strip(),
                     )
                     if err_cmd is not None:
                         return err_cmd
-                    raw_ev = (mcp_res or {}).get("event") or mcp_res or {}
-                    existing_event = normalize_google_event(raw_ev, calendar_id=cal_id)
+                    assert existing_event is not None
                 else:
-                    existing_event = await _feishu_cli().get_event(
+                    existing_event = await prov_spec.fetch_event(
+                        provider_cli,
                         access_token=tok.access_token,
                         calendar_id=cal_id,
                         event_id=event_id.strip(),
                         tz_name=tz_name,
                     )
-                pre_read_marker = str(existing_event.get("updated") or "")
-                if act == "delete_event" and not _is_self_organized(
-                    existing_event, conn_row.provider_email
+                if existing_event.get("attendees_truncated"):
+                    return _error_command(
+                        "too_many_attendees",
+                        "该日程参会人过多，暂不支持在对话中修改或删除，请前往日历客户端操作。",
+                        tool_call_id,
+                    )
+                pre_read_marker = prov_spec.event_version_marker(existing_event)
+                if not _is_self_organized(
+                    existing_event,
+                    conn_row.provider_email,
+                    provider=p,
+                    owner_account_id=conn_row.provider_account_id,
                 ):
+                    op_label = "删除" if act == "delete_event" else "修改"
                     return _error_command(
                         "not_event_organizer",
-                        "这个日程由其他人组织，只能删除你本人组织的日程。"
-                        "如果不想参加，可以在日历里拒绝邀请或把它从你的日历中移除。",
+                        f"这个日程不是由你本人组织（或无法确认组织者），目前仅支持{op_label}你本人组织的日程。",
                         tool_call_id,
                     )
             except GraphInterrupt:
@@ -2176,6 +2193,7 @@ def create_calendar_tools(
             owner_email=conn_row.provider_email,
             account_email=conn_row.provider_email,
             idempotency_key=idempotency_key if act == "create_event" else None,
+            owner_account_id=conn_row.provider_account_id,
         )
         if norm_err is not None or spec is None:
             code, msg = norm_err or ("invalid_payload", "日程写入参数无效。")
@@ -2249,6 +2267,7 @@ def create_calendar_tools(
             "requires_second_confirm": requires_second_confirm,
             "risk_level": risk_level,
             "pre_read_updated_marker": pre_read_marker,
+            "owner_email": conn_row.provider_email,
             "card_args": card_args,
             "confirm_token": confirm_token,
             "description": desc_text,
@@ -2424,151 +2443,16 @@ def _remote_event_matches_approved_update(
         if str(remote_ev.get("description") or "") != str(write_payload["description"] or ""):
             return False
 
-    if "location" in write_payload:
-        checked += 1
-        raw_loc = write_payload["location"]
-        exp_loc = (
-            str(raw_loc.get("name") or "").strip()
-            if isinstance(raw_loc, Mapping)
-            else str(raw_loc or "").strip()
-        )
-        if str(remote_ev.get("location") or "").strip() != exp_loc:
-            return False
-
-    if provider == "google":
-        eff_tz = str(write_payload.get("timeZone") or tz_name or "UTC")
-        is_all_day = bool(write_payload.get("allDay"))
-        if "startTime" in write_payload:
-            checked += 1
-            if not _remote_bound_matches(
-                remote_ev,
-                "start",
-                expected_str=str(write_payload["startTime"]),
-                tz_name=eff_tz,
-                all_day=is_all_day,
-            ):
-                return False
-        if "endTime" in write_payload:
-            checked += 1
-            if not _remote_bound_matches(
-                remote_ev,
-                "end",
-                expected_str=str(write_payload["endTime"]),
-                tz_name=eff_tz,
-                all_day=is_all_day,
-            ):
-                return False
-        if "addedAttendees" in write_payload or "removedAttendeeEmails" in write_payload:
-            checked += 1
-            rem_raw = remote_ev.get("attendees")
-            if not isinstance(rem_raw, Sequence) or isinstance(rem_raw, (str, bytes)):
-                return False
-            all_rem = {
-                str(item.get("email") if isinstance(item, Mapping) else item or "")
-                .strip()
-                .lower()
-                for item in rem_raw
-            }
-            added = {
-                str(a.get("email") or "").strip().lower()
-                for a in (write_payload.get("addedAttendees") or [])
-                if isinstance(a, Mapping)
-            }
-            removed = {
-                str(e).strip().lower() for e in (write_payload.get("removedAttendeeEmails") or [])
-            }
-            if not added <= all_rem or removed & all_rem:
-                return False
-        if "overrideReminders" in write_payload:
-            checked += 1
-            exp_rems = sorted(
-                (
-                    str(r.get("method") or "popup").strip().lower(),
-                    int(r.get("minutes", 10)),
-                )
-                for r in (write_payload.get("overrideReminders") or [])
-                if isinstance(r, Mapping)
-            )
-            rem_obj = remote_ev.get("reminders")
-            if isinstance(rem_obj, Mapping):
-                if rem_obj.get("useDefault") is True:
-                    return False
-                raw_ovr = rem_obj.get("overrides")
-                if not isinstance(raw_ovr, Sequence) or isinstance(raw_ovr, (str, bytes)):
-                    raw_ovr = []
-                got_rems = sorted(
-                    (
-                        str(r.get("method") or "popup").strip().lower(),
-                        int(r.get("minutes", 10)),
-                    )
-                    for r in raw_ovr
-                    if isinstance(r, Mapping)
-                )
-            elif isinstance(rem_obj, Sequence) and not isinstance(rem_obj, (str, bytes)):
-                got_rems = sorted(
-                    (
-                        str(r.get("method") or "popup").strip().lower(),
-                        int(r.get("minutes", 10)),
-                    )
-                    for r in rem_obj
-                    if isinstance(r, Mapping)
-                )
-            else:
-                return False
-            if got_rems != exp_rems:
-                return False
-        elif "useDefaultReminders" in write_payload:
-            checked += 1
-            exp_default = bool(write_payload["useDefaultReminders"])
-            rem_obj = remote_ev.get("reminders")
-            if not isinstance(rem_obj, Mapping) or "useDefault" not in rem_obj:
-                return False
-            if bool(rem_obj["useDefault"]) != exp_default:
-                return False
-    else:
-        for body_key, ev_field in (("start_time", "start"), ("end_time", "end")):
-            if body_key in write_payload:
-                checked += 1
-                bound_val = write_payload[body_key]
-                if not isinstance(bound_val, Mapping):
-                    return False
-                if bound_val.get("date"):
-                    if not _remote_bound_matches(
-                        remote_ev,
-                        ev_field,
-                        expected_str=str(bound_val["date"]),
-                        tz_name=tz_name,
-                        all_day=True,
-                    ):
-                        return False
-                elif bound_val.get("timestamp") is not None:
-                    if not _remote_bound_matches(
-                        remote_ev,
-                        ev_field,
-                        expected_str=str(bound_val["timestamp"]),
-                        tz_name=str(bound_val.get("timezone") or tz_name or "UTC"),
-                        all_day=False,
-                    ):
-                        return False
-                else:
-                    return False
-        if "reminders" in write_payload:
-            checked += 1
-            exp_mins = sorted(
-                int(r.get("minutes", 10))
-                for r in (write_payload.get("reminders") or [])
-                if isinstance(r, Mapping)
-            )
-            rem_list = remote_ev.get("reminders")
-            if not isinstance(rem_list, Sequence) or isinstance(rem_list, (str, bytes)):
-                return False
-            got_mins = sorted(
-                int(r["minutes"])
-                for r in rem_list
-                if isinstance(r, Mapping) and "minutes" in r
-            )
-            if got_mins != exp_mins:
-                return False
+    prov_spec = _CALENDAR_PROVIDERS[provider]
+    extra_checked, extra_ok = prov_spec.matches_approved_update(
+        remote_ev,
+        write_payload=write_payload,
+        tz_name=tz_name,
+        bound_matcher=_remote_bound_matches,
+    )
+    if not extra_ok:
+        return False
+    checked += extra_checked
 
     return checked > 0
 
@@ -2595,58 +2479,131 @@ async def _reconcile_unconfirmed_calendar_write(
     attach_notice: Any,
 ) -> Command:
     """Query remote calendar state for a ``write_dispatched_unconfirmed`` approval without re-writing."""
+    prov_spec = _CALENDAR_PROVIDERS[provider]
+    provider_cli = _select_provider_client(
+        provider, google_cli=google_cli, feishu_cli=feishu_cli
+    )
     try:
         if action == "create_event":
-            start_hint = str(card_args.get("start_time") or write_payload.get("startTime") or "")
-            end_hint = str(card_args.get("end_time") or write_payload.get("endTime") or "")
-            summary_hint = str(card_args.get("summary") or write_payload.get("summary") or "")
-            win_min, win_max = _normalize_iso_day_window(start_hint, end_hint)
-            remote_events: list[dict[str, Any]] = []
-            if provider == "google":
-                mcp_res = await google_cli.call_mcp_tool(
-                    access_token=fresh_tok.access_token,
-                    tool_name="list_events",
-                    arguments=build_google_list_events_args(
+            remote_res_saved = frozen_state.get("remote_result")
+            known_event_id = str(
+                frozen_state.get("created_event_id")
+                or (
+                    remote_res_saved.get("event_id")
+                    if isinstance(remote_res_saved, Mapping)
+                    else ""
+                )
+                or ""
+            ).strip()
+            matched: dict[str, Any] | None = None
+            if known_event_id:
+                try:
+                    matched = await prov_spec.fetch_event(
+                        provider_cli,
+                        access_token=fresh_tok.access_token,
                         calendar_id=calendar_id,
-                        time_min=win_min,
-                        time_max=win_max,
+                        event_id=known_event_id,
                         tz_name=tz_name,
-                        query=summary_hint or None,
-                        limit=50,
-                    ),
-                )
-                raw_items = (mcp_res or {}).get("events") or (mcp_res or {}).get("items") or []
-                for item in raw_items:
-                    if isinstance(item, Mapping):
-                        norm = normalize_google_event(item, calendar_id=calendar_id)
-                        if item.get("idempotency_key"):
-                            norm["idempotency_key"] = item["idempotency_key"]
-                        if isinstance(item.get("extendedProperties"), Mapping):
-                            norm["extendedProperties"] = dict(item["extendedProperties"])
-                        remote_events.append(norm)
-            else:
-                page = await feishu_cli.list_events_page(
-                    access_token=fresh_tok.access_token,
-                    calendar_id=calendar_id,
-                    start_time=win_min,
-                    end_time=win_max,
-                    tz_name=tz_name,
-                    page_size=200,
-                )
-                remote_events = list(page.get("items") or [])
-
-            matched = next(
-                (
-                    ev
-                    for ev in remote_events
-                    if _event_matches_idempotency_key(
-                        ev,
+                    )
+                except (
+                    GoogleCalendarAPIError,
+                    FeishuCalendarAPIError,
+                    GoogleMCPElicitationRequired,
+                ) as exc:
+                    return _error_command(
+                        "write_result_unconfirmed",
+                        f"日程已创建（事件 ID：{known_event_id}），但核对参会人失败（{exc}）；"
+                        "请先前往你的日历核对该日程的参会人，不要重复新建日程。",
+                        tool_call_id,
+                        partial_success=True,
+                        status="event_created_attendees_unconfirmed",
+                        event_id=known_event_id,
+                        check_calendar=True,
+                        approval_id=approval_id,
                         idempotency_key=idempotency_key,
                     )
-                ),
-                None,
-            )
+            else:
+                start_hint, end_hint = prov_spec.reconcile_window_hints(
+                    card_args, write_payload
+                )
+                summary_hint = str(card_args.get("summary") or write_payload.get("summary") or "")
+                win_min, win_max = _normalize_iso_day_window(start_hint, end_hint)
+                remote_events = await prov_spec.list_events_for_reconcile(
+                    provider_cli,
+                    access_token=fresh_tok.access_token,
+                    calendar_id=calendar_id,
+                    time_min=win_min,
+                    time_max=win_max,
+                    tz_name=tz_name,
+                    summary_hint=summary_hint or None,
+                )
+                matched = next(
+                    (
+                        ev
+                        for ev in remote_events
+                        if _event_matches_idempotency_key(
+                            ev,
+                            idempotency_key=idempotency_key,
+                        )
+                    ),
+                    None,
+                )
             if matched is not None:
+                owner_email_rec = (
+                    frozen_state.get("owner_email")
+                    if frozen_state.get("owner_email") is not None
+                    else card_args.get("account_email")
+                )
+                expected_attendees = _extract_external_attendees(
+                    frozen_state.get("attendees"),
+                    owner_email=owner_email_rec,
+                    owner_account_id=fresh_tok.provider_account_id,
+                )
+                if expected_attendees:
+                    ev_for_check = matched
+                    if (
+                        not known_event_id
+                        and not ev_for_check.get("attendees")
+                        and ev_for_check.get("event_id")
+                    ):
+                        try:
+                            ev_for_check = await prov_spec.fetch_event(
+                                provider_cli,
+                                access_token=fresh_tok.access_token,
+                                calendar_id=calendar_id,
+                                event_id=str(ev_for_check["event_id"]),
+                                tz_name=tz_name,
+                            )
+                        except (
+                            GoogleCalendarAPIError,
+                            FeishuCalendarAPIError,
+                            GoogleMCPElicitationRequired,
+                        ):
+                            ev_for_check = matched
+                    present_tokens: set[str] = set()
+                    for att in ev_for_check.get("attendees") or []:
+                        if isinstance(att, Mapping):
+                            for k in ("email", "account_id"):
+                                val = str(att.get(k) or "").strip().lower()
+                                if val:
+                                    present_tokens.add(val)
+                        elif isinstance(att, str) and att.strip():
+                            present_tokens.add(att.strip().lower())
+                    if not all(a.lower() in present_tokens for a in expected_attendees):
+                        created_id = str(matched.get("event_id") or known_event_id)
+                        return _error_command(
+                            "write_result_unconfirmed",
+                            f"日程已创建（事件 ID：{created_id}），但未能核实全部参会人是否已加上；"
+                            "请先前往你的日历核对该日程的参会人，不要重复新建日程。",
+                            tool_call_id,
+                            partial_success=True,
+                            status="event_created_attendees_unconfirmed",
+                            event_id=created_id,
+                            event=ev_for_check,
+                            check_calendar=True,
+                            approval_id=approval_id,
+                            idempotency_key=idempotency_key,
+                        )
                 result_payload = {
                     "ok": True,
                     "action": "create_event",
@@ -2680,23 +2637,13 @@ async def _reconcile_unconfirmed_calendar_write(
             )
 
         if action == "update_event" and event_id:
-            if provider == "google":
-                raw = await google_cli.call_mcp_tool(
-                    access_token=fresh_tok.access_token,
-                    tool_name="get_event",
-                    arguments={"calendarId": calendar_id, "eventId": str(event_id)},
-                )
-                remote_ev = normalize_google_event(
-                    (raw or {}).get("event") or raw or {},
-                    calendar_id=calendar_id,
-                )
-            else:
-                remote_ev = await feishu_cli.get_event(
-                    access_token=fresh_tok.access_token,
-                    calendar_id=calendar_id,
-                    event_id=str(event_id),
-                    tz_name=tz_name,
-                )
+            remote_ev = await prov_spec.fetch_event(
+                provider_cli,
+                access_token=fresh_tok.access_token,
+                calendar_id=calendar_id,
+                event_id=str(event_id),
+                tz_name=tz_name,
+            )
             if _remote_event_matches_approved_update(
                 remote_ev,
                 provider=provider,
@@ -2738,23 +2685,13 @@ async def _reconcile_unconfirmed_calendar_write(
         if action == "delete_event" and event_id:
             deleted_confirmed = False
             try:
-                if provider == "google":
-                    raw = await google_cli.call_mcp_tool(
-                        access_token=fresh_tok.access_token,
-                        tool_name="get_event",
-                        arguments={"calendarId": calendar_id, "eventId": str(event_id)},
-                    )
-                    remote_ev = normalize_google_event(
-                        (raw or {}).get("event") or raw or {},
-                        calendar_id=calendar_id,
-                    )
-                else:
-                    remote_ev = await feishu_cli.get_event(
-                        access_token=fresh_tok.access_token,
-                        calendar_id=calendar_id,
-                        event_id=str(event_id),
-                        tz_name=tz_name,
-                    )
+                remote_ev = await prov_spec.fetch_event(
+                    provider_cli,
+                    access_token=fresh_tok.access_token,
+                    calendar_id=calendar_id,
+                    event_id=str(event_id),
+                    tz_name=tz_name,
+                )
                 if str(remote_ev.get("status") or "").strip().lower() == "cancelled":
                     deleted_confirmed = True
             except (GoogleCalendarAPIError, FeishuCalendarAPIError) as exc:
@@ -2945,6 +2882,7 @@ async def _execute_confirmed_calendar_write(
     """Consume ONLY the original approval row, verify capability/version/epoch, and execute frozen payload."""
     approval_id = approval_row.approval_id
     p = str(frozen_state.get("provider") or approval_row.provider).strip().lower()
+    prov_spec = _CALENDAR_PROVIDERS[p]
     cal_id = str(frozen_state["calendar_id"])
     act = str(frozen_state["action"])
     event_id = frozen_state.get("event_id")
@@ -3121,6 +3059,14 @@ async def _execute_confirmed_calendar_write(
 
     mutable_frozen = dict(frozen_state)
     mutable_frozen["idempotency_key"] = idempotency_key
+    provider_cli = _select_provider_client(
+        p, google_cli=google_cli, feishu_cli=feishu_cli
+    )
+    owner_email_frozen = (
+        frozen_state.get("owner_email")
+        if frozen_state.get("owner_email") is not None
+        else card_args.get("account_email")
+    )
 
     async def _mark_awaiting_google_form() -> None:
         mutable_frozen["write_phase"] = "awaiting_google_form"
@@ -3131,21 +3077,45 @@ async def _execute_confirmed_calendar_write(
             elicitation_state=mutable_frozen,
         )
 
-    async def _mark_write_dispatched_unconfirmed() -> Command | None:
-        # Re-check the connection right at the dispatch boundary (also on the resumed
-        # Google form path) so a disconnect or revoke during confirmation sends nothing.
+    async def _check_dispatch_boundary() -> tuple[str, str, dict[str, Any]] | None:
+        # Re-check private surface, connection generation, and write authorization right
+        # at every write dispatch boundary (primary POST/PATCH/DELETE and secondary attendee POST).
+        if not await check_thread_surface_still_private(thread_id, caller_user_id):
+            return (
+                "scope_changed",
+                "确认期间对话私密状态已变更，已中止本次写入。",
+                {},
+            )
         current = await db.get_connection(caller_user_id, p, "calendar")
         if current is None or current.status != IntegrationStatus.CONNECTED:
-            return _error_command(
+            return (
                 "not_connected",
                 f"你的{_provider_display_name(p)}连接已断开或正在重新授权，本次未写入。"
                 f"请到「设置 → 外部集成」（{_SETTINGS_INTEGRATIONS_PATH}）重新连接后再说一次。",
-                tool_call_id,
-                provider=p,
-                settings_path=_SETTINGS_INTEGRATIONS_PATH,
+                {"provider": p, "settings_path": _SETTINGS_INTEGRATIONS_PATH},
+            )
+        if (
+            current.auth_epoch != expected_auth_epoch
+            or current.provider_account_id != expected_account_id
+        ):
+            return (
+                "scope_changed",
+                "确认期间日历授权已变更，请重新发起操作。",
+                {},
             )
         if not is_calendar_write_authorized(current):
-            return _write_scope_missing_command(p, tool_call_id)
+            return _write_scope_missing_reason(p)
+        return None
+
+    async def _mark_write_dispatched_unconfirmed() -> Command | None:
+        boundary_err = await _check_dispatch_boundary()
+        if boundary_err is not None:
+            return _error_command(
+                boundary_err[0],
+                boundary_err[1],
+                tool_call_id,
+                **boundary_err[2],
+            )
         prior_phase = mutable_frozen.get("write_phase")
         mutable_frozen["write_phase"] = "write_dispatched_unconfirmed"
         recorded = await db.update_action_approval_state(
@@ -3171,42 +3141,77 @@ async def _execute_confirmed_calendar_write(
         vercheck_prefix: str,
         token_for_check: FreshAccessToken,
     ) -> Command | None:
-        if act not in ("update_event", "delete_event") or not pre_read_marker:
+        if act not in ("update_event", "delete_event"):
             return None
         assert event_id is not None
         try:
-            if p == "google":
-                latest_raw, vc_err = await _call_google_mcp_with_elicitation(
-                    google_client=google_cli,
-                    caller_user_id=caller_user_id,
-                    surface=surf,
-                    token=token_for_check,
-                    tool_name="get_event",
-                    arguments={"calendarId": cal_id, "eventId": str(event_id)},
-                    required_scopes=_required_scopes_for(p, "get_event"),
-                    tool_call_id=tool_call_id,
-                    config=config,
-                    stage_prefix=vercheck_prefix,
-                    on_elicitation_pause=_mark_awaiting_google_form,
+            if prov_spec.fetch_event_with_elicitation is not None:
+                async def _call_vercheck_tool(
+                    *,
+                    client: Any,
+                    tool_name: str,
+                    arguments: Mapping[str, Any],
+                ) -> tuple[dict[str, Any] | None, Command | None]:
+                    return await _call_google_mcp_with_elicitation(
+                        google_client=client,
+                        caller_user_id=caller_user_id,
+                        surface=surf,
+                        token=token_for_check,
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        required_scopes=_required_scopes_for(p, tool_name),
+                        tool_call_id=tool_call_id,
+                        config=config,
+                        stage_prefix=vercheck_prefix,
+                        on_elicitation_pause=_mark_awaiting_google_form,
+                    )
+
+                latest_ev, vc_err = await prov_spec.fetch_event_with_elicitation(
+                    provider_cli,
+                    call_tool=_call_vercheck_tool,
+                    calendar_id=cal_id,
+                    event_id=str(event_id),
                 )
                 if vc_err is not None:
                     await db.mark_action_approval_status(
                         approval_id, "failed", caller_user_id=caller_user_id
                     )
                     return vc_err
-                latest_ev = normalize_google_event(
-                    (latest_raw or {}).get("event") or latest_raw or {},
-                    calendar_id=cal_id,
-                )
+                assert latest_ev is not None
             else:
-                latest_ev = await feishu_cli.get_event(
+                latest_ev = await prov_spec.fetch_event(
+                    provider_cli,
                     access_token=token_for_check.access_token,
                     calendar_id=cal_id,
                     event_id=str(event_id),
                     tz_name=tz_name,
                 )
-            current_marker = str(latest_ev.get("updated") or "")
-            if current_marker and current_marker != str(pre_read_marker):
+            if latest_ev.get("attendees_truncated"):
+                await db.mark_action_approval_status(
+                    approval_id, "expired", caller_user_id=caller_user_id
+                )
+                return _error_command(
+                    "too_many_attendees",
+                    "该日程参会人过多，已中止操作，请前往日历客户端操作。",
+                    tool_call_id,
+                )
+            if not _is_self_organized(
+                latest_ev,
+                owner_email_frozen,
+                provider=p,
+                owner_account_id=expected_account_id,
+            ):
+                await db.mark_action_approval_status(
+                    approval_id, "expired", caller_user_id=caller_user_id
+                )
+                op_label = "删除" if act == "delete_event" else "修改"
+                return _error_command(
+                    "not_event_organizer",
+                    f"这个日程不是由你本人组织（或无法确认组织者），已中止{op_label}操作。",
+                    tool_call_id,
+                )
+            current_marker = prov_spec.event_version_marker(latest_ev)
+            if pre_read_marker and current_marker and current_marker != str(pre_read_marker):
                 await db.mark_action_approval_status(
                     approval_id, "expired", caller_user_id=caller_user_id
                 )
@@ -3238,7 +3243,7 @@ async def _execute_confirmed_calendar_write(
             f"tc:{tool_call_id}:write:elic:",
             decrypt_state=True,
         )
-        if p == "google" and write_phase == "awaiting_google_form"
+        if prov_spec.supports_elicitation and write_phase == "awaiting_google_form"
         else []
     )
     if existing_write_elics:
@@ -3269,7 +3274,7 @@ async def _execute_confirmed_calendar_write(
 
     # Execute upstream write using ONLY the frozen normalized payload
     try:
-        if p == "google":
+        if prov_spec.execute_elicited_write is not None:
             async def _recheck_before_resumed_write(
                 round_idx: int, resumed_tok: FreshAccessToken
             ) -> Command | None:
@@ -3299,21 +3304,36 @@ async def _execute_confirmed_calendar_write(
                     )
                     hitl_confirm("dalton_google_mcp_elicitation", r_payload)
 
-            mcp_res, err_cmd = await _call_google_mcp_with_elicitation(
-                google_client=google_cli,
-                caller_user_id=caller_user_id,
-                surface=surf,
-                token=fresh_tok,
-                tool_name=act,
-                arguments=write_payload,
-                required_scopes=req_scopes,
-                tool_call_id=tool_call_id,
-                config=config,
-                stage_prefix=f"tc:{tool_call_id}:write",
-                before_dispatch=_mark_write_dispatched_unconfirmed,
-                on_elicitation_pause=_mark_awaiting_google_form,
-                before_resumed_call=_recheck_before_resumed_write,
-                replay_resumed_elics=_replay_resumed_vercheck_elics,
+            async def _call_write_tool(
+                *,
+                client: Any,
+                tool_name: str,
+                arguments: Mapping[str, Any],
+            ) -> tuple[dict[str, Any] | None, Command | None]:
+                return await _call_google_mcp_with_elicitation(
+                    google_client=client,
+                    caller_user_id=caller_user_id,
+                    surface=surf,
+                    token=fresh_tok,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    required_scopes=req_scopes,
+                    tool_call_id=tool_call_id,
+                    config=config,
+                    stage_prefix=f"tc:{tool_call_id}:write",
+                    before_dispatch=_mark_write_dispatched_unconfirmed,
+                    on_elicitation_pause=_mark_awaiting_google_form,
+                    before_resumed_call=_recheck_before_resumed_write,
+                    replay_resumed_elics=_replay_resumed_vercheck_elics,
+                )
+
+            result_payload, err_cmd = await prov_spec.execute_elicited_write(
+                provider_cli,
+                call_tool=_call_write_tool,
+                action=act,
+                calendar_id=cal_id,
+                event_id=str(event_id) if event_id is not None else None,
+                write_payload=write_payload,
             )
             if err_cmd is not None:
                 if mutable_frozen.get("write_phase") != "write_dispatched_unconfirmed":
@@ -3321,35 +3341,7 @@ async def _execute_confirmed_calendar_write(
                         approval_id, "failed", caller_user_id=caller_user_id
                     )
                 return err_cmd
-            if act == "delete_event":
-                result_payload: dict[str, Any] = {
-                    "ok": True,
-                    "action": "delete_event",
-                    "provider": "google",
-                    "calendar_id": cal_id,
-                    "event_id": event_id,
-                    "deleted": True,
-                }
-            else:
-                raw_ev = (mcp_res or {}).get("event") or mcp_res or {}
-                result_payload = {
-                    "ok": True,
-                    "action": act,
-                    "provider": "google",
-                    "event": normalize_google_event(raw_ev, calendar_id=cal_id),
-                }
-            mutable_frozen["write_phase"] = "succeeded"
-            mutable_frozen["remote_result"] = result_payload
-            await db.update_action_approval_state(
-                approval_id,
-                caller_user_id=caller_user_id,
-                status="succeeded",
-                elicitation_state=mutable_frozen,
-            )
-            return _tool_command(
-                await attach_notice(thread_id, result_payload),
-                tool_call_id,
-            )
+            assert result_payload is not None
         else:
             abort_cmd = await _mark_write_dispatched_unconfirmed()
             if abort_cmd is not None:
@@ -3357,57 +3349,45 @@ async def _execute_confirmed_calendar_write(
                     approval_id, "failed", caller_user_id=caller_user_id
                 )
                 return abort_cmd
-            if act == "create_event":
-                ev = await feishu_cli.create_event(
-                    access_token=fresh_tok.access_token,
-                    calendar_id=cal_id,
-                    body=write_payload,
-                    attendees=frozen_attendees,
-                    tz_name=tz_name,
-                    idempotency_key=idempotency_key,
-                )
-                result_payload = {
-                    "ok": True,
-                    "action": "create_event",
-                    "provider": "feishu",
-                    "event": ev,
-                }
-            elif act == "update_event":
-                assert event_id is not None
-                ev = await feishu_cli.update_event(
-                    access_token=fresh_tok.access_token,
-                    calendar_id=cal_id,
-                    event_id=str(event_id),
-                    body=write_payload,
-                    tz_name=tz_name,
-                )
-                result_payload = {
-                    "ok": True,
-                    "action": "update_event",
-                    "provider": "feishu",
-                    "event": ev,
-                }
-            else:
-                assert event_id is not None
-                del_res = await feishu_cli.delete_event(
-                    access_token=fresh_tok.access_token,
-                    calendar_id=cal_id,
-                    event_id=str(event_id),
-                    need_notification=requires_second_confirm,
-                )
-                result_payload = {"ok": True, "action": "delete_event", **del_res}
-            mutable_frozen["write_phase"] = "succeeded"
+            assert prov_spec.execute_direct_write is not None
+            result_payload = await prov_spec.execute_direct_write(
+                provider_cli,
+                action=act,
+                access_token=fresh_tok.access_token,
+                calendar_id=cal_id,
+                event_id=str(event_id) if event_id is not None else None,
+                write_payload=write_payload,
+                attendees=frozen_attendees,
+                tz_name=tz_name,
+                idempotency_key=idempotency_key,
+                requires_second_confirm=requires_second_confirm,
+                before_secondary_write=_check_dispatch_boundary,
+            )
+        if result_payload.get("partial_success") and result_payload.get("error") == "write_result_unconfirmed":
+            if result_payload.get("event_id"):
+                mutable_frozen["created_event_id"] = str(result_payload["event_id"])
             mutable_frozen["remote_result"] = result_payload
             await db.update_action_approval_state(
                 approval_id,
                 caller_user_id=caller_user_id,
-                status="succeeded",
+                status="send_ambiguous",
                 elicitation_state=mutable_frozen,
             )
-            return _tool_command(
-                await attach_notice(thread_id, result_payload),
-                tool_call_id,
-            )
+            return _tool_command(result_payload, tool_call_id)
+        mutable_frozen["write_phase"] = (
+            "partial_success" if result_payload.get("partial_success") else "succeeded"
+        )
+        mutable_frozen["remote_result"] = result_payload
+        await db.update_action_approval_state(
+            approval_id,
+            caller_user_id=caller_user_id,
+            status="succeeded",
+            elicitation_state=mutable_frozen,
+        )
+        return _tool_command(
+            await attach_notice(thread_id, result_payload),
+            tool_call_id,
+        )
     except GraphInterrupt:
         raise
     except (GoogleCalendarAPIError, FeishuCalendarAPIError) as exc:

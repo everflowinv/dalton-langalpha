@@ -7,8 +7,9 @@ never stored on the client instance or echoed in exceptions/logs.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+import hashlib
 import json
 import logging
 from typing import Any, Protocol, runtime_checkable
@@ -16,10 +17,16 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from src.dalton.integrations.constants import (
+    GOOGLE_SCOPE_CALENDAR_EVENTS,
+    GOOGLE_SCOPE_CALENDAR_EVENTS_RO,
+    GOOGLE_SCOPE_CALENDAR_LIST_RO,
+)
 from src.dalton.integrations.lock_guard import assert_no_advisory_lock_held
 
 logger = logging.getLogger(__name__)
 
+GOOGLE_CALENDAR_DISPLAY_NAME = "Google 日历"
 GOOGLE_CALENDAR_MCP_ENDPOINT = "https://calendarmcp.googleapis.com/mcp/v1"
 GOOGLE_CALENDAR_LIST_URL = "https://www.googleapis.com/calendar/v3/users/me/calendarList"
 GOOGLE_MCP_PROTOCOL_VERSION = "2026-07-28"
@@ -308,7 +315,16 @@ def normalize_google_event(raw: Mapping[str, Any], *, calendar_id: str) -> dict[
             if isinstance(organizer_raw, str) and organizer_raw.strip()
             else None
         ),
-        "reminders": raw.get("reminders") or raw.get("overrideReminders"),
+        "reminders": raw.get("reminders")
+        or (
+            # Official MCP get_event reports reminders as top-level fields.
+            {
+                "useDefault": raw.get("useDefaultReminders"),
+                "overrides": raw.get("overrideReminders") or [],
+            }
+            if "useDefaultReminders" in raw
+            else raw.get("overrideReminders")
+        ),
         "html_link": raw.get("htmlLink"),
     }
     recurrence = raw.get("recurrence")
@@ -651,6 +667,470 @@ def build_google_event_write_args(
     return args
 
 
+def google_required_scopes_for(action: str) -> tuple[str, ...]:
+    """Return the Google OAuth scopes required for a personal calendar tool action."""
+    if action == "list_calendars":
+        return (GOOGLE_SCOPE_CALENDAR_LIST_RO,)
+    if action in ("create_event", "update_event", "delete_event"):
+        return (GOOGLE_SCOPE_CALENDAR_LIST_RO, GOOGLE_SCOPE_CALENDAR_EVENTS)
+    return (GOOGLE_SCOPE_CALENDAR_EVENTS_RO,)
+
+
+def _normalize_google_reminders_for_marker(raw_rems: Any) -> dict[str, Any] | None:
+    if raw_rems is None:
+        return None
+    if isinstance(raw_rems, Mapping):
+        use_default = (
+            bool(raw_rems["useDefault"]) if "useDefault" in raw_rems else None
+        )
+        raw_ovr = raw_rems.get("overrides")
+        overrides = (
+            sorted(
+                (
+                    str(r.get("method") or "popup").strip().lower(),
+                    int(r["minutes"]),
+                )
+                for r in raw_ovr
+                if isinstance(r, Mapping) and "minutes" in r
+            )
+            if isinstance(raw_ovr, Sequence) and not isinstance(raw_ovr, (str, bytes))
+            else []
+        )
+        return {"useDefault": use_default, "overrides": overrides}
+    if isinstance(raw_rems, Sequence) and not isinstance(raw_rems, (str, bytes)):
+        overrides = sorted(
+            (
+                str(r.get("method") or "popup").strip().lower(),
+                int(r["minutes"]),
+            )
+            for r in raw_rems
+            if isinstance(r, Mapping) and "minutes" in r
+        )
+        return {"useDefault": False, "overrides": overrides}
+    return None
+
+
+def google_event_version_marker(event: Mapping[str, Any]) -> str:
+    """Return a version marker combining Google's ``updated`` token with reminders & recurrence."""
+    raw_rec = event.get("recurrence")
+    if isinstance(raw_rec, str) and raw_rec.strip():
+        rec_keys = [raw_rec.strip()]
+    elif isinstance(raw_rec, Sequence) and not isinstance(raw_rec, (str, bytes)):
+        rec_keys = [str(r).strip() for r in raw_rec if str(r).strip()]
+    else:
+        rec_keys = []
+    canonical = json.dumps(
+        {
+            "reminders": _normalize_google_reminders_for_marker(event.get("reminders")),
+            "recurrence": rec_keys,
+            "recurring_event_id": str(
+                event.get("recurring_event_id") or event.get("recurringEventId") or ""
+            ).strip(),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+    upd = str(event.get("updated") or "").strip()
+    return f"{upd}:{digest}" if upd else f"fp:{digest}"
+
+
+def is_google_event_self_organized(
+    event: Mapping[str, Any],
+    *,
+    owner_account_id: str | None = None,
+    owner_email: str | None = None,
+) -> bool:
+    """Return True iff the connected Google account email matches ``event.organizer.email``.
+
+    ``organizer.self`` only says the organizer is the calendar this copy sits in (a
+    shared calendar counts too), so only the connected account's email decides.
+    """
+    del owner_account_id
+    organizer = event.get("organizer")
+    if not isinstance(organizer, Mapping):
+        return False
+    email = str(organizer.get("email") or "").strip().lower()
+    owner = str(owner_email or "").strip().lower()
+    return bool(email and owner and email == owner)
+
+
+def validate_google_write_fields(
+    *,
+    action: str,
+    attendees: Sequence[str] | None,
+    reminders: Sequence[Mapping[str, Any]] | None,
+    use_default_reminders: bool | None,
+) -> tuple[str, str] | None:
+    """Validate Google-specific write fields (all calendar write fields are supported)."""
+    del action, attendees, reminders, use_default_reminders
+    return None
+
+
+def build_google_write_spec(
+    *,
+    action: str,
+    calendar_id: str,
+    event_id: str | None,
+    summary: str | None,
+    description: str | None,
+    start_time: str | None,
+    end_time: str | None,
+    tz_name: str,
+    all_day: bool,
+    location: str | None,
+    attendees: Sequence[str] | None,
+    reminders: Sequence[Mapping[str, Any]] | None,
+    use_default_reminders: bool | None,
+    before_attendees: Sequence[str],
+    target_external_attendees: Sequence[str],
+    requires_second_confirm: bool,
+) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
+    """Build Google MCP's normalized write payload and matching confirmation-card fields."""
+    if action == "delete_event":
+        assert event_id is not None
+        write_payload: dict[str, Any] = {
+            "calendarId": calendar_id,
+            "eventId": event_id,
+            "notificationLevel": "ALL" if requires_second_confirm else "NONE",
+        }
+    else:
+        write_payload = build_google_event_write_args(
+            calendar_id=calendar_id,
+            event_id=event_id,
+            summary=summary,
+            description=description,
+            start_time=start_time,
+            end_time=end_time,
+            tz_name=tz_name,
+            all_day=all_day,
+            location=location,
+            attendees=attendees if action == "create_event" else None,
+            reminders=reminders,
+            use_default_reminders=use_default_reminders,
+        )
+        if action == "update_event" and attendees is not None:
+            # Google MCP updates attendees by difference, not by a full list.
+            before_low = {e.lower() for e in before_attendees}
+            target_low = {e.lower() for e in target_external_attendees}
+            added = [e for e in target_external_attendees if e.lower() not in before_low]
+            removed = [e for e in before_attendees if e.lower() not in target_low]
+            if added:
+                write_payload["addedAttendees"] = [{"email": e} for e in added]
+            if removed:
+                write_payload["removedAttendeeEmails"] = removed
+        if action == "update_event":
+            mutable_keys = set(write_payload.keys()) - {"calendarId", "eventId"}
+            if not mutable_keys:
+                return None, (
+                    "empty_update",
+                    "未指定任何可修改的日程字段，请至少提供一个待更新字段。",
+                )
+
+    card_fields: dict[str, Any] = {
+        "summary": write_payload.get("summary"),
+        "description": write_payload.get("description"),
+        "location": write_payload.get("location"),
+        "start_time": write_payload.get("startTime"),
+        "end_time": write_payload.get("endTime"),
+        "reminders": write_payload.get("overrideReminders"),
+        "use_default_reminders": write_payload.get("useDefaultReminders"),
+        "attendees": list(attendees) if attendees is not None else None,
+        "attendees_set": attendees is not None,
+        "description_set": "description" in write_payload,
+        "location_set": "location" in write_payload,
+        "reminders_set": (
+            "overrideReminders" in write_payload or "useDefaultReminders" in write_payload
+        ),
+    }
+    if action == "update_event" and attendees is not None:
+        # Show exactly the difference that will be sent to Google.
+        attendees_added = [
+            str(a.get("email") or "")
+            for a in write_payload.get("addedAttendees") or []
+            if isinstance(a, Mapping)
+        ]
+        attendees_removed = list(write_payload.get("removedAttendeeEmails") or [])
+        removed_low = {e.lower() for e in attendees_removed}
+        card_fields["attendees_added"] = attendees_added
+        card_fields["attendees_removed"] = attendees_removed
+        card_fields["attendees_cleared"] = bool(
+            attendees_removed
+            and not attendees_added
+            and all(e.lower() in removed_low for e in before_attendees)
+        )
+    return {"write_payload": write_payload, "card_fields": card_fields}, None
+
+
+def google_remote_event_matches_approved_update(
+    remote_ev: Mapping[str, Any],
+    *,
+    write_payload: Mapping[str, Any],
+    tz_name: str,
+    bound_matcher: Callable[..., bool],
+) -> tuple[int, bool]:
+    """Verify Google-specific update fields on ``remote_ev`` during unconfirmed reconciliation."""
+    checked = 0
+    if "location" in write_payload:
+        checked += 1
+        if str(remote_ev.get("location") or "").strip() != str(write_payload["location"] or "").strip():
+            return checked, False
+    eff_tz = str(write_payload.get("timeZone") or tz_name or "UTC")
+    is_all_day = bool(write_payload.get("allDay"))
+    if "startTime" in write_payload:
+        checked += 1
+        if not bound_matcher(
+            remote_ev,
+            "start",
+            expected_str=str(write_payload["startTime"]),
+            tz_name=eff_tz,
+            all_day=is_all_day,
+        ):
+            return checked, False
+    if "endTime" in write_payload:
+        checked += 1
+        if not bound_matcher(
+            remote_ev,
+            "end",
+            expected_str=str(write_payload["endTime"]),
+            tz_name=eff_tz,
+            all_day=is_all_day,
+        ):
+            return checked, False
+    if "addedAttendees" in write_payload or "removedAttendeeEmails" in write_payload:
+        checked += 1
+        rem_raw = remote_ev.get("attendees")
+        if not isinstance(rem_raw, Sequence) or isinstance(rem_raw, (str, bytes)):
+            return checked, False
+        all_rem = {
+            str(item.get("email") if isinstance(item, Mapping) else item or "")
+            .strip()
+            .lower()
+            for item in rem_raw
+        }
+        added = {
+            str(a.get("email") or "").strip().lower()
+            for a in (write_payload.get("addedAttendees") or [])
+            if isinstance(a, Mapping)
+        }
+        removed = {
+            str(e).strip().lower() for e in (write_payload.get("removedAttendeeEmails") or [])
+        }
+        if not added <= all_rem or removed & all_rem:
+            return checked, False
+    if "overrideReminders" in write_payload:
+        checked += 1
+        exp_rems = sorted(
+            (
+                str(r.get("method") or "popup").strip().lower(),
+                int(r.get("minutes", 10)),
+            )
+            for r in (write_payload.get("overrideReminders") or [])
+            if isinstance(r, Mapping)
+        )
+        rem_obj = remote_ev.get("reminders")
+        if isinstance(rem_obj, Mapping):
+            if rem_obj.get("useDefault") is True:
+                return checked, False
+            raw_ovr = rem_obj.get("overrides")
+            if not isinstance(raw_ovr, Sequence) or isinstance(raw_ovr, (str, bytes)):
+                raw_ovr = []
+            got_rems = sorted(
+                (
+                    str(r.get("method") or "popup").strip().lower(),
+                    int(r.get("minutes", 10)),
+                )
+                for r in raw_ovr
+                if isinstance(r, Mapping)
+            )
+        elif isinstance(rem_obj, Sequence) and not isinstance(rem_obj, (str, bytes)):
+            got_rems = sorted(
+                (
+                    str(r.get("method") or "popup").strip().lower(),
+                    int(r.get("minutes", 10)),
+                )
+                for r in rem_obj
+                if isinstance(r, Mapping)
+            )
+        else:
+            return checked, False
+        if got_rems != exp_rems:
+            return checked, False
+    elif "useDefaultReminders" in write_payload:
+        checked += 1
+        exp_default = bool(write_payload["useDefaultReminders"])
+        rem_obj = remote_ev.get("reminders")
+        if not isinstance(rem_obj, Mapping) or "useDefault" not in rem_obj:
+            return checked, False
+        if bool(rem_obj["useDefault"]) != exp_default:
+            return checked, False
+    return checked, True
+
+
+def google_reconcile_window_hints(
+    card_args: Mapping[str, Any],
+    write_payload: Mapping[str, Any],
+) -> tuple[str, str]:
+    """Extract ``(start_hint, end_hint)`` from card args or Google MCP write payload."""
+    start_hint = str(card_args.get("start_time") or write_payload.get("startTime") or "")
+    end_hint = str(card_args.get("end_time") or write_payload.get("endTime") or "")
+    return start_hint, end_hint
+
+
+def format_google_write_result(
+    *,
+    action: str,
+    calendar_id: str,
+    event_id: str | None,
+    mcp_res: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Format a completed Google MCP write response into the unified tool result payload."""
+    if action == "delete_event":
+        return {
+            "ok": True,
+            "action": "delete_event",
+            "provider": "google",
+            "calendar_id": calendar_id,
+            "event_id": event_id,
+            "deleted": True,
+        }
+    raw_ev = (mcp_res or {}).get("event") or mcp_res or {}
+    return {
+        "ok": True,
+        "action": action,
+        "provider": "google",
+        "event": normalize_google_event(raw_ev, calendar_id=calendar_id),
+    }
+
+
+def build_google_get_event_args(
+    *,
+    calendar_id: str,
+    event_id: str,
+) -> dict[str, Any]:
+    """Build official Google Calendar MCP ``get_event`` arguments."""
+    return {"calendarId": calendar_id, "eventId": str(event_id)}
+
+
+def parse_google_get_event_result(
+    raw_res: Mapping[str, Any] | None,
+    *,
+    calendar_id: str,
+) -> dict[str, Any]:
+    """Parse a Google Calendar MCP ``get_event`` response into the unified event shape."""
+    return normalize_google_event(
+        (raw_res or {}).get("event") or raw_res or {},
+        calendar_id=calendar_id,
+    )
+
+
+async def fetch_google_event(
+    client: GoogleCalendarClientProtocol,
+    *,
+    access_token: str,
+    calendar_id: str,
+    event_id: str,
+    tz_name: str = "UTC",
+) -> dict[str, Any]:
+    """Fetch and normalize one Google Calendar event directly (used in reconciliation)."""
+    del tz_name
+    raw = await client.call_mcp_tool(
+        access_token=access_token,
+        tool_name="get_event",
+        arguments=build_google_get_event_args(
+            calendar_id=calendar_id,
+            event_id=event_id,
+        ),
+    )
+    return parse_google_get_event_result(raw, calendar_id=calendar_id)
+
+
+async def fetch_google_event_with_elicitation(
+    client: GoogleCalendarClientProtocol,
+    *,
+    call_tool: Callable[..., Awaitable[tuple[dict[str, Any] | None, Any]]],
+    calendar_id: str,
+    event_id: str,
+) -> tuple[dict[str, Any] | None, Any]:
+    """Fetch and normalize one Google Calendar event through the elicitation runner."""
+    raw_res, err = await call_tool(
+        client=client,
+        tool_name="get_event",
+        arguments=build_google_get_event_args(
+            calendar_id=calendar_id,
+            event_id=event_id,
+        ),
+    )
+    if err is not None:
+        return None, err
+    return parse_google_get_event_result(raw_res, calendar_id=calendar_id), None
+
+
+async def execute_google_calendar_write(
+    client: GoogleCalendarClientProtocol,
+    *,
+    call_tool: Callable[..., Awaitable[tuple[dict[str, Any] | None, Any]]],
+    action: str,
+    calendar_id: str,
+    event_id: str | None,
+    write_payload: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, Any]:
+    """Execute one confirmed Google Calendar write through the elicitation runner."""
+    mcp_res, err = await call_tool(
+        client=client,
+        tool_name=action,
+        arguments=write_payload,
+    )
+    if err is not None:
+        return None, err
+    return (
+        format_google_write_result(
+            action=action,
+            calendar_id=calendar_id,
+            event_id=event_id,
+            mcp_res=mcp_res,
+        ),
+        None,
+    )
+
+
+async def list_google_events_for_reconcile(
+    client: GoogleCalendarClientProtocol,
+    *,
+    access_token: str,
+    calendar_id: str,
+    time_min: str,
+    time_max: str,
+    tz_name: str,
+    summary_hint: str | None = None,
+) -> list[dict[str, Any]]:
+    """List normalized Google events in a window for unconfirmed create reconciliation."""
+    mcp_res = await client.call_mcp_tool(
+        access_token=access_token,
+        tool_name="list_events",
+        arguments=build_google_list_events_args(
+            calendar_id=calendar_id,
+            time_min=time_min,
+            time_max=time_max,
+            tz_name=tz_name,
+            query=summary_hint or None,
+            limit=50,
+        ),
+    )
+    raw_items = (mcp_res or {}).get("events") or (mcp_res or {}).get("items") or []
+    remote_events: list[dict[str, Any]] = []
+    for item in raw_items:
+        if isinstance(item, Mapping):
+            norm = normalize_google_event(item, calendar_id=calendar_id)
+            if item.get("idempotency_key"):
+                norm["idempotency_key"] = item["idempotency_key"]
+            if isinstance(item.get("extendedProperties"), Mapping):
+                norm["extendedProperties"] = dict(item["extendedProperties"])
+            remote_events.append(norm)
+    return remote_events
+
+
 _default_google_calendar_client: GoogleCalendarClientProtocol | None = None
 
 
@@ -663,6 +1143,7 @@ def get_google_calendar_client() -> GoogleCalendarClientProtocol:
 
 __all__ = [
     "DALTON_MCP_CLIENT_VERSION",
+    "GOOGLE_CALENDAR_DISPLAY_NAME",
     "GOOGLE_CALENDAR_LIST_URL",
     "GOOGLE_CALENDAR_MCP_ENDPOINT",
     "GOOGLE_MCP_PROTOCOL_VERSION",
@@ -671,12 +1152,26 @@ __all__ = [
     "GoogleCalendarMCPClient",
     "GoogleMCPElicitationRequired",
     "build_google_event_write_args",
+    "build_google_get_event_args",
     "build_google_list_events_args",
     "build_google_mcp_meta",
+    "build_google_write_spec",
     "build_mcp_tools_call_payload",
     "compute_free_busy_slots",
+    "execute_google_calendar_write",
+    "fetch_google_event",
+    "fetch_google_event_with_elicitation",
+    "format_google_write_result",
     "format_local_datetime_for_tz",
     "get_google_calendar_client",
+    "google_event_version_marker",
+    "google_reconcile_window_hints",
+    "google_remote_event_matches_approved_update",
+    "google_required_scopes_for",
+    "is_google_event_self_organized",
+    "list_google_events_for_reconcile",
     "normalize_google_event",
+    "parse_google_get_event_result",
     "parse_google_mcp_response",
+    "validate_google_write_fields",
 ]

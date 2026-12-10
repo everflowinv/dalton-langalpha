@@ -709,7 +709,7 @@
       "readonlyUnsetPlaceholder": "未设置（只读）",
       "connectorSwitchDescGoogleCalendar": "开启后，成员可在「设置 → 外部集成」连接个人 Google 日历，在私密对话中查看日程，并在本人确认后新建、修改或删除日程。",
       "connectorSwitchDescGoogleGmail": "开启后，成员可在「设置 → 外部集成」连接个人 Gmail，在对话中检索邮件与起草草稿。",
-      "connectorSwitchDescFeishuCalendar": "开启后，成员可在「设置 → 外部集成」连接个人飞书日历，在对话中查询日程与空闲时间。",
+      "connectorSwitchDescFeishuCalendar": "开启后，成员可在「设置 → 外部集成」连接个人飞书日历，在私密对话中查看日程，并在本人确认后新建、修改或删除日程。",
       "connectorSwitchDescFeishuMail": "开启后，成员可在「设置 → 外部集成」连接个人飞书邮箱，在对话中检索与处理邮件。",
       "staleDraftNotice": "服务器配置已更新至 v{{current}}（你的草稿基于 v{{base}} 开始编辑）。请先核对当前配置状态，选择放弃草稿或确认整组后继续提交。",
       "discardDraft": "放弃草稿",
@@ -1094,13 +1094,18 @@
     "notifyTargetsLabel": "消息推送与接收账号",
     "notifyTargetsDesc": "控制全部自动任务推送总开关，并勾选接收推送的已绑定账号。",
     "personalIntegrationsLabel": "个人日历与邮箱连接",
-    "personalIntegrationsDesc": "授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程；Google 日历还可在你确认后新建、修改或删除日程。",
+    "personalIntegrationsDesc": "授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程，并在你确认后新建、修改或删除日程。",
+    "personalIntegrationsDescReadOnly": "授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程。",
+    "personalIntegrationsDescWithMail": "授权连接你的个人日历或邮箱，查看连接与授权状态。",
+    "personalIntegrationsDescWithFeishuMail": "授权连接你的个人日历或飞书邮箱，管理连接与授权状态。",
     "personalCalendarWrite": {
       "readOnly": "只读",
       "writable": "可写",
       "grantButton": "允许新建 / 修改 / 删除日程",
       "readOnlyHint": "当前为只读连接。点击「允许新建 / 修改 / 删除日程」完成授权后，就能在私密对话中经你确认后管理日程。",
-      "writableHint": "已允许在私密对话中经你确认后新建、修改或删除日程；断开连接即可同时撤销该权限。"
+      "writableHint": "已允许在私密对话中经你确认后新建、修改或删除日程；断开连接即可同时撤销该权限。",
+      "serviceSubtitle": "在私密对话中查看日程，并在你确认后新建、修改或删除日程。",
+      "serviceSubtitleReadOnly": "在私密对话中查看日程。"
     },
     "personalIntegrations": {
       "cancel": "取消",

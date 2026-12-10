@@ -519,12 +519,21 @@ async def test_private_surface_rejects_feishu_group_and_discord_channel_even_whe
 # ===========================================================================
 
 
-@pytest.mark.skip(reason="Feishu calendar writes open in step 3 of personal calendar write")
 @pytest.mark.asyncio
 async def test_dalton_calendar_write_real_langgraph_suspend_resume_consumes_original_approval_and_checks_version(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert puts_card("dalton_calendar", {"action": "update_event"}) is True
+    monkeypatch.setattr(
+        cal_tools_mod.db,
+        "get_connection",
+        create_autospec(db_mod.get_connection, return_value=_sample_conn(provider="feishu")),
+    )
+    monkeypatch.setattr(
+        cal_tools_mod,
+        "is_calendar_write_authorized",
+        create_autospec(cal_tools_mod.is_calendar_write_authorized, return_value=True),
+    )
 
     tid = str(uuid4())
     rid = str(uuid4())
@@ -545,22 +554,21 @@ async def test_dalton_calendar_write_real_langgraph_suspend_resume_consumes_orig
             "start": {"dateTime": "2026-12-04T14:00:00+08:00"},
             "end": {"dateTime": "2026-12-04T15:00:00+08:00"},
             "updated": current_version["updated"],
+            "organizer": {"user_id": "acct-feishu-1"},
             "attendees": [],
         }
 
-    f_cli.get_event = AsyncMock(side_effect=_fake_get_event)
-    f_cli.update_event = AsyncMock(
-        return_value={
-            "provider": "feishu",
-            "provider_label": "[飞书日历]",
-            "calendar_id": "primary",
-            "event_id": "ev-42",
-            "summary": "New Title",
-            "description": "Updated Desc",
-            "start": {"dateTime": "2026-12-04T14:30:00+08:00"},
-            "end": {"dateTime": "2026-12-04T15:00:00+08:00"},
-        }
-    )
+    f_cli.get_event.side_effect = _fake_get_event
+    f_cli.update_event.return_value = {
+        "provider": "feishu",
+        "provider_label": "[飞书日历]",
+        "calendar_id": "primary",
+        "event_id": "ev-42",
+        "summary": "New Title",
+        "description": "Updated Desc",
+        "start": {"dateTime": "2026-12-04T14:30:00+08:00"},
+        "end": {"dateTime": "2026-12-04T15:00:00+08:00"},
+    }
 
     monkeypatch.setattr(
         cal_tools_mod,
@@ -1103,11 +1111,15 @@ def test_personal_thread_excluded_from_computer_transcript_mount_and_redacted_in
 # ===========================================================================
 
 
-@pytest.mark.skip(reason="Feishu calendar writes open in step 3 of personal calendar write")
 @pytest.mark.asyncio
 async def test_calendar_write_payload_parity_single_time_update_description_and_feishu_attendees_rejection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        cal_tools_mod,
+        "is_calendar_write_authorized",
+        create_autospec(cal_tools_mod.is_calendar_write_authorized, return_value=True),
+    )
     # Single-bound builder support on both Feishu & Google
     f_body = build_feishu_event_body(start_time="2026-12-04T14:30:00+08:00", tz_name="Asia/Shanghai")
     assert "start_time" in f_body

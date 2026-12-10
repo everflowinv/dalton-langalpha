@@ -76,18 +76,20 @@ interface DisconnectDialogState {
 
 const SERVICE_META: Record<
   `${PersonalIntegrationProvider}:${PersonalIntegrationService}`,
-  { title: string; titleKey: string; subtitle: string; capability: CapabilityId }
+  { title: string; titleKey: string; subtitle: string; subtitleKey?: string; capability: CapabilityId }
 > = {
   'google:calendar': {
     title: 'Google 日历',
     titleKey: 'settings:dalton.personalIntegrations.services.googleCalendar',
-    subtitle: '在私密对话中查看日程，并在你确认后新建、修改或删除日程。',
+    subtitle: '',
+    subtitleKey: 'settings:dalton.personalCalendarWrite.serviceSubtitle',
     capability: 'google_calendar',
   },
   'feishu:calendar': {
     title: '飞书日历',
     titleKey: 'settings:dalton.personalIntegrations.services.feishuCalendar',
-    subtitle: '在私密对话中查看日程和空闲时间。',
+    subtitle: '',
+    subtitleKey: 'settings:dalton.personalCalendarWrite.serviceSubtitle',
     capability: 'feishu_calendar',
   },
   'feishu:mail': {
@@ -853,25 +855,30 @@ export function PersonalIntegrationsCard() {
         const meta = SERVICE_META[k];
         const connector = connectorMap.get(k);
         const connection = connectionMap.get(k);
-        const capOn = hasCapability(meta.capability) || Boolean(connector?.enabled);
+        const liveCapOn = hasCapability(meta.capability);
+        const capOn = liveCapOn || Boolean(connector?.enabled);
         // Show service row when its capability is enabled OR a historical connection exists (§6 item 3)
         if (!capOn && !connection) return null;
+        const service = k.split(':')[1] as PersonalIntegrationService;
         return {
           key: k,
           provider: k.split(':')[0] as PersonalIntegrationProvider,
-          service: k.split(':')[1] as PersonalIntegrationService,
+          service,
           title: meta.title,
           subtitle:
-            k === 'google:calendar' && !hasCapability('google_calendar')
-              ? '在私密对话中查看日程。'
-              : meta.subtitle,
+            service === 'calendar' && !liveCapOn
+              ? t('settings:dalton.personalCalendarWrite.serviceSubtitleReadOnly')
+              : meta.subtitleKey
+                ? t(meta.subtitleKey)
+                : meta.subtitle,
           capOn,
+          liveCapOn,
           connector,
           connection,
         };
       })
       .filter((item): item is NonNullable<typeof item> => item !== null);
-  }, [connectorMap, connectionMap, hasCapability]);
+  }, [connectorMap, connectionMap, hasCapability, t]);
 
   // The sub-calendar picker lists the connected Google account's calendars.
   const googleCalendarRow = visibleRows.find((row) => row.key === 'google:calendar');
@@ -1017,15 +1024,17 @@ export function PersonalIntegrationsCard() {
   const hasVisibleGoogleMail = visibleRows.some(
     (row) => row.provider === 'google' && row.service === 'mail',
   );
-  // Google calendar writes follow the live capability only, never a cached connector flag.
-  const googleCalendarWriteOn = hasCapability('google_calendar');
+  // Calendar writes follow the live capability only, never a cached connector flag.
+  const calendarWriteOn = visibleRows.some(
+    (row) => row.service === 'calendar' && row.liveCapOn,
+  );
   const cardDescription = hasVisibleGoogleMail
-    ? '授权连接你的个人日历或邮箱，查看连接与授权状态。'
+    ? t('settings:dalton.personalIntegrationsDescWithMail')
     : hasVisibleFeishuMail
-      ? '授权连接你的个人日历或飞书邮箱，管理连接与授权状态。'
-      : googleCalendarWriteOn
-        ? '授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程；Google 日历还可在你确认后新建、修改或删除日程。'
-        : '授权连接你的个人 Google 日历或飞书日历，在私密对话中查看日程。';
+      ? t('settings:dalton.personalIntegrationsDescWithFeishuMail')
+      : calendarWriteOn
+        ? t('settings:dalton.personalIntegrationsDesc')
+        : t('settings:dalton.personalIntegrationsDescReadOnly');
 
   if (!anyCapEnabled && !hasExistingHistory && !displayBanner && !isLoading) {
     return null;
@@ -1120,12 +1129,9 @@ export function PersonalIntegrationsCard() {
             const calendarWriteGranted = Boolean(
               row.service === 'calendar' && conn?.has_calendar_write_scope,
             );
-            // Feishu calendar stays view-only until its write step opens, so only
-            // Google shows the read-only / writable state and the grant button.
             const showCalendarWriteState = Boolean(
               row.service === 'calendar' &&
-                row.provider === 'google' &&
-                googleCalendarWriteOn &&
+                row.liveCapOn &&
                 conn &&
                 conn.status === 'connected',
             );

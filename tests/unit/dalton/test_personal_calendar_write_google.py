@@ -36,6 +36,7 @@ from src.dalton.integrations.google_calendar import (
     GoogleCalendarAPIError,
     GoogleCalendarClientProtocol,
     GoogleMCPElicitationRequired,
+    google_event_version_marker,
     normalize_google_event,
 )
 from src.dalton.services import personal_integration_guard as guard_mod
@@ -372,6 +373,21 @@ async def test_delete_of_event_organized_by_someone_else_is_refused(
     h.g_cli.call_mcp_tool.return_value = _existing_event({"email": "carol@partner.com"})
 
     res = await h.call("delete_event", event_id="ev-1")
+
+    assert res["error"] == "not_event_organizer"
+    h.hitl.assert_not_called()
+    h.create_approval.assert_not_awaited()
+    assert h.write_calls() == []
+
+
+@pytest.mark.asyncio
+async def test_update_of_invited_event_is_refused_before_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = _Harness(monkeypatch, conn=_conn())
+    h.g_cli.call_mcp_tool.return_value = _existing_event({"email": "carol@partner.com"})
+
+    res = await h.call("update_event", event_id="ev-1", reminders=[{"method": "popup", "minutes": 5}])
 
     assert res["error"] == "not_event_organizer"
     h.hitl.assert_not_called()
@@ -770,3 +786,74 @@ async def test_failed_dispatch_record_sends_no_write(monkeypatch: pytest.MonkeyP
 
     assert res["error"] == "not_connected"
     assert h.write_calls() == []
+
+
+@pytest.mark.asyncio
+async def test_update_refused_when_reminders_drift_with_same_updated_timestamp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = _Harness(monkeypatch, conn=_conn())
+    h.decide("approve")
+    pre_read = _existing_event({"email": "alice@example.com"})
+    pre_read["event"]["reminders"] = {
+        "useDefault": False,
+        "overrides": [{"method": "popup", "minutes": 10}],
+    }
+    drifted = _existing_event({"email": "alice@example.com"})
+    drifted["event"]["reminders"] = {
+        "useDefault": False,
+        "overrides": [{"method": "popup", "minutes": 30}],
+    }
+    reads = [pre_read, drifted]
+
+    async def _mcp(*, tool_name: str, **kw: Any) -> dict[str, Any]:
+        assert tool_name == "get_event"
+        return reads.pop(0)
+
+    h.g_cli.call_mcp_tool.side_effect = _mcp
+
+    res = await h.call("update_event", event_id="ev-1", summary="Partner Call v2")
+
+    assert res["error"] == "event_version_changed"
+    assert h.write_calls() == []
+    assert [s for _, s in h.statuses] == ["expired"]
+
+
+def test_google_version_marker_tracks_reminders_use_default_and_recurrence() -> None:
+    base = {
+        "updated": "2026-12-01T00:00:00Z",
+        "reminders": {"useDefault": True},
+        "recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=MO"],
+    }
+    assert google_event_version_marker(base) != google_event_version_marker(
+        {**base, "reminders": {"useDefault": False}}
+    )
+    assert google_event_version_marker(base) != google_event_version_marker(
+        {
+            **base,
+            "reminders": {
+                "useDefault": False,
+                "overrides": [{"method": "popup", "minutes": 15}],
+            },
+        }
+    )
+    assert google_event_version_marker(base) != google_event_version_marker(
+        {**base, "recurrence": ["RRULE:FREQ=DAILY;COUNT=5"]}
+    )
+
+
+def test_top_level_default_reminder_change_changes_version_marker():
+    """Official MCP get_event reports reminders as top-level fields; turning default reminders off must change the marker."""
+    from src.dalton.integrations.google_calendar import (
+        google_event_version_marker,
+        normalize_google_event,
+    )
+
+    base = {"id": "e1", "summary": "Sync", "updated": "2026-12-10T10:00:00Z"}
+    with_default = normalize_google_event(
+        {**base, "useDefaultReminders": True, "overrideReminders": []}, calendar_id="primary"
+    )
+    without = normalize_google_event(
+        {**base, "useDefaultReminders": False, "overrideReminders": []}, calendar_id="primary"
+    )
+    assert google_event_version_marker(with_default) != google_event_version_marker(without)

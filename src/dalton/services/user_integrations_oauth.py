@@ -776,6 +776,21 @@ def _is_calendar_write_scope(provider: str, scope: str) -> bool:
     return scope in FEISHU_CALENDAR_WRITE_SCOPES
 
 
+def _should_keep_existing_calendar_write(
+    provider: str,
+    target_existing: IntegrationRow | None,
+    *,
+    switch_account: bool,
+) -> bool:
+    """Return True iff a non-switching re-authorization should carry existing calendar write scopes."""
+    if switch_account or target_existing is None:
+        return False
+    spec = get_connector_spec(provider, "calendar")
+    if spec is None or not has_capability(CapabilityId(spec.capability_id)):
+        return False
+    return (target_existing.preferences or {}).get("calendar_write_authorized") is True
+
+
 def is_calendar_write_authorized(
     conn_row: Any | None,
     *,
@@ -1134,20 +1149,23 @@ async def start_oauth_authorization(
     state_hash = _sha256_hex(raw_state)
     expires_at = datetime.now(UTC) + timedelta(seconds=OAUTH_STATE_TTL_SECONDS)
 
+    # Re-authorizing a writable connection (needs_reauth, rotated client/app) keeps
+    # write; the callback still drops it if the member picks another account.
+    keep_existing_calendar_write = norm_service == "calendar" and _should_keep_existing_calendar_write(
+        norm_provider,
+        target_existing,
+        switch_account=switch_account,
+    )
+
     if norm_provider == "google":
         target_scopes: list[str] = list(GOOGLE_IDENTITY_SCOPES)
         if norm_service == "calendar":
             target_scopes.extend(GOOGLE_CALENDAR_MIN_SCOPES)
-            keep_existing_write = (
-                not switch_account
-                and target_existing is not None
-                and has_capability(CapabilityId.GOOGLE_CALENDAR)
-                and (target_existing.preferences or {}).get("calendar_write_authorized")
-                is True
-            )
-            # Re-authorizing a writable connection (needs_reauth, rotated client) keeps
-            # write; the callback still drops it if the member picks another account.
-            if allow_tracker_calendar_write or allow_calendar_write or keep_existing_write:
+            if (
+                allow_tracker_calendar_write
+                or allow_calendar_write
+                or keep_existing_calendar_write
+            ):
                 target_scopes.append(GOOGLE_SCOPE_CALENDAR_EVENTS)
         else:
             target_scopes.extend(GOOGLE_GMAIL_MIN_SCOPES)
@@ -1215,9 +1233,7 @@ async def start_oauth_authorization(
     else:
         if norm_service == "calendar":
             feishu_scopes = list(FEISHU_CALENDAR_SCOPES)
-            # Feishu calendar stays read-only for now: a re-authorization never carries
-            # write scopes along; only an explicit request adds them.
-            if allow_calendar_write:
+            if allow_calendar_write or keep_existing_calendar_write:
                 feishu_scopes.extend(FEISHU_CALENDAR_WRITE_SCOPES)
         else:
             # Batch 2 Step 1 strictly requests §3.3 read-only Feishu mail scopes only.

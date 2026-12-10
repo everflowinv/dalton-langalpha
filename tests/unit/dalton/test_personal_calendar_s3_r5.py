@@ -54,7 +54,6 @@ from src.dalton.services.personal_integration_guard import (
 from src.dalton.services.user_integrations_oauth import FreshAccessToken
 from src.dalton.tools import calendar_tools as cal_tools_mod
 from src.dalton.tools.calendar_tools import (
-    FEISHU_CALENDAR_WRITE_PENDING_MESSAGE,
     UNATTENDED_CALENDAR_REFUSAL_MESSAGE,
     create_calendar_tools,
 )
@@ -169,7 +168,7 @@ def test_r5_calendar_tool_description_and_schema_offer_reads_and_confirmed_write
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("write_action", ["create_event", "update_event", "delete_event"])
-async def test_r5_feishu_write_actions_refused_without_tokens_or_upstream_calls(
+async def test_r5_feishu_readonly_write_actions_refused_without_tokens_or_upstream_calls(
     monkeypatch: pytest.MonkeyPatch,
     write_action: str,
 ) -> None:
@@ -179,7 +178,28 @@ async def test_r5_feishu_write_actions_refused_without_tokens_or_upstream_calls(
         db_mod.list_user_connections, return_value=[_sample_conn("feishu")]
     )
     token_fn = create_autospec(cal_tools_mod.ensure_fresh_access_token, return_value=_sample_token())
+    tid = str(uuid4())
+    rid = str(uuid4())
+    surface = guard_mod.PersonalSurfaceVerificationResult(
+        caller_user_id="user-1",
+        workspace_id="ws-1",
+        thread_id=tid,
+        response_id=rid,
+        turn_index=0,
+        is_first_touch=False,
+        first_touch_notice=None,
+    )
     monkeypatch.setattr(cal_tools_mod.db, "list_user_connections", list_conns)
+    monkeypatch.setattr(
+        cal_tools_mod.db,
+        "get_action_approval_by_stage_key",
+        create_autospec(db_mod.get_action_approval_by_stage_key, return_value=None),
+    )
+    monkeypatch.setattr(
+        cal_tools_mod,
+        "verify_personal_integration_surface",
+        create_autospec(guard_mod.verify_personal_integration_surface, return_value=surface),
+    )
     monkeypatch.setattr(cal_tools_mod, "ensure_fresh_access_token", token_fn)
     monkeypatch.setattr(
         cal_tools_mod,
@@ -188,12 +208,21 @@ async def test_r5_feishu_write_actions_refused_without_tokens_or_upstream_calls(
     )
 
     tool_obj = create_calendar_tools(google_client=g_cli, feishu_client=f_cli)[0]
-    cfg = {"configurable": {"user_id": "user-1", "thread_id": str(uuid4()), "run_id": str(uuid4())}}
+    cfg = {"configurable": {"user_id": "user-1", "thread_id": tid, "run_id": rid}}
 
+    args: dict[str, Any] = {"action": write_action, "provider": "feishu", "event_id": "ev-2"}
+    if write_action == "create_event":
+        args.update(
+            {
+                "summary": "Sync",
+                "start_time": "2026-12-10T10:00:00+08:00",
+                "end_time": "2026-12-10T11:00:00+08:00",
+            }
+        )
     invoked = await tool_obj.ainvoke(
         {
             "name": "dalton_calendar",
-            "args": {"action": write_action, "provider": "feishu", "event_id": "ev-2"},
+            "args": args,
             "id": f"tc-ainvoke-{write_action}",
             "type": "tool_call",
         },
@@ -201,8 +230,9 @@ async def test_r5_feishu_write_actions_refused_without_tokens_or_upstream_calls(
     )
     payload = _tool_payload(invoked)
     assert payload["ok"] is False
-    assert payload["error"] == "feishu_write_coming_soon"
-    assert payload["message"] == FEISHU_CALENDAR_WRITE_PENDING_MESSAGE
+    assert payload["error"] == "calendar_write_scope_missing"
+    assert "飞书日历" in payload["message"]
+    assert payload["settings_path"] == cal_tools_mod._SETTINGS_INTEGRATIONS_PATH
 
     assert token_fn.call_count == 0
     assert g_cli.call_mcp_tool.call_count == 0
