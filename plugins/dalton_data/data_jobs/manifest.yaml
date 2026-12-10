@@ -2,31 +2,33 @@
 # Fields match DESIGN_data_task_layer.FINAL_20261107.md §1.1 (TASK_BASELINE.md + approved changes for T28 & T44).
 # All tasks default to enabled: false in PR 0-1 so merging does not alter production behavior.
 
-# Settings the task scripts below read, forwarded into task containers (canonical key,
-# then aliases). Each task's message_target.env is forwarded too.
+# Settings the task scripts below need, forwarded into task containers. An entry is a
+# setting name, or a list of the setting followed by its older names. Each task's
+# message_target.env is forwarded and required too. The seed preflight
+# (scripts/dalton/seed_openclaw_data.sh) requires every one in config/data_tasks.env.
 forwarded_env:
-  - "DALTON_DATA_TASK_BBG_HOST"
-  - "DALTON_BBG_HOST"
-  - "DALTON_DATA_TASK_BBG_CSV_REMOTE"
-  - "DALTON_BBG_CSV_REMOTE"
-  - "DALTON_DATA_TASK_BBG_XLSX_REMOTE"
-  - "DALTON_BBG_XLSX_REMOTE"
-  - "DALTON_DATA_TASK_BBG_REFRESH_CMD"
-  - "DALTON_BBG_REFRESH_CMD"
-  - "DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID"
-  - "DALTON_FEISHU_TRACKING_CHAT_ID"
-  - "DALTON_DATA_TASK_FEISHU_SEMI_CHAT_ID"
-  - "DALTON_FEISHU_SEMI_CHAT_ID"
-  - "DALTON_DATA_TASK_FEISHU_ASIA_TARGET"
-  - "DALTON_FEISHU_ASIA_TARGET"
-  - "DALTON_DATA_TASK_FEISHU_MEGACAP_TARGET"
-  - "DALTON_MEGACAP_FEISHU_TARGET"
-  - "DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID"
-  - "DALTON_SENTIMENT_DIGEST_CHAT_ID"
-  - "SENTIMENT_DIGEST_CHAT_ID"
+  - ["DALTON_DATA_TASK_BBG_HOST", "DALTON_BBG_HOST"]
+  - ["DALTON_DATA_TASK_BBG_CSV_REMOTE", "DALTON_BBG_CSV_REMOTE"]
+  - ["DALTON_DATA_TASK_BBG_XLSX_REMOTE", "DALTON_BBG_XLSX_REMOTE"]
+  - ["DALTON_DATA_TASK_BBG_REFRESH_CMD", "DALTON_BBG_REFRESH_CMD"]
+  - ["DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID", "DALTON_FEISHU_TRACKING_CHAT_ID"]
+  - ["DALTON_DATA_TASK_FEISHU_SEMI_CHAT_ID", "DALTON_FEISHU_SEMI_CHAT_ID"]
+  - ["DALTON_DATA_TASK_FEISHU_ASIA_TARGET", "DALTON_FEISHU_ASIA_TARGET"]
+  - ["DALTON_DATA_TASK_FEISHU_MEGACAP_TARGET", "DALTON_MEGACAP_FEISHU_TARGET"]
+  - ["DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID", "DALTON_SENTIMENT_DIGEST_CHAT_ID", "SENTIMENT_DIGEST_CHAT_ID"]
   - "DALTON_DATA_TASK_DISCORD_DM_TARGET"
+  - ["DALTON_SEC_USER_AGENT", "DALTON_DATA_TASK_SEC_USER_AGENT", "SEC_USER_AGENT"]
   - "DALTON_DATA_TASK_GS_PB_PYTHON"
+
+# Forwarded the same way; the script has its own default when unset.
+forwarded_env_optional:
   - "DALTON_DATA_TASK_CHINA_2C_UNIVERSE_DIR"
+
+# The tracking-card Feishu group (setting, then its older name). The workspace's own card
+# helper posts there and mirrors to Discord, so automation completion notifications skip it.
+automation_skip_chat_env:
+  - "DALTON_TRACKING_CARD_CHAT_ID"
+  - "DALTON_EVE_TRACKING_CHAT_ID"
 
 tasks:
   - task_code: "T1"
@@ -51,6 +53,7 @@ tasks:
     notify_enabled: false
     payload_source: "none"
     evaluator: "bbg_data_pull"
+    exit_failure_markers: ["openclaw_not_updated"]
     host_command: "bridge"  # the host bridge runs its built-in Bloomberg refresh
     enabled: false
 
@@ -422,6 +425,7 @@ tasks:
     notify_enabled: false
     payload_source: "none"
     evaluator: "bbg_data_pull"
+    exit_failure_markers: ["openclaw_not_updated"]
     host_command: "bridge"  # the host bridge runs its built-in Bloomberg refresh
     enabled: false
 

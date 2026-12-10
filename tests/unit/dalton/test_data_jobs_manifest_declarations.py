@@ -30,6 +30,7 @@ from src.dalton.data_jobs.manifest import (
     discord_mirror_enabled,
     load_data_task_manifest,
     manifest_forwarded_env_keys,
+    manifest_required_env_specs,
 )
 from src.dalton.data_jobs.notification_payloads import build_data_task_delivery_plan
 from src.dalton.data_jobs.task_config import (
@@ -319,7 +320,7 @@ def load_batch3_with_data_jobs_dir(monkeypatch: pytest.MonkeyPatch):
 def _core_check(fresh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert fresh.DEPLOYMENT_BUILDERS is None
     assert set(fresh.MESSAGE_BUILDERS) == {"plain_text", "announce_stdout"}
-    assert set(fresh.DELIVERY_WRITEBACKS) == {"etf_discord_mirror"}
+    assert fresh.DELIVERY_WRITEBACKS == {}
     assert fresh.adjust_batch3_payload(job_key="fde-hiring-weekly-report", payload={"x": 1}, stdout_text="hi") is None
     monkeypatch.setenv("CORE_SIM_TARGET", "channel:9")
     entry = DataTaskManifestEntry.model_validate(
@@ -338,6 +339,7 @@ def _core_check(fresh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             run_dir=tmp_path / "run",
         )
     assert manifest_forwarded_env_keys() == ()
+    assert manifest_required_env_specs() == ()
     forwarded = collect_container_data_task_env({"DALTON_DATA_TASK_BBG_HOST": "h", "DALTON_DATA_TASKS_CONFIG": "c"})
     assert "DALTON_DATA_TASK_BBG_HOST" not in forwarded and forwarded["DALTON_DATA_TASKS_CONFIG"] == "c"
 
@@ -356,7 +358,7 @@ def test_broken_builders_file_is_logged_and_core_builders_still_work(
     broken.mkdir()
     (broken / "builders.py").write_text("raise RuntimeError('boom')\n", encoding="utf-8")
     fresh = load_batch3_with_data_jobs_dir(broken)
-    assert any("builders failed to load" in r.message for r in caplog.records)
+    assert any("failed to load" in r.message and "builders.py" in r.message for r in caplog.records)
     _core_check(fresh, tmp_path, monkeypatch)
 
 
@@ -407,3 +409,103 @@ def test_bad_manifest_does_not_block_a_feishu_text_plan(tmp_path: Path, monkeypa
     finally:
         manifest_mod.load_data_task_manifest.cache_clear()
     assert [item.text for item in plan.items] == ["飞书正文"]
+
+
+# The seed preflight's required keys before they moved into the manifest
+# (``EVERFLOW_REQUIRED_KEY_SPECS`` in scripts/dalton/seed_openclaw_data.sh).
+_OLD_SEED_REQUIRED_KEY_SPECS = {
+    ("DALTON_DATA_TASK_BBG_HOST", "DALTON_BBG_HOST"),
+    ("DALTON_DATA_TASK_BBG_CSV_REMOTE", "DALTON_BBG_CSV_REMOTE"),
+    ("DALTON_DATA_TASK_BBG_XLSX_REMOTE", "DALTON_BBG_XLSX_REMOTE"),
+    ("DALTON_DATA_TASK_BBG_REFRESH_CMD", "DALTON_BBG_REFRESH_CMD"),
+    ("DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID", "DALTON_FEISHU_TRACKING_CHAT_ID"),
+    ("DALTON_DATA_TASK_FEISHU_SEMI_CHAT_ID", "DALTON_FEISHU_SEMI_CHAT_ID"),
+    ("DALTON_DATA_TASK_FEISHU_ASIA_TARGET", "DALTON_FEISHU_ASIA_TARGET"),
+    ("DALTON_DATA_TASK_FEISHU_MEGACAP_TARGET", "DALTON_MEGACAP_FEISHU_TARGET"),
+    ("DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID", "DALTON_SENTIMENT_DIGEST_CHAT_ID", "SENTIMENT_DIGEST_CHAT_ID"),
+    ("DALTON_DATA_TASK_FEISHU_A_SHARE_DM_TARGET",),
+    ("DALTON_DATA_TASK_DISCORD_DM_TARGET",),
+    ("DALTON_DATA_TASK_DISCORD_DEV_CHANNEL",),
+    ("DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL",),
+    ("DALTON_SEC_USER_AGENT", "DALTON_DATA_TASK_SEC_USER_AGENT", "SEC_USER_AGENT"),
+    ("DALTON_DATA_TASK_GS_PB_PYTHON",),
+}  # fmt: skip
+
+
+def test_seed_required_keys_come_from_the_manifest() -> None:
+    specs = manifest_required_env_specs()
+    assert len(specs) == len(set(specs))
+    assert set(specs) == _OLD_SEED_REQUIRED_KEY_SPECS
+    # Forwarded but not required: the script has its own default.
+    assert "DALTON_DATA_TASK_CHINA_2C_UNIVERSE_DIR" in manifest_forwarded_env_keys()
+    assert not any("DALTON_DATA_TASK_CHINA_2C_UNIVERSE_DIR" in spec for spec in specs)
+
+
+@pytest.fixture
+def load_evaluators_with_data_jobs_dir(monkeypatch: pytest.MonkeyPatch):
+    """Load a fresh ``evaluators`` whose deployment data-jobs folder is ``data_jobs_dir``."""
+    import importlib.util
+
+    from src.dalton.data_jobs import evaluators as evaluators_mod
+    from src.dalton.data_jobs import task_config
+
+    def load(data_jobs_dir: Path):
+        monkeypatch.setattr(task_config, "DEPLOYMENT_DATA_JOBS_DIR", data_jobs_dir)
+        spec = importlib.util.spec_from_file_location("_evaluators_fresh", evaluators_mod.__file__)
+        assert spec is not None and spec.loader is not None
+        fresh = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, fresh)  # dataclasses look the module up
+        spec.loader.exec_module(fresh)
+        return fresh
+
+    return load
+
+
+def test_bloomberg_evaluator_comes_from_the_data_plugin() -> None:
+    from src.dalton.data_jobs.evaluators import DEPLOYMENT_EVALUATORS, EVALUATOR_REGISTRY
+
+    assert DEPLOYMENT_EVALUATORS is not None
+    assert EVALUATOR_REGISTRY["bbg_data_pull"].__module__ == DEPLOYMENT_EVALUATORS.__name__
+    assert {t.task_code for t in load_data_task_manifest().tasks if t.exit_failure_markers} == {"T1", "T29"}
+
+
+def test_core_without_data_plugin_has_only_core_evaluators(load_evaluators_with_data_jobs_dir, tmp_path: Path) -> None:
+    fresh = load_evaluators_with_data_jobs_dir(tmp_path / "no-plugin")
+    assert fresh.DEPLOYMENT_EVALUATORS is None
+    assert set(fresh.EVALUATOR_REGISTRY) == {"cn_leverage", "megacap_relative_signal", "sentiment_dashboard"}
+
+
+def test_broken_evaluators_file_is_logged_and_core_evaluators_still_work(
+    load_evaluators_with_data_jobs_dir, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "evaluators.py").write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+    fresh = load_evaluators_with_data_jobs_dir(broken)
+    assert any("failed to load" in r.message and "evaluators.py" in r.message for r in caplog.records)
+    assert fresh.DEPLOYMENT_EVALUATORS is None
+    assert "bbg_data_pull" not in fresh.EVALUATOR_REGISTRY
+    assert "cn_leverage" in fresh.EVALUATOR_REGISTRY
+
+
+def test_etf_mirror_writeback_comes_from_the_data_plugin() -> None:
+    assert DELIVERY_WRITEBACKS["etf_discord_mirror"][0].__module__ == DEPLOYMENT_BUILDERS.__name__
+    assert not hasattr(batch3_messages, "_load_eve_tracking_mirror")
+
+
+def test_named_evaluator_that_is_not_registered_fails_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the deployment's evaluators.py did not load, a task naming its evaluator must not pass."""
+    from src.dalton.data_jobs import evaluators as evaluators_mod
+
+    monkeypatch.delitem(evaluators_mod.EVALUATOR_REGISTRY, "bbg_data_pull")
+    result = evaluators_mod.evaluate_task_run(
+        evaluators_mod.TaskEvaluationContext(job_key="T1", exit_code=0, stdout='{"ok": true, "lines": 251}')
+    )
+    assert result.ok is False
+    assert result.status == "failed"
+    assert result.failure_reason == result.failure_code == "evaluator_unavailable:bbg_data_pull"
+    # A task without an evaluator still succeeds on exit code 0.
+    plain = evaluators_mod.evaluate_task_run(
+        evaluators_mod.TaskEvaluationContext(job_key="jp-leverage-daily", exit_code=0, stdout="")
+    )
+    assert plain.ok is True

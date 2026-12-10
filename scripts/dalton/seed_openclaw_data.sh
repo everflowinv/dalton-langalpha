@@ -312,29 +312,40 @@ PY
 
 DEPLOYMENT_PROFILE="$(resolve_deployment_profile)"
 
-# Required configuration keys for Everflow-only data-task scripts.
-# Each entry is `CANONICAL_KEY|ALIAS1|ALIAS2...`.
+# Required configuration keys for the deployment's data-task scripts, read from its task
+# manifest (`forwarded_env` and each task's `message_target.env`;
+# src.dalton.data_jobs.manifest.manifest_required_env_specs). Each entry is
+# `CANONICAL_KEY|ALIAS1|ALIAS2...`.
 # Preflight ONLY accepts keys persisted in container-mounted / bridge-readable
 # config files under <TARGET_DIR> (i.e. <TARGET_DIR>/config/data_tasks.env, or
 # $DALTON_DATA_TASKS_CONFIG when it resolves inside <TARGET_DIR>). Keys set
 # only in backend `.env` or the seed shell environment are NOT accepted.
-EVERFLOW_REQUIRED_KEY_SPECS=(
-  "DALTON_DATA_TASK_BBG_HOST|DALTON_BBG_HOST"
-  "DALTON_DATA_TASK_BBG_CSV_REMOTE|DALTON_BBG_CSV_REMOTE"
-  "DALTON_DATA_TASK_BBG_XLSX_REMOTE|DALTON_BBG_XLSX_REMOTE"
-  "DALTON_DATA_TASK_BBG_REFRESH_CMD|DALTON_BBG_REFRESH_CMD"
-  "DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID|DALTON_FEISHU_TRACKING_CHAT_ID"
-  "DALTON_DATA_TASK_FEISHU_SEMI_CHAT_ID|DALTON_FEISHU_SEMI_CHAT_ID"
-  "DALTON_DATA_TASK_FEISHU_ASIA_TARGET|DALTON_FEISHU_ASIA_TARGET"
-  "DALTON_DATA_TASK_FEISHU_MEGACAP_TARGET|DALTON_MEGACAP_FEISHU_TARGET"
-  "DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID|DALTON_SENTIMENT_DIGEST_CHAT_ID|SENTIMENT_DIGEST_CHAT_ID"
-  "DALTON_DATA_TASK_FEISHU_A_SHARE_DM_TARGET"
-  "DALTON_DATA_TASK_DISCORD_DM_TARGET"
-  "DALTON_DATA_TASK_DISCORD_DEV_CHANNEL"
-  "DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL"
-  "DALTON_SEC_USER_AGENT|DALTON_DATA_TASK_SEC_USER_AGENT|SEC_USER_AGENT"
-  "DALTON_DATA_TASK_GS_PB_PYTHON"
-)
+REQUIRED_KEY_SPECS=()
+load_required_key_specs() {
+  local py_bin="python3" specs_out spec
+  if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+    py_bin="${REPO_ROOT}/.venv/bin/python"
+  fi
+  # Load manifest.py by path (it then loads its sibling task_config.py), not the
+  # data_jobs package with its backend imports.
+  specs_out="$("${py_bin}" -I - "${REPO_ROOT}/src/dalton/data_jobs/manifest.py" <<'PY'
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("_seed_data_task_manifest", sys.argv[1])
+manifest = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = manifest
+spec.loader.exec_module(manifest)
+for key_spec in manifest.manifest_required_env_specs():
+    print("|".join(key_spec))
+PY
+)" || return 1
+  REQUIRED_KEY_SPECS=()
+  while IFS= read -r spec; do
+    [[ -n "$spec" ]] && REQUIRED_KEY_SPECS+=("$spec")
+  done <<< "$specs_out"
+  return 0
+}
 
 _read_cfg_key_from_file() {
   local key="$1" file="$2" line lhs val last_val="" found=0
@@ -541,9 +552,13 @@ run_everflow_preflight() {
   if ! _select_preflight_config_file; then
     return 1
   fi
+  if ! load_required_key_specs; then
+    PREFLIGHT_CONFIG_ERROR="无法从任务清单读取必填配置键（src.dalton.data_jobs.manifest）"
+    return 1
+  fi
   local spec candidate canonical found
   local -a aliases
-  for spec in "${EVERFLOW_REQUIRED_KEY_SPECS[@]}"; do
+  for spec in "${REQUIRED_KEY_SPECS[@]+"${REQUIRED_KEY_SPECS[@]}"}"; do
     IFS='|' read -r -a aliases <<< "$spec"
     canonical="${aliases[0]}"
     found=""
@@ -604,7 +619,7 @@ if [[ "${MODE}" == "dry-run" ]]; then
   echo "[seed_openclaw_data] Target: ${TARGET_DIR}/"
   if [[ "${DEPLOYMENT_PROFILE}" != "core" ]]; then
     if run_everflow_preflight; then
-      echo "[seed_openclaw_data] DRY-RUN preflight: OK (${#EVERFLOW_REQUIRED_KEY_SPECS[@]} required keys present in ${ACTIVE_PREFLIGHT_CFG})"
+      echo "[seed_openclaw_data] DRY-RUN preflight: OK (${#REQUIRED_KEY_SPECS[@]} required keys present in ${ACTIVE_PREFLIGHT_CFG})"
     elif [[ -n "${PREFLIGHT_CONFIG_ERROR}" ]]; then
       echo "[seed_openclaw_data] DRY-RUN preflight: ${PREFLIGHT_CONFIG_ERROR}"
     else

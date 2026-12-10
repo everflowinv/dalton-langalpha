@@ -18,6 +18,7 @@ from uuid import UUID
 from psycopg.rows import dict_row
 
 from src.dalton.channel_targets import parse_channel_target
+from src.dalton.data_jobs.manifest import automation_skip_chat_id
 from src.dalton.database.channel_gateway import (
     _lock_weixin_account_for_key_share_in_tx,
 )
@@ -30,7 +31,6 @@ from src.dalton.notify.dispatch import (
     dalton_kind_for_stored_category,
     evaluate_user_notify_eligibility,
 )
-from src.dalton.settings import get_tracking_card_chat_id
 from src.server.database.home_workspace import get_home_workspace_id
 from src.server.database.pool import get_db_connection
 
@@ -607,16 +607,16 @@ async def decide_automation_notification_plan(
         )
 
     if parsed["platform"] == "feishu" and parsed["target_kind"] == "group":
-        tracking_chat_id = get_tracking_card_chat_id()
-        if tracking_chat_id and parsed["recipient_id"] == tracking_chat_id:
+        skip_chat_id = automation_skip_chat_id()
+        if skip_chat_id and parsed["recipient_id"] == skip_chat_id:
             logger.info(
-                "[DALTON_NOTIFY] Skipping tracking card chat delivery_id=%s code=eve_tracking_mirror_pending",
+                "[DALTON_NOTIFY] Skipping mirrored chat delivery_id=%s code=chat_mirror_pending",
                 delivery_id,
             )
             return _deny(
                 "skipped",
-                "eve_tracking_mirror_pending",
-                "Tracking card mirror delivery is skipped until its contract lives in this repository.",
+                "chat_mirror_pending",
+                "This chat is posted to by the deployment's own card helper (automation_skip_chat_env).",
                 requested_target=target,
             )
 

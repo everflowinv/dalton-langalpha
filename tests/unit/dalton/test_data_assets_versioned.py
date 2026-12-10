@@ -190,6 +190,7 @@ def test_data_assets_contain_no_everflow_identifiers_or_secrets() -> None:
         REPO_ROOT / "src" / "dalton" / "data_jobs" / "scheduler.py",
         REPO_ROOT / "src" / "dalton" / "migrations" / "versions" / "d029_data_tasks.py",
         REPO_ROOT / "plugins" / "dalton_data" / "data_jobs" / "builders.py",
+        REPO_ROOT / "plugins" / "dalton_data" / "data_jobs" / "evaluators.py",
     ):
         rel = extra_path.relative_to(REPO_ROOT).as_posix()
         text = extra_path.read_text(encoding="utf-8", errors="replace")
@@ -975,6 +976,7 @@ def test_package_release_core_strict_scan_and_end_to_end_core_seed(tmp_path: Pat
         "plugins/dalton_data/data_jobs/workspace.dalton.yaml",
         "plugins/dalton_data/data_jobs/everflow_defaults.yaml",
         "plugins/dalton_data/data_jobs/builders.py",
+        "plugins/dalton_data/data_jobs/evaluators.py",
         "src/dalton/data_jobs/batch3_messages.py",
         "src/dalton/data_jobs/container_runner.py",
         "src/dalton/data_jobs/runner_wrapper.py",
@@ -1130,6 +1132,9 @@ def test_seed_preflight_single_file_only_and_requires_backend_custom_config(
         "src/dalton/config_env.py",
         "src/dalton/data_jobs/__init__.py",
         "src/dalton/data_jobs/task_config.py",
+        "src/dalton/data_jobs/manifest.py",
+        "src/dalton/data_jobs/manifest.yaml",
+        "plugins/dalton_data/data_jobs/manifest.yaml",
         "plugins/dalton_data/data_jobs/workspace.dalton.yaml",
         "plugins/dalton_data/data_jobs/everflow_defaults.yaml",
         "scripts/dalton/seed_openclaw_data.sh",
@@ -1639,12 +1644,12 @@ async def test_runtime_executes_workspace_scripts_without_repo_switch_or_overrid
     ]
 
     # 3. T76 eve_tracking_mirror loads strictly from <workspace>/scripts/ (never silently from repo copy)
-    assert batch3_messages._load_eve_tracking_mirror(ws) is None
+    assert batch3_messages.DEPLOYMENT_BUILDERS._load_eve_tracking_mirror(ws) is None
     (ws / "scripts" / "eve_tracking_mirror.py").write_text(
         "MARKER = 'workspace_mirror'\n",
         encoding="utf-8",
     )
-    mirror_mod = batch3_messages._load_eve_tracking_mirror(ws)
+    mirror_mod = batch3_messages.DEPLOYMENT_BUILDERS._load_eve_tracking_mirror(ws)
     assert mirror_mod is not None and mirror_mod.MARKER == "workspace_mirror"
 
 
