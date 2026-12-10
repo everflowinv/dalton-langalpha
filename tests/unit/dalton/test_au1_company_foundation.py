@@ -2340,6 +2340,7 @@ async def test_au1_notify_snapshot_parity_with_model_prefs_and_dispatch(
         ),
     ]
 
+    real_owner_tier = company_auto_db.resolve_owner_tier_for_snapshot
     for label, model_pref, allow_groups, expected in cases:
         pref_row = {"model_preference": model_pref, "other_preference": {}}
 
@@ -2351,6 +2352,14 @@ async def test_au1_notify_snapshot_parity_with_model_prefs_and_dispatch(
 
         monkeypatch.setattr(model_prefs, "get_user_preferences", _fake_get_prefs)
         monkeypatch.setattr(access_tiers, "is_internal_or_admin", _fake_is_admin)
+        monkeypatch.setattr(
+            company_auto_db,
+            "resolve_owner_tier_for_snapshot",
+            create_autospec(
+                real_owner_tier,
+                return_value="internal" if allow_groups else "external",
+            ),
+        )
 
         snap_enabled, snap_routes = await company_auto_db.resolve_snapshot_notify_fields(
             row, pref_row=pref_row
@@ -2657,6 +2666,12 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
     monkeypatch.setattr(company_auto_db, "get_db_connection", _single_slot_get_db_connection)
     monkeypatch.setattr(auto_db, "get_db_connection", _single_slot_get_db_connection)
     monkeypatch.setattr(user_db, "get_db_connection", _single_slot_get_db_connection)
+    # The scripted connection stands in for a database connection.
+    monkeypatch.setattr(
+        company_auto_db,
+        "_is_real_db_conn",
+        create_autospec(company_auto_db._is_real_db_conn, return_value=True),
+    )
 
     # 1. Create automation while holding the ONLY pool connection for INTERNAL_UID (outside admin list):
     #    retains group route and makes 0 additional pool acquisitions.

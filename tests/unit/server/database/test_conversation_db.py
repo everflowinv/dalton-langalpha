@@ -746,7 +746,13 @@ async def test_replay_data_excludes_subagent_usage_rows(
     ]
     mock_cursor.fetchall.return_value = []
 
-    await get_replay_thread_data(thread_id)
+    # DALTON-HOOK(personal-integrations): the purge fence reads the cursor too
+    with patch(
+        "src.dalton.services.purge_fence.read_expected_purge_generation",
+        autospec=True,
+        return_value=None,
+    ):
+        await get_replay_thread_data(thread_id)
 
     (usage_sql,) = [
         c.args[0]
@@ -772,7 +778,13 @@ async def test_replay_data_reads_running_slots_before_settled_rows(
     ]
     mock_cursor.fetchall.return_value = []
 
-    await get_replay_thread_data(thread_id)
+    # DALTON-HOOK(personal-integrations): the purge fence reads the cursor too
+    with patch(
+        "src.dalton.services.purge_fence.read_expected_purge_generation",
+        autospec=True,
+        return_value=None,
+    ):
+        await get_replay_thread_data(thread_id)
 
     sql = [c.args[0] for c in mock_cursor.execute.call_args_list]
     running = next(i for i, s in enumerate(sql) if "status = 'in_progress'" in s)

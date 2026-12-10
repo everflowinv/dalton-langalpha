@@ -153,6 +153,41 @@ def _caller_identities() -> list[dict[str, Any]]:
     ]
 
 
+def _patch_hitl_snapshot_store(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], dict[str, Any]]:
+    """Keep pending confirmation snapshots in a dict in place of their table."""
+    store: dict[tuple[str, str], dict[str, Any]] = {}
+
+    async def _save(snapshot: Any, *, conn: Any = None) -> None:
+        norm = rd_svc._normalize_hitl_snapshot_row(snapshot)
+        store.setdefault((norm["thread_id"], norm["tool_call_id"]), norm)
+
+    async def _load(
+        *, thread_id: str, tool_call_id: str, caller_user_id: str, conn: Any = None
+    ) -> dict[str, Any] | None:
+        found = store.get((str(thread_id or ""), str(tool_call_id or "")))
+        if found is None or found["caller_user_id"] != str(caller_user_id or "").strip():
+            return None
+        return json.loads(json.dumps(found))
+
+    async def _delete(
+        *, thread_id: str, tool_call_id: str, caller_user_id: str, conn: Any = None
+    ) -> None:
+        key = (str(thread_id or ""), str(tool_call_id or ""))
+        found = store.get(key)
+        if found is not None and found["caller_user_id"] == str(caller_user_id or "").strip():
+            store.pop(key)
+
+    for name, fake in (
+        ("save_report_delivery_hitl_snapshot", _save),
+        ("load_report_delivery_hitl_snapshot", _load),
+        ("delete_report_delivery_hitl_snapshot", _delete),
+    ):
+        monkeypatch.setattr(
+            rd_tools, name, create_autospec(getattr(rd_svc, name), side_effect=fake)
+        )
+    return store
+
+
 def _patch_common_set_deps(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -163,7 +198,7 @@ def _patch_common_set_deps(
     master_enabled: bool = True,
 ) -> dict[str, Any]:
     row = auto_row if auto_row is not None else _make_automation_row()
-    rd_svc.clear_in_memory_hitl_snapshots()
+    _patch_hitl_snapshot_store(monkeypatch)
 
     get_tier_mock = create_autospec(rd_svc.get_user_tier, return_value=tier)
     monkeypatch.setattr(rd_svc, "get_user_tier", get_tier_mock)
@@ -5386,6 +5421,12 @@ async def test_ad5_r3_resume_persists_snapshot_and_handles_reject_before_reprech
         yield conn or _SnapConn()
 
     monkeypatch.setattr(rd_svc, "get_db_connection", _snap_get_conn)
+    for name in (
+        "save_report_delivery_hitl_snapshot",
+        "load_report_delivery_hitl_snapshot",
+        "delete_report_delivery_hitl_snapshot",
+    ):
+        monkeypatch.setattr(rd_tools, name, getattr(rd_svc, name))
 
     async def _tier_for(uid: str) -> str:
         return "admin" if uid == _ADMIN else "internal"

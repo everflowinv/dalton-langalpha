@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from typing import Any
-from unittest.mock import NonCallableMock
 
 from psycopg.rows import dict_row
 
@@ -120,12 +119,8 @@ async def _load_dalton_notify_routes_in_tx(
     user_id: str,
     *,
     conn: Any,
-) -> dict[str, Any] | None:
-    """Read ``dalton_notify_routes`` from ``user_preferences`` on ``conn`` inside the caller's transaction.
-
-    Returns ``None`` only when ``conn`` is an in-memory test double whose cursor
-    does not implement ``fetchone``.
-    """
+) -> dict[str, Any]:
+    """Read ``dalton_notify_routes`` from ``user_preferences`` on ``conn`` inside the caller's transaction."""
     from src.dalton.llm.model_prefs import (
         DALTON_NOTIFY_ROUTES_KEY,
         _normalize_stored_value,
@@ -135,8 +130,6 @@ async def _load_dalton_notify_routes_in_tx(
     if not cleaned_uid:
         return {}
     async with conn.cursor(row_factory=dict_row) as cur:
-        if not hasattr(cur, "fetchone"):
-            return None
         await cur.execute(
             "SELECT model_preference FROM user_preferences WHERE user_id = %s",
             (cleaned_uid,),
@@ -248,19 +241,14 @@ async def assert_no_automation_delivery_notify_conflict(
                 )
                 matched_pending = True
         if not matched_pending and auto_id:
-            routes: Mapping[str, Any] | None = None
-            if (
-                conn is not None
-                and hasattr(conn, "cursor")
-                and not isinstance(conn, NonCallableMock)
-            ):
+            routes: Mapping[str, Any]
+            if conn is not None:
                 routes = await _load_dalton_notify_routes_in_tx(user_id, conn=conn)
-            if routes is None:
-                if isinstance(model_pref, Mapping):
-                    raw_routes = model_pref.get(DALTON_NOTIFY_ROUTES_KEY)
-                    routes = raw_routes if isinstance(raw_routes, Mapping) else {}
-                else:
-                    routes = await resolve_dalton_notify_routes(user_id)
+            elif isinstance(model_pref, Mapping):
+                raw_routes = model_pref.get(DALTON_NOTIFY_ROUTES_KEY)
+                routes = raw_routes if isinstance(raw_routes, Mapping) else {}
+            else:
+                routes = await resolve_dalton_notify_routes(user_id)
             has_route = has_active_dalton_notify_route(final_automation, routes)
 
     if has_route:

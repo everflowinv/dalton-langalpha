@@ -26,14 +26,12 @@ authorization reuse that connection.
 
 from __future__ import annotations
 
-import contextvars
 import hashlib
 import json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from contextlib import asynccontextmanager
 from copy import deepcopy
 from typing import Any
 from uuid import uuid4
@@ -303,14 +301,6 @@ WHERE automation_execution_id = %s::uuid
   AND automation_id = %s::uuid
 FOR SHARE
 """
-
-# Preference and tier reads join this connection instead of taking another
-# pooled one. The router stays installed; a task with no held connection uses
-# the original pool function.
-_HELD_CONN: contextvars.ContextVar[Any] = contextvars.ContextVar(
-    "automation_report_held_conn",
-    default=None,
-)
 
 _SELECT_REPORT_ROWS = """
 SELECT delivery_id::text AS delivery_id,
@@ -2215,40 +2205,24 @@ async def _insert_rows(
         )
 
 
-def _install_held_connection_router() -> None:
-    """Route ``user.get_db_connection()`` to the connection held in this task."""
-    from src.server.database import user as user_db
+def _on_held_conn(conn: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Eligibility kwargs whose preference reads join the held transaction.
 
-    current = user_db.get_db_connection
-    if getattr(current, "_automation_report_router", False):
-        return
-    original = current
+    The WeChat target and admin lookups keep their own pooled connection: they
+    swallow errors, and a failed statement on ``conn`` would abort the report
+    transaction.
+    """
+    from src.dalton.notify.dispatch import (
+        _default_notify_admin,
+        resolve_active_dalton_weixin_targets,
+    )
 
-    @asynccontextmanager
-    async def _router(existing: Any = None):
-        if existing is not None:
-            yield existing
-            return
-        held = _HELD_CONN.get()
-        if held is not None:
-            yield held
-            return
-        async with original() as borrowed:
-            yield borrowed
-
-    _router._automation_report_router = True  # type: ignore[attr-defined]
-    user_db.get_db_connection = _router
-
-
-@asynccontextmanager
-async def _use_held_connection(conn: Any):
-    """Make preference and user reads inside this task use ``conn``."""
-    _install_held_connection_router()
-    token = _HELD_CONN.set(conn)
-    try:
-        yield
-    finally:
-        _HELD_CONN.reset(token)
+    return {
+        "is_admin_fn": _default_notify_admin,
+        **kwargs,
+        "conn": conn,
+        "resolve_active_weixin_targets_fn": resolve_active_dalton_weixin_targets,
+    }
 
 
 async def _authorize_all_targets(
@@ -2305,52 +2279,50 @@ async def _authorize_all_targets(
         kwargs["resolve_routes_fn"] = resolve_routes_fn
     if is_admin_fn is not None:
         kwargs["is_admin_fn"] = is_admin_fn
-    async with _use_held_connection(conn):
-        # One tier lookup on this connection. Passing it keeps the group helper
-        # from calling get_user_tier, which would open another pooled connection.
-        user_tier = await channel_gateway_db.get_user_tier(owner_user_id)
-        allowed, reason, effective = await evaluate_user_notify_eligibility(
-            owner_user_id,
-            automation,
-            **kwargs,
-        )
-        if not allowed:
-            if reason == "target_removed":
-                return None, "no_authorized_target"
-            return None, reason or "toggle_off"
-        effective_set = {str(item).strip() for item in effective}
-        if any(target not in effective_set for target in intended):
+    # One tier lookup, passed on so the group helper does not look it up again.
+    user_tier = await channel_gateway_db.get_user_tier(owner_user_id)
+    allowed, reason, effective = await evaluate_user_notify_eligibility(
+        owner_user_id,
+        automation,
+        **_on_held_conn(conn, kwargs),
+    )
+    if not allowed:
+        if reason == "target_removed":
             return None, "no_authorized_target"
-        for target in intended:
-            parsed = _parse_requested_notify_target(target)
-            if parsed is None:
-                return None, "profile_invalid"
-            platform, kind, ident = parsed
-            if kind == "group" and include_chat_targets is False:
-                return None, "unit_managed_dm_only"
-            if is_company_system_user(owner_user_id):
-                # A company task has no channel accounts of its own: its
-                # admin-set task-row route (checked above) is the grant, as
-                # for its completion notices.
-                continue
-            if kind == "group":
-                ok_group, _group_err, _name = await _verify_group_target_deliverable(
-                    cur,
-                    user_id=owner_user_id,
-                    user_tier=user_tier,
-                    platform=platform,
-                    chat_address=f"{platform}:{ident}",
-                    conn=conn,
-                )
-                if not ok_group:
-                    return None, "target_revoked"
-                continue
-            bound = await _fetch_bound_dm_platform_user_id_in_tx(
-                cur, owner_user_id=owner_user_id, platform=platform
+        return None, reason or "toggle_off"
+    effective_set = {str(item).strip() for item in effective}
+    if any(target not in effective_set for target in intended):
+        return None, "no_authorized_target"
+    for target in intended:
+        parsed = _parse_requested_notify_target(target)
+        if parsed is None:
+            return None, "profile_invalid"
+        platform, kind, ident = parsed
+        if kind == "group" and include_chat_targets is False:
+            return None, "unit_managed_dm_only"
+        if is_company_system_user(owner_user_id):
+            # A company task has no channel accounts of its own: its
+            # admin-set task-row route (checked above) is the grant, as
+            # for its completion notices.
+            continue
+        if kind == "group":
+            ok_group, _group_err, _name = await _verify_group_target_deliverable(
+                cur,
+                user_id=owner_user_id,
+                user_tier=user_tier,
+                platform=platform,
+                chat_address=f"{platform}:{ident}",
+                conn=conn,
             )
-            if not bound or bound != ident:
+            if not ok_group:
                 return None, "target_revoked"
-        return list(intended), None
+            continue
+        bound = await _fetch_bound_dm_platform_user_id_in_tx(
+            cur, owner_user_id=owner_user_id, platform=platform
+        )
+        if not bound or bound != ident:
+            return None, "target_revoked"
+    return list(intended), None
 
 
 def native_items_from_report_payload(
@@ -3689,23 +3661,22 @@ async def _authorize_failure_alert_row(
     if not is_ops_source:
         from src.dalton.database import channel_gateway as channel_gateway_db
 
-        async with _use_held_connection(conn):
-            user_tier = await channel_gateway_db.get_user_tier(owner_user_id)
-            elig_kwargs = _resolver_kwargs(
-                resolve_enabled_fn=resolve_enabled_fn,
-                resolve_overrides_fn=resolve_overrides_fn,
-                resolve_targets_fn=resolve_targets_fn,
-                resolve_routes_fn=resolve_routes_fn,
-                is_admin_fn=is_admin_fn,
-            )
-            if gate_include_chats is not None:
-                elig_kwargs["include_chat_targets"] = gate_include_chats
-            allowed, reason, _effective = await evaluate_user_notify_eligibility(
-                owner_user_id,
-                automation,
-                target=target,
-                **elig_kwargs,
-            )
+        user_tier = await channel_gateway_db.get_user_tier(owner_user_id)
+        elig_kwargs = _resolver_kwargs(
+            resolve_enabled_fn=resolve_enabled_fn,
+            resolve_overrides_fn=resolve_overrides_fn,
+            resolve_targets_fn=resolve_targets_fn,
+            resolve_routes_fn=resolve_routes_fn,
+            is_admin_fn=is_admin_fn,
+        )
+        if gate_include_chats is not None:
+            elig_kwargs["include_chat_targets"] = gate_include_chats
+        allowed, reason, _effective = await evaluate_user_notify_eligibility(
+            owner_user_id,
+            automation,
+            target=target,
+            **_on_held_conn(conn, elig_kwargs),
+        )
         if not allowed:
             return _deny_report(
                 status="skipped",
@@ -4068,14 +4039,13 @@ async def authorize_saved_report_target(
             kwargs["resolve_routes_fn"] = resolve_routes_fn
         if is_admin_fn is not None:
             kwargs["is_admin_fn"] = is_admin_fn
-        async with _use_held_connection(conn):
-            user_tier = await channel_gateway_db.get_user_tier(owner_user_id)
-            allowed, reason, _effective = await evaluate_user_notify_eligibility(
-                owner_user_id,
-                automation,
-                target=cleaned_target,
-                **kwargs,
-            )
+        user_tier = await channel_gateway_db.get_user_tier(owner_user_id)
+        allowed, reason, _effective = await evaluate_user_notify_eligibility(
+            owner_user_id,
+            automation,
+            target=cleaned_target,
+            **_on_held_conn(conn, kwargs),
+        )
         if not allowed:
             skip_code = reason or "toggle_off"
             return _deny_report(

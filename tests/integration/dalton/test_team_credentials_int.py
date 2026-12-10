@@ -13,7 +13,7 @@ import src.dalton.settings as settings_mod
 from src.dalton import access_tiers as access_tiers_mod, credentials as credentials_mod
 from src.dalton.auth.roles import set_credential_holder_id, set_user_role
 from src.dalton.llm.role_policy import explain_model_availability
-from src.server.database import pool as pool_mod, user as user_db
+from src.server.database import pool as pool_mod
 from src.server.database.oauth_tokens import (
     delete_oauth_tokens,
     get_oauth_connection,
@@ -47,9 +47,6 @@ async def test_member_reads_holder_oauth_token_and_role_policy_marks_available(
         "get_db_connection_string",
         create_autospec(pool_mod.get_db_connection_string, return_value=test_db_uri),
     )
-    # Guard against prior tests wrapping user_db.get_db_connection with a held-conn router
-    # so patched_get_db_connection's pool_mod.get_db_connection is always reached.
-    monkeypatch.setattr(user_db, "get_db_connection", pool_mod.get_db_connection)
     base_off = settings_mod.DaltonConfig(
         enabled=True,
         credentials=settings_mod.DaltonCredentialsConfig(sharing="off"),

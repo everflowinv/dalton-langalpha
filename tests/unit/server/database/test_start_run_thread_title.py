@@ -14,9 +14,16 @@ RUN_ID = "22222222-2222-2222-2222-222222222222"
 
 @pytest.fixture(autouse=True)
 def _no_move():
-    with patch(
-        "src.server.database.workspace.workspace_is_moving",
-        new=AsyncMock(return_value=False),
+    with (
+        patch(
+            "src.server.database.workspace.workspace_is_moving",
+            new=AsyncMock(return_value=False),
+        ),
+        # DALTON-HOOK(personal-integrations): the purge fence reads the cursor too
+        patch(
+            "src.dalton.services.purge_fence.assert_thread_not_purging_tx",
+            autospec=True,
+        ),
     ):
         yield
 

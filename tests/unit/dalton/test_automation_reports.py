@@ -2318,3 +2318,79 @@ async def test_general_card_report_enforces_card_limits_and_failure_routing(
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_held_conn_eligibility_keeps_weixin_and_admin_lookups_off_the_held_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing WeChat lookup runs on its own pooled connection, so the report
+    transaction's connection sees no statement and is never aborted."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import create_autospec
+
+    from src.dalton import access_tiers
+    from src.dalton.notify import dispatch
+    from src.server.database import pool as pool_mod
+
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_WEIXIN", "true")
+
+    class _HeldConn:
+        def cursor(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("the held report connection must not be used")
+
+    pool_statements: list[str] = []
+
+    class _TimeoutCursor:
+        async def __aenter__(self) -> "_TimeoutCursor":
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+        async def execute(self, sql: str, params: Any = None) -> None:
+            pool_statements.append(sql)
+            raise RuntimeError("canceling statement due to statement timeout")
+
+    class _PoolConn:
+        def cursor(self, *args: Any, **kwargs: Any) -> _TimeoutCursor:
+            return _TimeoutCursor()
+
+    @asynccontextmanager
+    async def _pool_conn(conn: Any = None):
+        assert conn is None
+        yield _PoolConn()
+
+    monkeypatch.setattr(pool_mod, "get_db_connection", _pool_conn)
+    admin_check = create_autospec(access_tiers.is_internal_or_admin, return_value=True)
+    monkeypatch.setattr(access_tiers, "is_internal_or_admin", admin_check)
+
+    async def _enabled(_uid: str | None) -> bool:
+        return True
+
+    async def _overrides(_uid: str | None) -> dict[str, bool]:
+        return {}
+
+    async def _targets(_uid: str | None) -> list[str]:
+        return ["weixin:user:wx_u1@im.wechat"]
+
+    async def _routes(_uid: str | None) -> dict[str, list[str]]:
+        return {}
+
+    await dispatch.evaluate_user_notify_eligibility(
+        "u-owner",
+        {"automation_id": "a-1", "user_id": "u-owner", "name": "dalton-earnings-calendar", "metadata": {}},
+        **reports._on_held_conn(
+            _HeldConn(),
+            {
+                "resolve_enabled_fn": _enabled,
+                "resolve_overrides_fn": _overrides,
+                "resolve_targets_fn": _targets,
+                "resolve_routes_fn": _routes,
+            },
+        ),
+    )
+
+    assert len(pool_statements) == 1
+    assert "dalton_channel_weixin_accounts" in pool_statements[0]
+    admin_check.assert_awaited_once_with("u-owner")

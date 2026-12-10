@@ -32,13 +32,6 @@ def _is_uninitialized_pool_error(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and "pool is not open" in str(exc).lower()
 
 
-def _is_scripted_mock_conn(conn: Any) -> bool:
-    """Return True when ``conn`` is a mock or stub double without a real DB cursor."""
-    from unittest.mock import NonCallableMock
-
-    return isinstance(conn, NonCallableMock) or not callable(getattr(conn, "cursor", None))
-
-
 class PersonalDataPurgeInProgressError(HTTPException):
     """409 Conflict raised when a thread has an active personal integration data purge."""
 
@@ -194,8 +187,6 @@ async def assert_thread_not_purging_tx(conn: Any, thread_id: str) -> None:
     """
     if not is_dalton_enabled():
         return
-    if _is_scripted_mock_conn(conn):
-        return
     tid = normalize_uuid(thread_id)
     if tid is None:
         return
@@ -235,8 +226,6 @@ async def assert_fork_source_not_purging_tx(
        running purge covers touches up to ``cut_turn_index``.
     """
     if not is_dalton_enabled():
-        return
-    if _is_scripted_mock_conn(conn):
         return
     from src.server.services.forks.model import ForkRefused
 
@@ -293,8 +282,6 @@ async def clip_purged_ranges_on_truncate_tx(
 ) -> list[list[int]]:
     """Clip ``personal_purged_turn_ranges`` to ``<= from_turn_index - 1`` inside ``truncate_thread_from_turn``."""
     if not is_dalton_enabled():
-        return []
-    if _is_scripted_mock_conn(conn):
         return []
     tid = normalize_uuid(thread_id)
     if tid is None:
@@ -364,8 +351,6 @@ async def copy_personal_integration_state_for_fork_tx(
     and inherited ``dalton_thread_integration_touches`` onto a forked thread inside the fork tx.
     """
     if not is_dalton_enabled():
-        return
-    if _is_scripted_mock_conn(conn):
         return
     src_id = normalize_uuid(source_thread_id)
     dst_id = normalize_uuid(target_thread_id)
@@ -476,8 +461,6 @@ async def read_thread_purge_state(
     """Read ``(personal_purge_in_progress, personal_purge_generation, personal_purged_turn_ranges)``."""
     if not is_dalton_enabled():
         return None
-    if conn is not None and _is_scripted_mock_conn(conn):
-        return None
     tid = normalize_uuid(thread_id)
     if tid is None:
         return None
@@ -517,12 +500,9 @@ async def is_thread_purging_for_read(
 
     Used by lazy fork task-lane reads/copies (``CarriedLane.readable``) to avoid
     reading unpurged personal data from a source thread mid-purge. Gracefully
-    returns False when Dalton is disabled, ``conn`` is a test double, or the DB
-    pool is uninitialized.
+    returns False when Dalton is disabled or the DB pool is uninitialized.
     """
     if not is_dalton_enabled():
-        return False
-    if conn is not None and _is_scripted_mock_conn(conn):
         return False
     tid = normalize_uuid(thread_id)
     if tid is None:
@@ -576,8 +556,6 @@ async def verify_writeback_fence_tx(
     is provided). Logs and returns ``False`` on fence mismatch without raising to callers.
     """
     if not is_dalton_enabled():
-        return True
-    if _is_scripted_mock_conn(conn):
         return True
     tid = normalize_uuid(thread_id)
     if tid is None:
