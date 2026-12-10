@@ -85,7 +85,7 @@ _PINNED_SPECS: frozenset[tuple[str, str | None, tuple[str, ...]]] = frozenset({
     ('dalton-transcript-polish', 'transcribe', ('dalton-conventions',)),
     ('dalton-us-weekly-movers', None, ('dalton-bullbear-tracker',)),
     ('dalton-vip-news-alert', None, ('dalton-bullbear-tracker',)),
-    ('dalton-weekly-review', 'weekly-review', ('dalton-conventions', 'run-workflow')),
+    ('dalton-weekly-review', 'weekly-review', ('dalton-conventions', 'run-workflow', 'dalton-model')),
     ('dalton-weekly-trend-impact-scan', None, ()),
     ('dalton-wiki-auto-ingest', None, ('dalton-conventions',)),
     ('dalton-x-accounts-daily', None, ('dalton-bullbear-tracker',)),

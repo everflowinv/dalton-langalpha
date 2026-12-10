@@ -2,7 +2,7 @@
 name: dalton-weekly-review
 description: "在 Home 对全覆盖名单做周度异动筛选及盈利修正与估值归因，对核心覆盖逐家五源深挖、观察名单按命中定向检索，汇总一周观点变化与投资建议。用于每周复盘全组合覆盖标的的边际变化与投资机会；属于跨公司多支线深度工作流，耗时较长。"
 command: weekly-review
-depends_on_skills: [dalton-conventions, run-workflow]
+depends_on_skills: [dalton-conventions, run-workflow, dalton-model]
 ---
 
 # Dalton 覆盖周报与周会启动器（`dalton-weekly-review`）
@@ -104,8 +104,9 @@ Workflow 完成后，研究总监在 Home 执行收尾动作：
 - **复盘范围**：上月所有的方向与行动分类变化，**加上长期处于观察（等待买点 / 等待证据）或中性、从未行动的候选**——长期不行动本身就是复盘对象（正文写中文，不写 `stance`、`watch`、`neutral` 等字段名或枚举值）。
 - **逐只对照投委会四问**（什么在改变客户行为和公司的经济性？为什么这个解释比竞争解释更可信？市场在哪个环节判断错了？看到什么我会认错〔双向：看到什么减仓或回补、看到什么加仓或加空〕？），逐只标出**错在哪一问**；四问都站得住的写“无错项”。
 - **被轧与短期波动**：空头被轧（遭逼空被迫回补）与短期波动**不证伪基本面、不算判断错误**，但要单独记录一条“组合层面的风险是否因此变化”——被轧可以成为降低风险的理由，与论点对错分开写。
-- **统计两项**：
+- **统计三项**：
   1. **情景覆盖率**：上月实际价格落在三档情景（bear / base / bull 价格带）之外的比例；
   2. **漏提醒次数**：改判条件已经满足、却没有发出提醒的次数。
+  3. **模型关键驱动预测兑现度**：运行 `python3 .agents/skills/dalton-model/scripts/model_forecast_check.py summary --workspace-dir ../<TICKER1> --workspace-dir ../<TICKER2> … --quarters 4 --md`（列出所有 Core 公司工作区），把输出的表贴进复盘。表中按公司统计最近 1–4 个已对账季度内，本方模型比一致预期更接近实际的比例以及方向判断正确的比例；尚未对账的公司在表中显示为「暂无对账」。
 - **不考核**赚没赚钱，也不考核高 conviction（高确信）判断的占比。
 - **完成前检查（`dalton_check_done`）**：本期是当月第一期周报（本期 `end` 所在月份内在本期之前尚无已完成的周报 `dalton/drafts/<YYYY-MM-DD>-weekly.md`）时，完成契约会核对上月归档文件 `dalton/drafts/<YYYY-MM>-monthly-review.md` 必须存在且非空（只认上月 `<YYYY-MM>` 的归档文件）；未写或为空时会被拒绝收尾。

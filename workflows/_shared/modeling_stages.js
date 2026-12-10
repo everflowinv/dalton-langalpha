@@ -2218,14 +2218,20 @@ async function runModelingPipeline(ctx) {
   // 阶段 2b：一致预期快照隔离与差异对照（超时或返空时候选已落盘，记 consensus 降级并继续交付）
   // -------------------------------------------------------------------------
   const consReworkFpPath = `${dumpDir}/${T}-consensus-rework-fingerprint.json`
+  // 更新模式：上一版对刚披露季度的预测对新填实际值（模型预测对账，只写 model_dump，结果不影响交付）
+  const forecastCheckStep =
+    effMode === 'update' && baselinePath
+      ? `4) 模型预测对账：运行 \`python3 .agents/skills/dalton-model/scripts/model_forecast_check.py check --workspace-dir "${W}" --baseline "${baselinePath}" --model "${candidatePath}"${ctx.quarter ? ` --period "${ctx.quarter}"` : ''} --research-dir "${R}"\`，生成 ${dumpDir}/forecast-vs-actual.json 与 .md；返回 skipped（无上一版登记、无本轮实际值记录或无可比单元格）时照常继续。`
+      : null
   const stage2bPrompt = [
     `${extraCtx}先读 .agents/skills/dalton-model/references/sanity-check.md。`,
     `对已落盘的 ${C}（${T}）候选模型 ${candidatePath}${modelSha ? `（sha256：${modelSha}）` : ''} 执行一致预期快照写入与差异对照：`,
     `1) 用 \`python3 .agents/skills/dalton-model/scripts/model_consensus.py write-snapshot --model "${candidatePath}" --ticker "${T}" --consensus "${consensusPath || 'data/consensus/<最新文件>_items.json'}" --coord-map "${coordMapPath}"${editRunIdArg}\` 把外部参考值写入独立快照区（不把一致预期硬编码为本方预测或结果公式依赖）。`,
     `2) 运行 \`python3 .agents/skills/dalton-model/scripts/model_consensus.py diff --model "${candidatePath}" --ticker "${T}" --research-dir "${R}"${consensusPath ? ` --consensus "${consensusPath}"` : ''}${thresholdArg}\` 生成 ${consensusMdPath} 与 ${consensusJsonPath}。`,
     `3) 若核心指标超阈值（营业总收入 ±5%、利润与稀释 EPS ±10%、近盈亏平衡 ±150bp），拆到分部与驱动假设做一次返工复核：自身假设遗漏或口径有误时，先对当前候选重提指纹（\`python3 .agents/skills/dalton-model/scripts/model_fingerprint.py "${candidatePath}" --ticker "${T}" --out "${consReworkFpPath}"\`）并取当前候选 64 位 SHA-256，再用 \`python3 .agents/skills/dalton-model/scripts/model_edit.py apply --baseline "${candidatePath}" --ticker "${T}" --plan "<consensus_rework_plan.json>" --out "${candidatePath}" --in-place --workspace-dir "${W}" --fingerprint "${consReworkFpPath}" --prior-coord-map "${coordMapPath}" --coord-map-out "${coordMapPath}" --expected-baseline-sha256 "<当前候选64位SHA-256>" --mode "${effMode}"${editRunIdArg}\` 只改驱动假设并合并坐标映射，随后按最新模型哈希重跑 \`python3 .agents/skills/dalton-model/scripts/model_consensus.py diff --model "${candidatePath}" --ticker "${T}" --research-dir "${R}"${consensusPath ? ` --consensus "${consensusPath}"` : ''}${thresholdArg}\` 刷新 ${consensusMdPath} 与 ${consensusJsonPath}；有可核实独立依据则保留并在对照表与变更记录写明一句具体理由。`,
+    forecastCheckStep,
     `返回 JSON：files（含 ${candidatePath}、${coordMapPath}、${consensusMdPath} 与 ${consensusJsonPath}）、summary、candidate_path、model_sha256（64 位）、recalc_status、consensus_status、consensus_diff_generated。`,
-  ].join('\n')
+  ].filter(Boolean).join('\n')
 
   const stage2b = await _mSafeAgent(stage2bPrompt, {
     agentType: 'general-purpose',

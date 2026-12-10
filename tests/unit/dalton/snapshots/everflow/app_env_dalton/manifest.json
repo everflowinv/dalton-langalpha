@@ -751,7 +751,8 @@
       "in_sandbox": true,
       "requires": [
         "dalton-conventions",
-        "run-workflow"
+        "run-workflow",
+        "dalton-model"
       ]
     },
     "dalton-weekly-trend-impact-scan": {
