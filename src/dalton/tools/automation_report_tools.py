@@ -56,7 +56,7 @@ def create_automation_report_tools() -> list[BaseTool]:
         config: RunnableConfig,
     ) -> str:
         """Submit Feishu Schema 2.0 cards, Markdown text, or failure text for this server-started automation, or check its delivery status.
-        Available only to server-started automation runs for internal or admin members. Reuse one report_run_id across retries of the same report.
+        Available only to server-started automation runs for internal or admin members; in a chat, push cards with `dalton_card_push`. Reuse one report_run_id across retries of the same report.
 
         Args:
             action: "submit" or "status".
