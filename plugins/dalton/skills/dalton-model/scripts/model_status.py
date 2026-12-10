@@ -57,6 +57,7 @@ _Q_PATTERNS = (
     re.compile(r"^([1-4])QFY(\d{2}|\d{4})$"),  # 3QFY26
     re.compile(r"^(\d{4})Q([1-4])$"),  # 2026Q3
     re.compile(r"^Q([1-4])FY(\d{2}|\d{4})$"),  # Q3 FY2026
+    re.compile(r"^F?Q([1-4])(\d{4})$"),  # Q3 2026 / FQ3 2026 (earnings calendar)
 )
 _FY_PATTERN = re.compile(r"^(?:FY)?(\d{4}|(?<=FY)\d{2})$")
 
@@ -77,7 +78,7 @@ def parse_period(raw: Any) -> tuple[int, int, bool] | None:
         if not m:
             continue
         a, b = m.group(1), m.group(2)
-        if idx in (0, 2, 4):
+        if idx in (0, 2, 4, 5):
             return _year(b), int(a), False
         return _year(a), int(b), False
     m = _FY_PATTERN.match(s)

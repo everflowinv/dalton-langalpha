@@ -476,3 +476,10 @@ def test_model_todos_from_agenda(
     out = _run(tmp_path, capsys=capsys)
     assert [t["id"] for t in out["todos"]] == ["Q-001", "Q-002"]
     assert any("2 条模型待办" in h for h in out["hints"])
+
+
+def test_parse_period_accepts_calendar_quarter_labels() -> None:
+    """The earnings calendar writes `Q3 2026` / `FQ3 2026`; they read as fiscal 3Q26."""
+    assert ms.parse_period("Q3 2026") == (2026, 3, False)
+    assert ms.parse_period("FQ3 2026") == (2026, 3, False)
+    assert ms.parse_period("FY26Q3") == ms.parse_period("3Q26")

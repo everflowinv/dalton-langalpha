@@ -2399,6 +2399,7 @@ async def test_weekly_off_disk_core_counts_failed_and_gets_no_call() -> None:
     assert not any(label.startswith("call ") for label in labels), "a failed core gets no call"
     assert "周会稿" in labels, "a single failed company does not block the whole sweep"
     assert "Core 失败的公司：META" in view.prompt_of("周会稿")
+    assert "dalton/research/weekly-2026-10-23/board.json" in view.prompt_of("周会稿")
     assert any("Core 逐家失败：META" in item for item in result["incomplete"])
     assert result["core_done"] == 0 and result["watch_done"] == 1
 

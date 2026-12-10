@@ -499,6 +499,9 @@ def build_director_tools(
 
         Returns:
             JSON string with `date`, `tz`, `budget`, `companies`, `candidates`, and `est_cost_by_kind`.
+            Each company carries `model`: `{has_model, version, actuals_through, lagging, age_days}`,
+            where `lagging` is true when the model's actuals trail the latest reported quarter and
+            null when either side is unknown; `model` is null when the registry can't be read.
             When `coverage_units.enabled` is on it ALSO carries `units`: every registered coverage
             unit (sector and company) with `readable` / `delegatable` / `auto_tracked` flags, sector
             members and each member's `workspace_created`; `companies` keeps its exact shape either way.

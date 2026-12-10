@@ -17509,7 +17509,7 @@ const calls =
       )
 
 const doc = await agent(
-  `${base} 按 ${S}/templates/weekly.md 汇总 ${R}/ 下全部文件为周会稿 ${K}/drafts/${E}-weekly.md。观点变化部分读各 Core 工作区本周 verdicts.md 与 ${R}/proposals/。Core 失败的公司：${
+  `${base} 按 ${S}/templates/weekly.md 汇总 ${R}/ 下全部文件为周会稿 ${K}/drafts/${E}-weekly.md。观点变化部分读各 Core 工作区本周 verdicts.md 与 ${R}/proposals/。${R}/board.json 存在时，各 Core 公司的本方模型一行取其中 companies[].model。Core 失败的公司：${
     failedCore.join(',') || '无'
   }，在“口径与缺口”写明。`,
   { agentType: 'general-purpose', label: '周会稿', phase: '汇总与 call', schema: CO }

@@ -15,7 +15,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 1. **先读 `run-workflow`**：执行本 skill 第一步必须先用 Read 工具读取 `.agents/skills/run-workflow/SKILL.md` 了解 workflow 规范（workflow 启用时，加载本 skill 会自动解锁 `RunWorkflow`）。
 2. **在 Home 运行**：周会是跨公司的全局复盘，在 `Home` 工作区由研究总监（Chief of Staff）运行（对应每周末自动任务 `dalton-director-weekly.json`）。
 3. **只读兄弟工作区、只写周会目录**：
-   - 子智能体通过相对路径读取各公司工作区的知识层（如 `../META/thesis.md`、`../META/debate.md`、`../META/verdicts.md`、`../META/data/consensus/`；批量概览可先调 `dalton_coverage_board`）；
+   - 子智能体通过相对路径读取各公司工作区的知识层（如 `../<TICKER>/thesis.md`、`../<TICKER>/debate.md`、`../<TICKER>/verdicts.md`、`../<TICKER>/data/consensus/`；批量概览可先调 `dalton_coverage_board`）；
    - 所有过程产物只写入 `Home/dalton/research/weekly-<end>/`，最终周会稿写入 `Home/dalton/drafts/<end>-weekly.md`；
    - **严禁直接跨工作区修改各公司的知识层文件**：对各公司知识层（如 `drivers` 的周度股价驱动记录、`debate`、`thesis`）的修改建议，一律写成提案文件 `Home/dalton/research/weekly-<end>/proposals/<TICKER>.json`。
 
@@ -37,6 +37,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 <!-- DALTON_CAP:batch4_connectors -->   - 港股、A 股或美股休市日在周会稿开头注明，休市市场不参与当周横截面比较；港股与 A 股覆盖标的全量接入深度检索（<!-- DALTON_CAP:cn_hk -->除内部研究库、AlphaEngine、新闻与 X 外，统一通过 `dalton_cnhk`（`filings` / `ask`）检索巨潮/港股公告、资金流、两融、龙虎榜、回购分红与 AH 溢价，港股披露易未覆盖时用 `WebSearch` 查 HKEXnews 原文链接；平台财务表仅作二手初值，核心财务数回公告核实<!-- DALTON_CAP_ELSE -->除公开新闻、卖方点评与 X 外，统一通过 `WebSearch` 与 `web_fetch` 检索港交所披露易 `site:hkexnews.hk`、巨潮资讯网及公司 IR 法定公告原文，核实业绩、回购分红与核心财务数字<!-- /DALTON_CAP -->，回报核对复权、分红、拆股与币种）。
 <!-- DALTON_CAP_ELSE -->   - 港股、A 股或美股休市日在周会稿开头注明，休市市场不参与当周横截面比较；港股与 A 股覆盖标的全量接入深度检索（<!-- DALTON_CAP:researchdata_bridge -->除内部研究库、AlphaEngine、新闻与 X 外，统一通过 `researchdata.finance(route="cn-hk", operation="filings"|"ask", ...)` 检索巨潮/港股公告、资金流、两融、龙虎榜、回购分红与 AH 溢价，港股披露易未覆盖时用 `WebSearch` 查 HKEXnews 原文链接；平台财务表仅作二手初值，核心财务数回公告核实<!-- DALTON_CAP_ELSE -->除公开新闻、卖方点评与 X 外，统一通过 `WebSearch` 与 `web_fetch` 检索港交所披露易 `site:hkexnews.hk`、巨潮资讯网及公司 IR 法定公告原文，核实业绩、回购分红与核心财务数字<!-- /DALTON_CAP -->，回报核对复权、分红、拆股与币种）。
 <!-- /DALTON_CAP -->2. **覆盖名单路径**：`Home/dalton/coverage.yaml`（工作区内相对路径 `dalton/coverage.yaml`）。
+3. **看板快照**：调用一次 `dalton_coverage_board()`，把返回的 JSON 原样写入 `dalton/research/weekly-<end>/board.json`，供周会稿取各公司的本方模型状态；调用失败就跳过这一步，照常继续。
 
 ### 第 2 步：启动 `weekly-coverage-review` Workflow
 
@@ -74,6 +75,7 @@ Workflow 不可用时：
 <!-- DALTON_CAP:batch4_connectors -->   - <!-- DALTON_CAP:data_jobs -->**周报开头先写“市场状态”小段**：调用 `dalton_market_regime.snapshot()` 以及 `dalton_market_regime.crowding(top=5, order="high")`、`dalton_market_regime.crowding(top=5, order="low")`，在周会稿开头增加“市场状态”一小段，概述美股顶部/底部阶段与提醒、动量、A 股/港股/亚洲读数以及指数拥挤度最高/最低的前 5 个板块（标明数据日期；若 `stale=true` 则在周会稿文末“口径与缺口”节〔承担报告 `## 附注` 的作用〕或推送稿 `## 来源` 节注明数据滞后，正文不写 `stale=true` 或 `as_of` 字段名）；<!-- /DALTON_CAP -->
 <!-- DALTON_CAP_ELSE -->   - **周报开头先写“市场状态”小段**：调用 `macro(route="market-regime", operation="snapshot")` 以及 `macro(route="market-regime", operation="crowding", top=5, order="high")`、`macro(route="market-regime", operation="crowding", top=5, order="low")`，在周会稿开头增加“市场状态”一小段，概述美股顶部/底部阶段与提醒、动量、A 股/港股/亚洲读数以及指数拥挤度最高/最低的前 5 个板块（标明数据日期；若 `stale=true` 则在周会稿文末“口径与缺口”节〔承担报告 `## 附注` 的作用〕或推送稿 `## 来源` 节注明数据滞后，正文不写 `stale=true` 或 `as_of` 字段名）；
 <!-- /DALTON_CAP -->   - 对 Core 中标记 `call_candidate: true` 的公司（最多 3 家）按 `.agents/skills/dalton-call/SKILL.md` 做六条证据门禁与 `thesis.underwriting` 赔率核对，输出 `call-<TICKER>.md`（不过门槛即输出《门禁未通过声明》：缺口 + 已完成的赔率卡与三层保护）；
+   - 每家 Core 公司写一行本方模型状态：`dalton/research/weekly-<end>/board.json` 存在时取其中的 `companies[].model`，写当前版本、实际值期间、是否落后（`lagging=true` 写「落后」，`false` 写「未落后」，`null` 写「待判断」）；没有模型（`has_model=false`）时写「尚未建立」；`model` 为 `null` 或没有快照时写「本周未读到」；
    - 按 `.agents/skills/dalton-weekly-review/templates/weekly.md` 汇总全部材料、各公司本周 `verdicts.md` 与 `proposals/`，生成周会稿 `dalton/drafts/<end>-weekly.md`；**若本月触发了月度复盘（判断标准见下方"每月第一期周报附月度复盘"），本阶段负责把复盘一节追加到周会稿末尾，并单独写入归档文件 `dalton/drafts/<YYYY-MM>-monthly-review.md`**。
 
 ### 第 3 步：提案交办（`delegate_to_analyst`）与议程批注（`dalton_agenda_note`）
