@@ -3546,6 +3546,8 @@ def test_b4b_skill_prompts_field_paths_and_enums_match_schemas() -> None:
     # Explicit allowed value sets for bare tool/script parameters used in `param=val` / `param: val` expressions
     # (none of these names exist in any knowledge schema):
     bare_tool_arg_allowed_values: dict[str, set[str]] = {
+        "lagging": {"true", "false", "null"},  # model_status.py / coverage board model field
+        "has_model": {"true", "false"},  # model_status.py / coverage board model field
         "doc": {"thesis", "debate", "agenda", "drivers", "models", "management", "company", "lessons", "sector", "all"},  # knowledge_read / knowledge_update 的 doc 参数
         "base_version": {"null", "None"},  # knowledge_update 新建文档时的 base_version 参数
         "dry_run": {"true", "false", "True", "False"},  # knowledge_update 的 dry_run 布尔参数
@@ -3687,6 +3689,8 @@ def test_b4b_skill_prompts_field_paths_and_enums_match_schemas() -> None:
     # Dotted prefixes that belong to config.yaml, MCP tool calls, or external script JSON (not knowledge schemas)
     non_schema_dotted_prefixes = (
         "coverage_units.enabled",
+        "companies[].model",
+        "model.lagging",
         "workflow.enabled",
         "fundamentals.get_financial_ratios",
         "dalton_sec.list_filings",
