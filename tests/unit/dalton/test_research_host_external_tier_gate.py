@@ -60,6 +60,10 @@ from src.dalton.sandbox_caller_identity import (
     verify_caller_token as backend_verify_caller_token,
 )
 
+# DALTON-HOOK(wakeups): listings read the reader's feature flags; no prefs database here
+pytestmark = pytest.mark.usefixtures("deployment_feature_gate")
+
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 HOST_MCP_TOKEN = "rh-mcp-token-lane197"
 HOST_ADMIN_TOKEN = "rh-admin-token-lane197"

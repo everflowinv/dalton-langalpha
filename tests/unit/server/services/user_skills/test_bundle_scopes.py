@@ -13,11 +13,17 @@ shadows and disables shape its effective set and its link view, never that
 directory.
 """
 
+from unittest.mock import create_autospec
+
 import pytest
 
 from src.server.database.account_disables import AccountDisables
 from src.server.services.plugins import bundled
 from src.server.services.user_skills import materialize
+
+# DALTON-HOOK(wakeups): listings read the reader's feature flags; no prefs database here
+pytestmark = pytest.mark.usefixtures("deployment_feature_gate")
+
 
 
 def _row(
@@ -309,16 +315,20 @@ class TestTheListingAgreesWithDelivery:
         monkeypatch.setattr(
             skills_app,
             "list_skills",
-            lambda: [
-                {
-                    "name": n,
-                    "description": f"{n} skill",
-                    "tool_count": 0,
-                    "tools": [],
-                    "command": f"/{n}",
-                }
-                for n in state["platform"]
-            ],
+            # DALTON-HOOK(wakeups): the listing passes the reader's feature gate
+            create_autospec(
+                skills_app.list_skills,
+                side_effect=lambda feature_resolver=None: [
+                    {
+                        "name": n,
+                        "description": f"{n} skill",
+                        "tool_count": 0,
+                        "tools": [],
+                        "command": f"/{n}",
+                    }
+                    for n in state["platform"]
+                ],
+            ),
         )
         monkeypatch.setattr(skills_app, "get_disabled_builtin_skills", _none)
         monkeypatch.setattr(skills_app, "get_skill_command_overrides", _empty)

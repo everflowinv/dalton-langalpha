@@ -951,6 +951,9 @@
     "cosSharingDesc": "允许同事的研究总监向你的工作区派发研究任务或发起追问。",
     "homeTeamMemoryLabel": "共享团队历史研究记录",
     "homeTeamMemoryDesc": "允许研究总监在跨工作区统筹时，查阅团队过往的公开研究结论与对话记录。",
+    "wakeupsGroup": "自动跟进",
+    "wakeupsLabel": "允许研究助手自动回来跟进（唤醒）",
+    "wakeupsDesc": "开启后，对话里约定的定时或到价提醒会在对话空闲时自动发起新一轮回复。每次唤醒按一轮对话计费。关闭时，所有待触发的提醒会一并取消。",
     "membersLabel": "成员与权限档位",
     "membersDesc": "查看团队成员并调整管理员、内部成员或外部成员档位。",
     "members": {

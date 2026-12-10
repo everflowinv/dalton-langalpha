@@ -57,6 +57,9 @@ export function useSetFeatureOverride() {
         queryClient.setQueryData<ClaudeCodeSetup | null>(queryKeys.features.claudeCodeSetup(), (setup) => setup && { ...setup, on: enabled });
       }
       queryClient.invalidateQueries({ queryKey: queryKeys.features.of(key) });
+      // DALTON-HOOK(wakeups): a flag can show or hide a skill, so the skill and plugin lists are read again
+      queryClient.invalidateQueries({ queryKey: queryKeys.skills.all });
+      queryClient.invalidateQueries({ queryKey: queryKeys.plugins.all });
     },
     onError: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.features.list() });

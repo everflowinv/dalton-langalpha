@@ -18,6 +18,10 @@ from src.server.database.account_disables import AccountDisables
 from src.server.pack_api.relay import AudienceSource
 from src.server.services.plugins.bundled import ComponentOwners
 
+# DALTON-HOOK(wakeups): listings read the reader's feature flags; no prefs database here
+pytestmark = pytest.mark.usefixtures("deployment_feature_gate")
+
+
 WORD = "acme_roles"
 USER = "user-1"
 
@@ -218,7 +222,7 @@ async def test_the_plugin_cards_leave_it_and_its_skills_out(deployment):
     assert shown(withheld) == {"data": [("mcp", "market"), ("skill", "pictures")]}
 
 
-def _skills():
+def _skills(feature_resolver=None):  # DALTON-HOOK(wakeups): autospec passes the reader's gate
     return [
         {"name": "picture-search", "description": "d", "tool_count": 0, "tools": [], "command": None},
         {"name": "notes", "description": "d", "tool_count": 0, "tools": [], "command": None},
@@ -230,7 +234,7 @@ async def test_the_skills_listing_leaves_its_skills_out(deployment):
     from src.server.app import skills as skills_api
 
     with (
-        patch("src.server.app.skills.list_skills", side_effect=_skills),
+        patch("src.server.app.skills.list_skills", autospec=True, side_effect=_skills),
         patch(
             "src.server.app.skills.get_disabled_builtin_skills",
             new=AsyncMock(return_value=frozenset()),
@@ -262,7 +266,7 @@ async def test_the_skills_listing_leaves_its_skills_out(deployment):
 async def test_its_skills_page_answers_as_for_no_skill(deployment, tmp_path):
     from src.server.app import skills as skills_api
 
-    def registry(disabled_skills):
+    def registry(*, disabled_skills, feature_resolver=None):  # DALTON-HOOK(wakeups)
         known = {"picture-search": SimpleNamespace(hidden=False)}
         return {k: v for k, v in known.items() if k not in disabled_skills}
 
@@ -273,7 +277,9 @@ async def test_its_skills_page_answers_as_for_no_skill(deployment, tmp_path):
             "src.server.app.skills.get_disabled_builtin_skills",
             new=AsyncMock(return_value=frozenset()),
         ),
-        patch("src.server.app.skills.build_effective_skill_registry", side_effect=registry),
+        patch(
+            "src.server.app.skills.build_effective_skill_registry", autospec=True, side_effect=registry
+        ),
         patch("src.server.app.skills.configured_skill_dirs", return_value=[]),
         patch("src.server.app.skills.resolve_skill_dir", return_value=tmp_path),
     ):

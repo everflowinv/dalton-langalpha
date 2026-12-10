@@ -57,6 +57,10 @@ from src.server.services.mcp_oauth import lifecycle as oauth_lifecycle_mod
 from tests.conftest import create_test_app
 from tests.unit.packs.deployment import runs
 
+# DALTON-HOOK(wakeups): listings read the reader's feature flags; no prefs database here
+pytestmark = pytest.mark.usefixtures("deployment_feature_gate")
+
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 _CLEAR_ENV_VARS: tuple[str, ...] = (

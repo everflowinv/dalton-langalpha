@@ -271,10 +271,17 @@ async def list_plugins_endpoint(user_id: CurrentUserId) -> PluginListResponse:
     from src.dalton.research_source_access import filter_bundled_plugins_for_user
     from src.server import runtime
 
+    # DALTON-HOOK(wakeups): a skill whose feature is off for this user leaves its bundle's card
+    from src.dalton.skill_feature_gate import skills_off_for_reader
+
+    feature_off = await skills_off_for_reader(user_id)
     bundled_plugins = await filter_bundled_plugins_for_user(
         await list_bundled(
             disables.bundles,
-            {"mcp": gone_without.names, "skill": bundle_skills(gone_without.names)},
+            {
+                "mcp": gone_without.names,
+                "skill": bundle_skills(gone_without.names) | feature_off,
+            },
         ),
         user_id,
         agent_config=runtime.agent_config,

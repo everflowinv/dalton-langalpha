@@ -546,10 +546,10 @@
     },
     "dalton-market-watch": {
       "command": "dalton-market-watch",
-      "enabled_in_registry": false,
+      "enabled_in_registry": true,
       "hidden": false,
-      "in_list_skills": false,
-      "in_sandbox": false,
+      "in_list_skills": true,
+      "in_sandbox": true,
       "requires": [
         "dalton-conventions"
       ]
@@ -839,8 +839,8 @@
         "min_tier": null
       },
       "wakeups": {
-        "enabled": false,
-        "gate": null,
+        "enabled": true,
+        "gate": "opt_in",
         "min_tier": null
       }
     },

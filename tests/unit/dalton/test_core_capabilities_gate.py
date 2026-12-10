@@ -3200,10 +3200,15 @@ class TestUpstreamResearchSkillsGate:
             assert kept_upstream not in outside, kept_upstream
 
         # All 8 unflagged retained dalton-* skills stay active and synced to sandbox;
-        # dalton-market-watch follows the market_watch feature flag (Product Decision 1b).
+        # dalton-market-watch follows the wakeups feature flag (opt-in per user).
         for dalton_name in self._RETAINED_DALTON_SKILLS:
             if dalton_name == "dalton-market-watch":
-                assert dalton_name in get_skill_registry(feature_resolver=lambda key: True)
+                assert dalton_name in get_skill_registry(
+                    feature_resolver=lambda key: key == "wakeups"
+                )
+                assert dalton_name not in get_skill_registry(
+                    feature_resolver=lambda key: key != "wakeups"
+                )
                 continue
             assert get_skill(dalton_name) is not None, dalton_name
             assert dalton_name in listed_names, dalton_name
@@ -3305,7 +3310,9 @@ class TestUpstreamResearchSkillsGate:
         from harness.agent.middleware.skills.content import SkillRequest, build_skill_content
 
         _clean_cap_env(monkeypatch, app_env="dalton")
-        monkeypatch.setattr(reg_mod, "is_feature_enabled_system", lambda key: key == "market_watch")
+        monkeypatch.setattr(
+            reg_mod, "is_feature_enabled_system", lambda key: key in {"market_watch", "wakeups"}
+        )
 
         instruction = (
             "Market watch mode is on for this message. If the central tickers are not yet "

@@ -46,16 +46,15 @@ subagent_limits:
 features:
   market_watch:
     enabled: false
-  # Product decision 1 (roadmap §6): upstream's wakeups (schedule_wakeup,
-  # cron/price/order wakes that can start a turn of their own on an idle
-  # thread) stay off until the budget/governance review opens them. The kill
-  # switch unbinds the schedule_wakeup tool, hides the chat-tray chip and the
-  # Status-panel tab, and makes the wake delivery drop every notice, so no
-  # path starts a turn on an idle thread. Wake delivery, once enabled, rides
-  # the normal messaging admission (enforce_credit_limit), which the Dalton
-  # budget-admission hook gates. Flip to true when the decision opens it.
+  # Wakeups (schedule_wakeup) are on as an opt-in (user decision 12-10): each
+  # person turns them on in Settings > General. A wake turn rides the normal
+  # messaging admission (enforce_credit_limit plus the Dalton budget-admission
+  # hook) and counts as one conversation turn. The tool offers at, cron and
+  # price; order wakes stay out because Dalton places no orders
+  # (DALTON-HOOK(hide-trading) in build_schedule_wakeup_tool).
   wakeups:
-    enabled: false
+    enabled: true
+    gate: opt_in
   # SYNC2 decision 13 (#643): upstream's Claude Code runtime merges but stays
   # off. The kill switch keeps the feature flag dark for every user (the code
   # default is off with an opt-in gate, so this also pins it against a future

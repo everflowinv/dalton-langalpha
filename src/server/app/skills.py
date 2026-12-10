@@ -67,6 +67,7 @@ from src.server.services.features import (
     get_skill_command_overrides,
     set_builtin_skill_disabled,
 )
+from src.dalton.skill_feature_gate import reader_feature_gate  # DALTON-HOOK(wakeups)
 from src.server.services.user_skills import (
     configured_skill_dirs,
     drop_archive_if_unused,
@@ -241,7 +242,13 @@ async def _offered_platform_skills(user_id: str | None) -> list[dict]:
     (``mcp_audience.withheld_skills``; with no user, every audience-limited
     server's)."""
     withheld = await withheld_skills(user_id)
-    return [entry for entry in list_skills() if entry["name"] not in withheld]
+    # DALTON-HOOK(wakeups): the reader's own feature gate, as their turns apply it
+    resolver = await reader_feature_gate(user_id) if user_id else None
+    return [
+        entry
+        for entry in list_skills(feature_resolver=resolver)
+        if entry["name"] not in withheld
+    ]
 
 
 async def _assemble_skills(
@@ -763,8 +770,10 @@ async def _skill_folder(
     # runs, not whether its owner may look at it.
     # One withheld from the reader answers as a name that is no skill.
     registry = build_effective_skill_registry(
+        # DALTON-HOOK(wakeups): the reader's own feature gate, as their turns apply it
+        feature_resolver=await reader_feature_gate(user_id),
         disabled_skills=await get_disabled_builtin_skills(effective_user_id)
-        | await withheld_skills(user_id)
+        | await withheld_skills(user_id),
     )
     skill = registry.get(name)
     # The configured drop-in root, not the field default: an operator who

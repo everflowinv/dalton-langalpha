@@ -493,11 +493,15 @@ def get_command_to_skill_map() -> dict[str, str]:
     }
 
 
-def list_skills() -> list[dict[str, Any]]:
+# DALTON-HOOK(wakeups): optional per-user feature gate, as the agent build passes one
+def list_skills(
+    feature_resolver: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
     """List available skills with their metadata.
 
     Hidden skills are excluded from listings (they can only be activated
-    programmatically via additionalContext).
+    programmatically via additionalContext). ``feature_resolver`` is the
+    reader's own feature gate; the system gate without one.
 
     Returns:
         List of skill info dicts with name, description, and tool count
@@ -505,7 +509,7 @@ def list_skills() -> list[dict[str, Any]]:
     # DALTON-HOOK(standalone-core): evaluate dynamic hidden, capability gate & description assembly per listing.
     out: list[dict[str, Any]] = []
     for skill in builtin_skills().values():
-        if not _is_enabled(skill) or _is_hidden(skill):
+        if not _is_enabled(skill, feature_resolver) or _is_hidden(skill):
             continue
         live = _resolve_live_skill(skill)
         out.append(

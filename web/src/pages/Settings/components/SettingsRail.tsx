@@ -9,6 +9,7 @@ import { useCapabilities } from '@/hooks/useCapabilities'; // DALTON-HOOK(standa
 import { useHasPersonalIntegrations } from '@/lib/dalton/personalIntegrationsApi'; // DALTON-HOOK(personal-integrations)
 import { useDaltonCoverageUnits } from '@/lib/dalton/coverage'; // DALTON-HOOK(settings-reorg)
 import { useWeixinExternalVisibility } from '../panels/dalton/useWeixinVisibility'; // DALTON-HOOK(weixin-multi-account)
+import { settableWakeups } from '../panels/dalton/wakeupsVisibility'; // DALTON-HOOK(wakeups)
 import { isDesktopShell } from '@/lib/desktop';
 import { isFeatureEnabled, useFeatures } from '@/hooks/useFeatures';
 import { useServerPacks } from '@/hooks/useServerPacks';
@@ -133,6 +134,8 @@ export function useDaltonSettingsVisibility(
   // DALTON-HOOK(personal-integrations): keep Integrations section visible when historical personal connections exist
   const hasPersonalIntegrations = useHasPersonalIntegrations(identity.status === 'ready');
   const effectiveTier = identity.status === 'ready' ? identity.tier : null;
+  // DALTON-HOOK(wakeups): the wakeups search entry follows the switch's own visibility
+  const wakeupsSettable = settableWakeups(useFeatures().data) !== null;
   return {
     canInvite: identity.canInvite,
     isPm: identity.isPm,
@@ -150,6 +153,7 @@ export function useDaltonSettingsVisibility(
     capabilitiesLoading,
     // DALTON-HOOK(deployment-credentials): expose single-user OSS mode for static login-mode notice
     isSingleUserOss: identity.isSingleUserOss,
+    wakeupsSettable, // DALTON-HOOK(wakeups)
   };
 }
 
