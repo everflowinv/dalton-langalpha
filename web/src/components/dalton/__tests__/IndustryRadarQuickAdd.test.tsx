@@ -137,6 +137,25 @@ describe('IndustryRadarQuickAdd', () => {
     mocks.toastMock.mockReset();
   });
 
+  it('reports the confirmed count, and 0 when the preview fails', async () => {
+    const onVerified = vi.fn();
+    mocks.previewMock.mockResolvedValueOnce({
+      ok: true,
+      requires_confirmation: false,
+      snapshot_id: null,
+      target_tickers: ['PLTR'],
+      not_found: ['FAKE'],
+    });
+    const first = renderWithClient(<IndustryRadarQuickAdd tickers={['PLTR', 'FAKE']} onVerified={onVerified} />);
+    await waitFor(() => expect(onVerified).toHaveBeenCalledWith(1));
+    first.unmount();
+
+    mocks.previewMock.mockRejectedValueOnce(new Error('Request failed with status code 404'));
+    const { container } = renderWithClient(<IndustryRadarQuickAdd tickers={['PLTR']} onVerified={onVerified} />);
+    await waitFor(() => expect(onVerified).toHaveBeenLastCalledWith(0));
+    expect(container.innerHTML).toBe('');
+  });
+
   it('renders buttons only for preview-confirmed tickers and uses added_tickers/not_found outcome', async () => {
     // Initial verification preview confirms PLTR and BRK-B, rejects FAKE
     mocks.previewMock.mockResolvedValueOnce({

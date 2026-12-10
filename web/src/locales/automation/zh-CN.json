@@ -382,6 +382,7 @@
   "radarQuickAddPartial": "已加入本人雷达档：{{added}}；未找到：{{notFound}}",
   "radarQuickAddNotFound": "未找到以下股票代码：{{notFound}}",
   "radarQuickAddNoChange": "雷达档没有新的变动",
+  "reportFileRadarEntry": "加入 Radar（{{count}}）",
   "searchPlaceholder": "搜索名称或代码…",
   "clearSearch": "清空搜索",
   "filterRunning": "运行中",

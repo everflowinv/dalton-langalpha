@@ -385,6 +385,7 @@
   "radarQuickAddPartial": "Added to your Radar tier: {{added}}; not found: {{notFound}}",
   "radarQuickAddNotFound": "Tickers not found: {{notFound}}",
   "radarQuickAddNoChange": "Your Radar tier is unchanged",
+  "reportFileRadarEntry": "Add to Radar ({{count}})",
   "searchPlaceholder": "Search name or ticker…",
   "clearSearch": "Clear search",
   "filterRunning": "Running",

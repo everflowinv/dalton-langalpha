@@ -24,9 +24,11 @@ import { queryKeys } from '@/lib/queryKeys';
 
 interface IndustryRadarQuickAddProps {
   tickers: string[];
+  /** Told how many tickers the preview confirmed once it answers (0 when it fails). */
+  onVerified?: (count: number) => void;
 }
 
-export function IndustryRadarQuickAdd({ tickers }: IndustryRadarQuickAddProps): React.ReactElement | null {
+export function IndustryRadarQuickAdd({ tickers, onVerified }: IndustryRadarQuickAddProps): React.ReactElement | null {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [verifiedTickers, setVerifiedTickers] = useState<string[]>([]);
@@ -72,10 +74,14 @@ export function IndustryRadarQuickAdd({ tickers }: IndustryRadarQuickAddProps): 
         const confirmed = (preview.target_tickers ?? [])
           .map((tk) => normalizeIndustryRadarTicker(tk))
           .filter((tk) => tk && !notFoundSet.has(tk));
-        setVerifiedTickers(Array.from(new Set(confirmed)));
+        const unique = Array.from(new Set(confirmed));
+        setVerifiedTickers(unique);
+        onVerified?.(unique.length);
       })
       .catch(() => {
-        if (!cancelled) setVerifiedTickers([]);
+        if (cancelled) return;
+        setVerifiedTickers([]);
+        onVerified?.(0);
       });
     return () => {
       cancelled = true;

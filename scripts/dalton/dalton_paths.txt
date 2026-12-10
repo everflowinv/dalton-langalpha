@@ -267,6 +267,7 @@ web/src/pages/ChatAgent/session/interrupts/__tests__/createWorkspaceLifecycle.te
 web/src/lib/__tests__/visualViewport.mobile.test.ts
 web/src/pages/ChatAgent/components/__tests__/CreateWorkspaceModal.mobile.test.tsx
 web/src/pages/ChatAgent/components/filePanel/__tests__/DirectoryNode.mobile.test.tsx
+web/src/pages/ChatAgent/components/filePanel/__tests__/ActiveTabBody.reportRadar.test.tsx
 web/src/pages/ChatAgent/components/viewers/__tests__/BrowserViewer.mobile.test.tsx
 web/e2e/mobile-p0.spec.js
 # Mobile web P1 usability tests (DALTON-HOOK(mobile-web)).
