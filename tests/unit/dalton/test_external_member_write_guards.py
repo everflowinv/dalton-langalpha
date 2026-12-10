@@ -2279,18 +2279,21 @@ async def test_r4_data_job_patch_local_requires_approver_and_reuses_conn(
         )
     assert exc_unapproved.value.status_code == 403
 
-    # 2. _resolve_live_tier_in_cur in non-local (supabase) mode forwards cur.connection to get_user_tier.
+    # 2a. _resolve_live_tier_in_cur in supabase mode reads the locked role row on the same cursor.
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    seen_conns: list[Any] = []
-
-    async def _supabase_tier(uid: str, *, conn: Any = None) -> str:
-        seen_conns.append((uid, conn))
-        return "internal"
-
-    monkeypatch.setattr(monitor_perms, "get_user_tier", _supabase_tier)
+    locked_uids_in_order.clear()
     resolved_tier = await monitor_db._resolve_live_tier_in_cur(cur, "u-supa")
+    assert resolved_tier == "admin"
+    assert locked_uids_in_order == ["u-supa"]
+
+    # 2b. Without Dalton auth it forwards cur.connection to get_user_tier.
+    monkeypatch.setattr(app_settings, "HOST_MODE", "platform")
+    tier_spy = create_autospec(monitor_perms.get_user_tier, return_value="internal")
+    monkeypatch.setattr(monitor_perms, "get_user_tier", tier_spy)
+    resolved_tier = await monitor_db._resolve_live_tier_in_cur(cur, "u-plat")
     assert resolved_tier == "internal"
-    assert seen_conns == [("u-supa", cur.connection)]
+    tier_spy.assert_awaited_once_with("u-plat", conn=cur.connection)
+    monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
 
     # 3. require_thread_owner(..., conn=conn) forwards conn=conn to get_user_tier.
     monkeypatch.setattr(conv_db, "get_thread_owner_id", create_autospec(conv_db.get_thread_owner_id, return_value="u-ext"))
