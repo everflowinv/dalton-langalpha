@@ -10,7 +10,8 @@ import logging
 import os
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from datetime import datetime, timedelta, timezone
@@ -59,7 +60,11 @@ from src.dalton.notify.dispatch import (
     evaluate_user_notify_eligibility,
     send_dalton_gateway_notice,
 )
-from src.dalton.report_skills import report_skills, shared_helper_script_paths
+from src.dalton.report_skills import (
+    ReportProfilesUnavailable,
+    report_skills,
+    shared_helper_script_paths,
+)
 from src.dalton.services.company_automations import (
     AutomationVersionConflictError,
     automation_history_context,
@@ -153,6 +158,18 @@ class ReportDeliveryError(ValueError):
         self.message = message
 
 
+@contextmanager
+def _profiles_available() -> Iterator[None]:
+    """Turn a failed report profiles provider into a retryable ``profiles_unavailable`` error."""
+    try:
+        yield
+    except ReportProfilesUnavailable as exc:
+        raise ReportDeliveryError(
+            f"技能 {exc.skill} 的报告类型列表暂时读取失败，请稍后重试。",
+            code="profiles_unavailable",
+        ) from exc
+
+
 def missing_profile_notice_id(automation_id: str) -> str:
     """Stable gateway notification identity for missing-profile rejection notices."""
     return f"report-profile-missing:{str(automation_id or '').strip()}"
@@ -239,7 +256,10 @@ def _unsupported_ticker_message(skills: Sequence[str], ticker: str) -> str:
         explainer = declared[skill].unsupported_ticker_explainer
         if declared[skill].inference == "ticker" and explainer:
             module_name, _, attr = explainer.partition(":")
-            return str(getattr(importlib.import_module(module_name), attr)(ticker))
+            try:
+                return str(getattr(importlib.import_module(module_name), attr)(ticker))
+            except Exception:
+                logger.warning("unsupported ticker explainer failed for %s", skill, exc_info=True)
     return f"不支持的 ticker {ticker!r}"
 
 
@@ -288,6 +308,7 @@ def infer_report_profile(
     return None, candidates
 
 
+@_profiles_available()
 def resolve_report_profile_id(
     instruction: str | None,
     *,
@@ -356,8 +377,14 @@ def report_skill_sql_regex() -> str:
 
 
 def report_profile_route_targets(metadata: Mapping[str, Any] | None) -> list[str]:
-    """Extract deduplicated route targets from a validated ``metadata.report_profile``."""
-    parsed, err = parse_report_profile(metadata)
+    """Extract deduplicated route targets from a validated ``metadata.report_profile``.
+
+    Empty while the profile's skill provider is unavailable.
+    """
+    try:
+        parsed, err = parse_report_profile(metadata)
+    except ReportProfilesUnavailable:
+        return []
     if parsed is None or err is not None:
         return []
     targets: list[str] = []
@@ -383,7 +410,11 @@ def build_missing_report_profile_warning(
     stripped, negated_count = _NO_AUTOMATION_REPORT_RE.subn(" ", text)
     if negated_count > 0 and not _DIRECT_AUTOMATION_REPORT_RE.search(stripped):
         return None
-    if automation_has_validated_report_profile({"metadata": metadata}):
+    try:
+        if automation_has_validated_report_profile({"metadata": metadata}):
+            return None
+    except ReportProfilesUnavailable:
+        # Unknown while the provider is down: do not warn about a profile that may be valid.
         return None
     return MISSING_REPORT_PROFILE_WARNING
 
@@ -2516,7 +2547,8 @@ async def precheck_report_profile_change(
         )
 
     old_meta = copy.deepcopy(dict(auto_map.get("metadata") or {}))
-    prev_parsed, _ = parse_report_profile(old_meta)
+    with _profiles_available():
+        prev_parsed, _ = parse_report_profile(old_meta)
     previous_groups = (
         list(previous_groups_override)
         if previous_groups_override is not None
@@ -2587,7 +2619,8 @@ async def precheck_report_profile_change(
                 code="report_targets_required",
             )
 
-    parsed_ok, parse_err = parse_report_profile({"report_profile": new_profile})
+    with _profiles_available():
+        parsed_ok, parse_err = parse_report_profile({"report_profile": new_profile})
     if parse_err or parsed_ok is None:
         card_formats = " / ".join(
             fmt for sender in card_senders(enabled_only=False) for fmt in sender.card_target_formats
@@ -2601,7 +2634,8 @@ async def precheck_report_profile_change(
     if not skip_skill_match and parsed_ok["profile"] != GENERAL_CARD_REPORT_PROFILE:
         instruction = auto_map.get("instruction")
         skills = extract_report_skills(instruction)
-        allowed_for_skill = allowed_profiles_for_instruction(instruction)
+        with _profiles_available():
+            allowed_for_skill = allowed_profiles_for_instruction(instruction)
         if skills and parsed_ok["profile"] not in allowed_for_skill:
             raise ReportDeliveryError(
                 f"profile {parsed_ok['profile']!r} 与任务指令中的技能 ({', '.join(skills)}) 不匹配，应为: {', '.join(allowed_for_skill)}",
@@ -2917,35 +2951,37 @@ async def get_report_delivery_config(
     if not automation_id:
         automations = await auto_db.list_all_automations(caller_user_id)
         summaries = []
-        for item in automations:
-            meta = item.get("metadata")
-            parsed, err = parse_report_profile(meta)
-            if parsed is not None or instruction_uses_report_skill(item.get("instruction")):
-                summaries.append(
-                    {
-                        "automation_id": str(item.get("automation_id")),
-                        "name": item.get("name"),
-                        "report_profile": parsed,
-                        "profile_valid": parsed is not None and err is None,
-                        "inferred_profile": infer_report_profile(
-                            item.get("instruction"),
-                            metadata=meta if isinstance(meta, Mapping) else None,
-                            name=item.get("name"),
-                        )[0],
-                    }
-                )
+        with _profiles_available():
+            for item in automations:
+                meta = item.get("metadata")
+                parsed, err = parse_report_profile(meta)
+                if parsed is not None or instruction_uses_report_skill(item.get("instruction")):
+                    summaries.append(
+                        {
+                            "automation_id": str(item.get("automation_id")),
+                            "name": item.get("name"),
+                            "report_profile": parsed,
+                            "profile_valid": parsed is not None and err is None,
+                            "inferred_profile": infer_report_profile(
+                                item.get("instruction"),
+                                metadata=meta if isinstance(meta, Mapping) else None,
+                                name=item.get("name"),
+                            )[0],
+                        }
+                    )
         result["automations"] = summaries
         return result
 
     assert auto is not None
     owner_user_id = str(auto.get("user_id") or "").strip()
     meta = auto.get("metadata")
-    parsed, profile_err = parse_report_profile(meta)
-    inferred_profile, candidate_profiles = infer_report_profile(
-        auto.get("instruction"),
-        metadata=meta if isinstance(meta, Mapping) else None,
-        name=auto.get("name"),
-    )
+    with _profiles_available():
+        parsed, profile_err = parse_report_profile(meta)
+        inferred_profile, candidate_profiles = infer_report_profile(
+            auto.get("instruction"),
+            metadata=meta if isinstance(meta, Mapping) else None,
+            name=auto.get("name"),
+        )
 
     aid_str = str(auto.get("automation_id"))
     route_key = f"automation:{aid_str}"

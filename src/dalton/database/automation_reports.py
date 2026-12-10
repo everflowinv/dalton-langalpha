@@ -57,7 +57,11 @@ from src.dalton.notify.card_validate import (
     sanitize_rejection_error_text,
 )
 from src.dalton.notify.channel_transport import UNCERTAIN_NOTIFY_ERROR_CODES
-from src.dalton.report_skills import declared_report_profiles
+from src.dalton.report_skills import (
+    ReportProfilesUnavailable,
+    declared_report_profiles,
+    is_declared_report_profile,
+)
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
@@ -128,7 +132,7 @@ class _DynamicReportProfiles(AbstractSet[str]):
     def __contains__(self, item: object) -> bool:
         if item == GENERAL_CARD_REPORT_PROFILE:
             return is_general_card_report_enabled()
-        return item in declared_report_profiles()
+        return is_declared_report_profile(item)
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._all())
@@ -392,7 +396,12 @@ def validate_report_profile_metadata_for_rest(metadata: Mapping[str, Any]) -> No
                 isinstance(item, str) and item.strip() for item in raw_report_targets
             ):
                 raise ValueError(GENERAL_CARD_REPORT_TARGETS_REQUIRED_MESSAGE)
-    parsed, err = parse_report_profile(metadata)
+    try:
+        parsed, err = parse_report_profile(metadata)
+    except ReportProfilesUnavailable as exc:
+        raise ValueError(
+            f"Report types of skill {exc.skill!r} are temporarily unavailable; please retry"
+        ) from exc
     if err or parsed is None:
         raise ValueError(
             "Invalid metadata.report_profile: must provide a valid profile and delivery targets"

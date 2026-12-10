@@ -189,7 +189,16 @@ async def assert_no_automation_delivery_notify_conflict(
         else automation
     )
 
-    if automation_has_validated_report_profile(final_automation):
+    from src.dalton.report_skills import ReportProfilesUnavailable
+
+    try:
+        has_report_profile = automation_has_validated_report_profile(final_automation)
+    except ReportProfilesUnavailable as exc:
+        raise AutomationRefusal(
+            f"技能 {exc.skill} 的报告类型列表暂时读取失败，请稍后重试。",
+            field="report_profile",
+        ) from exc
+    if has_report_profile:
         raise AutomationRefusal(
             REPORT_PROFILE_DELIVERY_CONFLICT_MSG,
             field="delivery_config",

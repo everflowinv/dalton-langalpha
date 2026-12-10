@@ -242,3 +242,25 @@ async def test_feishu_sender_group_checks(monkeypatch: pytest.MonkeyPatch) -> No
         TargetOption(target=_FEISHU_GROUP, label="Bound Group", kind="group")
     ]
     list_mock.assert_awaited_once_with(platform="feishu")
+
+
+@pytest.mark.asyncio
+async def test_precheck_clearing_dynamic_profile_with_failing_provider_is_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton import bullbear_tickers
+
+    def boom(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+        raise RuntimeError("tracker config unreadable")
+
+    monkeypatch.setattr(bullbear_tickers, "bullbear_report_profiles", boom)
+    auto = {
+        **_auto(),
+        "instruction": "完整读取并执行 dalton-bullbear-tracker/SKILL.md（跟踪 MSFT）",
+        "metadata": {"report_profile": {"profile": "msft-tracker", "report_targets": [_OWN_DM]}},
+    }
+    with pytest.raises(rd_svc.ReportDeliveryError) as exc_info:
+        await rd_svc.precheck_report_profile_change(
+            _ACTOR, auto, None, **_fns(monkeypatch)
+        )
+    assert exc_info.value.code == "profiles_unavailable"

@@ -42,6 +42,14 @@ from types import MappingProxyType
 logger = logging.getLogger(__name__)
 
 
+class ReportProfilesUnavailable(RuntimeError):
+    """A skill's profiles provider failed: its profiles are unknown for now, not empty."""
+
+    def __init__(self, skill: str) -> None:
+        super().__init__(f"report profiles of skill {skill!r} are unavailable")
+        self.skill = skill
+
+
 @dataclass(frozen=True)
 class ReportSkill:
     name: str
@@ -60,9 +68,14 @@ class ReportSkill:
         return bool(self.static_profiles or self.profiles_provider)
 
     def profiles(self) -> tuple[str, ...]:
+        """The declared profiles. Raises ``ReportProfilesUnavailable`` when the provider fails."""
         if self.profiles_provider:
             module_name, _, attr = self.profiles_provider.partition(":")
-            return tuple(getattr(importlib.import_module(module_name), attr)())
+            try:
+                return tuple(getattr(importlib.import_module(module_name), attr)())
+            except Exception as exc:
+                logger.warning("report profiles provider failed for %s", self.name, exc_info=True)
+                raise ReportProfilesUnavailable(self.name) from exc
         return self.static_profiles
 
 
@@ -136,13 +149,42 @@ def report_skills() -> Mapping[str, ReportSkill]:
 
 
 def declared_report_profiles() -> frozenset[str]:
-    """Every report profile the exposed skills declare, helper-only profiles included."""
+    """Every report profile the exposed skills declare, helper-only profiles included.
+
+    A skill whose provider fails is left out; ``is_declared_report_profile``
+    tells a profile it may hold apart from an unknown one.
+    """
     profiles: set[str] = set()
     for skill in _enabled_declarations():
         if skill.declares_profiles:
-            profiles.update(skill.profiles())
+            try:
+                profiles.update(skill.profiles())
+            except ReportProfilesUnavailable:
+                pass
         profiles.update(skill.helper_report_profiles)
     return frozenset(profiles)
+
+
+def is_declared_report_profile(profile: object) -> bool:
+    """Whether an exposed skill declares *profile*.
+
+    Raises ``ReportProfilesUnavailable`` when no available skill declares it
+    and a provider failed, so a profile that provider may hold is not judged
+    invalid.
+    """
+    unavailable: ReportProfilesUnavailable | None = None
+    for skill in _enabled_declarations():
+        if profile in skill.helper_report_profiles:
+            return True
+        if skill.declares_profiles:
+            try:
+                if profile in skill.profiles():
+                    return True
+            except ReportProfilesUnavailable as exc:
+                unavailable = exc
+    if unavailable is not None:
+        raise unavailable
+    return False
 
 
 def shared_helper_script_paths() -> tuple[str, ...]:
@@ -172,8 +214,7 @@ def report_profile_catalog() -> dict[str, list[dict[str, object]]]:
         if skill.profiles_provider:
             try:
                 provided = skill.profiles()
-            except Exception:
-                logger.warning("report profiles provider failed for %s", skill.name, exc_info=True)
+            except ReportProfilesUnavailable:
                 provided = ()
             for profile in provided:
                 profiles.append(_catalog_entry(skill, profile, None))

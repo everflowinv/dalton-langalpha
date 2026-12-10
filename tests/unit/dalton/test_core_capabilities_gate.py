@@ -3133,6 +3133,57 @@ class TestUpstreamResearchSkillsGate:
         "dalton-market-watch",
     )
 
+    def test_research_bundle_is_derived_from_plugin_membership(self, tmp_path: Path) -> None:
+        import shutil
+
+        from harness.agent.middleware.skills import dalton_registry
+        from harness.agent.middleware.skills.dalton_registry import (
+            UPSTREAM_RESEARCH_BUNDLE_SKILLS,
+            UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS,
+        )
+
+        assert "dcf-model" in UPSTREAM_RESEARCH_BUNDLE_SKILLS
+        assert "dcf-model" in UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS
+
+        real_plugins = dalton_registry.DALTON_SKILLS_DIR.parents[1]
+        plugins = tmp_path / "plugins"
+        research = plugins / "langalpha_research"
+        (research / "skills" / "new-upstream-skill").mkdir(parents=True)
+        shutil.copy(real_plugins / "langalpha_research" / "plugin.json", research)
+        (research / "skills" / "new-upstream-skill" / "SKILL.md").write_text("---\n---\n")
+        # Unreadable manifests never block the load; an unnamed one falls back to its directory.
+        (plugins / "broken").mkdir()
+        (plugins / "broken" / "plugin.json").write_text("{trunc")
+        (plugins / "listy").mkdir()
+        (plugins / "listy" / "plugin.json").write_text("[]")
+        (plugins / "yfinance" / "skills" / "core-skill").mkdir(parents=True)
+        (plugins / "yfinance" / "skills" / "core-skill" / "SKILL.md").write_text("---\n---\n")
+        (plugins / "yfinance" / "plugin.json").write_text('{"name": 7}')
+
+        derived = dalton_registry._plugin_skills_requiring(
+            CapabilityId.UPSTREAM_RESEARCH_SKILLS, plugins_dir=plugins
+        )
+        assert derived == frozenset({"new-upstream-skill"})
+
+        # Plugin identity uses the loader's normalisation: stripped manifest name,
+        # else the directory name with `_` read as `-`.
+        other = tmp_path / "other"
+        (other / "padded" / "skills" / "padded-skill").mkdir(parents=True)
+        (other / "padded" / "skills" / "padded-skill" / "SKILL.md").write_text("---\n---\n")
+        (other / "padded" / "plugin.json").write_text('{"name": " langalpha-research "}')
+        (other / "langalpha_research" / "skills" / "dir-skill").mkdir(parents=True)
+        (other / "langalpha_research" / "skills" / "dir-skill" / "SKILL.md").write_text("---\n---\n")
+        (other / "langalpha_research" / "plugin.json").write_text("{}")
+        assert dalton_registry._plugin_skills_requiring(
+            CapabilityId.UPSTREAM_RESEARCH_SKILLS, plugins_dir=other
+        ) == frozenset({"padded-skill", "dir-skill"})
+
+        # Without the research plugin nothing is gated by it and the load still works.
+        shutil.rmtree(research)
+        assert dalton_registry._plugin_skills_requiring(
+            CapabilityId.UPSTREAM_RESEARCH_SKILLS, plugins_dir=plugins
+        ) == frozenset()
+
     @pytest.mark.pack("finance")
     @pytest.mark.asyncio
     async def test_everflow_hides_upstream_research_bundle_and_onboarding_while_keeping_service_and_dalton(
