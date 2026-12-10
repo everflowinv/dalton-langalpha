@@ -31,6 +31,8 @@ from typing import Any
 
 import httpx
 
+from src.dalton.profile import parse_env_bool
+
 from .worker_base import (
     DEFAULT_FFMPEG_TIMEOUT_S,
     DEFAULT_FFPROBE_TIMEOUT_S,
@@ -58,11 +60,6 @@ DEFAULT_WHISPER_RESPONSE_FORMAT: str = "verbose_json"
 DEFAULT_WHISPER_TIMEOUT_S: float = 300.0
 DEFAULT_WHISPER_JOB_DEADLINE_S: float = 1800.0
 DEFAULT_WHISPER_MAX_UPLOAD_BYTES: int = 24 * 1024 * 1024  # 24 MiB safety margin under 25 MiB cap
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
-
-
-def _parse_bool(val: str | None) -> bool:
-    return str(val or "").strip().lower() in _TRUTHY
 
 
 def is_official_openai_whisper_base_url(url: str | None) -> bool:
@@ -107,7 +104,7 @@ class WhisperWorkerConfig:
             str(env.get("DALTON_WHISPER_API_BASE_URL") or "").strip().rstrip("/")
             or DEFAULT_WHISPER_API_BASE_URL
         )
-        allow_no_auth = _parse_bool(env.get("DALTON_WHISPER_ALLOW_NO_AUTH"))
+        allow_no_auth = parse_env_bool(env.get("DALTON_WHISPER_ALLOW_NO_AUTH"))
         explicit_key = str(env.get("DALTON_WHISPER_API_KEY") or "").strip()
         if allow_no_auth:
             raw_key = ""
@@ -154,7 +151,7 @@ class WhisperWorkerConfig:
     def is_configured(cls, environ: Mapping[str, str] | None = None) -> bool:
         env = os.environ if environ is None else environ
         raw_base = str(env.get("DALTON_WHISPER_API_BASE_URL") or "").strip()
-        if _parse_bool(env.get("DALTON_WHISPER_ALLOW_NO_AUTH")):
+        if parse_env_bool(env.get("DALTON_WHISPER_ALLOW_NO_AUTH")):
             return bool(raw_base)
         if str(env.get("DALTON_WHISPER_API_KEY") or "").strip():
             return True

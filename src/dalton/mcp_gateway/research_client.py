@@ -36,6 +36,7 @@ from src.dalton.sandbox_caller_identity import resolve_caller_tier, sign_caller_
 from src.dalton.settings import (
     get_dalton_research_host_base_url,
     get_dalton_research_host_token,
+    parse_env_bool,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,7 +44,6 @@ logger = logging.getLogger(__name__)
 RESEARCH_HOST_TIMEOUT_SECONDS: float = 25.0
 CALLER_TOKEN_TTL_SECONDS: int = 300
 
-_TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _FALSY_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 _CONNECTOR_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
@@ -642,7 +642,7 @@ def _is_gateway_plugin_enabled(
             lowered = raw_override.strip().lower()
             if lowered in _FALSY_VALUES:
                 return False
-            if lowered in _TRUTHY_VALUES:
+            if parse_env_bool(lowered):
                 return True
     if profile is DeploymentProfile.CORE:
         return False

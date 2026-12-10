@@ -35,7 +35,11 @@ from src.dalton.services.transcriptions import (
     submit_transcription_job,
     verify_transcription_ticket,
 )
-from src.dalton.settings import get_dalton_settings, get_dalton_transcription_token
+from src.dalton.settings import (
+    get_dalton_settings,
+    get_dalton_transcription_token,
+    parse_env_bool,
+)
 from src.server.utils.api import admit_caller, get_current_user_id, handle_api_exceptions
 
 logger = logging.getLogger(__name__)
@@ -119,7 +123,6 @@ _RUNTIME_CREDENTIALS_NO_STORE_HEADERS: dict[str, str] = {
     "Cache-Control": "no-store",
     "Pragma": "no-cache",
 }
-_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 _WHISPER_RUNTIME_CREDENTIAL_KEYS: tuple[str, ...] = (
     "DALTON_WHISPER_API_KEY",
     "DALTON_WHISPER_MODEL",
@@ -177,10 +180,7 @@ def _build_transcription_runtime_credentials_payload() -> dict[str, Any]:
         if val:
             credentials[key] = val
 
-    allow_no_auth = (
-        credentials.get("DALTON_WHISPER_ALLOW_NO_AUTH", "").strip().lower()
-        in _TRUTHY_VALUES
-    )
+    allow_no_auth = parse_env_bool(credentials.get("DALTON_WHISPER_ALLOW_NO_AUTH"))
     if allow_no_auth:
         credentials.pop("DALTON_WHISPER_API_KEY", None)
 

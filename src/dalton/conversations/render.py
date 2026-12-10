@@ -547,12 +547,11 @@ def _digest_stage_root() -> str:
     """Resolve backend-controlled private staging root under ``var/dalton/digest-stage``."""
     if isinstance(_DIGEST_STAGE_ROOT, str) and _DIGEST_STAGE_ROOT.strip():
         return os.path.realpath(os.path.abspath(_DIGEST_STAGE_ROOT.rstrip("/")))
-    env_var_dir = os.getenv("DALTON_BACKEND_VAR_DIR", "").strip()
-    if env_var_dir:
-        return os.path.realpath(os.path.abspath(f"{env_var_dir.rstrip('/')}/digest-stage"))
-    from src.dalton.settings import REPO_ROOT
+    from src.dalton.settings import get_dalton_backend_var_dir
 
-    return os.path.realpath(os.path.abspath(str(REPO_ROOT / "var" / "dalton" / "digest-stage")))
+    return os.path.realpath(
+        os.path.abspath(f"{get_dalton_backend_var_dir().rstrip('/')}/digest-stage")
+    )
 
 
 def _digest_fence_root() -> str:

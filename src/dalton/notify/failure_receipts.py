@@ -41,7 +41,7 @@ from src.dalton.notify.channel_transport import (
     post_failure_notice_gateway_notify,
 )
 from src.dalton.settings import (
-    REPO_ROOT,
+    get_dalton_backend_var_dir,
     is_failure_notice_enabled,
     redact_managed_tokens,
 )
@@ -196,9 +196,7 @@ def get_pending_settlement_spool_dir(spool_dir: Path | str | None = None) -> Pat
     """Return the host-local spool directory under ``var/dalton/`` for unpersisted ``pending_settlement`` files."""
     if spool_dir is not None:
         return Path(spool_dir)
-    var_dir = os.getenv("DALTON_BACKEND_VAR_DIR", "").strip()
-    base = Path(var_dir).expanduser() if var_dir else (REPO_ROOT / "var" / "dalton")
-    return base / PENDING_SETTLEMENT_SPOOL_SUBDIR
+    return Path(get_dalton_backend_var_dir()).expanduser() / PENDING_SETTLEMENT_SPOOL_SUBDIR
 
 
 def _pending_settlement_spool_path(

@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from src.config.env import HOST_IP, LOCAL_DEV_USER_ID
 from src.config.settings import HOST_MODE
-from src.dalton.profile import DeploymentProfile, resolve_profile
+from src.dalton.profile import DeploymentProfile, parse_env_bool, resolve_profile
 from src.dalton.sec_identity import (
     DEFAULT_SEC_USER_AGENT as DEFAULT_SEC_USER_AGENT,
     resolve_sec_user_agent,
@@ -634,13 +634,8 @@ def is_dalton_enabled() -> bool:
     """Whether Dalton features are enabled in this deployment."""
     env_flag = os.getenv("DALTON_ENABLED")
     if env_flag is not None:
-        return env_flag.strip().lower() in ("1", "true", "yes")
+        return parse_env_bool(env_flag)
     return get_dalton_config().enabled
-
-
-def _parse_dalton_bool_env(raw: str) -> bool:
-    """Parse an explicit Dalton feature-flag env value (``1`` / ``true`` / ``yes``)."""
-    return raw.strip().lower() in ("1", "true", "yes")
 
 
 def resolve_runtime_boolean_setting(
@@ -666,7 +661,7 @@ def resolve_runtime_boolean_setting(
     if name == "DALTON_ARTIFACT_PUBLISHING_ENABLED":
         env_flag = env.get("DALTON_ARTIFACT_PUBLISHING_ENABLED")
         if env_flag is not None:
-            return _parse_dalton_bool_env(env_flag)
+            return parse_env_bool(env_flag)
         cfg = get_profile_dalton_config(profile) if profile is not None else get_dalton_config()
         return bool(cfg.artifact_publishing.enabled)
 
@@ -678,7 +673,7 @@ def resolve_runtime_boolean_setting(
             return False
         env_flag = env.get("DALTON_COLLEAGUE_DISPATCH_ENABLED")
         if env_flag is not None:
-            return _parse_dalton_bool_env(env_flag)
+            return parse_env_bool(env_flag)
         cfg = get_profile_dalton_config(profile) if profile is not None else get_dalton_config()
         return bool(cfg.colleague_dispatch.enabled)
 
@@ -702,12 +697,12 @@ def resolve_runtime_boolean_setting(
         raw_fb = env.get(name)
         if raw_fb is None or not raw_fb.strip():
             return True
-        return raw_fb.strip().lower() in ("1", "true", "yes", "on")
+        return parse_env_bool(raw_fb)
 
     raw = env.get(name)
     if input_kind == "boolean_one":
         return raw is not None and raw.strip() == "1"
-    return raw is not None and raw.strip().lower() in ("1", "true", "yes", "on")
+    return parse_env_bool(raw)
 
 
 def is_colleague_dispatch_enabled() -> bool:
@@ -723,7 +718,7 @@ def is_computer_cli_tokens_enabled() -> bool:
     """Whether #656's per-computer CLI tokens (`lac1.*`) are enabled (sync3 B9)."""
     env_flag = os.getenv("DALTON_COMPUTER_CLI_TOKENS_ENABLED")
     if env_flag is not None:
-        return env_flag.strip().lower() in ("1", "true", "yes")
+        return parse_env_bool(env_flag)
     return get_dalton_config().computer_cli_tokens.enabled
 
 
@@ -736,7 +731,7 @@ def is_problem_reports_enabled() -> bool:
     """Whether problem report submission and thumb-down forwarding are enabled (default False)."""
     env_flag = os.getenv("DALTON_PROBLEM_REPORTS_ENABLED")
     if env_flag is not None:
-        return env_flag.strip().lower() in ("1", "true", "yes")
+        return parse_env_bool(env_flag)
     return get_dalton_config().problem_reports.enabled
 
 
@@ -744,7 +739,7 @@ def is_widget_ssr_enabled() -> bool:
     """Whether #893's ShowWidget server-side Chromium render check is enabled (default False)."""
     env_flag = os.getenv("DALTON_WIDGET_SSR_ENABLED")
     if env_flag is not None:
-        return env_flag.strip().lower() in ("1", "true", "yes")
+        return parse_env_bool(env_flag)
     return get_dalton_config().widget_render.enabled
 
 
@@ -756,7 +751,7 @@ def is_coverage_units_enabled() -> bool:
         return False
     env_flag = os.getenv("DALTON_COVERAGE_UNITS_ENABLED")
     if env_flag is not None:
-        return env_flag.strip().lower() in ("1", "true", "yes")
+        return parse_env_bool(env_flag)
     return get_dalton_config().coverage_units.enabled
 
 
@@ -775,7 +770,7 @@ def is_data_jobs_enabled() -> bool:
         return False
     env_flag = os.getenv("DALTON_DATA_JOBS_ENABLED")
     if env_flag is not None:
-        return env_flag.strip().lower() in ("1", "true", "yes", "on")
+        return parse_env_bool(env_flag)
     return True
 
 
@@ -801,11 +796,11 @@ def get_dalton_host_var_dir() -> str:
 
 
 def get_dalton_backend_var_dir() -> str:
-    """Return the backend container's internal ``var/dalton`` path (§2.1.3, §4.1.1)."""
+    """Return the backend's ``var/dalton`` path (§2.1.3, §4.1.1); ``/app/var/dalton`` in the container."""
     raw = os.getenv("DALTON_BACKEND_VAR_DIR", "").strip()
     if raw:
         return raw
-    return "/app/var/dalton"
+    return str(REPO_ROOT / "var" / "dalton")
 
 
 def is_budget_gate_enabled() -> bool:
@@ -878,11 +873,7 @@ def get_dalton_auth_cookie_secure_mode() -> str:
 
 def is_core_oss_auth_explicitly_allowed() -> bool:
     """Return True when ``DALTON_ALLOW_DEV_OSS_AUTH`` explicitly permits ``oss`` under core profile."""
-    return os.getenv("DALTON_ALLOW_DEV_OSS_AUTH", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
+    return parse_env_bool(os.getenv("DALTON_ALLOW_DEV_OSS_AUTH"))
 
 
 def _parse_http_origin_tuple(raw: str) -> tuple[str, str, int] | None:
@@ -989,8 +980,7 @@ def validate_dalton_auth_config() -> str:
                         "via Caddy edge gateway) and align PUBLIC_APP_URL / DALTON_FRONTEND_URL "
                         "with SERVER_BASE_URL."
                     )
-        transcription_flag = os.getenv("DALTON_TRANSCRIPTION_ENABLED", "").strip().lower()
-        if transcription_flag in ("1", "true", "yes", "on"):
+        if parse_env_bool(os.getenv("DALTON_TRANSCRIPTION_ENABLED")):
             ticket_secret_bytes = len(
                 get_dalton_transcription_ticket_secret().encode("utf-8")
             )
@@ -2703,7 +2693,7 @@ def _parse_bool_env_or_section_yaml(
         cleaned = raw.strip().lower()
         if cleaned in ("0", "false", "no", "off"):
             return False
-        if cleaned in ("1", "true", "yes", "on"):
+        if parse_env_bool(cleaned):
             return True
     raw_yaml = _load_profile_dalton_raw(resolve_profile())
     section_cfg = raw_yaml.get(section)

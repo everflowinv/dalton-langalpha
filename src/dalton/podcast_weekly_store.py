@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from src.dalton.settings import get_dalton_backend_var_dir, get_dalton_host_var_dir
+from src.dalton.settings import get_dalton_host_var_dir
 
 HK_TZ = timezone(timedelta(hours=8))
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -63,14 +63,17 @@ class PublishInProgressError(RuntimeError):
     """Raised when another publish_doc call already holds the per-episode lock."""
 
 
+CONTAINER_VAR_DIR = Path("/app/var/dalton")
+
+
 def resolve_host_openclaw_data_root() -> Path:
     """Resolve `var/dalton/openclaw-data` in backend container or host dev checkout."""
+    # Direct read: only an explicitly set value wins unconditionally (the settings reader fills a default).
     env_backend = os.getenv("DALTON_BACKEND_VAR_DIR", "").strip()
     if env_backend:
         return (Path(env_backend).expanduser() / "openclaw-data").resolve()
-    backend_var = Path(get_dalton_backend_var_dir())
-    if backend_var.exists():
-        return (backend_var / "openclaw-data").resolve()
+    if CONTAINER_VAR_DIR.exists():
+        return (CONTAINER_VAR_DIR / "openclaw-data").resolve()
     return (Path(get_dalton_host_var_dir()).expanduser() / "openclaw-data").resolve()
 
 

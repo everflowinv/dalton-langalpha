@@ -29,6 +29,7 @@ from src.dalton.profile import (
     DaltonStartupConfigError,
     DeploymentProfile,
     apply_core_yaml_overrides,
+    parse_env_bool,
     resolve_profile,
     resolve_yaml_overlay_env,
 )
@@ -46,7 +47,6 @@ CORE_STORAGE_PROVIDER_ERROR = (
     "核心安装的主存储请用 S3 兼容服务（内置 MinIO 或外部 S3）"
 )
 
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 
 
@@ -374,7 +374,7 @@ def is_wsfiles_write_inline_only(
     if raw_env is not None:
         cleaned = raw_env.strip().lower()
         if cleaned:
-            if cleaned in _TRUTHY:
+            if parse_env_bool(cleaned):
                 return True
             if cleaned in _FALSY:
                 return False
@@ -391,7 +391,7 @@ def is_wsfiles_write_inline_only(
         return yaml_val
     if isinstance(yaml_val, str):
         norm = yaml_val.strip().lower()
-        if norm in _TRUTHY:
+        if parse_env_bool(norm):
             return True
         if norm in _FALSY:
             return False

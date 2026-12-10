@@ -57,9 +57,11 @@ from src.llms.preferences import TuningError
 from src.dalton.settings import (
     get_dalton_bridge_admin_token,
     get_dalton_bridge_base_url,
+    get_dalton_backend_var_dir,
     get_dalton_config,
     get_deployment_timezone,
     is_coverage_units_enabled,
+    parse_env_bool,
 )
 from src.server.database import automation as auto_db
 from src.server.database import automation_executions as exec_db
@@ -254,13 +256,11 @@ async def _call_host_bridge(
 OPS_STATUS_SCHEMA_VERSION = 1
 DEFAULT_OPS_STATUS_MAX_AGE_SECONDS = 300
 MAX_OPS_STATUS_FUTURE_SKEW_SECONDS = 60
-_OPS_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
 def is_ops_jobs_via_bridge_enabled() -> bool:
     """Return True when ``DALTON_OPS_JOBS_VIA_BRIDGE`` rollback switch is enabled."""
-    raw = os.getenv("DALTON_OPS_JOBS_VIA_BRIDGE", "").strip().lower()
-    return raw in _OPS_TRUTHY_VALUES
+    return parse_env_bool(os.getenv("DALTON_OPS_JOBS_VIA_BRIDGE"))
 
 
 def resolve_ops_status_file_path() -> Path:
@@ -268,8 +268,7 @@ def resolve_ops_status_file_path() -> Path:
     explicit = os.getenv("DALTON_OPS_STATUS_FILE", "").strip()
     if explicit:
         return Path(explicit).expanduser()
-    var_dir = os.getenv("DALTON_BACKEND_VAR_DIR", "").strip() or "var/dalton"
-    return Path(var_dir).expanduser() / "ops_jobs_status.json"
+    return Path(get_dalton_backend_var_dir()).expanduser() / "ops_jobs_status.json"
 
 
 def get_ops_status_max_age_seconds() -> int:

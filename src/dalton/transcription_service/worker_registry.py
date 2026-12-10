@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from src.dalton.profile import parse_env_bool
+
 from .jobs import FakeAsrWorker, FakeAsrWorkerConfig, atomic_write_json_locked
 from .whisper_worker import (
     DEFAULT_WHISPER_API_BASE_URL,
@@ -155,9 +157,6 @@ _WHISPER_HINT_KEYS: tuple[str, ...] = (
     "DALTON_WHISPER_ALLOW_NO_AUTH",
 )
 
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
-
-
 @dataclass(frozen=True)
 class WorkerStartupValidation:
     """Result of pre-startup validation for the active transcription worker."""
@@ -282,7 +281,7 @@ def _missing_seed_asr_keys(env: Mapping[str, str], *, factory_spec: str) -> list
 
 def _missing_whisper_keys(env: Mapping[str, str]) -> list[str]:
     missing: list[str] = []
-    allow_no_auth = str(env.get("DALTON_WHISPER_ALLOW_NO_AUTH") or "").strip().lower() in _TRUTHY
+    allow_no_auth = parse_env_bool(env.get("DALTON_WHISPER_ALLOW_NO_AUTH"))
     raw_base = str(env.get("DALTON_WHISPER_API_BASE_URL") or "").strip()
     effective_base = raw_base or DEFAULT_WHISPER_API_BASE_URL
     if allow_no_auth and not raw_base:

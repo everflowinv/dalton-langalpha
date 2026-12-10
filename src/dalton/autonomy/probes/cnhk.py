@@ -228,6 +228,7 @@ def _resolve_cnhk_probe_transport() -> tuple[str, str, str]:
         return "disabled", "", ""
     from src.dalton.settings import (
         get_dalton_bridge_base_url,
+        get_dalton_bridge_token,
         get_dalton_researchdata_url,
         rewrite_loopback_url_for_container,
     )
@@ -238,7 +239,7 @@ def _resolve_cnhk_probe_transport() -> tuple[str, str, str]:
     if bridge_url:
         bridge_url = rewrite_loopback_url_for_container(bridge_url)
     else:
-        token = os.environ.get("DALTON_BRIDGE_TOKEN") or ""
+        token = get_dalton_bridge_token()
         if token:
             base_url = get_dalton_bridge_base_url().rstrip("/")
             if base_url:
