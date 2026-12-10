@@ -11,11 +11,9 @@ directly to disk without buffering in tab memory.
 
 from __future__ import annotations
 
-import base64
 import copy
 import hashlib
 import hmac
-import json
 import logging
 import os
 import re
@@ -27,6 +25,7 @@ from urllib.parse import unquote, unquote_plus
 
 from fastapi import HTTPException
 
+from src.dalton import signed_ticket
 from src.dalton.settings import (
     get_dalton_bridge_admin_token,
     get_internal_service_token,
@@ -56,15 +55,6 @@ class DownloadTicketClaims:
     backup_ok: bool
     expires_at: int
     nonce: str
-
-
-def _b64url_encode(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-
-def _b64url_decode(encoded: str) -> bytes:
-    pad = "=" * ((4 - len(encoded) % 4) % 4)
-    return base64.urlsafe_b64decode(encoded + pad)
 
 
 def _derive_ticket_hmac_key() -> bytes | None:
@@ -123,7 +113,6 @@ def issue_download_ticket(
     ttl = max(1, int(ttl_seconds))
     payload = {
         "v": DOWNLOAD_TICKET_VERSION,
-        "typ": DOWNLOAD_TICKET_TYP,
         "uid": uid,
         "ws": ws,
         "path": raw_path,
@@ -131,13 +120,7 @@ def issue_download_ticket(
         "exp": issued_at + ttl,
         "nonce": secrets.token_urlsafe(16),
     }
-    payload_bytes = json.dumps(
-        payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False
-    ).encode("utf-8")
-    payload_b64 = _b64url_encode(payload_bytes)
-    sig = hmac.new(hmac_key, payload_b64.encode("ascii"), hashlib.sha256).digest()
-    sig_b64 = _b64url_encode(sig)
-    return f"{payload_b64}.{sig_b64}"
+    return signed_ticket.sign(payload, key=hmac_key, purpose=DOWNLOAD_TICKET_TYP)
 
 
 def verify_download_ticket(
@@ -157,29 +140,15 @@ def verify_download_ticket(
     if hmac_key is None:
         raise _reject()
 
-    parts = cleaned.split(".")
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise _reject()
-
-    payload_b64, sig_b64 = parts[0], parts[1]
-    try:
-        payload_b64_bytes = payload_b64.encode("ascii")
-        supplied_sig = _b64url_decode(sig_b64)
-    except Exception:
-        raise _reject() from None
-
-    expected_sig = hmac.new(hmac_key, payload_b64_bytes, hashlib.sha256).digest()
-    if not hmac.compare_digest(supplied_sig, expected_sig):
-        raise _reject()
-
-    try:
-        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
-    except Exception:
-        raise _reject() from None
-
-    if not isinstance(payload, dict):
-        raise _reject()
-    if payload.get("v") != DOWNLOAD_TICKET_VERSION or payload.get("typ") != DOWNLOAD_TICKET_TYP:
+    # Accepted up to DOWNLOAD_TICKET_CLOCK_SKEW_SECONDS past ``exp`` (``now <= exp + skew``).
+    payload = signed_ticket.verify(
+        cleaned,
+        key=hmac_key,
+        purpose=DOWNLOAD_TICKET_TYP,
+        now=now,
+        grace_s=DOWNLOAD_TICKET_CLOCK_SKEW_SECONDS + 1,
+    )
+    if payload is None or payload.get("v") != DOWNLOAD_TICKET_VERSION:
         raise _reject()
 
     uid = payload.get("uid")
@@ -197,15 +166,9 @@ def verify_download_ticket(
         or not isinstance(raw_path, str)
         or not raw_path
         or not isinstance(backup_ok, bool)
-        or not isinstance(exp, int)
-        or isinstance(exp, bool)
         or not isinstance(nonce, str)
         or not nonce.strip()
     ):
-        raise _reject()
-
-    now_ts = int(time.time()) if now is None else int(now)
-    if now_ts > exp + DOWNLOAD_TICKET_CLOCK_SKEW_SECONDS:
         raise _reject()
 
     return DownloadTicketClaims(
