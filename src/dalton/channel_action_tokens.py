@@ -94,6 +94,7 @@ NOTIFY_CONFIRM_TOKEN_ACTIONS: frozenset[str] = frozenset(
         "dalton_notify_set_route",
         "dalton_notify_add_personal_target",
         "dalton_notify_test",
+        "dalton_notify_update",
     }
 )
 TEXT_CLAIM_ALLOWED_ACTION_TYPES: frozenset[str] = frozenset(
@@ -659,7 +660,7 @@ async def classify_interrupt_for_channel(
         )
         return ("L1" if self_only else "L2"), first_type, None
 
-    if first_type in ("delete_thread", "dalton_notify_set_route"):
+    if first_type in ("delete_thread", "dalton_notify_set_route", "dalton_notify_update"):
         return "L2", first_type, None
 
     return "L3", first_type or "unknown", "not_in_allowlist"

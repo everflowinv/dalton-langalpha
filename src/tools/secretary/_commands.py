@@ -96,6 +96,17 @@ _CARDS: dict[str, frozenset[str] | None] = {
     "dalton_company_tasks": frozenset({"create", "update", "pause", "resume", "delete"}),
     # DALTON-HOOK(card-push): dalton_card_push push pauses on hitl_confirm
     "dalton_card_push": frozenset({"push"}),
+    # DALTON-HOOK(notify-routes): dalton_notify_settings actions other than list pause on hitl_confirm
+    "dalton_notify_settings": frozenset(
+        {
+            "set_enabled",
+            "set_route",
+            "add_personal_target",
+            "remove_personal_target",
+            "rename_target",
+            "test",
+        }
+    ),
 }
 
 

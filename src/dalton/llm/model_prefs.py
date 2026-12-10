@@ -2029,19 +2029,53 @@ async def add_dalton_personal_notify_target(
 ) -> dict[str, Any]:
     """Re-read, append-dedup, validate, and write a personal notify target under
     ``lock_user_preferences`` in a single transaction."""
+    cleaned_target = str(target or "").strip()
+    cleaned_label = (
+        normalize_dalton_notify_label(label)
+        if isinstance(label, str) and label.strip()
+        else ""
+    )
+
+    def _append(existing: list[str]) -> list[str]:
+        return existing if cleaned_target in existing else [*existing, cleaned_target]
+
+    return await _update_dalton_personal_notify_targets(
+        user_id,
+        _append,
+        labels_patch={cleaned_target: cleaned_label} if cleaned_label else None,
+        weixin_target=cleaned_target,
+    )
+
+
+async def remove_dalton_personal_notify_target(
+    user_id: str,
+    target: str,
+) -> dict[str, Any]:
+    """Re-read the stored personal targets under ``lock_user_preferences``, drop
+    ``target``, validate (which also cleans its stale route and label refs), and
+    write in the same transaction."""
+    cleaned_target = str(target or "").strip()
+    return await _update_dalton_personal_notify_targets(
+        user_id,
+        lambda existing: [t for t in existing if t != cleaned_target],
+    )
+
+
+async def _update_dalton_personal_notify_targets(
+    user_id: str,
+    edit_targets: Callable[[list[str]], list[str]],
+    *,
+    labels_patch: dict[str, str] | None = None,
+    weixin_target: str = "",
+) -> dict[str, Any]:
+    """Compute the next personal target list from the locked stored one, then
+    validate and write it inside that same transaction."""
     from src.server.database.pool import get_db_connection
     from src.server.database.user import (
         invalidate_user_prefs_cache,
         invalidate_user_profile_cache,
         lock_user_preferences,
         upsert_user_preferences,
-    )
-
-    cleaned_target = str(target or "").strip()
-    cleaned_label = (
-        normalize_dalton_notify_label(label)
-        if isinstance(label, str) and label.strip()
-        else ""
     )
 
     async with get_db_connection() as conn, conn.transaction():
@@ -2057,19 +2091,15 @@ async def add_dalton_personal_notify_target(
         existing_targets = _normalize_stored_value(
             DALTON_NOTIFY_TARGETS_KEY, raw_existing
         )
-        next_targets = (
+        next_targets = edit_targets(
             list(existing_targets) if isinstance(existing_targets, list) else []
         )
-        if cleaned_target not in next_targets:
-            next_targets.append(cleaned_target)
 
         model_pref: dict[str, Any] = {
             DALTON_NOTIFY_TARGETS_KEY: next_targets,
         }
-        if cleaned_label:
-            model_pref[DALTON_NOTIFY_TARGET_LABELS_KEY] = {
-                cleaned_target: cleaned_label,
-            }
+        if labels_patch:
+            model_pref[DALTON_NOTIFY_TARGET_LABELS_KEY] = dict(labels_patch)
 
         effective = {
             **stored_model_pref,
@@ -2080,7 +2110,7 @@ async def add_dalton_personal_notify_target(
 
         bound_dm_targets = (
             await load_bound_dm_targets(user_id, conn=conn)
-            if is_dalton_weixin_user_target(cleaned_target)
+            if is_dalton_weixin_user_target(weixin_target)
             else None
         )
         validate_dalton_model_preferences(

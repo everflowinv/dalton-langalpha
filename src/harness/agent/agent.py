@@ -284,6 +284,8 @@ class AgentBuilder:
         dalton_monitors_enabled: bool = False,
         # DALTON-HOOK(report-delivery): gate report-delivery prompt hint on whether dalton_report_delivery is mounted
         dalton_report_delivery_enabled: bool = False,
+        # DALTON-HOOK(notify-routes): gate push-switch prompt hint on whether dalton_notify_settings is mounted
+        dalton_notify_settings_enabled: bool = False,
         # DALTON-HOOK(colleague-access): gate colleague sharing CoS prompt & analyst colleague_workspace prompt
         colleague_sharing_enabled: bool = False,
         colleague_workspace_enabled: bool = False,
@@ -349,6 +351,8 @@ class AgentBuilder:
             dalton_monitors_enabled=dalton_monitors_enabled,
             # DALTON-HOOK(report-delivery): gate report-delivery prompt hint on whether dalton_report_delivery is mounted
             dalton_report_delivery_enabled=dalton_report_delivery_enabled,
+            # DALTON-HOOK(notify-routes): gate push-switch prompt hint on whether dalton_notify_settings is mounted
+            dalton_notify_settings_enabled=dalton_notify_settings_enabled,
             # DALTON-HOOK(colleague-access): gate colleague sharing & analyst colleague_workspace prompts
             colleague_sharing_enabled=colleague_sharing_enabled,
             colleague_workspace_enabled=colleague_workspace_enabled,
@@ -1384,6 +1388,10 @@ class AgentBuilder:
         dalton_report_delivery_enabled = any(
             getattr(t, "name", None) == "dalton_report_delivery" for t in dalton_tools
         )
+        # DALTON-HOOK(notify-routes): render push-switch prompt hint only when dalton_notify_settings is mounted
+        dalton_notify_settings_enabled = any(
+            getattr(t, "name", None) == "dalton_notify_settings" for t in dalton_tools
+        )
         if dalton_report_delivery_enabled and user_id:
             from src.dalton.tools.report_delivery_tools import (
                 ReportDeliveryHitlCleanupMiddleware,
@@ -1430,6 +1438,7 @@ class AgentBuilder:
             research_writing_enabled=research_writing_enabled,  # DALTON-HOOK(research-writing)
             dalton_monitors_enabled=dalton_monitors_enabled,  # DALTON-HOOK(monitors)
             dalton_report_delivery_enabled=dalton_report_delivery_enabled,  # DALTON-HOOK(report-delivery)
+            dalton_notify_settings_enabled=dalton_notify_settings_enabled,  # DALTON-HOOK(notify-routes)
             colleague_sharing_enabled=colleague_sharing_enabled,  # DALTON-HOOK(colleague-access)
             colleague_workspace_enabled=colleague_workspace_enabled,  # DALTON-HOOK(colleague-access)
             langalpha_doc_enabled=langalpha_doc,

@@ -15,6 +15,7 @@ from langgraph.types import Command
 
 from src.dalton.access_tiers import is_internal_or_admin
 from src.dalton.llm.model_prefs import (
+    DALTON_NOTIFY_ENABLED_KEY,
     DALTON_NOTIFY_OVERRIDES_KEY,
     DALTON_NOTIFY_ROUTES_KEY,
     DALTON_NOTIFY_TARGET_LABELS_KEY,
@@ -24,6 +25,7 @@ from src.dalton.llm.model_prefs import (
     is_dalton_chat_target,
     is_valid_dalton_personal_target,
     normalize_dalton_notify_label,
+    remove_dalton_personal_notify_target,
     resolve_dalton_notify_enabled,
     resolve_dalton_notify_overrides,
     resolve_dalton_notify_routes,
@@ -51,9 +53,19 @@ from src.tools.secretary._commands import (
 
 logger = logging.getLogger(__name__)
 
-NotifyActionLiteral = Literal["list", "set_route", "add_personal_target", "test"]
+NotifyActionLiteral = Literal[
+    "list",
+    "set_enabled",
+    "set_route",
+    "add_personal_target",
+    "remove_personal_target",
+    "rename_target",
+    "test",
+]
 
-MASTER_SWITCH_OFF_NOTE = "你的推送总开关目前是关的：请在设置的「消息与渠道」中打开「自动推送与接收账号」（搜索名：消息推送与接收账号）里的「自动推送总开关」后才会推送"
+MASTER_SWITCH_OFF_NOTE = "你的自动推送总开关目前是关的，打开后才会推送：可以在对话里让我打开，也可以在设置的「消息与渠道」→「自动推送与接收账号」（搜索名：消息推送与接收账号）里打开「自动推送总开关」"
+NOTIFY_UPDATE_ACTION_TYPE = "dalton_notify_update"
+COMPANY_TASK_HINT = "公司任务的推送开关和目标由管理员通过 `dalton_company_tasks` 修改"
 NOTIFY_CONFIRM_CHANGED_ERROR = (
     "确认期间任务或推送目标发生变化（或确认校验未通过），已取消本次操作。"
 )
@@ -69,6 +81,7 @@ def _compute_confirm_token(
     automation_id: str,
     route_key: str,
     targets: Sequence[str],
+    value: str = "",
 ) -> str:
     """Compute a deterministic SHA-256 token over normalized confirmation fields."""
     canonical_payload = {
@@ -78,6 +91,8 @@ def _compute_confirm_token(
         "route_key": str(route_key or "").strip(),
         "targets": sorted(str(t).strip() for t in targets if str(t).strip()),
     }
+    if value:
+        canonical_payload["value"] = value
     encoded = json.dumps(
         canonical_payload,
         sort_keys=True,
@@ -208,6 +223,20 @@ def _automation_route_key(automation: Mapping[str, Any]) -> str | None:
         name = str(automation.get("name") or "").strip()
         return name or None
     return None
+
+
+def _task_switch_key(automation: Mapping[str, Any]) -> str | None:
+    """Override key for one personal task's push switch, matching the settings page.
+
+    A data task uses its name; any other task uses ``automation:<id>``, or its
+    name when it has no id. ``resolve_automation_notify_state`` reads both.
+    """
+    name = str(automation.get("name") or "").strip()
+    auto_id = str(automation.get("automation_id") or "").strip()
+    classification = classify_automation_for_notify(automation)
+    if auto_id and not (classification is not None and classification.category == "data_task"):
+        return f"automation:{auto_id}"
+    return name or None
 
 
 def _format_target_display(
@@ -789,6 +818,349 @@ async def _handle_add_personal_target(
     )
 
 
+def _confirm_once(
+    action_type: str,
+    *,
+    name: str,
+    card_args: dict[str, Any],
+    summary: str,
+    token_fields: dict[str, Any],
+    extra: dict[str, Any],
+) -> tuple[bool, bool]:
+    """Show one confirmation card; return ``(approved, token_matches)``."""
+    confirm_token = _compute_confirm_token(**token_fields)
+    approved, hitl_response = hitl_confirm(
+        action_type,
+        {
+            "name": name,
+            "args": card_args,
+            **extra,
+            "summary": summary,
+            "description": f"确认{summary}",
+            "confirm_token": confirm_token,
+        },
+    )
+    if not approved:
+        return False, False
+    return True, _extract_confirm_token(hitl_response) == confirm_token
+
+
+def _match_personal_target(
+    raw: str,
+    personal_targets: Sequence[str],
+    personal_labels: Mapping[str, str],
+) -> str | None:
+    """Find a stored personal target by its ID or display label."""
+    item = raw.strip()
+    if item in personal_targets:
+        return item
+    lowered = item.lower()
+    return next(
+        (
+            t
+            for t in personal_targets
+            if (personal_labels.get(t) or "").strip().lower() == lowered
+        ),
+        None,
+    )
+
+
+async def _apply_patch(
+    user_id: str, patch: dict[str, Any], tool_call_id: str
+) -> Command | None:
+    """Write through the settings page's validator; return an error command on refusal."""
+    try:
+        await apply_dalton_notify_preference_patch(user_id, patch, user_confirmed=True)
+    except TuningError as exc:
+        return error_command(str(exc), tool_call_id)
+    except HTTPException as exc:
+        return error_command(str(exc.detail), tool_call_id)
+    return None
+
+
+async def _handle_set_enabled(
+    user_id: str,
+    automation: str | None,
+    enabled: bool | None,
+    tool_call_id: str,
+) -> Command:
+    if not isinstance(enabled, bool):
+        return error_command(
+            "开关推送（set_enabled）需要提供 enabled（true 打开，false 关闭）",
+            tool_call_id,
+        )
+    state_text = "打开" if enabled else "关闭"
+    cleaned_auto = (automation or "").strip()
+
+    if not cleaned_auto:
+        summary = f"{state_text}自动推送总开关"
+        approved, token_ok = _confirm_once(
+            NOTIFY_UPDATE_ACTION_TYPE,
+            name="设置自动推送总开关",
+            card_args={"自动推送总开关": state_text},
+            summary=summary,
+            token_fields={
+                "action": "set_enabled",
+                "user_id": user_id,
+                "automation_id": "",
+                "route_key": "",
+                "targets": [],
+                "value": str(enabled),
+            },
+            extra={"action": "set_enabled", "enabled": enabled},
+        )
+        if not approved:
+            return decline_command(f"用户取消了{summary}。", tool_call_id)
+        if not token_ok:
+            return error_command(
+                "确认校验未通过，已取消本次操作。如需继续请重新发起。", tool_call_id
+            )
+        err = await _apply_patch(
+            user_id, {DALTON_NOTIFY_ENABLED_KEY: enabled}, tool_call_id
+        )
+        if err is not None:
+            return err
+        return success_command(
+            {
+                "success": True,
+                "action": "set_enabled",
+                "automation": None,
+                "notify_enabled": enabled,
+                "summary": summary,
+            },
+            tool_call_id,
+        )
+
+    user_automations = await auto_db.list_all_automations(user_id)
+    matched, ambiguous = _match_user_automation(user_automations, cleaned_auto)
+    if ambiguous:
+        return _ambiguous_automation_error(cleaned_auto, ambiguous, tool_call_id)
+    if matched is None:
+        return error_command(
+            f"定时任务 {cleaned_auto!r} 不存在或不属于当前用户。{COMPANY_TASK_HINT}",
+            tool_call_id,
+        )
+    canonical_name = str(matched.get("name") or cleaned_auto).strip()
+    auto_id = str(matched.get("automation_id") or "").strip()
+    route_key = (
+        None if is_excluded_automation_for_notify(matched) else _task_switch_key(matched)
+    )
+    if not route_key:
+        return error_command(
+            f"定时任务 {canonical_name!r} 是系统后台内部任务，没有推送开关",
+            tool_call_id,
+        )
+
+    master_enabled = await resolve_dalton_notify_enabled(user_id)
+    summary = f"{state_text}定时任务 {canonical_name} 的推送"
+    card_args: dict[str, Any] = {"任务": canonical_name, "推送": state_text}
+    if enabled and not master_enabled:
+        card_args["提示"] = MASTER_SWITCH_OFF_NOTE
+    approved, token_ok = _confirm_once(
+        NOTIFY_UPDATE_ACTION_TYPE,
+        name="设置定时任务推送开关",
+        card_args=card_args,
+        summary=summary,
+        token_fields={
+            "action": "set_enabled",
+            "user_id": user_id,
+            "automation_id": auto_id,
+            "route_key": route_key,
+            "targets": [],
+            "value": str(enabled),
+        },
+        extra={
+            "action": "set_enabled",
+            "automation": canonical_name,
+            "automation_id": auto_id,
+            "route_key": route_key,
+            "enabled": enabled,
+        },
+    )
+    if not approved:
+        return decline_command(f"用户取消了{summary}。", tool_call_id)
+
+    matched_now, _ = _match_user_automation(
+        await auto_db.list_all_automations(user_id), cleaned_auto
+    )
+    if (
+        not token_ok
+        or matched_now is None
+        or str(matched_now.get("automation_id") or "").strip() != auto_id
+        or _task_switch_key(matched_now) != route_key
+    ):
+        return error_command(
+            f"{NOTIFY_CONFIRM_CHANGED_ERROR}如需继续请重新发起。", tool_call_id
+        )
+
+    err = await _apply_patch(
+        user_id, {DALTON_NOTIFY_OVERRIDES_KEY: {route_key: enabled}}, tool_call_id
+    )
+    if err is not None:
+        return err
+    payload: dict[str, Any] = {
+        "success": True,
+        "action": "set_enabled",
+        "automation": canonical_name,
+        "automation_id": auto_id,
+        "route_key": route_key,
+        "task_switch_enabled": enabled,
+        "notify_enabled": master_enabled,
+        "summary": summary,
+    }
+    if enabled and not master_enabled:
+        payload["note"] = MASTER_SWITCH_OFF_NOTE
+    return success_command(payload, tool_call_id)
+
+
+async def _resolve_stored_personal_target(
+    user_id: str,
+    target: str | None,
+    action: str,
+    tool_call_id: str,
+) -> tuple[str | None, dict[str, str], Command | None]:
+    """Resolve ``target`` (ID or label) to one of the caller's stored personal targets."""
+    cleaned = (target or "").strip()
+    if not cleaned:
+        return None, {}, error_command(
+            f"{action} 需要提供个人推送目标（target：目标 ID 或名称）",
+            tool_call_id,
+        )
+    personal_targets = await resolve_dalton_notify_targets(user_id)
+    personal_labels = dict(await resolve_dalton_notify_target_labels(user_id))
+    matched = _match_personal_target(cleaned, personal_targets, personal_labels)
+    if matched is None:
+        return None, personal_labels, error_command(
+            f"{cleaned!r} 不在你的个人推送目标里。先用 action='list' 查看现有目标；"
+            "群目标按任务设置，用 action='set_route' 修改",
+            tool_call_id,
+        )
+    return matched, personal_labels, None
+
+
+async def _handle_remove_personal_target(
+    user_id: str,
+    target: str | None,
+    tool_call_id: str,
+) -> Command:
+    matched, labels, err = await _resolve_stored_personal_target(
+        user_id, target, "移除个人推送目标（remove_personal_target）", tool_call_id
+    )
+    if err is not None or matched is None:
+        return err or error_command("个人推送目标校验失败", tool_call_id)
+    label = labels.get(matched) or ""
+    display = f"{label} ({matched})" if label else matched
+    summary = f"移除个人推送目标：{display}"
+    approved, token_ok = _confirm_once(
+        NOTIFY_UPDATE_ACTION_TYPE,
+        name="移除个人推送目标",
+        card_args={"目标": matched, **({"名称": label} if label else {})},
+        summary=summary,
+        token_fields={
+            "action": "remove_personal_target",
+            "user_id": user_id,
+            "automation_id": "",
+            "route_key": "",
+            "targets": [matched],
+        },
+        extra={"action": "remove_personal_target", "target": matched},
+    )
+    if not approved:
+        return decline_command("用户取消了移除个人推送目标。", tool_call_id)
+
+    if not token_ok or matched not in await resolve_dalton_notify_targets(user_id):
+        return error_command(
+            f"{NOTIFY_CONFIRM_CHANGED_ERROR}如需继续请重新发起。", tool_call_id
+        )
+    try:
+        updated = await remove_dalton_personal_notify_target(user_id, matched)
+    except TuningError as exc:
+        return error_command(str(exc), tool_call_id)
+    except HTTPException as exc:
+        return error_command(str(exc.detail), tool_call_id)
+    next_targets = (dict((updated or {}).get("model_preference") or {})).get(
+        DALTON_NOTIFY_TARGETS_KEY
+    )
+    if not isinstance(next_targets, list):
+        next_targets = await resolve_dalton_notify_targets(user_id)
+    return success_command(
+        {
+            "success": True,
+            "action": "remove_personal_target",
+            "target": matched,
+            "personal_targets": next_targets,
+            "summary": summary,
+        },
+        tool_call_id,
+    )
+
+
+async def _handle_rename_target(
+    user_id: str,
+    target: str | None,
+    label: str | None,
+    tool_call_id: str,
+) -> Command:
+    matched, labels, err = await _resolve_stored_personal_target(
+        user_id, target, "修改个人推送目标名称（rename_target）", tool_call_id
+    )
+    if err is not None or matched is None:
+        return err or error_command("个人推送目标校验失败", tool_call_id)
+    cleaned_label = normalize_dalton_notify_label(label or "")
+    old_label = labels.get(matched) or ""
+    if cleaned_label:
+        summary = f"把个人推送目标 {matched} 的名称改为「{cleaned_label}」"
+    else:
+        summary = f"清除个人推送目标 {matched} 的名称"
+    approved, token_ok = _confirm_once(
+        NOTIFY_UPDATE_ACTION_TYPE,
+        name="修改个人推送目标名称",
+        card_args={
+            "目标": matched,
+            "原名称": old_label or "无",
+            "新名称": cleaned_label or "无",
+        },
+        summary=summary,
+        token_fields={
+            "action": "rename_target",
+            "user_id": user_id,
+            "automation_id": "",
+            "route_key": "",
+            "targets": [matched],
+            "value": cleaned_label,
+        },
+        extra={
+            "action": "rename_target",
+            "target": matched,
+            "label": cleaned_label or None,
+        },
+    )
+    if not approved:
+        return decline_command("用户取消了修改个人推送目标名称。", tool_call_id)
+
+    if not token_ok or matched not in await resolve_dalton_notify_targets(user_id):
+        return error_command(
+            f"{NOTIFY_CONFIRM_CHANGED_ERROR}如需继续请重新发起。", tool_call_id
+        )
+    err = await _apply_patch(
+        user_id,
+        {DALTON_NOTIFY_TARGET_LABELS_KEY: {matched: cleaned_label or None}},
+        tool_call_id,
+    )
+    if err is not None:
+        return err
+    return success_command(
+        {
+            "success": True,
+            "action": "rename_target",
+            "target": matched,
+            "label": cleaned_label or None,
+            "summary": summary,
+        },
+        tool_call_id,
+    )
+
+
 async def _handle_test(
     user_id: str,
     automation: str | None,
@@ -1018,20 +1390,22 @@ def create_notify_tools() -> list[BaseTool]:
         targets: list[str] | None = None,
         target: str | None = None,
         label: str | None = None,
+        enabled: bool | None = None,
         *,
         config: RunnableConfig = None,
         tool_call_id: Annotated[str, InjectedToolCallId] = "",
     ) -> Command:
-        """Inspect, configure, or test Feishu group and personal push notifications for scheduled automations.
+        """Inspect, configure, or test the caller's own Feishu group and personal push notifications for scheduled automations.
 
-        Completion cards are generated and pushed automatically after each run; mutating actions and `"test"` ask for one-time user confirmation. Call `action="list"` first before `"set_route"` or `"test"` to see personal targets, joined Feishu groups, and each automation's route/switch state (automations with `excluded=true` cannot be routed).
+        Completion cards are generated and pushed automatically after each run; every action except `"list"` asks for one-time user confirmation. Call `action="list"` first to see the master switch, personal targets, joined Feishu groups, and each automation's route/switch state (automations with `excluded=true` cannot be routed). Company tasks are changed by admins through `dalton_company_tasks`.
 
         Args:
-            action: `"list"`, `"set_route"`, `"add_personal_target"`, or `"test"` (sends a test card to each target in the automation's configured `route_targets`, which requires a non-empty route set via `"set_route"`).
-            automation: Scheduled automation name or `automation_id` owned by the user (required for `"set_route"` and `"test"`).
+            action: `"list"`; `"set_enabled"` (turns the master switch on or off, or one automation's push when `automation` is given); `"set_route"`; `"add_personal_target"`; `"remove_personal_target"` (removes `target` from the default personal targets; a task route set with `"set_route"` keeps its own targets); `"rename_target"` (sets a personal target's display label; empty `label` clears it); or `"test"` (sends a test card to each target in the automation's configured `route_targets`, which requires a non-empty route set via `"set_route"`).
+            automation: Scheduled automation name or `automation_id` owned by the user (required for `"set_route"` and `"test"`; optional for `"set_enabled"`).
             targets: Personal or group targets for `"set_route"` — display label, group name, group `chat_id` (`oc_...`), or canonical ID (`feishu:chat:oc_...`, `feishu:user:ou_...`, `discord:user:...`); `[]` disables push for that task.
-            target: Personal target ID (`feishu:user:ou_...` or `discord:user:...`) for `"add_personal_target"`.
-            label: Optional display label for `"add_personal_target"`.
+            target: Personal target for `"add_personal_target"` (canonical ID `feishu:user:ou_...` or `discord:user:...`), or for `"remove_personal_target"` / `"rename_target"` (canonical ID or current label).
+            label: Display label for `"add_personal_target"` (optional) and `"rename_target"` (omit or pass an empty string to clear).
+            enabled: `true` or `false` for `"set_enabled"`.
 
         Returns:
             JSON with `notify_enabled` (master switch), `personal_targets`, joined Feishu `groups`, and per-automation routes/switches, or the confirmed update/test result.
@@ -1047,10 +1421,16 @@ def create_notify_tools() -> list[BaseTool]:
 
         if action == "list":
             return await _handle_list(user_id, tool_call_id)
+        if action == "set_enabled":
+            return await _handle_set_enabled(user_id, automation, enabled, tool_call_id)
         if action == "set_route":
             return await _handle_set_route(user_id, automation, targets, tool_call_id)
         if action == "add_personal_target":
             return await _handle_add_personal_target(user_id, target, label, tool_call_id)
+        if action == "remove_personal_target":
+            return await _handle_remove_personal_target(user_id, target, tool_call_id)
+        if action == "rename_target":
+            return await _handle_rename_target(user_id, target, label, tool_call_id)
         if action == "test":
             return await _handle_test(user_id, automation, tool_call_id)
         return error_command(f"Unsupported action: {action!r}", tool_call_id)
