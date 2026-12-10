@@ -394,15 +394,8 @@ const BASE_SETTINGS = {
   agentLocation: { section: 'server', anchor: 'agent-location', labelKey: 'settings:server.location', descKey: 'settings:server.locationDesc' },
   marketDataKeys: { section: 'server', anchor: 'market-data', labelKey: 'setup:services.marketData', descKey: 'settings:server.marketDataDesc' },
   webSearchKeys: { section: 'server', anchor: 'web-search', labelKey: 'setup:services.webSearch', descKey: 'settings:server.webSearchDesc' },
-  // DALTON-HOOK(settings-section): register Dalton model routing under Personal -> Models advanced disclosure
-  daltonRouting: { section: 'model', anchor: 'dalton-routing', labelKey: 'settings:modelTuning.daltonHeading', descKey: 'settings:dalton.routingDesc', advanced: true, keywords: '后台任务模型 模型路由 核验 审校 复核 model routing audit reviewer assist' },
-  daltonAuditModel: { section: 'model', anchor: 'dalton-audit-model', labelKey: 'settings:modelTuning.daltonAuditModel', descKey: 'settings:modelTuning.daltonAuditModelDesc', advanced: true, keywords: '数据核验模型 审计模型 figure audit model' },
-  daltonLanguageModel: { section: 'model', anchor: 'dalton-language-model', labelKey: 'settings:modelTuning.daltonLanguageModel', descKey: 'settings:modelTuning.daltonLanguageModelDesc', advanced: true, keywords: '文字审校模型 语言审查模型 language review model' },
-  daltonAuditFallbackModels: { section: 'model', anchor: 'dalton-audit-fallback-models', labelKey: 'settings:modelTuning.daltonAuditFallbackModels', descKey: 'settings:modelTuning.daltonAuditFallbackModelsDesc', advanced: true, keywords: '数据核验备用模型 figure audit fallback models' },
-  daltonAuditTimeout: { section: 'model', anchor: 'dalton-audit-timeout', labelKey: 'settings:modelTuning.daltonAuditTimeoutS', descKey: 'settings:modelTuning.daltonAuditTimeoutSDesc', advanced: true, keywords: '单次核验超时 核验超时 figure audit timeout' },
-  daltonAssistModel: { section: 'model', anchor: 'dalton-assist-model', labelKey: 'settings:modelTuning.daltonAssistModel', descKey: 'settings:modelTuning.daltonAssistModelDesc', advanced: true, keywords: '轻量后台任务模型 辅助模型 auxiliary task model assist' },
-  daltonAssistFallbackModels: { section: 'model', anchor: 'dalton-assist-fallback-models', labelKey: 'settings:modelTuning.daltonAssistFallbackModels', descKey: 'settings:modelTuning.daltonAssistFallbackModelsDesc', advanced: true, keywords: '轻量后台任务备用模型 auxiliary task fallback models' },
-  daltonReviewerModels: { section: 'model', anchor: 'dalton-reviewer-models', labelKey: 'settings:modelTuning.daltonReviewerModels', descKey: 'settings:modelTuning.daltonReviewerModelsDesc', advanced: true, keywords: '独立复核候选模型 审稿模型 independent reviewer candidates' },
+  // DALTON-HOOK(settings-section): register the advanced disclosure (account defaults + per-model settings) under Personal -> Models
+  daltonRouting: { section: 'model', anchor: 'dalton-routing', labelKey: 'settings:modelTuning.daltonHeading', descKey: 'settings:dalton.routingDesc', advanced: true, keywords: '账户默认值 按模型设置 推理设置 account defaults per-model settings' },
 
   plan: { section: 'budget', anchor: 'plan', labelKey: 'settings:planUsage.plan', descKey: 'settings:planUsage.planDesc', visibleWhen: () => isPlatformMode },
   usage: { section: 'budget', anchor: 'usage', labelKey: 'settings:planUsage.usage', descKey: 'settings:planUsage.usageDesc', visibleWhen: () => isPlatformMode },

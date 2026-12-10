@@ -134,8 +134,8 @@ publish:
   # the effective default stays hydrogen-medium without repeating the key here.
   language_model: ""
   audit_fallback_models:
-    - "gpt-6.2-sol-oauth"
     - "claude-opus-5-5-oauth"
+    - "grok-4.7-oauth"
   audit_timeout_s: 300
   audit_concurrency: 8
   audit_judge_batch_size: 50
@@ -167,6 +167,8 @@ internal_llm:
     - "gemini-4-hydrogen-high-oauth"
     - "gemini-4-neon-medium-oauth"
     - "gpt-6.2-sol-oauth"
+    - "grok-4.7-oauth"
+    - "muse-ember-1.1-oauth"
 
 channels:
   quota_fallback_enabled: true

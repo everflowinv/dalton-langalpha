@@ -1962,13 +1962,11 @@ async def test_removed_models_absent_and_visible_subscriptions_have_notional_pri
 
     from unittest.mock import create_autospec
 
-    from src.dalton.llm.model_prefs import validate_dalton_model_preferences
     from src.dalton.llm.notional_pricing import (
         build_notional_price_index,
         is_subscription_model,
     )
     from src.dalton.services.provider_status import get_available_models_report
-    from src.llms.preferences import TuningError
     from src.server.database import api_keys as api_keys_db
     from src.server.database import oauth_tokens as oauth_tokens_db
 
@@ -2017,8 +2015,6 @@ async def test_removed_models_absent_and_visible_subscriptions_have_notional_pri
         assert mc.get_model_config(key) is None, f"{key} still resolves in ModelConfig"
     for key in removed_keys:
         assert mc.get_model_config(key) is None, f"{key} still resolves in ModelConfig"
-        with pytest.raises(TuningError, match="不在系统模型目录中"):
-            validate_dalton_model_preferences({"dalton_assist_model": key})
 
     monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
     monkeypatch.setenv("XAI_API_KEY", "fake-xai-key")

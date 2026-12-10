@@ -4,7 +4,6 @@ import { ChevronDown, ChevronRight, Search, Pin } from 'lucide-react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { Button } from '@/components/ui/button';
 import { Disclosure } from '@/components/ui/Disclosure';
-import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { Select } from '@/components/ui/select';
 import { SkeletonBar } from '@/components/ui/skeleton';
@@ -105,7 +104,6 @@ function ClaudeCodeDefaultHeld({ className }: { className?: string }) {
 export function ModelsPanel() {
   const { preferences: prefsData } = usePreferences();
   const { mutate } = useUpdatePreferences();
-  // DALTON-HOOK(settings-section): customModels is read to keep custom models out of the Dalton selectors
   const {
     models: visibleModels,
     slotModels,
@@ -193,21 +191,6 @@ export function ModelsPanel() {
   // Model routing and tuning live in model_preference.
   const mPref = modelPrefs(prefsData);
   const favorites = useFavoriteModels();
-  // DALTON-HOOK(settings-section): Dalton specialized model routing preferences
-  const daltonAuditModel = (mPref.dalton_audit_model as string | null | undefined) ?? '';
-  const daltonLanguageModel = (mPref.dalton_language_model as string | null | undefined) ?? '';
-  const daltonAuditFallback = Array.isArray(mPref.dalton_audit_fallback_models)
-    ? (mPref.dalton_audit_fallback_models as string[])
-    : [];
-  const daltonAuditTimeoutS =
-    typeof mPref.dalton_audit_timeout_s === 'number' ? mPref.dalton_audit_timeout_s : null;
-  const daltonAssistModel = (mPref.dalton_assist_model as string | null | undefined) ?? '';
-  const daltonAssistFallback = Array.isArray(mPref.dalton_assist_fallback_models)
-    ? (mPref.dalton_assist_fallback_models as string[])
-    : [];
-  const daltonReviewerModels = Array.isArray(mPref.dalton_reviewer_models)
-    ? (mPref.dalton_reviewer_models as string[])
-    : [];
   // A favorite a rule refuses stays saved and says so.
   const { policy } = useAccount();
   const refusedModel = (m: string) => modelRefusedBy(policy, modelMetadata, m) !== null;
@@ -255,77 +238,6 @@ export function ModelsPanel() {
   };
   const defaultModelScope = readDefaultModelScope(prefsData);
 
-  // DALTON-HOOK(settings-section): format "留空 = 使用系统默认（xxx）" from backend system_defaults
-  const daltonDefaultHint = (val: string | string[] | number | undefined | null) => {
-    if (Array.isArray(val)) {
-      const items = val.map((m) => m.trim()).filter(Boolean);
-      return items.length > 0
-        ? t('settings:modelTuning.daltonEmptyDefault', { value: items.join(', ') })
-        : t('settings:modelTuning.daltonEmptyDefaultUnset');
-    }
-    if (typeof val === 'number' && Number.isFinite(val)) {
-      return t('settings:modelTuning.daltonEmptyDefault', { value: String(val) });
-    }
-    if (typeof val === 'string' && val.trim().length > 0) {
-      return t('settings:modelTuning.daltonEmptyDefault', { value: val.trim() });
-    }
-    return t('settings:modelTuning.daltonEmptyDefaultUnset');
-  };
-
-  // DALTON-HOOK(settings-section): Dalton pickers only offer system catalog models (exclude custom_models)
-  const daltonSystemModels = useMemo(() => {
-    const customSet = new Set<string>();
-    for (const cm of customModels ?? []) {
-      if (cm?.name) customSet.add(cm.name);
-    }
-    for (const cm of (mPref.custom_models as Array<{ name?: string }> | undefined) ?? []) {
-      if (cm?.name) customSet.add(cm.name);
-    }
-    if (customSet.size === 0) return visibleModels;
-    const filtered: typeof visibleModels = {};
-    for (const [provider, data] of Object.entries(visibleModels)) {
-      const sysList = (data.models ?? []).filter((m) => !customSet.has(m));
-      if (sysList.length > 0) {
-        filtered[provider] = { ...data, models: sysList };
-      }
-    }
-    return filtered;
-  }, [visibleModels, customModels, mPref.custom_models]);
-
-  // DALTON-HOOK(settings-section): string draft state for Dalton figure audit timeout (60..1800)
-  const storedAuditTimeout = mPref.dalton_audit_timeout_s;
-  const [auditTimeoutDraft, setAuditTimeoutDraft] = useState<string>(() =>
-    storedAuditTimeout != null ? String(storedAuditTimeout) : '',
-  );
-  const [auditTimeoutError, setAuditTimeoutError] = useState<string | null>(null);
-  useEffect(() => {
-    setAuditTimeoutDraft(storedAuditTimeout != null ? String(storedAuditTimeout) : '');
-    setAuditTimeoutError(null);
-  }, [storedAuditTimeout]);
-
-  const commitAuditTimeout = useCallback(
-    (rawInput: string) => {
-      const trimmed = rawInput.trim();
-      if (!trimmed) {
-        setAuditTimeoutError(null);
-        if (storedAuditTimeout != null) {
-          write({ dalton_audit_timeout_s: null });
-        }
-        return;
-      }
-      const parsed = Number(trimmed);
-      if (!Number.isInteger(parsed) || parsed < 60 || parsed > 1800) {
-        setAuditTimeoutError(t('settings:modelTuning.daltonAuditTimeoutError'));
-        return;
-      }
-      setAuditTimeoutError(null);
-      if (parsed !== storedAuditTimeout) {
-        write({ dalton_audit_timeout_s: parsed });
-      }
-    },
-    [storedAuditTimeout, t, write],
-  );
-
   // DALTON-HOOK(settings-reorg): collapse background model routing by default under Advanced, fail closed on pending/error team-credentials read
   const { isShared: isTeamShared, callerTierPending, callerTierError } = useTeamCredentials();
   const accessPending = isDaltonAuth && callerTierPending === true;
@@ -338,13 +250,6 @@ export function ModelsPanel() {
         `#${SETTINGS.accountDefaults.anchor}`,
         `#${SETTINGS.perModel.anchor}`,
         `#${SETTINGS.daltonRouting.anchor}`,
-        `#${SETTINGS.daltonAuditModel.anchor}`,
-        `#${SETTINGS.daltonLanguageModel.anchor}`,
-        `#${SETTINGS.daltonAuditFallbackModels.anchor}`,
-        `#${SETTINGS.daltonAuditTimeout.anchor}`,
-        `#${SETTINGS.daltonAssistModel.anchor}`,
-        `#${SETTINGS.daltonAssistFallbackModels.anchor}`,
-        `#${SETTINGS.daltonReviewerModels.anchor}`,
       ]),
     [],
   );
@@ -715,7 +620,7 @@ export function ModelsPanel() {
             </SettingsCardBody>
           </SettingsGroup>
 
-          {/* DALTON-HOOK(settings-reorg): collapsed-by-default group combining per-model tuning, compaction profile, and background task models */}
+          {/* DALTON-HOOK(settings-reorg): collapsed-by-default group combining account defaults and per-model tuning */}
           <SettingsGroup
             id={SETTINGS.daltonRouting.anchor}
             title={t('settings:modelTuning.daltonHeading')}
@@ -770,144 +675,12 @@ export function ModelsPanel() {
                   <div className="text-xs font-medium" style={{ color: 'var(--color-text-primary)' }}>
                     {t(SETTINGS.perModel.labelKey)}
                   </div>
-                  {/* DALTON-HOOK(antigravity-series): pass seriesCatalog to PerModelMatrix and Dalton routing pickers */}
+                  {/* DALTON-HOOK(antigravity-series): pass seriesCatalog to PerModelMatrix */}
                   <PerModelMatrix
                     metadata={modelMetadata}
                     validModelNames={validModelNames}
                     compactionProfiles={compactionProfiles}
                     pinnedGuidance={hookSystemDefaults?.prompt_guidance ?? null}
-                    seriesCatalog={seriesCatalog}
-                    rawMetadata={rawMetadata}
-                    customModels={customModels}
-                  />
-                </div>
-                <div id={SETTINGS.daltonAuditModel.anchor}>
-                  <ModelSelector
-                    label={t('settings:modelTuning.daltonAuditModel')}
-                    description={`${t('settings:modelTuning.daltonAuditModelDesc')} ${daltonDefaultHint(hookSystemDefaults?.dalton_audit_model)}`}
-                    value={daltonAuditModel}
-                    onChange={(v) => write({ dalton_audit_model: v || null })}
-                    models={daltonSystemModels}
-                    placeholder={daltonDefaultHint(hookSystemDefaults?.dalton_audit_model)}
-                    payers={payers}
-                    metadata={modelMetadata}
-                    missingLabel={label}
-                    seriesCatalog={seriesCatalog}
-                    rawMetadata={rawMetadata}
-                    customModels={customModels}
-                  />
-                </div>
-                <div id={SETTINGS.daltonLanguageModel.anchor}>
-                  <ModelSelector
-                    label={t('settings:modelTuning.daltonLanguageModel')}
-                    description={`${t('settings:modelTuning.daltonLanguageModelDesc')} ${daltonDefaultHint(hookSystemDefaults?.dalton_language_model)}`}
-                    value={daltonLanguageModel}
-                    onChange={(v) => write({ dalton_language_model: v || null })}
-                    models={daltonSystemModels}
-                    placeholder={daltonDefaultHint(hookSystemDefaults?.dalton_language_model)}
-                    payers={payers}
-                    metadata={modelMetadata}
-                    missingLabel={label}
-                    seriesCatalog={seriesCatalog}
-                    rawMetadata={rawMetadata}
-                    customModels={customModels}
-                  />
-                </div>
-                <div id={SETTINGS.daltonAuditFallbackModels.anchor}>
-                  <FallbackModelsPicker
-                    label={t('settings:modelTuning.daltonAuditFallbackModels')}
-                    description={`${t('settings:modelTuning.daltonAuditFallbackModelsDesc')} ${daltonDefaultHint(hookSystemDefaults?.dalton_audit_fallback_models)}`}
-                    selected={daltonAuditFallback}
-                    onChange={(list) => write({ dalton_audit_fallback_models: list.length > 0 ? list : null })}
-                    models={daltonSystemModels}
-                    metadata={modelMetadata}
-                    payers={payers}
-                    seriesCatalog={seriesCatalog}
-                    rawMetadata={rawMetadata}
-                    customModels={customModels}
-                  />
-                </div>
-                <div id={SETTINGS.daltonAuditTimeout.anchor} className="flex flex-col gap-1.5">
-                  <label
-                    htmlFor="dalton-audit-timeout-input"
-                    className="text-sm font-medium"
-                    style={{ color: 'var(--color-text-primary)' }}
-                  >
-                    {t('settings:modelTuning.daltonAuditTimeoutS')}
-                  </label>
-                  <p className="text-xs leading-relaxed" style={{ color: 'var(--color-text-tertiary)' }}>
-                    {`${t('settings:modelTuning.daltonAuditTimeoutSDesc')} ${daltonDefaultHint(hookSystemDefaults?.dalton_audit_timeout_s ?? 300)}`}
-                  </p>
-                  {/* DALTON-HOOK(settings-reorg): background audit timeout & model inputs */}
-                  <Input
-                    id="dalton-audit-timeout-input"
-                    type="number"
-                    min={60}
-                    max={1800}
-                    step={1}
-                    value={auditTimeoutDraft}
-                    placeholder={daltonDefaultHint(hookSystemDefaults?.dalton_audit_timeout_s ?? 300)}
-                    onChange={(e) => {
-                      setAuditTimeoutDraft(e.target.value);
-                      if (auditTimeoutError) setAuditTimeoutError(null);
-                    }}
-                    onBlur={(e) => commitAuditTimeout(e.currentTarget.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        commitAuditTimeout(e.currentTarget.value);
-                      }
-                    }}
-                    className="w-full max-w-xs h-8 text-sm"
-                    data-testid="dalton-audit-timeout-input"
-                  />
-                  {auditTimeoutError && (
-                    <p role="alert" className="text-xs" style={{ color: 'var(--color-loss)' }}>
-                      {auditTimeoutError}
-                    </p>
-                  )}
-                </div>
-                {/* DALTON-HOOK(antigravity-series): pass seriesCatalog & missingLabel to Dalton assist/reviewer/extract selectors */}
-                <div id={SETTINGS.daltonAssistModel.anchor}>
-                  <ModelSelector
-                    label={t('settings:modelTuning.daltonAssistModel')}
-                    description={`${t('settings:modelTuning.daltonAssistModelDesc')} ${daltonDefaultHint(hookSystemDefaults?.dalton_assist_model)}`}
-                    value={daltonAssistModel}
-                    onChange={(v) => write({ dalton_assist_model: v || null })}
-                    models={daltonSystemModels}
-                    placeholder={daltonDefaultHint(hookSystemDefaults?.dalton_assist_model)}
-                    payers={payers}
-                    metadata={modelMetadata}
-                    missingLabel={label}
-                    seriesCatalog={seriesCatalog}
-                    rawMetadata={rawMetadata}
-                    customModels={customModels}
-                  />
-                </div>
-                {/* DALTON-HOOK(settings-reorg): keep remaining background-task model pickers hooked */}
-                <div id={SETTINGS.daltonAssistFallbackModels.anchor}>
-                  <FallbackModelsPicker
-                    label={t('settings:modelTuning.daltonAssistFallbackModels')}
-                    description={`${t('settings:modelTuning.daltonAssistFallbackModelsDesc')} ${daltonDefaultHint(hookSystemDefaults?.dalton_assist_fallback_models)}`}
-                    selected={daltonAssistFallback}
-                    onChange={(list) => write({ dalton_assist_fallback_models: list.length > 0 ? list : null })}
-                    models={daltonSystemModels}
-                    metadata={modelMetadata}
-                    payers={payers}
-                    seriesCatalog={seriesCatalog}
-                    rawMetadata={rawMetadata}
-                    customModels={customModels}
-                  />
-                </div>
-                <div id={SETTINGS.daltonReviewerModels.anchor}>
-                  <FallbackModelsPicker
-                    label={t('settings:modelTuning.daltonReviewerModels')}
-                    description={`${t('settings:modelTuning.daltonReviewerModelsDesc')} ${daltonDefaultHint(hookSystemDefaults?.dalton_reviewer_models)}`}
-                    selected={daltonReviewerModels}
-                    onChange={(list) => write({ dalton_reviewer_models: list.length > 0 ? list : null })}
-                    models={daltonSystemModels}
-                    metadata={modelMetadata}
-                    payers={payers}
                     seriesCatalog={seriesCatalog}
                     rawMetadata={rawMetadata}
                     customModels={customModels}

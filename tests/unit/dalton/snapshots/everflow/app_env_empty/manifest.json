@@ -82,7 +82,9 @@
       "allowed_models": [
         "gemini-4-hydrogen-high-oauth",
         "gemini-4-neon-medium-oauth",
-        "gpt-6.2-sol-oauth"
+        "gpt-6.2-sol-oauth",
+        "grok-4.7-oauth",
+        "muse-ember-1.1-oauth"
       ]
     },
     "knowledge": {
@@ -138,8 +140,8 @@
       "approval_ttl_hours": 168,
       "audit_concurrency": 8,
       "audit_fallback_models": [
-        "gpt-6.2-sol-oauth",
-        "claude-opus-5-5-oauth"
+        "claude-opus-5-5-oauth",
+        "grok-4.7-oauth"
       ],
       "audit_judge_batch_size": 50,
       "audit_model": "gemini-4-hydrogen-medium-oauth",

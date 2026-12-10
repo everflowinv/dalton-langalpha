@@ -130,11 +130,6 @@ def _mock_user_prefs(
         create_autospec(_ORIG_GET_USER_PREFERENCES, side_effect=_fake_get_prefs),
     )
     monkeypatch.setattr(
-        mp_mod,
-        "get_team_credential_holder_id",
-        create_autospec(_ORIG_GET_HOLDER, return_value=holder_id),
-    )
-    monkeypatch.setattr(
         _cred_mod_orig,
         "get_team_credential_holder_id",
         create_autospec(_ORIG_GET_HOLDER, return_value=holder_id),

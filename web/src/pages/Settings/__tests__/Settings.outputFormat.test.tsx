@@ -478,7 +478,7 @@ describe("Settings: the user's instructions", () => {
     expect(readSection(new URLSearchParams('tab=preferences'), '#output-format')).toBe('chat');
     expect(readSection(new URLSearchParams(), '#dalton-budget')).toBe('budget');
     expect(readSection(new URLSearchParams(), '#dalton-cos-sharing')).toBe('chat');
-    expect(readSection(new URLSearchParams(), '#dalton-reviewer-models')).toBe('model');
+    expect(readSection(new URLSearchParams(), '#dalton-routing')).toBe('model');
     expect(readSection(new URLSearchParams('tab=model'), '#connected-accounts')).toBe('model');
   });
 
@@ -506,7 +506,7 @@ describe("Settings: the user's instructions", () => {
     expect(await screen.findByText('Feishu & Discord account links')).toBeInTheDocument();
   });
 
-  it('finds Dalton settings in search by Chinese keywords ("预算", "审稿", "研究总监")', async () => {
+  it('finds Dalton settings in search by Chinese keywords ("预算", "研究总监")', async () => {
     h.daltonAuth = true;
     h.callerTier = 'internal';
     const client = new QueryClient({
@@ -527,9 +527,6 @@ describe("Settings: the user's instructions", () => {
 
     fireEvent.change(searchInput, { target: { value: '预算' } });
     expect(await screen.findByText('Daily budget & spending limit')).toBeInTheDocument();
-
-    fireEvent.change(searchInput, { target: { value: '审稿' } });
-    expect(await screen.findByText('Independent reviewer candidates')).toBeInTheDocument();
 
     fireEvent.change(searchInput, { target: { value: '研究总监' } });
     const listbox = await screen.findByRole('listbox');

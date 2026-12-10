@@ -1944,87 +1944,40 @@ async def _dalton_prefs_endpoint(stored_model_preference=None, read_before_lock=
         yield upsert_mock
 
 
-@pytest.mark.asyncio
-async def test_dalton_model_preference_valid_dedup_and_clear_accepted(client):
-    """DALTON-HOOK(settings-section): valid catalog models, deduplicated lists, and timeout 60..1800 are saved."""
-    async with _dalton_prefs_endpoint() as upsert:
-        resp = await client.put(
-            "/api/v1/users/me/preferences",
-            json={
-                "model_preference": {
-                    "dalton_audit_model": "gemini-4-hydrogen-low-oauth",
-                    "dalton_audit_fallback_models": [
-                        "deepseek-flash",
-                        "gpt-6.2-sol-oauth",
-                        "deepseek-flash",
-                    ],
-                    "dalton_audit_timeout_s": 300,
-                    "dalton_assist_model": "gemini-4-hydrogen-low-oauth",
-                    "dalton_assist_fallback_models": ["deepseek-flash"],
-                    "dalton_reviewer_models": [
-                        "gpt-6.2-sol-oauth",
-                        "claude-opus-5-5-oauth",
-                        "gpt-6.2-sol-oauth",
-                    ],
-                }
-            },
-        )
-
-    assert resp.status_code == 200
-    saved_mp = upsert.await_args.kwargs["model_preference"]
-    assert saved_mp["dalton_audit_model"] == "gemini-4-hydrogen-low-oauth"
-    assert saved_mp["dalton_audit_fallback_models"] == [
-        "deepseek-flash",
-        "gpt-6.2-sol-oauth",
-    ]
-    assert saved_mp["dalton_audit_timeout_s"] == 300
-    assert saved_mp["dalton_reviewer_models"] == [
-        "gpt-6.2-sol-oauth",
-        "claude-opus-5-5-oauth",
-    ]
+_DALTON_SYSTEM_DEFAULT_KEYS = (
+    "dalton_audit_model",
+    "dalton_language_model",
+    "dalton_audit_fallback_models",
+    "dalton_audit_timeout_s",
+    "dalton_assist_model",
+    "dalton_assist_fallback_models",
+    "dalton_reviewer_models",
+)
 
 
 @pytest.mark.parametrize(
-    "bad_mp, expected_field",
+    "dalton_mp",
     [
-        # DALTON-HOOK(settings-section): reject unknown models, contributor models, and out-of-range timeouts
-        ({"dalton_audit_model": "nonexistent-model-xyz"}, "dalton_audit_model"),
-        (
-            {"dalton_assist_model": "muse-spark-1.3-contributor-oauth"},
-            "dalton_assist_model",
-        ),
-        (
-            {"dalton_reviewer_models": ["gpt-6.2-sol-oauth", "unknown-model-999"]},
-            "dalton_reviewer_models",
-        ),
-        ({"dalton_reviewer_models": "not-a-list"}, "dalton_reviewer_models"),
-        ({"dalton_audit_timeout_s": 59}, "dalton_audit_timeout_s"),
-        ({"dalton_audit_timeout_s": 1801}, "dalton_audit_timeout_s"),
-        ({"dalton_audit_timeout_s": True}, "dalton_audit_timeout_s"),
-        ({"dalton_audit_timeout_s": "300"}, "dalton_audit_timeout_s"),
+        # DALTON-HOOK(settings-section): background-task model keys follow dalton.yaml for
+        # every member; a write naming one (valid, unknown, custom or out of range) drops it.
+        {
+            "dalton_audit_model": "gemini-4-hydrogen-low-oauth",
+            "dalton_audit_fallback_models": ["deepseek-flash", "gpt-6.2-sol-oauth"],
+            "dalton_audit_timeout_s": 300,
+            "dalton_assist_model": "gemini-4-hydrogen-low-oauth",
+            "dalton_assist_fallback_models": ["deepseek-flash"],
+            "dalton_reviewer_models": ["gpt-6.2-sol-oauth", "claude-opus-5-5-oauth"],
+            "dalton_language_model": "gpt-6.2-sol-oauth",
+        },
+        {"dalton_audit_model": "nonexistent-model-xyz"},
+        {"dalton_assist_model": "my-custom-gpt"},
+        {"dalton_reviewer_models": "not-a-list"},
+        {"dalton_audit_timeout_s": 59},
     ],
 )
 @pytest.mark.asyncio
-async def test_dalton_model_preference_invalid_values_rejected(
-    client, bad_mp, expected_field
-):
-    """DALTON-HOOK(settings-section): invalid Dalton model_preference values get a 400."""
-    async with _dalton_prefs_endpoint() as upsert:
-        resp = await client.put(
-            "/api/v1/users/me/preferences",
-            json={"model_preference": bad_mp},
-        )
-
-    assert resp.status_code == 400
-    assert expected_field in resp.json()["detail"]
-    upsert.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_dalton_model_preference_rejects_custom_models_with_chinese_reason(
-    client,
-):
-    """DALTON-HOOK(settings-section): Dalton model settings reject custom_models from effective catalog with a Chinese reason."""
+async def test_dalton_background_task_model_keys_are_dropped_on_write(client, dalton_mp):
+    """DALTON-HOOK(settings-section): the rest of the patch saves; the background-task model keys do not."""
     stored = {
         "custom_models": [
             {"name": "my-custom-gpt", "model_id": "gpt-4o", "provider": "openai"}
@@ -2033,15 +1986,19 @@ async def test_dalton_model_preference_rejects_custom_models_with_chinese_reason
     async with _dalton_prefs_endpoint(stored_model_preference=stored) as upsert:
         resp = await client.put(
             "/api/v1/users/me/preferences",
-            json={"model_preference": {"dalton_audit_model": "my-custom-gpt"}},
+            json={
+                "model_preference": {
+                    **dalton_mp,
+                    "preferred_model": "gpt-6.1-sol-oauth",
+                }
+            },
         )
 
-    assert resp.status_code == 400
-    detail = resp.json()["detail"]
-    assert "dalton_audit_model" in detail
-    assert "my-custom-gpt" in detail
-    assert "自定义模型无法被团队其他成员继承，请选择系统目录中的模型" in detail
-    upsert.assert_not_awaited()
+    assert resp.status_code == 200
+    saved_mp = upsert.await_args.kwargs["model_preference"]
+    assert saved_mp["preferred_model"] == "gpt-6.1-sol-oauth"
+    for key in _DALTON_SYSTEM_DEFAULT_KEYS:
+        assert key not in saved_mp
 
 
 @pytest.mark.asyncio

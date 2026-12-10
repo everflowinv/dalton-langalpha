@@ -834,7 +834,6 @@ def test_http_get_models_full_response_identical_when_dalton_disabled(
     pre-Batch-3 (`f0e5497ba`) response shape without calling `annotate_model_metadata_price_source`."""
     from harness.config.agent import COMPACTION_PROFILES
     from src.config.settings import get_prompt_guidance_default
-    from src.dalton.llm.model_prefs import get_dalton_system_defaults
     from src.dalton.llm.role_policy import annotate_model_metadata_tool_calling
     from src.dalton.profile import resolve_profile
     from src.dalton.services.team_model_catalog import service as catalog_service_mod
@@ -916,7 +915,6 @@ def test_http_get_models_full_response_identical_when_dalton_disabled(
                     "fetch_model": (llm_cfg.fetch_name or "") if llm_cfg else "",
                     "fallback_models": (llm_cfg.fallback or []) if llm_cfg else [],
                     "prompt_guidance": get_prompt_guidance_default(),
-                    **get_dalton_system_defaults(),
                 },
                 "compaction_profiles": COMPACTION_PROFILES,
                 "task_cost_baseline": task_cost_baseline(costs=compiled.task_costs),

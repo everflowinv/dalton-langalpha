@@ -726,8 +726,8 @@ async def resolve_effective_role_model(
       - When ``deployment_only=True``, reads ONLY deployment config (``dalton.core.yaml``),
         skipping forbidden contributor candidates, and returns ``""`` when empty (never falls
         back to upstream ``agent_config`` defaults).
-      - Otherwise walks ``role config -> user default (primary/background + custom models) ->
-        deployment default`` sequentially, verifying each candidate via normal inference
+      - Otherwise walks ``role config (deployment) -> user default (primary/background + custom
+        models) -> deployment default`` sequentially, verifying each candidate via normal inference
         availability under the execution/credential account, skipping stale/unavailable or
         forbidden contributor candidates, and returning ``""`` when nothing is configured.
     """
@@ -786,13 +786,9 @@ async def resolve_effective_role_model(
 
     candidates: list[str] = []
 
-    # 1. Role config: caller pref -> execution/holder pref -> deployment dalton.core.yaml
+    # 1. Role config: deployment dalton.core.yaml (the same for every member)
     role_keys = (pref_key, "dalton_audit_model") if role == "language" else (pref_key,)
     for rk in role_keys:
-        if isinstance(caller_mp, dict):
-            candidates.extend(_extract_candidate_strings(caller_mp.get(rk)))
-        if isinstance(exec_mp, dict) and exec_mp is not caller_mp:
-            candidates.extend(_extract_candidate_strings(exec_mp.get(rk)))
         candidates.extend(_extract_candidate_strings(dalton_model_default(rk)))
 
     # 2. User default: preferred slot -> other slot -> custom models under execution account

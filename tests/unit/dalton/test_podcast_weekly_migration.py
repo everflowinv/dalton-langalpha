@@ -419,6 +419,8 @@ def test_internal_llm_complete_auth_whitelist_forward_and_failure(
             "gemini-4-hydrogen-high-oauth",
             "gemini-4-neon-medium-oauth",
             "gpt-6.2-sol-oauth",
+            "grok-4.7-oauth",
+            "muse-ember-1.1-oauth",
         }
     )
 

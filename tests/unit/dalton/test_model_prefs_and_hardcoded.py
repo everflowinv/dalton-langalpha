@@ -1,4 +1,4 @@
-"""Unit tests for Dalton model preference resolution, precedence, assist/reviewer wiring, and hardcoded model literal guard."""
+"""Unit tests for Dalton background-task model resolution (system defaults for every member), assist/reviewer wiring, and hardcoded model literal guard."""
 
 from __future__ import annotations
 
@@ -263,8 +263,8 @@ def test_settings_defaults_empty_when_dalton_yaml_missing_and_single_assist_sour
     assert "ocb-deepseek-deepseek-flash" not in settings_mod.get_assist_fallback_models()
     assert real_settings.publish.audit_model == "gemini-4-hydrogen-medium-oauth"
     assert real_settings.publish.audit_fallback_models == [
-        "gpt-6.2-sol-oauth",
         "claude-opus-5-5-oauth",
+        "grok-4.7-oauth",
     ]
     assert real_settings.publish.audit_timeout_s == 300.0
     assert 60 <= real_settings.publish.audit_timeout_s <= 1800
@@ -273,38 +273,35 @@ def test_settings_defaults_empty_when_dalton_yaml_missing_and_single_assist_sour
         "gemini-4-hydrogen-high-oauth",
         "gemini-4-neon-medium-oauth",
         "gpt-6.2-sol-oauth",
+        "grok-4.7-oauth",
+        "muse-ember-1.1-oauth",
     ]
     assert not hasattr(real_settings.publish, "extract_model")
     assert not hasattr(real_settings.conversations, "extractor_model")
 
-    sys_defaults = mp_mod.get_dalton_system_defaults()
-    assert sys_defaults["dalton_audit_model"] == "gemini-4-hydrogen-medium-oauth"
-    assert sys_defaults["dalton_audit_fallback_models"] == [
-        "gpt-6.2-sol-oauth",
+    assert mp_mod.dalton_model_default("dalton_audit_model") == "gemini-4-hydrogen-medium-oauth"
+    assert mp_mod.dalton_model_default("dalton_audit_fallback_models") == [
         "claude-opus-5-5-oauth",
+        "grok-4.7-oauth",
     ]
-    assert sys_defaults["dalton_audit_timeout_s"] == 300
-    assert "dalton_extract_model" not in sys_defaults
+    assert mp_mod.dalton_model_default("dalton_audit_timeout_s") == 300
+    assert mp_mod.dalton_model_default("dalton_extract_model") is None
 
 
 @pytest.mark.asyncio
-async def test_dalton_model_pref_precedence_user_then_holder_then_config(
+async def test_saved_member_preferences_do_not_override_system_defaults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify precedence: user's model_preference -> first PM holder's model_preference -> dalton.yaml default."""
+    """A member who saved ``dalton_audit_model`` (and the other background-task keys) still runs on dalton.yaml."""
     prefs_by_user: dict[str, dict[str, Any]] = {
         "user-member": {
             "model_preference": {
-                "dalton_assist_model": "gpt-6.2-sol-oauth",
-                "dalton_audit_timeout_s": 420,
-            }
-        },
-        "user-pm-holder": {
-            "model_preference": {
-                "dalton_assist_model": "claude-sonnet-5-5-oauth",
                 "dalton_audit_model": "claude-opus-5-5-oauth",
-                "dalton_reviewer_models": ["grok-4.7-oauth", "gpt-6.2-sol-oauth"],
-                "dalton_audit_timeout_s": 600,
+                "dalton_audit_fallback_models": ["gpt-6.2-sol-oauth"],
+                "dalton_language_model": "grok-4.7-oauth",
+                "dalton_assist_model": "gpt-6.2-sol-oauth",
+                "dalton_reviewer_models": ["grok-4.7-oauth"],
+                "dalton_audit_timeout_s": 420,
             }
         },
     }
@@ -312,31 +309,46 @@ async def test_dalton_model_pref_precedence_user_then_holder_then_config(
     async def _fake_get_prefs(uid: str) -> dict[str, Any] | None:
         return prefs_by_user.get(uid)
 
-    mock_get_prefs = create_autospec(mp_mod.get_user_preferences, side_effect=_fake_get_prefs)
-    mock_holder = create_autospec(
-        mp_mod.get_team_credential_holder_id, return_value="user-pm-holder"
-    )
-    monkeypatch.setattr(mp_mod, "get_user_preferences", mock_get_prefs)
-    monkeypatch.setattr(mp_mod, "get_team_credential_holder_id", mock_holder)
-
-    # 1. Member set dalton_assist_model and dalton_audit_timeout_s -> member's own setting wins over PM holder
-    assert (
-        await mp_mod.dalton_model_pref("user-member", "dalton_assist_model")
-        == "gpt-6.2-sol-oauth"
-    )
-    assert (
-        await mp_mod.dalton_model_pref("user-member", "dalton_audit_timeout_s") == 420
+    monkeypatch.setattr(
+        mp_mod,
+        "get_user_preferences",
+        create_autospec(mp_mod.get_user_preferences, side_effect=_fake_get_prefs),
     )
 
-    # 2. Member did NOT set dalton_audit_model or dalton_reviewer_models -> PM holder's setting wins over dalton.yaml
-    assert (
-        await mp_mod.dalton_model_pref("user-member", "dalton_audit_model")
-        == "claude-opus-5-5-oauth"
-    )
-    assert await mp_mod.dalton_model_pref("user-member", "dalton_reviewer_models") == [
+    yaml_settings = settings_mod.get_dalton_settings()
+    assert await mp_mod.resolve_dalton_audit_model("user-member") == yaml_settings.publish.audit_model
+    assert await mp_mod.resolve_dalton_audit_fallback_models("user-member") == [
+        "claude-opus-5-5-oauth",
         "grok-4.7-oauth",
-        "gpt-6.2-sol-oauth",
     ]
+    assert (
+        await mp_mod.resolve_dalton_language_model("user-member")
+        == mp_mod.dalton_model_default("dalton_language_model")
+    )
+    assert (
+        await mp_mod.resolve_dalton_assist_model("user-member")
+        == yaml_settings.models.assist_model
+    )
+    assert await mp_mod.resolve_dalton_reviewer_models("user-member") == list(
+        yaml_settings.publish.reviewer_models
+    )
+    assert await mp_mod.resolve_dalton_audit_timeout_s("user-member") == 300
+    assert (
+        await assist_mod.resolve_assist_model(role="audit", user_id="user-member")
+        == yaml_settings.publish.audit_model
+    )
+
+
+def test_preferences_write_drops_background_task_model_keys() -> None:
+    """A write naming a background-task model key saves the rest and drops that key."""
+    patch: dict[str, Any] = {
+        "dalton_audit_model": "claude-opus-5-5-oauth",
+        "dalton_audit_timeout_s": 5,
+        "dalton_reviewer_models": "not-a-list",
+        "dalton_notify_enabled": True,
+    }
+    mp_mod.validate_dalton_model_preferences(patch)
+    assert patch == {"dalton_notify_enabled": True}
 
 
 @pytest.mark.asyncio
@@ -360,26 +372,26 @@ async def test_assist_and_reviewer_use_dalton_model_pref_and_fail_cleanly_when_u
         mp_mod.get_user_preferences,
         side_effect=lambda uid: prefs_by_user.get(uid),
     )
-    mock_holder = create_autospec(mp_mod.get_team_credential_holder_id, return_value="")
     monkeypatch.setattr(mp_mod, "get_user_preferences", mock_get_prefs)
-    monkeypatch.setattr(mp_mod, "get_team_credential_holder_id", mock_holder)
 
+    # Saved per-user keys are not read: every role resolves to dalton.yaml.
+    yaml_settings = settings_mod.get_dalton_settings()
     assert (
         await assist_mod.resolve_assist_model(user_id="user-custom")
-        == "gpt-6.2-sol-oauth"
+        == yaml_settings.models.assist_model
     )
     assert (
         await assist_mod.resolve_assist_model(role="audit", user_id="user-custom")
-        == "claude-opus-5-5-oauth"
+        == yaml_settings.publish.audit_model
     )
-    assert await assist_mod.resolve_assist_fallback_models(user_id="user-custom") == [
-        "grok-4.7-oauth"
-    ]
+    assert await assist_mod.resolve_assist_fallback_models(user_id="user-custom") == list(
+        mp_mod.dalton_model_default("dalton_assist_fallback_models") or []
+    )
     assert await assist_mod.resolve_assist_fallback_models(
         role="audit_fallback", user_id="user-custom"
     ) == [
+        "claude-opus-5-5-oauth",
         "grok-4.7-oauth",
-        "gpt-6.2-sol-oauth",
     ]
 
     assert not hasattr(mp_mod, "dalton_model_pref_sync")
@@ -414,20 +426,19 @@ async def test_assist_and_reviewer_use_dalton_model_pref_and_fail_cleanly_when_u
 
 
 @pytest.mark.asyncio
-async def test_pm_dalton_reviewer_models_used_by_publish_run_review(
+async def test_publish_run_review_uses_yaml_reviewer_models_over_saved_preferences(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When PM sets dalton_reviewer_models, publish.review.run_review uses it end-to-end without mocking the preference/selection chain."""
+    """A saved dalton_reviewer_models is ignored: run_review picks from dalton.yaml publish.reviewer_models end-to-end."""
     from src.dalton.llm import complete as complete_mod
     from src.dalton.llm.complete import DaltonCompleteResult, dalton_complete
     from src.dalton.publish.review import ReviewBundle, ReviewVerdict, run_review
 
     prefs_by_user: dict[str, dict[str, Any]] = {
-        "user-analyst": {"model_preference": {}},
-        "user-pm-holder": {
+        "user-analyst": {
             "model_preference": {
-                # dalton.yaml has gpt-6.1-sol-oauth first; PM overrides to grok-4.7-oauth first
-                "dalton_reviewer_models": ["grok-4.7-oauth", "gpt-6.1-sol-oauth"],
+                # dalton.yaml lists gpt-6.2-sol-oauth first; this saved order is not read.
+                "dalton_reviewer_models": ["grok-4.7-oauth", "gpt-6.2-sol-oauth"],
             }
         },
     }
@@ -436,11 +447,7 @@ async def test_pm_dalton_reviewer_models_used_by_publish_run_review(
         mp_mod.get_user_preferences,
         side_effect=lambda uid: prefs_by_user.get(uid),
     )
-    mock_holder = create_autospec(
-        mp_mod.get_team_credential_holder_id, return_value="user-pm-holder"
-    )
     monkeypatch.setattr(mp_mod, "get_user_preferences", mock_get_prefs)
-    monkeypatch.setattr(mp_mod, "get_team_credential_holder_id", mock_holder)
 
     called_models: list[str] = []
 
@@ -503,14 +510,14 @@ async def test_pm_dalton_reviewer_models_used_by_publish_run_review(
         bundle=bundle,
         available_models={
             "grok-4.7-oauth",
-            "gpt-6.1-sol-oauth",
+            "gpt-6.2-sol-oauth",
             "claude-opus-5-5-oauth",
         },
     )
     assert res.status == "done"
-    assert res.model == "grok-4.7-oauth"
-    assert res.family == "xai-grok"
-    assert called_models == ["grok-4.7-oauth"]
+    assert res.model == "gpt-6.2-sol-oauth"
+    assert res.family == "openai-gpt"
+    assert called_models == ["gpt-6.2-sol-oauth"]
 
 
 @pytest.mark.asyncio
@@ -628,11 +635,9 @@ async def test_provider_status_uses_dalton_model_pref_for_assist_and_reviewer_ro
     """Verify get_providers_status resolves assist, assist_fallback, and reviewer_models from dalton_model_pref."""
     from src.dalton.services import provider_status as ps_mod
 
-    # In dalton.yaml, assist_fallback_model includes deepseek-flash (family 'deepseek').
-    # If the user overrides both dalton_assist_fallback_models=['grok-4.7-oauth'] (family 'xai-grok')
-    # and dalton_reviewer_models=['deepseek-flash'] (family 'deepseek'), comparing user reviewer_models
-    # against yaml assist_fallback_model would falsely emit 'assist_fallback_same_family'.
-    # When both come from dalton_model_pref, there is no same-family conflict.
+    # The user's saved dalton_assist_* / dalton_reviewer_models values are ignored:
+    # every role comes from the dalton.yaml defaults, so no same-family warning
+    # appears between the assist fallback list and the reviewer list.
     prefs_by_user: dict[str, dict[str, Any]] = {
         "user-status": {
             "model_preference": {
@@ -648,11 +653,6 @@ async def test_provider_status_uses_dalton_model_pref_for_assist_and_reviewer_ro
         create_autospec(
             mp_mod.get_user_preferences, side_effect=lambda uid: prefs_by_user.get(uid)
         ),
-    )
-    monkeypatch.setattr(
-        mp_mod,
-        "get_team_credential_holder_id",
-        create_autospec(mp_mod.get_team_credential_holder_id, return_value=""),
     )
     monkeypatch.setattr(
         ps_mod,
@@ -681,20 +681,16 @@ async def test_provider_status_uses_dalton_model_pref_for_assist_and_reviewer_ro
 
 
 @pytest.mark.asyncio
-async def test_dalton_pref_shadowed_by_later_custom_model_is_ignored(
+async def test_caller_custom_model_shadows_the_yaml_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Saved while the name was a catalog model; a later custom_models-only
-    # patch (which skips Dalton validation) redefines the same name.
+    """A caller's custom model with a system model's name drops that name from the yaml default."""
     prefs_by_user: dict[str, Any] = {
         "user-member": {
             "model_preference": {
-                "dalton_audit_model": "gpt-6.2-sol-oauth",
-                "dalton_reviewer_models": ["gpt-6.2-sol-oauth", "grok-4.7-oauth"],
-                "custom_models": [{"name": "gpt-6.2-sol-oauth", "model_id": "x"}],
+                "custom_models": [{"name": "claude-opus-5-5-oauth", "model_id": "custom-opus"}],
             }
         },
-        "user-pm-holder": {"model_preference": {"dalton_audit_model": "claude-opus-5-5-oauth"}},
     }
 
     async def _fake_get_prefs(uid: str) -> dict[str, Any] | None:
@@ -705,57 +701,26 @@ async def test_dalton_pref_shadowed_by_later_custom_model_is_ignored(
         "get_user_preferences",
         create_autospec(mp_mod.get_user_preferences, side_effect=_fake_get_prefs),
     )
-    monkeypatch.setattr(
-        mp_mod,
-        "get_team_credential_holder_id",
-        create_autospec(mp_mod.get_team_credential_holder_id, return_value="user-pm-holder"),
-    )
 
-    assert (
-        await mp_mod.dalton_model_pref("user-member", "dalton_audit_model")
-        == "claude-opus-5-5-oauth"
-    )
-    assert await mp_mod.dalton_model_pref("user-member", "dalton_reviewer_models") == [
-        "grok-4.7-oauth"
-    ]
-
-    # Caller's custom_models also shadows PM-inherited and yaml-inherited models:
-    # (a) PM holder's dalton_audit_model ('claude-opus-5-5-oauth') is shadowed by caller's custom_models
-    #     -> skips PM and falls through to yaml ('gemini-4-hydrogen-medium-oauth');
-    #     PM holder's fallback list filters out caller-shadowed entries.
-    prefs_by_user["user-member"]["model_preference"] = {
-        "custom_models": [
-            {"name": "claude-opus-5-5-oauth", "model_id": "custom-opus"},
-        ],
-    }
-    prefs_by_user["user-pm-holder"]["model_preference"] = {
-        "dalton_audit_model": "claude-opus-5-5-oauth",
-        "dalton_audit_fallback_models": ["claude-opus-5-5-oauth", "gpt-6.2-sol-oauth"],
-    }
     assert (
         await mp_mod.dalton_model_pref("user-member", "dalton_audit_model")
         == "gemini-4-hydrogen-medium-oauth"
     )
     assert await mp_mod.dalton_model_pref(
         "user-member", "dalton_audit_fallback_models"
-    ) == ["gpt-6.2-sol-oauth"]
+    ) == ["grok-4.7-oauth"]
 
-    # (b) Both PM holder's model and yaml default ('gemini-4-hydrogen-medium-oauth') are shadowed by
-    #     caller's custom_models -> returns None / "" and assist_json returns unconfigured_model;
-    #     yaml fallback list also filters out caller-shadowed entries.
+    # The yaml audit model itself shadowed -> unconfigured, and assist_json refuses cleanly.
     prefs_by_user["user-member"]["model_preference"] = {
         "custom_models": [
             {"name": "claude-opus-5-5-oauth", "model_id": "custom-opus"},
             {"name": "gemini-4-hydrogen-medium-oauth", "model_id": "custom-hydrogen"},
         ],
     }
-    prefs_by_user["user-pm-holder"]["model_preference"] = {
-        "dalton_audit_model": "claude-opus-5-5-oauth",
-    }
     assert await mp_mod.dalton_model_pref("user-member", "dalton_audit_model") is None
     assert await mp_mod.resolve_dalton_audit_model("user-member") == ""
     assert await mp_mod.resolve_dalton_audit_fallback_models("user-member") == [
-        "gpt-6.2-sol-oauth"
+        "grok-4.7-oauth"
     ]
     mock_complete = create_autospec(assist_mod.dalton_complete)
     monkeypatch.setattr(assist_mod, "dalton_complete", mock_complete)
@@ -785,12 +750,6 @@ async def test_yaml_audit_timeout_s_preserves_positive_float_without_user_range_
         "get_user_preferences",
         create_autospec(orig_get_prefs, return_value=None),
     )
-    monkeypatch.setattr(
-        mp_mod,
-        "get_team_credential_holder_id",
-        create_autospec(mp_mod.get_team_credential_holder_id, return_value=""),
-    )
-
     real_cfg = orig_get_settings()
 
     # 1. yaml audit_timeout_s = 30 (below user setting minimum 60) is preserved as 30
@@ -821,9 +780,8 @@ async def test_yaml_audit_timeout_s_preserves_positive_float_without_user_range_
     assert val_default == 300.5
     assert val_resolved == 300.5
     assert isinstance(val_resolved, float)
-    assert mp_mod.get_dalton_system_defaults()["dalton_audit_timeout_s"] == 300.5
 
-    # 3. User-stored timeout outside 60..1800 is still rejected and falls back to yaml (300.5)
+    # 3. A user-stored timeout is not read: yaml (300.5) answers
     monkeypatch.setattr(
         mp_mod,
         "get_user_preferences",
@@ -836,23 +794,18 @@ async def test_yaml_audit_timeout_s_preserves_positive_float_without_user_range_
 
 
 @pytest.mark.asyncio
-async def test_audit_entry_points_use_user_and_pm_dalton_audit_preferences(
+async def test_audit_entry_points_use_yaml_audit_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify aaudit_draft and judge_figures_batch_with_llm resolve audit model/fallbacks/timeout via model_prefs."""
+    """Verify aaudit_draft and judge_figures_batch_with_llm take audit model/fallbacks/timeout from dalton.yaml, not saved preferences."""
     from src.dalton.publish import audit as audit_mod
 
     prefs_by_user: dict[str, dict[str, Any]] = {
         "user-analyst": {
             "model_preference": {
+                "dalton_audit_model": "gpt-6.2-sol-oauth",
+                "dalton_audit_fallback_models": ["gpt-6.2-sol-oauth"],
                 "dalton_audit_timeout_s": 240,
-            }
-        },
-        "user-pm-holder": {
-            "model_preference": {
-                "dalton_audit_model": "claude-opus-5-5-oauth",
-                "dalton_audit_fallback_models": ["grok-4.7-oauth"],
-                "dalton_audit_timeout_s": 600,
             }
         },
     }
@@ -864,11 +817,6 @@ async def test_audit_entry_points_use_user_and_pm_dalton_audit_preferences(
         mp_mod,
         "get_user_preferences",
         create_autospec(mp_mod.get_user_preferences, side_effect=_fake_get_prefs),
-    )
-    monkeypatch.setattr(
-        mp_mod,
-        "get_team_credential_holder_id",
-        create_autospec(mp_mod.get_team_credential_holder_id, return_value="user-pm-holder"),
     )
 
     seen_calls: list[dict[str, Any]] = []
@@ -894,53 +842,16 @@ async def test_audit_entry_points_use_user_and_pm_dalton_audit_preferences(
     )
     assert {c["task"] for c in seen_calls} == {"audit.judge"}
     for call in seen_calls:
-        assert call["model"] == "claude-opus-5-5-oauth"
-        assert call["fallback_models"] == ["grok-4.7-oauth"]
+        assert call["model"] == "gemini-4-hydrogen-medium-oauth"
+        assert call["fallback_models"] == ["claude-opus-5-5-oauth", "grok-4.7-oauth"]
         assert call["timeout_s"] == 90.0
         assert call["deadline"] is not None
 
 
 
-@pytest.mark.asyncio
-async def test_pm_only_custom_model_does_not_shadow_a_members_inherited_value(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The PM later defines a custom model with the same name as their saved
-    # system choice; a member without that custom model still inherits it,
-    # because the call resolves the name as the member.
-    prefs_by_user: dict[str, Any] = {
-        "user-member": {"model_preference": {}},
-        "user-pm-holder": {
-            "model_preference": {
-                "dalton_audit_model": "gpt-6.2-sol-oauth",
-                "custom_models": [{"name": "gpt-6.2-sol-oauth", "model_id": "x"}],
-            }
-        },
-    }
-
-    async def _fake_get_prefs(uid: str) -> dict[str, Any] | None:
-        return prefs_by_user.get(uid)
-
-    monkeypatch.setattr(
-        mp_mod,
-        "get_user_preferences",
-        create_autospec(mp_mod.get_user_preferences, side_effect=_fake_get_prefs),
-    )
-    monkeypatch.setattr(
-        mp_mod,
-        "get_team_credential_holder_id",
-        create_autospec(mp_mod.get_team_credential_holder_id, return_value="user-pm-holder"),
-    )
-
-    assert (
-        await mp_mod.dalton_model_pref("user-member", "dalton_audit_model")
-        == "gpt-6.2-sol-oauth"
-    )
-
-
 def test_language_model_default_falls_back_to_audit_model_when_unset() -> None:
     """publish.language_model empty means "same chain as the number audit":
-    the system default the Settings page hints is the effective audit model,
+    the deployment default is the effective audit model,
     never a blank."""
     real_settings = settings_mod.get_dalton_settings()
     assert real_settings.publish.language_model == ""  # yaml stays on the fallback
@@ -948,8 +859,6 @@ def test_language_model_default_falls_back_to_audit_model_when_unset() -> None:
         mp_mod.dalton_model_default("dalton_language_model")
         == real_settings.publish.audit_model
     )
-    sys_defaults = mp_mod.get_dalton_system_defaults()
-    assert sys_defaults["dalton_language_model"] == real_settings.publish.audit_model
 
     # An explicit language_model wins over the fallback (model_prefs keeps its
     # own import of get_dalton_settings, so that is the symbol to patch).
@@ -963,123 +872,3 @@ def test_language_model_default_falls_back_to_audit_model_when_unset() -> None:
         assert mp_mod.dalton_model_default("dalton_language_model") == "some-explicit-model"
     finally:
         monkey.undo()
-
-
-@pytest.mark.asyncio
-async def test_dalton_language_model_resolves_user_pref_then_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A saved user preference wins; without one the audit-model chain
-    (user → PM holder → yaml) decides, exactly like dalton_audit_model."""
-    prefs_by_user: dict[str, dict[str, Any]] = {
-        "user-member": {"model_preference": {}},
-        "user-pm-holder": {
-            "model_preference": {
-                "dalton_audit_model": "claude-opus-5-5-oauth",
-                "dalton_language_model": "grok-4.7-oauth",
-            }
-        },
-        "user-solo": {
-            "model_preference": {"dalton_language_model": "gpt-6.2-sol-oauth"}
-        },
-    }
-
-    async def _fake_get_prefs(uid: str) -> dict[str, Any] | None:
-        return prefs_by_user.get(uid)
-
-    monkeypatch.setattr(
-        mp_mod,
-        "get_user_preferences",
-        create_autospec(mp_mod.get_user_preferences, side_effect=_fake_get_prefs),
-    )
-    monkeypatch.setattr(
-        mp_mod,
-        "get_team_credential_holder_id",
-        create_autospec(mp_mod.get_team_credential_holder_id, return_value="user-pm-holder"),
-    )
-
-    # 1. A member with no preference of their own inherits the PM holder's saved key.
-    assert (
-        await mp_mod.resolve_dalton_language_model("user-member") == "grok-4.7-oauth"
-    )
-    # 2. The member's own saved key wins over the holder's.
-    assert await mp_mod.resolve_dalton_language_model("user-solo") == "gpt-6.2-sol-oauth"
-    # 3. Nobody set the language key -> the YAML fallback (publish.audit_model)
-    # answers; the holder's own audit-model preference does not extend to it.
-    prefs_by_user["user-member"] = {"model_preference": {}}
-    prefs_by_user["user-pm-holder"] = {
-        "model_preference": {"dalton_audit_model": "claude-opus-5-5-oauth"}
-    }
-    assert (
-        await mp_mod.resolve_dalton_language_model("user-member")
-        == settings_mod.get_dalton_settings().publish.audit_model
-    )
-
-
-@pytest.mark.asyncio
-async def test_catalog_missing_model_pref_resolves_to_the_default(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A saved name that is not in the catalog, such as leftover ``ocb-xxx``, is unset.
-
-    The user's value is skipped, then the PM holder's, then ``dalton.yaml``.
-    A timeout stored beside the stale model is left alone. ``publish/language.py``
-    passes the resolved name into ``assist_json``; that call skips its fallback
-    list when the caller supplies a model, so the name must already be the default.
-    """
-    prefs_by_user: dict[str, dict[str, Any]] = {
-        "user-member": {
-            "model_preference": {
-                "dalton_language_model": "ocb-xxx",
-                "dalton_audit_timeout_s": 240,
-            }
-        },
-        "user-pm-holder": {
-            "model_preference": {
-                "dalton_language_model": "ocb-xxx",
-                "dalton_audit_model": "ocb-xxx",
-                "dalton_audit_fallback_models": ["ocb-xxx"],
-            }
-        },
-    }
-
-    async def _fake_get_prefs(uid: str) -> dict[str, Any] | None:
-        return prefs_by_user.get(uid)
-
-    monkeypatch.setattr(
-        mp_mod,
-        "get_user_preferences",
-        create_autospec(mp_mod.get_user_preferences, side_effect=_fake_get_prefs),
-    )
-    monkeypatch.setattr(
-        mp_mod,
-        "get_team_credential_holder_id",
-        create_autospec(mp_mod.get_team_credential_holder_id, return_value="user-pm-holder"),
-    )
-
-    assert (
-        await mp_mod.resolve_dalton_language_model("user-member")
-        == mp_mod.dalton_model_default("dalton_language_model")
-    )
-    assert (
-        await mp_mod.resolve_dalton_audit_model("user-member")
-        == mp_mod.dalton_model_default("dalton_audit_model")
-    )
-    assert await mp_mod.resolve_dalton_audit_fallback_models("user-member") == list(
-        mp_mod.dalton_model_default("dalton_audit_fallback_models") or []
-    )
-    assert await mp_mod.dalton_model_pref("user-member", "dalton_audit_timeout_s") == 240
-
-    prefs_by_user["user-pm-holder"]["model_preference"]["dalton_language_model"] = (
-        "grok-4.7-oauth"
-    )
-    assert await mp_mod.resolve_dalton_language_model("user-member") == "grok-4.7-oauth"
-
-    prefs_by_user["user-member"]["model_preference"]["dalton_audit_fallback_models"] = [
-        "ocb-xxx",
-        "grok-4.7-oauth",
-    ]
-    assert await mp_mod.resolve_dalton_audit_fallback_models("user-member") == [
-        "grok-4.7-oauth"
-    ]
-

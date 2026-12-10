@@ -113,7 +113,7 @@ def _build_check_language_tool(
     ) -> str:
         """审查正式产物草稿的语言问题，只标问题、不改稿，逐条给原句引用与修改方向。
 
-        审查对象是给人读的 .md 正式产物（drafts/、research/ 下的笔记与草稿，含 research/push/ 下的推送稿）；json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的抓取原文、知识层渲染文件（thesis.md 等）、research/topics/conversations/ 机器纪要、published/ 归档稿（其审查以对应草稿为准）与附属审查记录（`.audit` / `.annotated` / `.language`）不审。round=1 在初稿写完、第一次独立审稿之前；round=2 在内容定稿后（一次写完的笔记即第 1 轮改完后），且要求已做过第 1 轮。每条问题项（issue）的原句引用（quote）逐字摘自草稿，找不到的会被丢弃并计数。审查模型在 设置 → 模型 → 高级 → 语言审查 配置。改稿由你按清单自己做；本工具失败（模型不可用、超时）时不写附属审查记录文件（`.language.json` / `.language.md`），不算通过。解析失败（error_type=parse_failure，结构化输出解析失败）是审查服务的问题，与稿件内容无关，不要为此修改稿件。
+        审查对象是给人读的 .md 正式产物（drafts/、research/ 下的笔记与草稿，含 research/push/ 下的推送稿）；json/xlsx 等机器文件、bg_data/、data/、lenses_work/、model_dump/ 下的抓取原文、知识层渲染文件（thesis.md 等）、research/topics/conversations/ 机器纪要、published/ 归档稿（其审查以对应草稿为准）与附属审查记录（`.audit` / `.annotated` / `.language`）不审。round=1 在初稿写完、第一次独立审稿之前；round=2 在内容定稿后（一次写完的笔记即第 1 轮改完后），且要求已做过第 1 轮。每条问题项（issue）的原句引用（quote）逐字摘自草稿，找不到的会被丢弃并计数。审查模型由管理员在部署配置的 `publish.language_model`（文字审校模型）中指定，留空沿用 `publish.audit_model`（数据核验模型）。改稿由你按清单自己做；本工具失败（模型不可用、超时）时不写附属审查记录文件（`.language.json` / `.language.md`），不算通过。解析失败（error_type=parse_failure，结构化输出解析失败）是审查服务的问题，与稿件内容无关，不要为此修改稿件。
         Returns: 成功时一行摘要：轮次、问题数、丢弃的引用数与清单路径 <draft>.language.md。失败时为 JSON：ok（是否成功，失败为 false）、error_type（parse_failure〔解析失败〕/ upstream_unavailable〔上游服务不可用〕/ input_problem〔输入或前置条件错误〕）、retryable（是否可重试）、message（错误说明）。
         """
         user_id, workspace_id, thread_id, _ = _extract_run_identity(config)

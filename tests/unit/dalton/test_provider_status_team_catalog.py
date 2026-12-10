@@ -334,9 +334,6 @@ def test_catalog_entry_sync_readers_honor_compiled_catalog(
         create_autospec(compiled_mod.current_catalog, return_value=compiled),
     )
 
-    # A4: _build_catalog_model_set(None) sees team-added model via in-memory compiled catalog
-    assert "team-relay-pro" in model_prefs_mod._build_catalog_model_set(None)
-
     # A5: ensure_provider_enabled resolves parent_provider via in-memory compiled catalog even when LLM._model_config is None
     monkeypatch.setattr(
         providers_mod,
