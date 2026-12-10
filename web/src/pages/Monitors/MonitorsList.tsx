@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, ChevronDown, Clock, ExternalLink, FileText, Link2Off, RefreshCw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { buttonClass, buttonSlot } from '@/components/ui/button-class';
 import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import { toast } from '@/components/ui/use-toast';
 import { ListEmpty, ListError, ListSkeleton, MetaText, SectionHeader, TagBadge } from '@/components/mcp/McpPrimitives';
@@ -193,11 +194,12 @@ export function MonitorsList(): React.ReactElement {
             href={doc.url}
             target="_blank"
             rel="noopener noreferrer"
-            className="tap-target inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors hover:bg-(--color-bg-hover)"
-            style={{
-              borderColor: 'var(--color-border-muted)',
-              color: 'var(--color-text-primary)',
-            }}
+            {...buttonSlot('outline')}
+            className={buttonClass({
+              variant: 'outline',
+              size: 'sm',
+              className: 'tap-target h-8 shrink-0 gap-1.5 px-2.5 text-xs',
+            })}
           >
             <ExternalLink className="h-3.5 w-3.5" />
             {t('monitors:sharedDocuments.openLink')}

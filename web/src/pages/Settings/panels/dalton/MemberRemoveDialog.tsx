@@ -69,11 +69,7 @@ export function MemberRemoveDialog({
     <Dialog open={member !== null} onOpenChange={handleOpenChange}>
       <DialogContent
         data-testid="dalton-member-remove-dialog"
-        className="sm:max-w-md border"
-        style={{
-          backgroundColor: 'var(--color-shell-float, var(--color-bg-elevated))',
-          borderColor: 'var(--color-shell-edge, var(--color-border-elevated))',
-        }}
+        className="sm:max-w-md"
       >
         <DialogHeader>
           <DialogTitle className="title-font" style={{ color: 'var(--color-text-primary)' }}>
@@ -93,10 +89,8 @@ export function MemberRemoveDialog({
                 data-testid="dalton-member-remove-option-keep"
                 className="flex items-start gap-2.5 rounded-md border p-3 cursor-pointer"
                 style={{
-                  borderColor: keepData
-                    ? 'var(--color-accent-primary, var(--color-border-default))'
-                    : 'var(--color-border-muted)',
-                  backgroundColor: 'var(--color-bg-card)',
+                  borderColor: keepData ? 'var(--color-border-default)' : 'var(--color-border-muted)',
+                  backgroundColor: keepData ? 'var(--color-bg-hover)' : 'var(--color-bg-card)',
                 }}
               >
                 <input
@@ -143,10 +137,8 @@ export function MemberRemoveDialog({
                 data-testid="dalton-member-remove-option-trash"
                 className="flex items-start gap-2.5 rounded-md border p-3 cursor-pointer"
                 style={{
-                  borderColor: !keepData
-                    ? 'var(--color-accent-primary, var(--color-border-default))'
-                    : 'var(--color-border-muted)',
-                  backgroundColor: 'var(--color-bg-card)',
+                  borderColor: !keepData ? 'var(--color-border-default)' : 'var(--color-border-muted)',
+                  backgroundColor: !keepData ? 'var(--color-bg-hover)' : 'var(--color-bg-card)',
                 }}
               >
                 <input

@@ -510,13 +510,16 @@ describe('DaltonWeixinBindCard (personal "我的微信") & DaltonWeixinBotCard (
     const img = await screen.findByTestId('dalton-weixin-qr-image');
     expect(img).toHaveAttribute('src', 'https://ilinkai.weixin.qq.com/qr/2');
 
-    // If an HTTPS QR URL returns non-image content, onError falls back to an inline SVG QR code
+    // If an HTTPS QR URL returns non-image content, onError falls back to the locally encoded QR image
     fireEvent.error(img);
-    expect(await screen.findByTestId('dalton-weixin-qr-svg')).toBeInTheDocument();
+    const encoded = await screen.findByTestId('dalton-weixin-qr-encoded');
+    // An <img>, so a phone can long-press and save it
+    expect(encoded.tagName).toBe('IMG');
+    expect(encoded.getAttribute('src')).toMatch(/^data:image\/svg\+xml/);
 
-    // Known WeChat liteapp URL renders inline SVG QR code immediately
+    // Known WeChat liteapp URL renders the locally encoded QR image immediately
     fireEvent.click(screen.getByTestId('dalton-weixin-start-qr'));
-    expect(await screen.findByTestId('dalton-weixin-qr-svg')).toBeInTheDocument();
+    expect(await screen.findByTestId('dalton-weixin-qr-encoded')).toBeInTheDocument();
 
     // Payload exceeding Version 20 capacity (>666 bytes) shows link fallback without SVG/img
     const longUrl = `https://liteapp.weixin.qq.com/q/${'x'.repeat(680)}`;
@@ -531,7 +534,7 @@ describe('DaltonWeixinBindCard (personal "我的微信") & DaltonWeixinBotCard (
       'dalton.weixinBind.qrTooLong',
     );
     expect(screen.getByTestId('dalton-weixin-qr-open-link')).toHaveAttribute('href', longUrl);
-    expect(screen.queryByTestId('dalton-weixin-qr-svg')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('dalton-weixin-qr-encoded')).not.toBeInTheDocument();
   });
 
   it('disables verify-code form during rescan/unbind, clears stale QR on unbind failure with retry button, and handles weixin_login_failed', async () => {

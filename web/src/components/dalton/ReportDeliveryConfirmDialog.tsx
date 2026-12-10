@@ -101,11 +101,7 @@ export default function ReportDeliveryConfirmDialog({
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next && !loading) onCancel(); }}>
       <DialogContent
-        className="sm:max-w-lg border"
-        style={{
-          backgroundColor: 'var(--color-shell-float, var(--color-bg-elevated))',
-          borderColor: 'var(--color-shell-edge, var(--color-border-elevated))',
-        }}
+        className="sm:max-w-lg"
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2" style={{ color: 'var(--color-text-primary)' }}>

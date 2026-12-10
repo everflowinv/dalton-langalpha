@@ -71,15 +71,6 @@
   flex-shrink: 0;
 }
 
-.cwm-dup-open-btn,
-.cwm-dup-anyway-btn {
-  padding: 5px 10px;
-  border-radius: 6px;
-  font-size: 0.75rem;
-  font-weight: 500;
-  cursor: pointer;
-}
-
 .cwm-dup-unreadable {
   font-size: 0.75rem;
   color: var(--color-text-secondary);

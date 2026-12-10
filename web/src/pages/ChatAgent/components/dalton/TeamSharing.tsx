@@ -495,6 +495,8 @@ export function TeamWorkspacesSection({
                               {ws.name}
                             </span>
                             <span className="flex items-center gap-1.5 shrink-0 ml-auto">
+                              {/* Left out of the TagBadge unification: McpPrimitives would put
+                                  the mcp copy and framer motion on this lazy chunk's first load. */}
                               <span
                                 data-testid={`team-workspace-access-${ws.workspace_id}`}
                                 data-bracket="chip"

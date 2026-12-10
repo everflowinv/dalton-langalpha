@@ -545,11 +545,7 @@ export function DaltonWeixinBotCard() {
         }}
       >
         <DialogContent
-          className="sm:max-w-md border"
-          style={{
-            backgroundColor: 'var(--color-shell-float, var(--color-bg-elevated))',
-            borderColor: 'var(--color-shell-edge, var(--color-border-elevated))',
-          }}
+          className="sm:max-w-md"
         >
           <DialogHeader>
             <DialogTitle style={{ color: 'var(--color-text-primary)' }}>

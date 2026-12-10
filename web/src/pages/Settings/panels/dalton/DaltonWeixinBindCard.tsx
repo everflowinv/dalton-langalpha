@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
 import { useCapabilities } from '@/hooks/useCapabilities';
+import { useIsMobile } from '@/hooks/useIsMobile';
 import { useLocale } from '@/hooks/useLocale';
 import { formatTimestamp } from '@/lib/format';
 import { queryKeys } from '@/lib/queryKeys';
@@ -28,7 +29,7 @@ import {
   DaltonStatusBadge,
   type DaltonStatusTone,
 } from '@/components/dalton/primitives';
-import { encodeQrCodeMatrix } from './qrCodeSvg';
+import { encodeQrCodeMatrix, type QrMatrixResult } from './qrCodeSvg';
 import { resolveWeixinAllowExternal } from './useWeixinVisibility';
 
 type PersonalWeixinDisplayStatus =
@@ -157,6 +158,15 @@ function statusBadgeProps(
   }
 }
 
+/** The encoded QR as an image URL, so it can be long-pressed and saved like the gateway's own image. */
+function qrMatrixImageSrc(matrix: QrMatrixResult): string {
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${matrix.size} ${matrix.size}" shape-rendering="crispEdges">` +
+    `<rect width="${matrix.size}" height="${matrix.size}" fill="#ffffff"/>` +
+    `<path d="${matrix.svgPath}" fill="#000000"/></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
 function WeixinQrCodeGraphic({
   qrSrc,
   alt,
@@ -166,6 +176,8 @@ function WeixinQrCodeGraphic({
   alt: string;
   tooLongText: string;
 }) {
+  const { t } = useTranslation();
+  const isMobile = useIsMobile();
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const imgFailed = failedSrc === qrSrc;
 
@@ -174,27 +186,33 @@ function WeixinQrCodeGraphic({
   const preferEncodedSvg =
     !isDataImg && (!isHttpUrl || KNOWN_QR_TEXT_URL_RE.test(qrSrc) || imgFailed);
 
-  const svgMatrix = useMemo(
-    () => (preferEncodedSvg ? encodeQrCodeMatrix(qrSrc) : null),
-    [preferEncodedSvg, qrSrc],
-  );
+  const encodedSrc = useMemo(() => {
+    const matrix = preferEncodedSvg ? encodeQrCodeMatrix(qrSrc) : null;
+    return matrix ? qrMatrixImageSrc(matrix) : null;
+  }, [preferEncodedSvg, qrSrc]);
+
+  const mobileHint = isMobile ? (
+    <p
+      data-testid="dalton-weixin-qr-mobile-hint"
+      className="text-xs"
+      style={{ color: 'var(--color-text-secondary)' }}
+    >
+      {t('settings:dalton.weixinBindMobileScanHint')}
+    </p>
+  ) : null;
 
   if (preferEncodedSvg) {
-    if (svgMatrix) {
+    if (encodedSrc) {
       return (
-        <div className="flex flex-wrap items-center gap-3">
-          <svg
-            data-testid="dalton-weixin-qr-svg"
-            role="img"
-            aria-label={alt}
-            viewBox={`0 0 ${svgMatrix.size} ${svgMatrix.size}`}
-            shapeRendering="crispEdges"
+        <div className="space-y-2">
+          <img
+            src={encodedSrc}
+            alt={alt}
+            data-testid="dalton-weixin-qr-encoded"
             className="h-40 w-40 rounded border p-1 bg-white"
             style={{ borderColor: 'var(--color-border-muted)' }}
-          >
-            <rect width={svgMatrix.size} height={svgMatrix.size} fill="#ffffff" />
-            <path d={svgMatrix.svgPath} fill="#000000" />
-          </svg>
+          />
+          {mobileHint}
         </div>
       );
     }
@@ -220,7 +238,7 @@ function WeixinQrCodeGraphic({
 
   if (isDataImg || isHttpUrl) {
     return (
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="space-y-2">
         <img
           src={qrSrc}
           alt={alt}
@@ -234,6 +252,7 @@ function WeixinQrCodeGraphic({
             backgroundColor: 'var(--color-bg-card)',
           }}
         />
+        {mobileHint}
       </div>
     );
   }

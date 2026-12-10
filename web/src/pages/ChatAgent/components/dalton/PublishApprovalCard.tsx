@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Disclosure } from '@/components/ui/Disclosure';
 import { Input } from '@/components/ui/input';
 import { Loader } from '@/components/ui/loader';
+import { TagBadge } from '@/components/mcp/McpPrimitives';
 // Direct module imports: the primitives barrel also re-exports the
 // confirm dialog, which would pull its animation library onto first load.
 import { DaltonInlineNotice } from '@/components/dalton/primitives/DaltonStatusBadge';
@@ -377,16 +378,8 @@ export function PublishApprovalCard({
           <span className="flex flex-wrap items-center justify-end gap-1.5">
             <span>{reviewerSummary}</span>
             {reviewModeBadge && (
-              <span
-                data-testid="publish-review-mode"
-                className="rounded px-1.5 py-0.5 text-[10px]"
-                style={{
-                  backgroundColor: 'var(--color-bg-subtle)',
-                  border: '1px solid var(--color-border-muted)',
-                  color: 'var(--color-text-tertiary)',
-                }}
-              >
-                {reviewModeBadge}
+              <span data-testid="publish-review-mode">
+                <TagBadge>{reviewModeBadge}</TagBadge>
               </span>
             )}
           </span>

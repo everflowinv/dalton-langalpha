@@ -1191,6 +1191,7 @@
     "systemJobsDesc": "查看知识库同步、研报增量扫描与公司近况巡检等团队任务的运行状态。",
     "weixinBindLabel": "我的微信",
     "weixinBindDesc": "扫码连接你的个人微信，通过微信私聊向 Dalton 提问并接收主动推送。",
+    "weixinBindMobileScanHint": "请换一台设备扫码，或长按保存二维码",
     "weixinBotLabel": "团队微信渠道管理",
     "weixinBotDesc": "管理团队个人微信接入总开关、外部成员开关、单网关槽位与成员连接状态。",
     "feishuGroupsLabel": "飞书团队群绑定",
