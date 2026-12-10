@@ -25,6 +25,8 @@ export const DALTON_NOTIFY_APPROVAL_TYPES = new Set([
   'dalton_mandate_set',
   // DALTON-HOOK(card-push): card push from a chat (sender, targets, plain-text preview) reuses the approval card & confirm_token flow.
   'dalton_card_push',
+  // DALTON-HOOK(cos-workspace-switches): workspace auto-filing / team memory switch card reuses the approval card & confirm_token flow.
+  'dalton_workspace_setting',
 ]);
 
 // DALTON-HOOK(personal-integrations): personal calendar/mail writes & Google MCP form elicitation cards.

@@ -4,6 +4,9 @@
 All three tools are mounted when ``allow_personal_watchlist`` is True and enforce
 caller identity checks (non-empty non-system ``user_id``) so personal watchlist
 data and custom columns stay isolated per user (§3.1, §6.4, §7.3).
+``watchlist_manage_columns`` (Chief of Staff) edits the caller's own custom
+columns and header presets through the same service functions the market page's
+REST routes call.
 """
 
 from __future__ import annotations
@@ -15,17 +18,20 @@ from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from src.dalton.company_identity import is_company_system_user
 from src.dalton.database import coverage as coverage_db
 from src.dalton.watchlist.custom_columns import (
     CUSTOM_REF_PREFIX,
     MAX_SYMBOLS_PER_EVAL,
+    CustomColumnNotFoundError,
     CustomColumnValidationError,
     _translate_pydantic_msg_zh,
     create_custom_column,
+    delete_custom_column,
     list_custom_columns,
+    update_custom_column,
 )
 from src.dalton.watchlist.metrics import WatchlistMetricsService
 from src.dalton.watchlist.service import normalize_tickers_input
@@ -35,6 +41,14 @@ from src.dalton.watchlist.table_state import (
     VALID_SORT_DIRECTIONS,
     VALID_TIER_FILTERS,
     build_table_state_command,
+)
+from src.dalton.watchlist.views import (
+    WatchlistViewNotFoundError,
+    WatchlistViewValidationError,
+    create_watchlist_view,
+    delete_watchlist_view,
+    list_watchlist_views,
+    update_watchlist_view,
 )
 
 logger = logging.getLogger(__name__)
@@ -542,4 +556,168 @@ def build_watchlist_tools() -> list[BaseTool]:
     ]
 
 
-__all__ = ["build_watchlist_tools"]
+#: Stands for an omitted ``description``, so an explicit ``null`` clears it as the web PATCH does.
+_UNSET = "\x00unset"
+
+_COLUMN_FIELDS = ("column_id", "slug", "label", "description", "format_type", "decimals", "formula_spec")
+_PRESET_FIELDS = ("view_id", "name", "is_default", "columns", "view_state")
+
+
+def _pick_column(columns: list[dict[str, Any]], ref: str | None) -> dict[str, Any] | None:
+    """Find an owned custom column by ``column_id``, ``slug`` or ``custom:<slug>``."""
+    key = str(ref or "").strip()
+    key = key.removeprefix(CUSTOM_REF_PREFIX)
+    return next(
+        (c for c in columns if key and key in (str(c.get("column_id")), str(c.get("slug")))),
+        None,
+    )
+
+
+def _pick_preset(presets: list[dict[str, Any]], ref: str | None) -> dict[str, Any] | None:
+    """Find an owned header preset by ``view_id`` or exact name."""
+    key = str(ref or "").strip()
+    return next(
+        (p for p in presets if key and key in (str(p.get("view_id")), str(p.get("name")))),
+        None,
+    )
+
+
+def build_watchlist_settings_tools() -> list[BaseTool]:
+    """Build the Chief of Staff tool that edits personal custom columns and header presets."""
+
+    @tool("watchlist_manage_columns")
+    async def watchlist_manage_columns(
+        action: str,
+        column: str | None = None,
+        preset: str | None = None,
+        name: str | None = None,
+        label: str | None = None,
+        description: str | None = None,
+        format_type: str | None = None,
+        decimals: int | None = None,
+        formula_spec: dict[str, Any] | None = None,
+        columns: list[str] | None = None,
+        view_state: dict[str, Any] | None = None,
+        is_default: bool | None = None,
+        *,
+        config: RunnableConfig = None,
+    ) -> str:
+        """查看或修改当前用户关注列表的自定义指标列与表头预设，与行情中心「关注列表」页面保存的是同一份设置，改动立即生效。新建自定义列用 `watchlist_create_custom_column`。
+
+        Args:
+            action: `"list"` 列出本人的自定义列与表头预设；`"update_column"` 修改一列（只改传入的字段）；`"delete_column"` 删除一列（删除后同步从各表头预设中移除该列；若被其他自定义列引用则无法删除）；`"create_preset"` 新建预设；`"update_preset"` 修改预设（只改传入的字段）；`"delete_preset"` 删除预设。
+            column: `update_column` / `delete_column` 的目标列：`column_id`（列 ID）、`slug`（列标识）或 `custom:<slug>`。
+            preset: `update_preset` / `delete_preset` 的目标表头预设：`view_id`（预设 ID）或预设名称。
+            name: `create_preset` 的预设名称（必填），或 `update_preset` 的新名称。
+            label: `update_column` 的新表头名称。
+            description: `update_column` 的新口径说明；传 `null` 清空。
+            format_type: `update_column` 的展示格式：`number`（数值）、`percent`（百分比）、`ratio`（比率）、`multiple`（倍数）、`currency`（货币）。
+            decimals: `update_column` 的小数位数（0 到 4）。
+            formula_spec: `update_column` 的新公式，写法同 `watchlist_create_custom_column`。
+            columns: 预设包含的列及其从左到右的顺序（内置列标识或 `custom:<slug>`，最多 45 列）；`create_preset` 必填。调整列顺序时，传入按新顺序排列的完整列表。
+            view_state: 预设的表格状态，可含 `tier_filter`（分档筛选：`all` 全部、`core` 核心、`watch` 跟踪、`radar` 雷达）、`sort_field`（排序列）、`sort_dir`（排序方向：`asc` 升序、`desc` 降序）、`grouped_by_tier`（是否按分档分组）、`holdings_only`（是否只看持仓）。
+            is_default: 是否设为默认预设（同一时间只有一套默认预设）。
+
+        Returns:
+            `list` 返回 `custom_columns` 与 `presets`；其他操作返回改动后的列或预设。在页面上切换到某套预设由用户在「表头预设」菜单操作；要在对话中让当前表格显示或隐藏这些列，用 `watchlist_apply_table_state`。
+        """
+        user_id, err = _require_watchlist_user(config)
+        if err is not None or user_id is None:
+            return err or _json_dump({"ok": False, "code": "missing_user_id", "error": "缺少用户身份。"})
+
+        act = str(action or "").strip().lower()
+        try:
+            if act == "list":
+                owned_cols = await list_custom_columns(user_id)
+                presets = await list_watchlist_views(user_id)
+                return _json_dump(
+                    {
+                        "ok": True,
+                        "custom_columns": [{k: c.get(k) for k in _COLUMN_FIELDS} for c in owned_cols],
+                        "presets": [{k: p.get(k) for k in _PRESET_FIELDS} for p in presets],
+                    }
+                )
+            if act in ("update_column", "delete_column"):
+                target = _pick_column(await list_custom_columns(user_id), column)
+                if target is None:
+                    return _json_dump(
+                        {
+                            "ok": False,
+                            "code": "column_not_found",
+                            "error": f"未找到本人的自定义列 `{column}`，请先用 action=\"list\" 查看。",
+                        }
+                    )
+                if act == "delete_column":
+                    return _json_dump(await delete_custom_column(user_id, str(target["column_id"])))
+                description_set = description != _UNSET
+                updated = await update_custom_column(
+                    user_id,
+                    str(target["column_id"]),
+                    label=label,
+                    description=description if description_set else None,
+                    description_set=description_set,
+                    format_type=format_type,
+                    decimals=decimals,
+                    formula_spec=formula_spec,
+                )
+                return _json_dump({"ok": True, "column": {k: updated.get(k) for k in _COLUMN_FIELDS}})
+            if act == "create_preset":
+                created = await create_watchlist_view(
+                    user_id,
+                    name=name or "",
+                    columns=columns or [],
+                    view_state=view_state,
+                    is_default=bool(is_default),
+                )
+                return _json_dump({"ok": True, "preset": {k: created.get(k) for k in _PRESET_FIELDS}})
+            if act in ("update_preset", "delete_preset"):
+                target = _pick_preset(await list_watchlist_views(user_id), preset)
+                if target is None:
+                    return _json_dump(
+                        {
+                            "ok": False,
+                            "code": "preset_not_found",
+                            "error": f"未找到本人的表头预设 `{preset}`，请先用 action=\"list\" 查看。",
+                        }
+                    )
+                if act == "delete_preset":
+                    return _json_dump(await delete_watchlist_view(user_id, str(target["view_id"])))
+                updated = await update_watchlist_view(
+                    user_id,
+                    str(target["view_id"]),
+                    name=name,
+                    columns=columns,
+                    view_state=view_state,
+                    is_default=is_default,
+                )
+                return _json_dump({"ok": True, "preset": {k: updated.get(k) for k in _PRESET_FIELDS}})
+        except (
+            CustomColumnValidationError,
+            CustomColumnNotFoundError,
+            WatchlistViewValidationError,
+            WatchlistViewNotFoundError,
+        ) as exc:
+            return _json_dump({"ok": False, "code": exc.code, "error": exc.message})
+        except Exception:
+            logger.warning("[WATCHLIST_TOOLS] watchlist_manage_columns %s failed", act, exc_info=True)
+            return _json_dump(
+                {"ok": False, "code": "watchlist_settings_error", "error": "修改关注列表设置失败，请稍后再试。"}
+            )
+        return _json_dump(
+            {
+                "ok": False,
+                "code": "invalid_action",
+                "error": f"不支持的 action `{action}`，可选 list、update_column、delete_column、create_preset、update_preset、delete_preset。",
+            }
+        )
+
+    watchlist_manage_columns.handle_validation_error = _handle_watchlist_tool_validation_error
+
+    class _ManageColumnsArgs(watchlist_manage_columns.args_schema):  # type: ignore[name-defined,misc]
+        description: str | None = Field(default_factory=lambda: _UNSET)
+
+    watchlist_manage_columns.args_schema = _ManageColumnsArgs
+    return [watchlist_manage_columns]
+
+
+__all__ = ["build_watchlist_settings_tools", "build_watchlist_tools"]

@@ -26,7 +26,7 @@ from src.dalton.tools.watchlist_tools import build_watchlist_tools
 logger = logging.getLogger(__name__)
 
 _PERSONAL_WATCHLIST_TOOL_IDS: frozenset[str] = frozenset(
-    {"coverage_tools_cos", "watchlist_tools"}
+    {"coverage_tools_cos", "watchlist_tools", "watchlist_settings_tools"}
 )
 
 ToolRole = Literal["analyst", "chief_of_staff"]
@@ -370,6 +370,33 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         description="核心：研究总监工作流闭环检查",
         kwarg_mode="fs_and_cos_role",
         setting_gate="knowledge_or_autonomy",
+    ),
+    DaltonToolRegistration(
+        id="watchlist_settings_tools",
+        module="src.dalton.tools.watchlist_tools",
+        builder_name="build_watchlist_settings_tools",
+        tool_names=("watchlist_manage_columns",),
+        roles=_COS_ONLY,
+        min_tier="any",
+        capability=CORE_CAPABILITY,
+        description="核心：本人关注列表自定义列的查看、修改与删除，以及表头预设的查看、新建、修改与删除",
+        setting_gate="dalton_enabled",
+    ),
+    DaltonToolRegistration(
+        id="workspace_switch_tools",
+        module="src.dalton.tools.workspace_switch_tools",
+        builder_name="create_workspace_switch_tools",
+        tool_names=("dalton_workspace_settings",),
+        roles=_COS_ONLY,
+        min_tier="any",
+        capability=CORE_CAPABILITY,
+        any_capabilities=(
+            CapabilityId.COMPANY_WIKI,
+            CapabilityId.SALES_NOTES,
+            CapabilityId.CONVERSATION_ARCHIVE,
+        ),
+        description="工作区自动入库与团队记忆开关：查看与修改（修改需经用户确认）",
+        setting_gate="dalton_enabled",
     ),
     # --- Analyst role tools ---
     DaltonToolRegistration(
