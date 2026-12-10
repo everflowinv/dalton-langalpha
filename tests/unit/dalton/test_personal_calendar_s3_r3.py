@@ -931,11 +931,22 @@ class _MiniState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
 
 
-@pytest.mark.skip(reason="Feishu calendar writes open in step 3 of personal calendar write")
 @pytest.mark.asyncio
 async def test_p1_write_state_split_dispatched_unconfirmed_reconciles_without_duplicate_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        cal_tools_mod.db,
+        "get_connection",
+        create_autospec(
+            db_mod.get_connection, return_value=_sample_conn(provider="feishu", account_id="ou_1")
+        ),
+    )
+    monkeypatch.setattr(
+        cal_tools_mod,
+        "is_calendar_write_authorized",
+        create_autospec(cal_tools_mod.is_calendar_write_authorized, return_value=True),
+    )
     tid = str(uuid4())
     rid = str(uuid4())
     f_cli = create_autospec(FeishuCalendarClientProtocol, instance=True)
@@ -1163,6 +1174,7 @@ async def test_p1_write_state_split_awaiting_google_form_rechecks_version_includ
                         "start": {"dateTime": "2026-12-09T10:00:00+08:00"},
                         "end": {"dateTime": "2026-12-09T11:00:00+08:00"},
                         "updated": "2026-12-01T00:00:00Z",
+                        "organizer": {"email": "alice@example.com"},
                     }
                 }
             if get_event_calls["count"] == 2:
@@ -1183,6 +1195,7 @@ async def test_p1_write_state_split_awaiting_google_form_rechecks_version_includ
                     "start": {"dateTime": "2026-12-09T10:00:00+08:00"},
                     "end": {"dateTime": "2026-12-09T11:00:00+08:00"},
                     "updated": "2026-12-01T00:05:00Z",
+                    "organizer": {"email": "alice@example.com"},
                 }
             }
         if tool_name == "update_event":
@@ -1364,7 +1377,6 @@ async def test_p1_write_state_split_awaiting_google_form_rechecks_version_includ
 # ===========================================================================
 
 
-@pytest.mark.skip(reason="Feishu calendar writes open in step 3 of personal calendar write")
 @pytest.mark.asyncio
 async def test_p1_approval_resume_rechecks_saved_provider_capability(
     monkeypatch: pytest.MonkeyPatch,

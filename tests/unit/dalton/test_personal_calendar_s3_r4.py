@@ -561,6 +561,7 @@ async def test_r4_google_form_saved_then_interrupted_rechecks_version_before_res
                     "start": {"dateTime": "2026-12-09T10:00:00+08:00"},
                     "end": {"dateTime": "2026-12-09T11:00:00+08:00"},
                     "updated": get_event_versions[idx],
+                    "organizer": {"email": "alice@example.com"},
                 }
             }
         if tool_name == "update_event":

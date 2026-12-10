@@ -265,15 +265,27 @@ async def test_read_only_connection_upgrades_in_place_and_keeps_write(
     assert GOOGLE_SCOPE_CALENDAR_EVENTS not in scopes
     assert set(GOOGLE_CALENDAR_MIN_SCOPES) <= scopes
 
-    # 4. Feishu calendar stays read-only for now: re-authorization carries no write scopes.
-    _patch_db(
-        monkeypatch,
-        [_row("feishu", FEISHU_RW, preferences={"calendar_write_authorized": True})],
-    )
-    f_scopes, _ = await _start("feishu")
-    assert not set(FEISHU_CALENDAR_WRITE_SCOPES) & f_scopes
+    # 4. Feishu calendar keeps write on re-authorization when authorized, drops it when
+    #    the explicit bit is absent (historical write scopes alone never keep write).
+    feishu_prefs = {"calendar_write_authorized": True}
+    for changed in (
+        {},
+        {"status": IntegrationStatus.NEEDS_REAUTH},
+        {"oauth_client_id": "cli_rotated_feishu"},
+    ):
+        f_row = dc_replace(_row("feishu", FEISHU_RW, preferences=feishu_prefs), **changed)
+        insert = _patch_db(monkeypatch, [f_row])
+        f_scopes, _ = await _start("feishu")
+        assert set(FEISHU_CALENDAR_WRITE_SCOPES) <= f_scopes
+        assert insert.call_args.kwargs["calendar_write_requested"] is False
+        f_kept, _ = _callback_prefs("feishu", " ".join(f_scopes), FEISHU_RW)
+        assert f_kept["calendar_write_authorized"] is True
 
-    # 5. A writable connection that needs re-authorization (or whose OAuth client rotated)
+    _patch_db(monkeypatch, [_row("feishu", FEISHU_RW)])
+    f_scopes_no_bit, _ = await _start("feishu")
+    assert not set(FEISHU_CALENDAR_WRITE_SCOPES) & f_scopes_no_bit
+
+    # 5. A writable Google connection that needs re-authorization (or whose OAuth client rotated)
     #    keeps write on the same account, without counting as an explicit opt-in.
     for changed in (
         {"status": IntegrationStatus.NEEDS_REAUTH},

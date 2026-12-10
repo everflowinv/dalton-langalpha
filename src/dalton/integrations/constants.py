@@ -118,16 +118,21 @@ GOOGLE_GMAIL_DRAFT_SCOPES: tuple[str, ...] = (
 )
 
 FEISHU_SCOPE_OFFLINE_ACCESS = "offline_access"
+FEISHU_SCOPE_CALENDAR_RO = "calendar:calendar:readonly"
+FEISHU_SCOPE_CALENDAR_EVENT_READ = "calendar:calendar.event:read"
+FEISHU_SCOPE_CALENDAR_EVENT_CREATE = "calendar:calendar.event:create"
+FEISHU_SCOPE_CALENDAR_EVENT_UPDATE = "calendar:calendar.event:update"
+FEISHU_SCOPE_CALENDAR_EVENT_DELETE = "calendar:calendar.event:delete"
 FEISHU_CALENDAR_SCOPES: tuple[str, ...] = (
     FEISHU_SCOPE_OFFLINE_ACCESS,
-    "calendar:calendar:readonly",
-    "calendar:calendar.event:read",
+    FEISHU_SCOPE_CALENDAR_RO,
+    FEISHU_SCOPE_CALENDAR_EVENT_READ,
 )
 # Personal calendar write scopes, requested only when the member explicitly allows writes.
 FEISHU_CALENDAR_WRITE_SCOPES: tuple[str, ...] = (
-    "calendar:calendar.event:create",
-    "calendar:calendar.event:update",
-    "calendar:calendar.event:delete",
+    FEISHU_SCOPE_CALENDAR_EVENT_CREATE,
+    FEISHU_SCOPE_CALENDAR_EVENT_UPDATE,
+    FEISHU_SCOPE_CALENDAR_EVENT_DELETE,
 )
 
 # Broader scopes that satisfy a narrower read-only requirement (so existing write-granted
@@ -269,7 +274,7 @@ PERSONAL_INTEGRATION_CONNECTOR_SPECS: tuple[PersonalIntegrationConnectorSpec, ..
         callback_path=FEISHU_OAUTH_CALLBACK_PATH,
         min_required_scopes=FEISHU_CALENDAR_SCOPES,
         default_scopes=FEISHU_CALENDAR_SCOPES,
-        optional_scopes=(),
+        optional_scopes=FEISHU_CALENDAR_WRITE_SCOPES,
         events_path=FEISHU_INTEGRATION_EVENTS_PATH,
     ),
     PersonalIntegrationConnectorSpec(
@@ -351,6 +356,11 @@ __all__ = [
     "FEISHU_OAUTH_CALLBACK_PATH",
     "FEISHU_OFFICIAL_USER_REVOKE_REASONS",
     "FEISHU_REVOKED_EVENT_TYPE",
+    "FEISHU_SCOPE_CALENDAR_EVENT_CREATE",
+    "FEISHU_SCOPE_CALENDAR_EVENT_DELETE",
+    "FEISHU_SCOPE_CALENDAR_EVENT_READ",
+    "FEISHU_SCOPE_CALENDAR_EVENT_UPDATE",
+    "FEISHU_SCOPE_CALENDAR_RO",
     "FEISHU_SCOPE_OFFLINE_ACCESS",
     "GOOGLE_CALENDAR_MIN_SCOPES",
     "GOOGLE_CALENDAR_WRITE_SCOPES",

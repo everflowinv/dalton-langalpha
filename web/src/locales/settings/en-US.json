@@ -618,7 +618,7 @@
       "readonlyUnsetPlaceholder": "Not set (read-only)",
       "connectorSwitchDescGoogleCalendar": "Allows members to connect their personal Google Calendar in Settings → Integrations to view events in private chats and create, edit, or delete events after they confirm.",
       "connectorSwitchDescGoogleGmail": "Allows members to connect their personal Gmail in Settings → Integrations to search emails and draft replies in chat.",
-      "connectorSwitchDescFeishuCalendar": "Allows members to connect their personal Feishu Calendar in Settings → Integrations to view events and check availability in chat.",
+      "connectorSwitchDescFeishuCalendar": "Allows members to connect their personal Feishu Calendar in Settings → Integrations to view events in private chats and create, edit, or delete events after they confirm.",
       "connectorSwitchDescFeishuMail": "Allows members to connect their personal Feishu Mail in Settings → Integrations to search and work with emails in chat.",
       "staleDraftNotice": "Server settings updated to v{{current}} (your draft started at v{{base}}). Review the latest group status, then discard your draft or confirm to continue.",
       "discardDraft": "Discard draft",
@@ -1003,13 +1003,18 @@
     "notifyTargetsLabel": "Push notifications & recipients",
     "notifyTargetsDesc": "Control the push switch for automated tasks and pick which linked accounts receive messages.",
     "personalIntegrationsLabel": "Personal calendars & mail",
-    "personalIntegrationsDesc": "Connect your personal Google Calendar or Feishu Calendar to view events in private chats. Google Calendar events can also be created, edited, or deleted after you confirm.",
+    "personalIntegrationsDesc": "Connect your personal Google Calendar or Feishu Calendar to view events in private chats, and create, edit, or delete events after you confirm.",
+    "personalIntegrationsDescReadOnly": "Connect your personal Google Calendar or Feishu Calendar to view events in private chats.",
+    "personalIntegrationsDescWithMail": "Connect your personal calendars or mail to view connection and authorization status.",
+    "personalIntegrationsDescWithFeishuMail": "Connect your personal calendars or Feishu Mail to manage connection and authorization status.",
     "personalCalendarWrite": {
       "readOnly": "Read-only",
       "writable": "Can edit",
       "grantButton": "Allow creating, editing, and deleting events",
       "readOnlyHint": "This connection is read-only. Click \"Allow creating, editing, and deleting events\" to manage events in private chats after you confirm each change.",
-      "writableHint": "Events can be created, edited, or deleted in private chats after you confirm each change. Disconnecting also removes this permission."
+      "writableHint": "Events can be created, edited, or deleted in private chats after you confirm each change. Disconnecting also removes this permission.",
+      "serviceSubtitle": "View events in private chats, and create, edit, or delete events after you confirm.",
+      "serviceSubtitleReadOnly": "View events in private chats."
     },
     "personalIntegrations": {
       "cancel": "Cancel",

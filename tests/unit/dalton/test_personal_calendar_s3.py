@@ -1032,30 +1032,41 @@ def test_dalton_calendar_check_availability_computes_busy_and_free_slots() -> No
     assert res["free"][1]["duration_minutes"] == 90
 
 
-@pytest.mark.skip(reason="Feishu calendar writes open in step 3 of personal calendar write")
 @pytest.mark.asyncio
 async def test_dalton_calendar_write_l1_and_l2_attendees_hitl_confirmation_flow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    feishu_conn = _sample_conn(provider="feishu")
+    monkeypatch.setattr(
+        cal_tools_mod.db,
+        "get_connection",
+        create_autospec(db_mod.get_connection, return_value=feishu_conn),
+    )
+    monkeypatch.setattr(
+        cal_tools_mod,
+        "is_calendar_write_authorized",
+        create_autospec(cal_tools_mod.is_calendar_write_authorized, return_value=True),
+    )
     tid = str(uuid4())
     rid = str(uuid4())
     f_cli = create_autospec(FeishuCalendarClientProtocol, instance=True)
-    f_cli.create_event = AsyncMock(
-        return_value={
-            "provider": "feishu",
-            "provider_label": "[飞书日历]",
-            "calendar_id": "primary",
-            "event_id": "feishu-new-1",
-            "summary": "Client Review",
-            "start": {"dateTime": "2026-12-04T14:00:00+08:00"},
-            "end": {"dateTime": "2026-12-04T15:00:00+08:00"},
-        }
-    )
+    f_cli.create_event.return_value = {
+        "provider": "feishu",
+        "provider_label": "[飞书日历]",
+        "calendar_id": "primary",
+        "event_id": "feishu-new-1",
+        "summary": "Client Review",
+        "start": {"dateTime": "2026-12-04T14:00:00+08:00"},
+        "end": {"dateTime": "2026-12-04T15:00:00+08:00"},
+    }
 
     monkeypatch.setattr(
         cal_tools_mod,
         "effective_capabilities",
-        lambda: frozenset({CapabilityId.FEISHU_CALENDAR}),
+        create_autospec(
+            cal_tools_mod.effective_capabilities,
+            return_value=frozenset({CapabilityId.FEISHU_CALENDAR}),
+        ),
     )
     monkeypatch.setattr(
         cal_tools_mod.db,
@@ -1065,7 +1076,8 @@ async def test_dalton_calendar_write_l1_and_l2_attendees_hitl_confirmation_flow(
     monkeypatch.setattr(
         cal_tools_mod,
         "verify_personal_integration_surface",
-        AsyncMock(
+        create_autospec(
+            guard_mod.verify_personal_integration_surface,
             return_value=PersonalSurfaceVerificationResult(
                 caller_user_id="user-1",
                 workspace_id="ws-1",
@@ -1074,18 +1086,21 @@ async def test_dalton_calendar_write_l1_and_l2_attendees_hitl_confirmation_flow(
                 turn_index=0,
                 is_first_touch=False,
                 first_touch_notice=None,
-            )
+            ),
         ),
     )
     monkeypatch.setattr(
         cal_tools_mod,
         "ensure_fresh_access_token",
-        AsyncMock(return_value=_sample_token(provider="feishu")),
+        create_autospec(
+            cal_tools_mod.ensure_fresh_access_token,
+            return_value=_sample_token(provider="feishu"),
+        ),
     )
     monkeypatch.setattr(
         cal_tools_mod,
         "check_thread_surface_still_private",
-        AsyncMock(return_value=True),
+        create_autospec(guard_mod.check_thread_surface_still_private, return_value=True),
     )
 
     created_approvals: dict[str, ActionApprovalRow] = {}
