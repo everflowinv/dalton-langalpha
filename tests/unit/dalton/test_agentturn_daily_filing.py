@@ -998,7 +998,7 @@ def test_last_check_waits_for_both_writes(tmp_path: Path, monkeypatch: pytest.Mo
 
 def test_sec_user_agent_fallback_matches_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     net = _load("dalton_daily_filing_netio_fallback", SKILL_ROOT / "scripts" / "netio.py")
-    for key in ("EDGAR_IDENTITY", "SEC_USER_AGENT", "DALTON_SEC_USER_AGENT"):
+    for key in ("EDGAR_IDENTITY", "SEC_USER_AGENT"):
         monkeypatch.delenv(key, raising=False)
     # Both skill script netio.py and src/dalton/settings.py use the same neutral placeholder without company email.
     assert net.sec_user_agent() == get_sec_user_agent() == "DaltonResearch sec-contact@example.com"

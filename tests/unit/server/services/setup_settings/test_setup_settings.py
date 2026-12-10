@@ -863,7 +863,8 @@ class TestDaltonDeploymentSettingsHooks:
         from src.dalton.deployment_credentials import hooks, store
 
         key_specs.cache_clear()
-        for k in ("SEC_USER_AGENT", "EDGAR_IDENTITY", "DALTON_SEC_USER_AGENT", "DALTON_DATA_TASK_SEC_USER_AGENT"):
+        # DALTON-HOOK(deployment-credentials): clear both upstream SEC identity keys
+        for k in ("SEC_USER_AGENT", "EDGAR_IDENTITY"):
             monkeypatch.delenv(k, raising=False)
         monkeypatch.setattr(environment, "_at_start", {})
         monkeypatch.setattr(

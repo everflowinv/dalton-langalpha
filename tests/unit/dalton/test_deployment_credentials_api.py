@@ -263,8 +263,6 @@ def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
         "FMP_API_KEY",
         "SEC_USER_AGENT",
         "EDGAR_IDENTITY",
-        "DALTON_SEC_USER_AGENT",
-        "DALTON_DATA_TASK_SEC_USER_AGENT",
         "TAVILY_API_KEY",
         "SERPER_API_KEY",
         "EXA_API_KEY",
@@ -3285,8 +3283,8 @@ class TestBatch2DeploymentCredentials:
         [
             ("SEC_USER_AGENT", "\r\n"),
             ("EDGAR_IDENTITY", "\t"),
-            ("DALTON_SEC_USER_AGENT", "\u00a0"),
-            ("DALTON_DATA_TASK_SEC_USER_AGENT", "\t\r\n\u00a0"),
+            ("SEC_USER_AGENT", "\u00a0"),
+            ("EDGAR_IDENTITY", "\t\r\n\u00a0"),
         ],
     )
     def test_sec_control_or_nbsp_startup_env_shows_readonly_on_get_and_409_env_locked_on_put(

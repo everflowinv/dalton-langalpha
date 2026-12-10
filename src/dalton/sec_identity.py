@@ -15,8 +15,6 @@ DEFAULT_SEC_USER_AGENT = "DaltonResearch sec-contact@example.com"
 SEC_IDENTITY_ENV_KEYS: tuple[str, ...] = (
     "SEC_USER_AGENT",
     "EDGAR_IDENTITY",
-    "DALTON_SEC_USER_AGENT",
-    "DALTON_DATA_TASK_SEC_USER_AGENT",
 )
 
 _MAX_SEC_USER_AGENT_LENGTH = 4096
@@ -89,8 +87,7 @@ def resolve_sec_user_agent() -> tuple[str, bool]:
     """Return ``(identity, is_configured)`` from the authoritative credential group or env.
 
     Precedence (§2.4 ①):
-    ``SEC_USER_AGENT`` > ``EDGAR_IDENTITY`` > ``DALTON_SEC_USER_AGENT`` >
-    ``DALTON_DATA_TASK_SEC_USER_AGENT`` > ``DEFAULT_SEC_USER_AGENT``.
+    ``SEC_USER_AGENT`` > ``EDGAR_IDENTITY`` > ``DEFAULT_SEC_USER_AGENT``.
 
     In Dalton backend workers after ``setup_settings`` has taken its startup snapshot,
     resolves strictly via ``get_credential_group("sec_identity")`` so header validation,

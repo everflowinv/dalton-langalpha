@@ -79,7 +79,7 @@ _EVERFLOW_PREFLIGHT_KEYS: dict[str, str] = {
     "DALTON_DATA_TASK_DISCORD_DM_TARGET": "user:100000000000000001",
     "DALTON_DATA_TASK_DISCORD_DEV_CHANNEL": "channel:100000000000000002",
     "DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL": "channel:100000000000000003",
-    "DALTON_SEC_USER_AGENT": "TestBot test@example.com",
+    "SEC_USER_AGENT": "TestBot test@example.com",
     "DALTON_DATA_TASK_GS_PB_PYTHON": "/opt/test/gs-pb/bin/python",
 }
 
@@ -435,12 +435,10 @@ def test_runtime_workspace_resolution_without_openclaw_env(tmp_path: Path) -> No
 def test_semi_rescue_alert_reads_sec_user_agent_from_config_and_container_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """semi_rescue_alert reads DALTON_SEC_USER_AGENT from config/data_tasks.env, fails when missing, and container_runner forwards it."""
+    """semi_rescue_alert reads SEC_USER_AGENT from config/data_tasks.env, fails when missing, and container_runner forwards it."""
     ws = tmp_path / "semi_ws"
     (ws / "config").mkdir(parents=True)
     for key in (
-        "DALTON_SEC_USER_AGENT",
-        "DALTON_DATA_TASK_SEC_USER_AGENT",
         "SEC_USER_AGENT",
         "EDGAR_IDENTITY",
         "DALTON_DATA_TASKS_CONFIG",
@@ -462,12 +460,12 @@ def test_semi_rescue_alert_reads_sec_user_agent_from_config_and_container_env(
     }
 
     # 1. Missing everywhere -> raises RuntimeError instead of silently swallowing EDGAR loss
-    with pytest.raises(RuntimeError, match="DALTON_SEC_USER_AGENT"):
+    with pytest.raises(RuntimeError, match="SEC_USER_AGENT"):
         mod.sec_latest(sample_cfg)
 
     # 2. Configured in <runtime_workspace>/config/data_tasks.env -> resolves and passes User-Agent header
     (ws / "config" / "data_tasks.env").write_text(
-        'DALTON_SEC_USER_AGENT="DaltonUnitTest test@example.com"\n',
+        'SEC_USER_AGENT="DaltonUnitTest test@example.com"\n',
         encoding="utf-8",
     )
     captured_headers: list[dict | None] = []
@@ -492,8 +490,8 @@ def test_semi_rescue_alert_reads_sec_user_agent_from_config_and_container_env(
     assert rows[0]["form"] == "8-K"
     assert captured_headers == [{"User-Agent": "DaltonUnitTest test@example.com"}]
 
-    # 3. container_runner forwards DALTON_SEC_USER_AGENT from backend env into ephemeral task container Env
-    monkeypatch.setenv("DALTON_SEC_USER_AGENT", "ContainerBot sec@example.com")
+    # 3. container_runner forwards SEC_USER_AGENT from backend env into ephemeral task container Env
+    monkeypatch.setenv("SEC_USER_AGENT", "ContainerBot sec@example.com")
     cfg = build_container_create_config(
         job_key="semi-rescue-alert-am",
         run_id="11111111-1111-4111-8111-111111111111",
@@ -501,12 +499,7 @@ def test_semi_rescue_alert_reads_sec_user_agent_from_config_and_container_env(
         command_argv=["python3", "scripts/semi_rescue_alert.py", "run", "--slot", "am", "--json"],
         path_map=build_path_map(host_var_dir=tmp_path / "var", backend_var_dir=tmp_path / "var"),
     )
-    for sec_key in (
-        "SEC_USER_AGENT",
-        "EDGAR_IDENTITY",
-        "DALTON_SEC_USER_AGENT",
-        "DALTON_DATA_TASK_SEC_USER_AGENT",
-    ):
+    for sec_key in ("SEC_USER_AGENT", "EDGAR_IDENTITY"):
         assert f"{sec_key}=ContainerBot sec@example.com" in cfg["Env"]
 
 
@@ -1188,7 +1181,7 @@ def test_seed_preflight_single_file_only_and_requires_backend_custom_config(
     )
     assert res_dotenv.returncode != 0
     assert "预检失败" in res_dotenv.stderr
-    assert "DALTON_SEC_USER_AGENT" in res_dotenv.stderr
+    assert "SEC_USER_AGENT" in res_dotenv.stderr
 
     # 2. Custom DALTON_DATA_TASKS_CONFIG written ONLY to `.env` while running backend still lacks it -> MUST fail with "需要重建后端"
     inside_cfg = _write_data_tasks_env(target, _EVERFLOW_PREFLIGHT_KEYS, rel="config/custom_prod.env")
@@ -1270,13 +1263,13 @@ def test_seed_preflight_single_file_only_and_requires_backend_custom_config(
 
     # 5. Required keys SPLIT across custom file AND default config/data_tasks.env -> MUST fail (no cross-file merging)!
     custom_partial = dict(_EVERFLOW_PREFLIGHT_KEYS)
-    missing_from_custom = custom_partial.pop("DALTON_SEC_USER_AGENT")
+    missing_from_custom = custom_partial.pop("SEC_USER_AGENT")
     custom_partial.pop("DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID")
     _write_data_tasks_env(target, custom_partial, rel="config/custom_prod.env")
     _write_data_tasks_env(
         target,
         {
-            "DALTON_SEC_USER_AGENT": missing_from_custom,
+            "SEC_USER_AGENT": missing_from_custom,
             "DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID": _EVERFLOW_PREFLIGHT_KEYS[
                 "DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID"
             ],
@@ -1302,7 +1295,7 @@ def test_seed_preflight_single_file_only_and_requires_backend_custom_config(
     )
     assert res_split.returncode != 0
     assert "预检失败" in res_split.stderr
-    assert "DALTON_SEC_USER_AGENT" in res_split.stderr
+    assert "SEC_USER_AGENT" in res_split.stderr
     assert "DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID" in res_split.stderr
 
     # 6. Mismatched DALTON_DATA_TASKS_CONFIG between seed shell and live backend -> MUST fail

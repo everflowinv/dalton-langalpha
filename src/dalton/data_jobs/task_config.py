@@ -106,7 +106,7 @@ DEFAULT_WORKSPACE_DIR = resolve_default_workspace_dir()
 # then aliases). Keys only a deployment's own tasks read are declared in its task
 # manifest (``forwarded_env`` and each task's ``message_target.env``).
 CORE_DATA_TASK_KEY_SPECS: tuple[tuple[str, ...], ...] = (
-    ("DALTON_SEC_USER_AGENT", "DALTON_DATA_TASK_SEC_USER_AGENT", "SEC_USER_AGENT"),
+    ("SEC_USER_AGENT",),
     ("DALTON_DATA_TASKS_CONFIG",),
     ("DALTON_DATA_TASK_LEGACY_WORKSPACE_PREFIX",),
     ("DALTON_DATA_TASK_OPENCLAW_CONFIG", "DALTON_OPENCLAW_CONFIG"),
@@ -285,13 +285,8 @@ def collect_container_data_task_env(
             )
         forwarded[key] = val
 
-    # Unify SEC identity across all 4 forwarded SEC keys (§2.4 ①).
-    _sec_keys = (
-        "SEC_USER_AGENT",
-        "EDGAR_IDENTITY",
-        "DALTON_SEC_USER_AGENT",
-        "DALTON_DATA_TASK_SEC_USER_AGENT",
-    )
+    # Forward one resolved SEC identity under both upstream keys (§2.4 ①).
+    _sec_keys = ("SEC_USER_AGENT", "EDGAR_IDENTITY")
     resolved_sec = ""
     if env_source is None:
         try:

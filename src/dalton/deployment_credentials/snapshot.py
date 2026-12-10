@@ -354,7 +354,7 @@ def locked_env_key_for_group(
 def _evaluate_sec_identity_from_env(
     at_start: Mapping[str, str],
 ) -> tuple[bool, Mapping[str, str]]:
-    """Resolve ``SEC_USER_AGENT`` from the 4-key compatibility chain in ``at_start``."""
+    """Resolve ``SEC_USER_AGENT`` from ``SEC_USER_AGENT`` then ``EDGAR_IDENTITY`` in ``at_start``."""
     for key in SEC_IDENTITY_ENV_KEYS:
         cleaned, is_invalid = _validate_group_member_value(SEC_USER_AGENT_KEY, at_start.get(key))
         if is_invalid:

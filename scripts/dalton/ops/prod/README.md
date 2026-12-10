@@ -31,7 +31,7 @@
 | `DALTON_DATA_TASK_DISCORD_DM_TARGET` | — | Discord 个人私聊目标（`user:<id>`，`e_watch_monitor.py`、`cron_command_tasks.py`、`batch3_messages.py` 统一读取） |
 | `DALTON_DATA_TASK_DISCORD_DEV_CHANNEL` | — | Discord Dev 频道目标（`channel:<id>`，`ai-chain-daily`、`fde-hiring-weekly-report` 统一读取） |
 | `DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL` | — | Discord 半导体底部清单频道目标（`channel:<id>`，`semi-bottom-checklist-1030et` 使用） |
-| `DALTON_SEC_USER_AGENT` | `DALTON_DATA_TASK_SEC_USER_AGENT`, `SEC_USER_AGENT` | SEC EDGAR API 请求头 `User-Agent`（供 T16/T36 半导体早晚报查询；支持通过容器环境或 `config/data_tasks.env` 注入） |
+| `SEC_USER_AGENT` | — | SEC EDGAR API 请求头 `User-Agent`（供 T16/T36 半导体早晚报查询；后端按 `SEC_USER_AGENT`、`EDGAR_IDENTITY` 解析出的值转发进任务容器，也可写在 `config/data_tasks.env`） |
 | `DALTON_DATA_TASK_GS_PB_PYTHON` | — | 宿主机高盛 PB 周报（T58 `gs-pb-weekly-rundown`）专用 venv Python 绝对路径，由 `researchdata_bridge.py` 展开 |
 
 ## 可选配置键

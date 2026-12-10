@@ -1450,14 +1450,14 @@ def test_s5_input_json_offline_uses_embedded_series_and_falls_back_for_legacy_sn
         "DALTON_DATA_TASK_DISCORD_DM_TARGET": "user:100000000000000001",
         "DALTON_DATA_TASK_DISCORD_DEV_CHANNEL": "channel:100000000000000002",
         "DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL": "channel:100000000000000003",
-        "DALTON_SEC_USER_AGENT": "TestBot test@example.com",
+        "SEC_USER_AGENT": "TestBot test@example.com",
         "DALTON_DATA_TASK_GS_PB_PYTHON": "/opt/test/gs-pb/bin/python",
     }
     # The seed preflight reads only the target's single config/data_tasks.env.
     _cfg = seeded_target / "config" / "data_tasks.env"
     _cfg.parent.mkdir(parents=True, exist_ok=True)
     _cfg.write_text(
-        "\n".join(f"{k}={v}" for k, v in seed_env.items() if k.startswith("DALTON_")) + "\n",
+        "\n".join(f"{k}={v}" for k, v in seed_env.items() if k.startswith("DALTON_") or k == "SEC_USER_AGENT") + "\n",
         encoding="utf-8",
     )
     seed_res = subprocess.run(
