@@ -9,6 +9,9 @@ export interface DaltonAdvancedFoldProps {
   /** Toggle text; defaults to the shared "Advanced" label. */
   label?: string;
   defaultOpen?: boolean;
+  /** Controlled open state, for a page that opens the fold from elsewhere. */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   className?: string;
   testId?: string;
 }
@@ -18,11 +21,18 @@ export function DaltonAdvancedFold({
   children,
   label,
   defaultOpen = false,
+  open: openProp,
+  onOpenChange,
   className,
   testId,
 }: DaltonAdvancedFoldProps) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(defaultOpen);
+  const [openState, setOpenState] = useState(defaultOpen);
+  const open = openProp ?? openState;
+  const toggle = () => {
+    setOpenState(!open);
+    onOpenChange?.(!open);
+  };
   const panelId = useId();
   return (
     <div className={className} data-testid={testId}>
@@ -33,7 +43,7 @@ export function DaltonAdvancedFold({
         className="h-9 md:h-7 gap-1 px-1.5 text-xs"
         aria-expanded={open}
         aria-controls={panelId}
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggle}
         data-testid={testId ? `${testId}-toggle` : undefined}
       >
         <ChevronDown
