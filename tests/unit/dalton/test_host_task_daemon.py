@@ -1803,7 +1803,9 @@ def test_bridge_and_backend_share_config_env_var_expansion_for_host_runner_url(
     service_env = tmp_path / "researchdata-bridge.env"
 
     monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
-    monkeypatch.delenv("RUNNER_URL", raising=False)
+    # BridgeConfig() exports RUNNER_URL from the service env file; setenv first so teardown removes it.
+    monkeypatch.setenv("RUNNER_URL", "")
+    monkeypatch.delenv("RUNNER_URL")
     monkeypatch.delenv("DALTON_DOTENV_PATH", raising=False)
     monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
     monkeypatch.setenv("DALTON_REPO_ENV_FILE", str(repo_env))

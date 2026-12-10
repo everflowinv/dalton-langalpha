@@ -32,7 +32,11 @@ def clean_environment(monkeypatch):
     for name in (*MANAGED, "LANGALPHA_DOCKER_COMPUTERS", "LANGALPHA_LOCAL_COMPUTER", "LANGALPHA_OWNER_SECRET"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(environment, "_at_start", None)
+    # DALTON-HOOK(deployment-credentials): the allowlist is cached without regard to
+    # DALTON_ENABLED; a Dalton-mode cache from an earlier test would let a non-key through.
+    key_specs.cache_clear()
     yield
+    key_specs.cache_clear()
     # Not delenv: it would record what the test exported for undo to put back.
     for name in MANAGED:
         os.environ.pop(name, None)

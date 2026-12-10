@@ -4522,6 +4522,8 @@ def test_backup_publish_lock_pid_write_failure_and_empty_pid_recovery(
        `backup.sh` run treats the empty PID file as missing, removes the stale lock after
        the grace period, and completes the backup cleanly.
     """
+    # Subprocess timeouts here only catch hangs: each lock acquisition starts two python3
+    # helpers, which take seconds apiece when the machine runs a full parallel suite.
     # 1. Simulate PID write failure (e.g. ENOSPC leaving an empty pid file and returning non-zero)
     lock_test_dir = tmp_path / "pid_fail_out"
     lock_test_dir.mkdir(parents=True)
@@ -4544,7 +4546,7 @@ acquire_publish_lock
         ["bash", "-c", harness],
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=60,
         check=False,
     )
     assert res_fail.returncode != 0, "acquire_publish_lock must fail when PID write fails"
@@ -4579,7 +4581,7 @@ acquire_publish_lock
         },
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
         check=False,
     )
     assert res_ok.returncode == 0, f"backup.sh failed to recover from empty PID file: {res_ok.stderr}"
@@ -4657,14 +4659,14 @@ release_publish_lock
                     text=True,
                 )
             )
-        ready_deadline = time.monotonic() + 20.0
+        ready_deadline = time.monotonic() + 60.0
         while time.monotonic() < ready_deadline and not all(rf.exists() for rf in ready_files):
             time.sleep(0.01)
         assert all(rf.exists() for rf in ready_files), "Not all lock workers reached the start barrier"
         barrier.write_text("GO\n", encoding="utf-8")
 
         for p in procs:
-            out, err = p.communicate(timeout=60)
+            out, err = p.communicate(timeout=180)
             outputs.append((p.returncode, out, err))
     finally:
         for p in procs:
@@ -4746,8 +4748,8 @@ release_publish_lock
             text=True,
         )
         e2e_procs.append(p2)
-        out1, err1 = p1.communicate(timeout=60)
-        out2, err2 = p2.communicate(timeout=60)
+        out1, err1 = p1.communicate(timeout=180)
+        out2, err2 = p2.communicate(timeout=180)
     finally:
         for p in e2e_procs:
             if p.poll() is None:
