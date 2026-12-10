@@ -380,6 +380,8 @@ async def test_item4_admin_callers_follow_access_tiers_in_local_mode(monkeypatch
 
     # internal_llm_router
     from src.dalton.app import internal_llm_router
+    from src.dalton.llm import complete as complete_mod
+    from src.dalton.llm import unattended_fallback as uf_mod
 
     captured_uid: list[str] = []
 
@@ -391,15 +393,53 @@ async def test_item4_admin_callers_follow_access_tiers_in_local_mode(monkeypatch
         status = "done"
         error = None
         error_kind = None
+        usage = {}
+        cash_usd = 0.0
+        notional_usd = 0.0
 
     async def _fake_complete(**kwargs):
         captured_uid.append(str(kwargs.get("user_id") or ""))
         return _FakeResult()
 
+    async def _fake_claim_journal(**kwargs):
+        return (
+            "claimed",
+            None,
+            complete_mod.ClaimedCompletionJournal(
+                invocation_id="inv-b4b-1",
+                request_hash="hash-b4b-1",
+                scope_ref="scope-b4b-1",
+                attempt=1,
+                requested_model=str(kwargs["requested_model"]),
+                claimed_row={},
+                user_id=str(kwargs["user_id"]),
+            ),
+        )
+
     monkeypatch.setattr(
         internal_llm_router,
         "get_allowed_host_oauth_models",
         lambda: frozenset({"test-model"}),
+    )
+    monkeypatch.setattr(
+        internal_llm_router,
+        "claim_completion_journal",
+        create_autospec(complete_mod.claim_completion_journal, side_effect=_fake_claim_journal),
+    )
+    monkeypatch.setattr(
+        internal_llm_router,
+        "finalize_claimed_completion_journal",
+        create_autospec(complete_mod.finalize_claimed_completion_journal, return_value=None),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "inspect_subscription_availability",
+        create_autospec(
+            uf_mod.inspect_subscription_availability,
+            side_effect=lambda _u, m, **_kw: uf_mod.SubscriptionAvailability(
+                available=True, model_name=m
+            ),
+        ),
     )
     monkeypatch.setattr(internal_llm_router, "dalton_complete", _fake_complete)
     llm_resp = await internal_llm_router.internal_llm_complete(

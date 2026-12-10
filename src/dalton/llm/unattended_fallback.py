@@ -27,7 +27,7 @@ from src.dalton.services.team_model_catalog.snapshot import (
     resolve_live_route_fingerprint,
 )
 from src.llms.error_classification import sdk_status_code
-from src.llms.provider_errors import read_refusal
+from src.llms.provider_errors import TERMINAL_REASONS, read_refusal
 from src.server.contracts.turn_kinds import (
     UNWATCHED_RUN_META,
     classify_origin,
@@ -41,15 +41,7 @@ _HKT = timezone(timedelta(hours=8))
 
 # Structured refusal reasons representing terminal subscription quota exhaustion or
 # confirmed invalid credentials (plain 429 / ``rate_limited`` is explicitly excluded).
-QUOTA_OR_AUTH_REASONS: frozenset[str] = frozenset(
-    {
-        "plan_limit",
-        "quota_exceeded",
-        "out_of_credit",
-        "plan_excludes",
-        "invalid_key",
-    }
-)
+QUOTA_OR_AUTH_REASONS: frozenset[str] = TERMINAL_REASONS - {"content_blocked"}
 
 # Confirmed terminal OAuth HTTP refusal types (transient ``oauth_refresh_unavailable`` is excluded
 # so temporary refresh network/lock failures remain retryable).
@@ -149,7 +141,7 @@ def is_channel_chat_turn(
       ``service_token_verified=False`` and are rejected.
     - ``platform`` must normalize to ``feishu``, ``weixin``, or ``discord``.
     - Unattended / server-notification / automation turns return ``False`` here (they
-      are handled by ``is_unattended_turn`` under ``DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED``).
+      are handled by ``is_unattended_turn``).
     """
     if service_token_verified is not True:
         return False
@@ -688,6 +680,11 @@ def get_admin_subscription_whitelist() -> list[str]:
     return ordered
 
 
+def is_subscription_whitelist_active() -> bool:
+    """Return True when the admin-whitelisted ``$0`` subscription pool is configured (non-empty)."""
+    return bool(get_admin_subscription_whitelist())
+
+
 def is_verified_system_subscription_model(model_key: str) -> bool:
     """Return True only when ``model_key`` is a built-in system-catalog ``$0`` OAuth subscription model."""
     mk = str(model_key or "").strip()
@@ -1163,9 +1160,7 @@ def _resolve_record_notice_kind(
     return "subscription_quota_exhausted"
 
 
-_QUOTA_NOTICE_REASONS: frozenset[str] = frozenset(
-    {"plan_limit", "quota_exceeded", "out_of_credit", "plan_excludes", "rate_limited"}
-)
+_QUOTA_NOTICE_REASONS: frozenset[str] = (QUOTA_OR_AUTH_REASONS - {"invalid_key"}) | {"rate_limited"}
 
 
 def format_unattended_quota_notice(

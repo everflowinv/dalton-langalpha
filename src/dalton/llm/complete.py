@@ -882,11 +882,15 @@ def _classify_exception(
         - `('indeterminate', ...)` on timeout, 429, 5xx, stream cut, or unknown mid-flight error
     """
     from src.dalton.llm.oauth_refresh import get_transient_oauth_refresh_error
-    from src.dalton.settings import is_unattended_quota_fallback_enabled
+    from src.dalton.llm.unattended_fallback import is_subscription_whitelist_active
 
-    # Only the unattended fallback reads this kind; with it off, a 401 keeps its
-    # original classification so ``assist_json`` still takes its existing fallback.
-    if is_unattended_quota_fallback_enabled() and get_transient_oauth_refresh_error(exc) is not None:
+    # Only the unattended $0 whitelist fallback reads this kind; with the whitelist
+    # empty (core profile), a 401 keeps its original classification so ``assist_json``
+    # still takes its configured fallback chain.
+    if (
+        is_subscription_whitelist_active()
+        and get_transient_oauth_refresh_error(exc) is not None
+    ):
         return "failed", "oauth_refresh_unavailable"
 
     if isinstance(exc, DeadlineBeforeSendError):

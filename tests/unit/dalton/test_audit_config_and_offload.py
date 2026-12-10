@@ -47,9 +47,53 @@ def _patch_complete(monkeypatch, behaviour) -> list[dict[str, Any]]:
     return calls
 
 
+def _quota_limit(model: str) -> DaltonCompleteResult:
+    return DaltonCompleteResult(
+        ok=False,
+        status="failed",
+        error="plan limit reached",
+        error_kind="http_429",
+        model=model,
+        refusal_reason="plan_limit",
+        quota_or_auth_trigger=True,
+    )
+
+
+def _patch_whitelisted_sub_fb(monkeypatch, fallback_model: str = SUB_FB) -> None:
+    from src.dalton.llm import unattended_fallback as uf_mod
+
+    monkeypatch.setattr(
+        uf_mod,
+        "get_admin_subscription_whitelist",
+        create_autospec(
+            uf_mod.get_admin_subscription_whitelist,
+            return_value=[fallback_model],
+        ),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "is_verified_system_subscription_model",
+        create_autospec(
+            uf_mod.is_verified_system_subscription_model,
+            side_effect=lambda m: m == fallback_model,
+        ),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "inspect_subscription_availability",
+        create_autospec(
+            uf_mod.inspect_subscription_availability,
+            side_effect=lambda _u, m, **_kw: uf_mod.SubscriptionAvailability(
+                available=True, model_name=m
+            ),
+        ),
+    )
+
+
 @pytest.mark.asyncio
-async def test_subscription_chain_falls_back_after_timeout_and_resends_every_candidate(monkeypatch):
-    calls = _patch_complete(monkeypatch, lambda m: _timeout(m) if m == SUB else _ok(m))
+async def test_subscription_chain_falls_back_after_quota_trigger_and_resends_every_candidate(monkeypatch):
+    _patch_whitelisted_sub_fb(monkeypatch, SUB_FB)
+    calls = _patch_complete(monkeypatch, lambda m: _quota_limit(m) if m == SUB else _ok(m))
     res = await assist_json("audit.label_figures", "x", {}, SCHEMA, user_id="u1", model=SUB, fallback_models=[SUB_FB])
     assert res.ok and [c["request_model"] for c in calls] == [SUB, SUB_FB]
     # Both the primary and the fallback may be re-sent after an indeterminate call.
@@ -66,7 +110,8 @@ async def test_cash_model_keeps_the_double_charge_guard(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_second_run_resends_the_fallback_too(monkeypatch):
-    calls = _patch_complete(monkeypatch, lambda m: _timeout(m) if m == SUB else _ok(m))
+    _patch_whitelisted_sub_fb(monkeypatch, SUB_FB)
+    calls = _patch_complete(monkeypatch, lambda m: _quota_limit(m) if m == SUB else _ok(m))
     for _ in range(2):
         await assist_json("audit.judge", "x", {"same": 1}, SCHEMA, user_id="u1", model=SUB, fallback_models=[SUB_FB])
     fb_calls = [c for c in calls if c["request_model"] == SUB_FB]
@@ -75,7 +120,8 @@ async def test_second_run_resends_the_fallback_too(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_deadline_reaches_every_call(monkeypatch):
-    calls = _patch_complete(monkeypatch, lambda m: _timeout(m) if m == SUB else _ok(m))
+    _patch_whitelisted_sub_fb(monkeypatch, SUB_FB)
+    calls = _patch_complete(monkeypatch, lambda m: _quota_limit(m) if m == SUB else _ok(m))
     deadline = time.monotonic() + 30.0
     await assist_json(
         "audit.judge", "x", {}, SCHEMA, user_id="u1", model=SUB, fallback_models=[SUB_FB], deadline=deadline

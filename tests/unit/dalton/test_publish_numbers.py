@@ -603,6 +603,17 @@ async def test_p0j_j2_assist_fallback_unified_and_role_policy_family_check(
         enforce_role_policy_on_startup,
     )
 
+    from src.dalton.llm import unattended_fallback as uf_mod
+
+    # This test covers the generic (no subscription whitelist) fallback path with a cash
+    # fallback model; pin both instead of relying on the shipped dalton.yaml defaults.
+    monkeypatch.setattr(
+        uf_mod,
+        "is_subscription_whitelist_active",
+        create_autospec(uf_mod.is_subscription_whitelist_active, return_value=False),
+    )
+    monkeypatch.setenv("DALTON_ASSIST_FALLBACK_MODEL", "deepseek-flash")
+
     mock_complete = create_autospec(dalton_complete)
     calls: list[str] = []
 

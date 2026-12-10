@@ -530,20 +530,18 @@ async def resolve_automation_turn_llm_config(
         format_channel_quota_fallback_notice,
         format_unattended_quota_notice,
         inspect_subscription_availability,
+        is_subscription_whitelist_active,
         is_terminal_auth_http_error,
         resolve_unattended_fallback_chain,
         route_fingerprint_to_dict,
     )
-    from src.dalton.settings import (
-        is_unattended_cash_fallback_enabled,
-        is_unattended_quota_fallback_enabled,
-    )
+    from src.dalton.settings import is_unattended_cash_fallback_enabled
 
     is_channel_chat = bool(channel_platform)
     unattended_cash_on = (not is_channel_chat) and is_unattended_cash_fallback_enabled()
     unattended_on = (
         is_channel_chat
-        or is_unattended_quota_fallback_enabled()
+        or is_subscription_whitelist_active()
         or unattended_cash_on
     )
     eff_payer_id = (
@@ -710,7 +708,7 @@ async def resolve_automation_turn_llm_config(
         )
         return cfg, rec
 
-    # Pre-dispatch structured cooldown check when unattended or channel quota fallback is enabled.
+    # Pre-dispatch structured cooldown check when the $0 whitelist, cash fallback, or channel fallback is active.
     pre_prefs_cached: dict[str, Any] = {}
     probe_model_resolved: str | None = request_model
     if unattended_on:
@@ -978,17 +976,15 @@ async def resolve_ptc_turn_llm_config(
     """Resolve LLM config for ``ptc_run`` with automation or channel-chat subscription fallback."""
     ignore_custom = bool(getattr(request, "llm_model_system_only", False))
     from src.dalton.llm.unattended_fallback import (
+        is_subscription_whitelist_active,
         is_unattended_turn,
         resolve_eligible_channel_quota_fallback_platform,
     )
-    from src.dalton.settings import (
-        is_unattended_cash_fallback_enabled,
-        is_unattended_quota_fallback_enabled,
-    )
+    from src.dalton.settings import is_unattended_cash_fallback_enabled
 
     unattended_eligible = is_automation_executor_turn(request, run_metadata) or (
         (
-            is_unattended_quota_fallback_enabled()
+            is_subscription_whitelist_active()
             or is_unattended_cash_fallback_enabled()
         )
         and is_unattended_turn(request, run_metadata=run_metadata)

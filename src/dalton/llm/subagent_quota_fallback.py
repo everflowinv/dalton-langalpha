@@ -29,13 +29,10 @@ logger = structlog.get_logger(__name__)
 # ``rate_limited`` throttling and subscription entitlement ``plan_excludes``
 # are intentionally excluded unless unattended cash fallback is explicitly
 # enabled on a confirmed unattended turn.
-QUOTA_FALLBACK_REASONS: frozenset[str] = frozenset(
-    {
-        "out_of_credit",
-        "quota_exceeded",
-        "plan_limit",
-    }
-)
+QUOTA_FALLBACK_REASONS: frozenset[str] = QUOTA_OR_AUTH_REASONS - {
+    "plan_excludes",
+    "invalid_key",
+}
 
 
 def _is_unattended_cash_active(unattended_turn: bool = False) -> bool:

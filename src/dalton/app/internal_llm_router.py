@@ -207,21 +207,6 @@ async def internal_llm_complete(
         is_verified_system_subscription_model,
         resolve_unattended_fallback_chain,
     )
-    from src.dalton.settings import is_unattended_quota_fallback_enabled
-
-    unattended_on = is_unattended_quota_fallback_enabled()
-    if not unattended_on:
-        result = await dalton_complete(
-            user_id=primary_admin_id,
-            system_prompt=payload.system_prompt,
-            user_prompt=payload.user_prompt,
-            model=requested_model,
-            response_schema=schema_model,
-            slot="background",
-            purpose=payload.purpose,
-            timeout_s=payload.timeout_s,
-        )
-        return _build_complete_response(result, fallback_model=requested_model)
 
     configured_order = [m for m in get_admin_subscription_whitelist() if m in allowed_models]
     for m in sorted(allowed_models):

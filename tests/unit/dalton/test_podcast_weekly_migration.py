@@ -421,10 +421,50 @@ def test_internal_llm_complete_auth_whitelist_forward_and_failure(
             "gpt-6.2-sol-oauth",
             "grok-4.7-oauth",
             "muse-ember-1.1-oauth",
+            "muse-spark-1.3-oauth",
         }
     )
 
     # Normal call forwards args to dalton_complete (create_autospec)
+    from src.dalton.app import internal_llm_router as ilr_mod
+    from src.dalton.llm import complete as complete_mod
+    from src.dalton.llm import unattended_fallback as uf_mod
+
+    async def _fake_claim_journal(**kwargs: Any) -> tuple[str, Any, complete_mod.ClaimedCompletionJournal]:
+        return (
+            "claimed",
+            None,
+            complete_mod.ClaimedCompletionJournal(
+                invocation_id="inv-test-1",
+                request_hash="hash-test-1",
+                scope_ref="scope-test-1",
+                attempt=1,
+                requested_model=str(kwargs["requested_model"]),
+                claimed_row={},
+                user_id=str(kwargs["user_id"]),
+            ),
+        )
+
+    monkeypatch.setattr(
+        ilr_mod,
+        "claim_completion_journal",
+        create_autospec(complete_mod.claim_completion_journal, side_effect=_fake_claim_journal),
+    )
+    monkeypatch.setattr(
+        ilr_mod,
+        "finalize_claimed_completion_journal",
+        create_autospec(complete_mod.finalize_claimed_completion_journal, return_value=None),
+    )
+    monkeypatch.setattr(
+        uf_mod,
+        "inspect_subscription_availability",
+        create_autospec(
+            uf_mod.inspect_subscription_availability,
+            side_effect=lambda _u, m, **_kw: uf_mod.SubscriptionAvailability(
+                available=True, model_name=m
+            ),
+        ),
+    )
     mock_complete = create_autospec(
         dalton_complete,
         return_value=DaltonCompleteResult(

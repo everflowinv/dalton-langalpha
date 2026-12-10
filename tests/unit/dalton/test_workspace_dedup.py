@@ -103,7 +103,8 @@ def _enable_team_mode(
     )
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
     monkeypatch.setattr(dalton_settings_mod, "HOST_MODE", "oss")
-    monkeypatch.delenv("DALTON_ASSIST_FALLBACK_MODEL", raising=False)
+    # Pin the deployment fallback model so these tests do not track the shipped dalton.yaml value.
+    monkeypatch.setenv("DALTON_ASSIST_FALLBACK_MODEL", "deepseek-flash")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase" if supabase_auth else "none")
     monkeypatch.setenv(
         "DALTON_ALLOWED_EMAILS",

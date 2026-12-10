@@ -1347,7 +1347,6 @@ async def test_antigravity_403_marks_shared_holder_row_and_next_automation_switc
     async def _fail_403(_req: Any) -> ModelResponse:
         raise ban_exc
 
-    monkeypatch.setenv("DALTON_UNATTENDED_QUOTA_FALLBACK_ENABLED", "1")
     monkeypatch.delenv("DALTON_UNATTENDED_CASH_FALLBACK_ENABLED", raising=False)
 
     sub_map = {
