@@ -210,7 +210,7 @@ def _fake_db(monkeypatch: pytest.MonkeyPatch, rows: dict[str, dict[str, Any]], t
     async def _fetch(conn: Any, user_id: str) -> dict[str, Any] | None:
         return rows.get(user_id)
 
-    async def _upsert(user_id, daily_cap_usd, default_task_cap_usd, timezone_str, unattended_cash_daily_cap_usd=budget_service._UNSET):
+    async def _upsert(user_id, daily_cap_usd, default_task_cap_usd, unattended_cash_daily_cap_usd=budget_service._UNSET):
         # Same contract as the SQL: unsent fields keep the saved value (NULL on a new row).
         row = rows.setdefault(
             user_id,

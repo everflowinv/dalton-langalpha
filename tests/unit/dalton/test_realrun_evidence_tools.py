@@ -1087,7 +1087,7 @@ def test_check_env_oauth_provenance_budget_restore_and_g6_markdown(monkeypatch: 
         http_conf_fail,
         user_id="realrun-pm-a",
         was_configured=True,
-        prior_budget={"daily_cap_usd": 12.0, "default_task_cap_usd": 3.0, "timezone": "Asia/Shanghai"},
+        prior_budget={"daily_cap_usd": 12.0, "default_task_cap_usd": 3.0},
         dsn="postgresql://x",
     )
     assert err_conf_fail == "budget_restore_put_http_500"

@@ -49,7 +49,7 @@ from src.dalton.database import company_automations as company_auto_db
 from src.dalton.notify import dispatch as notify_dispatch
 from src.dalton.services import company_automations as company_auto_svc
 from src.dalton.services import company_task_read
-from src.dalton.settings import DaltonBudgetDefaults, get_dalton_settings
+from src.dalton.settings import DaltonBudgetDefaults
 from src.server.app import automations as automations_app
 from src.server.auth import jwt_bearer, oauth_resource, pats, ws_auth
 from src.server.database import automation as auto_db
@@ -286,7 +286,6 @@ def test_company_budget_seed_reads_config_without_hardcoding() -> None:
     assert seed is not None
     assert seed.daily_cap_usd == Decimal("37.5")
     assert seed.default_task_cap_usd == Decimal("4.25")
-    assert seed.timezone == get_dalton_settings().timezone
 
     # Unset default_daily_cap_usd leaves DB unseeded so resolve_user_budget_config fails closed.
     none_cfg = DaltonBudgetDefaults(
@@ -328,7 +327,6 @@ async def test_ensure_company_identity_idempotent_and_unconfigured_fail_closed(
         COMPANY_SYSTEM_USER_ID,
         Decimal("42.0"),
         Decimal("6.0"),
-        get_dalton_settings().timezone,
     )
 
     # Second call with rowcount=0 (already present) reports no overwrite.

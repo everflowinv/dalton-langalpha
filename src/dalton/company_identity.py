@@ -6,7 +6,6 @@ import logging
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
@@ -27,9 +26,9 @@ ON CONFLICT (user_id) DO NOTHING
 
 _SEED_COMPANY_BUDGET_SQL = """
 INSERT INTO dalton_budget_config (
-    user_id, daily_cap_usd, default_task_cap_usd, timezone, updated_at
+    user_id, daily_cap_usd, default_task_cap_usd, updated_at
 )
-VALUES (%s, %s, %s, %s, NOW())
+VALUES (%s, %s, %s, NOW())
 ON CONFLICT (user_id) DO NOTHING
 """
 
@@ -38,7 +37,6 @@ ON CONFLICT (user_id) DO NOTHING
 class CompanyBudgetSeed:
     daily_cap_usd: Decimal
     default_task_cap_usd: Decimal | None
-    timezone: str
 
 
 def is_company_system_user(user_id: str | None) -> bool:
@@ -66,19 +64,6 @@ def reject_company_system_auth(user_id: str | None) -> None:
         )
 
 
-def _normalize_timezone(raw_tz: Any) -> str:
-    candidate = str(raw_tz or "UTC").strip() or "UTC"
-    try:
-        ZoneInfo(candidate)
-        return candidate
-    except Exception:
-        logger.warning(
-            "Invalid budget timezone %r while seeding company budget; falling back to UTC",
-            raw_tz,
-        )
-        return "UTC"
-
-
 def resolve_company_budget_seed(
     budget_settings: Any = None,
 ) -> tuple[CompanyBudgetSeed | None, bool]:
@@ -88,7 +73,7 @@ def resolve_company_budget_seed(
     - ``(CompanyBudgetSeed(...), True)`` when ``default_daily_cap_usd`` is configured and valid.
     - ``(None, True)`` when ``default_daily_cap_usd`` is ``None`` so ``resolve_user_budget_config``
       preserves its unconfigured fail-closed ``daily_cap_usd=0, configured=False`` semantics.
-    - ``(CompanyBudgetSeed(Decimal('0'), None, 'UTC'), False)`` when config loading or
+    - ``(CompanyBudgetSeed(Decimal('0'), None), False)`` when config loading or
       numeric validation fails, locking a fail-closed ``$0`` cap rather than risking open access.
     """
     try:
@@ -97,8 +82,6 @@ def resolve_company_budget_seed(
             if budget_settings is not None
             else get_dalton_settings().budget
         )
-        # The DB column is not read for the budget day; seed it with the deployment timezone.
-        tz = _normalize_timezone(get_dalton_settings().timezone)
         raw_task_cap = getattr(cfg, "default_task_cap_usd", None)
         task_cap: Decimal | None = None
         if raw_task_cap is not None:
@@ -118,7 +101,6 @@ def resolve_company_budget_seed(
             CompanyBudgetSeed(
                 daily_cap_usd=daily_cap,
                 default_task_cap_usd=task_cap,
-                timezone=tz,
             ),
             True,
         )
@@ -132,7 +114,6 @@ def resolve_company_budget_seed(
             CompanyBudgetSeed(
                 daily_cap_usd=Decimal("0"),
                 default_task_cap_usd=None,
-                timezone="UTC",
             ),
             False,
         )
@@ -172,7 +153,6 @@ def ensure_company_system_identity_sync(
                     COMPANY_SYSTEM_USER_ID,
                     seed.daily_cap_usd,
                     seed.default_task_cap_usd,
-                    seed.timezone,
                 ),
             )
             > 0
@@ -208,7 +188,6 @@ async def ensure_company_system_identity(
                         COMPANY_SYSTEM_USER_ID,
                         seed.daily_cap_usd,
                         seed.default_task_cap_usd,
-                        seed.timezone,
                     ),
                 )
                 budget_inserted = (cur.rowcount or 0) > 0
