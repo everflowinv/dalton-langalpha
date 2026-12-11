@@ -19,6 +19,12 @@ from uuid import UUID
 
 import yaml
 
+from src.dalton.channels.feishu.cards import (
+    FEISHU_CARD_MAX_BYTES,
+    FEISHU_CARD_MAX_ELEMENTS,
+    FEISHU_CARD_TABLE_LIMIT,
+    _GATEWAY_IMG_KEY_PROBE,
+)
 from src.dalton.data_jobs.manifest import (
     DataTaskManifestEntry,
     OutboxContractDecl,
@@ -34,13 +40,6 @@ from src.dalton.data_jobs.safe_fs import (
 
 MAX_NOTIFICATION_ARTIFACT_BYTES = 20 * 1024 * 1024  # 20 MiB hard ceiling
 
-# Keep synchronized with FEISHU_CARD_MAX_BYTES / FEISHU_CARD_MAX_ELEMENTS /
-# FEISHU_CARD_TABLE_LIMIT in integrations/dalton-channel-gateway/src/channels/feishu/format.ts
-FEISHU_CARD_MAX_BYTES = 30_720
-FEISHU_CARD_MAX_ELEMENTS = 200
-FEISHU_CARD_TABLE_LIMIT = 5
-# Conservative upper bound for Feishu's uploaded image_key (img_v3_... ~44-52 chars)
-_GATEWAY_IMG_KEY_PROBE = "img_v3_" + ("x" * 57)
 
 ARTIFACT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")

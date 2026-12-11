@@ -22,13 +22,11 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 
 from src.dalton.access_tiers import is_internal_or_admin
-from src.dalton.data_jobs.notification_payloads import (
-    DataTaskNotificationError,
-    is_feishu_card_within_envelope,
-    split_feishu_card_to_chunks,
-)
 from src.dalton.database.ai_finance import PROFILE, authorize_ai_finance_execution
-from src.dalton.database.automation_reports import automation_report_content_sha256
+from src.dalton.database.automation_reports import (
+    automation_report_content_sha256,
+    report_card_sender,
+)
 from src.dalton.settings import (
     get_ai_finance_owner_user_id,
     resolve_fund_automation_internal_target,
@@ -379,6 +377,14 @@ def _accept_host(
     }, None
 
 
+class _CardSplitError(ValueError):
+    """Raised when the report card sender is missing or cannot split an oversized card."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 def _cards_to_submit(saved: Mapping[str, Any]) -> list[dict[str, Any]]:
     raw_cards = saved.get("cards")
     cards = (
@@ -386,11 +392,17 @@ def _cards_to_submit(saved: Mapping[str, Any]) -> list[dict[str, Any]]:
         if isinstance(raw_cards, list) and raw_cards
         else [dict(saved["card"])]
     )
-    if all(is_feishu_card_within_envelope(c) for c in cards):
+    sender = report_card_sender()
+    if sender is None:
+        raise _CardSplitError("card_limit_exceeded")
+    if all(sender.fits_one_message(c) for c in cards):
         return cards
     split_cards: list[dict[str, Any]] = []
     for c in cards:
-        split_cards.extend(split_feishu_card_to_chunks(c))
+        chunks, err = sender.split_card(c)
+        if err:
+            raise _CardSplitError(err)
+        split_cards.extend(chunks)
     return split_cards
 
 
@@ -410,7 +422,7 @@ def _official_hash(cards_or_card: Mapping[str, Any] | Sequence[Mapping[str, Any]
 async def _finish(action: str, config: RunnableConfig, saved: Mapping[str, Any]) -> str:
     try:
         submit_cards = _cards_to_submit(saved)
-    except DataTaskNotificationError as exc:
+    except _CardSplitError as exc:
         return _model(
             action,
             saved,

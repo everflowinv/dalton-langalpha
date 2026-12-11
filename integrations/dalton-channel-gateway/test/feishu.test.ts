@@ -6231,7 +6231,7 @@ describe("Feishu text message chunking", () => {
 });
 
 describe("Feishu card envelope constants parity with Python", () => {
-  it("matches FEISHU_CARD_MAX_BYTES and FEISHU_CARD_MAX_ELEMENTS in notification_payloads.py", async () => {
+  it("matches FEISHU_CARD_MAX_BYTES and FEISHU_CARD_MAX_ELEMENTS in channels/feishu/cards.py", async () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
     const { FEISHU_CARD_MAX_ELEMENTS } = await import(
@@ -6239,7 +6239,7 @@ describe("Feishu card envelope constants parity with Python", () => {
     );
     const pyPath = path.resolve(
       process.cwd(),
-      "../../src/dalton/data_jobs/notification_payloads.py",
+      "../../src/dalton/channels/feishu/cards.py",
     );
     const pyText = fs.readFileSync(pyPath, "utf8");
     const bytesMatch = pyText.match(

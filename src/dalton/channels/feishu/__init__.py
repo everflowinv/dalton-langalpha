@@ -18,15 +18,7 @@ from src.dalton.channels.card_sender import (
     PreparedCards,
     TargetOption,
 )
-from src.dalton.channels.feishu import membership
-from src.dalton.data_jobs.notification_payloads import (
-    DataTaskNotificationError,
-    extract_feishu_cards_body_fingerprint,
-    is_feishu_card_within_envelope,
-    split_feishu_card_to_chunks,
-)
 from src.dalton.notify.card_normalize import normalize_feishu_cards
-from src.dalton.notify.card_validate import validate_feishu_cards
 
 
 class FeishuCardSender:
@@ -43,6 +35,8 @@ class FeishuCardSender:
 
     def prepare_cards(self, cards: Sequence[Any]) -> PreparedCards:
         """Normalize Schema 2.0 cards, then validate the normalized result."""
+        from src.dalton.notify.card_validate import validate_feishu_cards
+
         normalized, warnings = normalize_feishu_cards(cards)
         errors = validate_feishu_cards(normalized, normalize=False)
         return PreparedCards(cards=normalized, warnings=warnings, errors=errors)
@@ -59,10 +53,19 @@ class FeishuCardSender:
 
     def fits_one_message(self, card: Mapping[str, Any]) -> bool:
         """Within the gateway's byte, element and table limits for one Feishu card."""
+        from src.dalton.data_jobs.notification_payloads import (
+            is_feishu_card_within_envelope,
+        )
+
         return is_feishu_card_within_envelope(card)
 
     def split_card(self, card: Mapping[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
         """Split by sections and tables into cards that each fit; ``card_limit_exceeded`` otherwise."""
+        from src.dalton.data_jobs.notification_payloads import (
+            DataTaskNotificationError,
+            split_feishu_card_to_chunks,
+        )
+
         try:
             return split_feishu_card_to_chunks(card), None
         except DataTaskNotificationError as exc:
@@ -70,6 +73,10 @@ class FeishuCardSender:
 
     def body_fingerprint(self, cards: Sequence[Mapping[str, Any]]) -> str:
         """Ignores split numbering, continuation markers and repeated table headers."""
+        from src.dalton.data_jobs.notification_payloads import (
+            extract_feishu_cards_body_fingerprint,
+        )
+
         return extract_feishu_cards_body_fingerprint(cards)
 
     def preview_lines(self, card: Mapping[str, Any]) -> list[str]:
@@ -96,6 +103,8 @@ class FeishuCardSender:
 
     async def member_identity(self, user_id: str) -> str:
         """The member's bound Feishu ``open_id``, or ``""``."""
+        from src.dalton.channels.feishu import membership  # deferred: membership imports channel_gateway
+
         return await membership.get_feishu_open_id_for_user(user_id)
 
     async def check_group_sender(
@@ -107,6 +116,8 @@ class FeishuCardSender:
                 code="feishu_not_bound",
                 message="你尚未绑定飞书账号（open_id），无法核对飞书群成员资格。",
             )
+        from src.dalton.channels.feishu import membership  # deferred: membership imports channel_gateway
+
         is_member, member_err = await membership.verify_feishu_chat_member(target.ident, identity)
         if not is_member:
             return GroupSenderDenial(
@@ -124,6 +135,8 @@ class FeishuCardSender:
         total_timeout_s: float,
     ) -> dict[str, tuple[bool, str, str | None]]:
         """``{canonical: (is_member, status_code, message)}`` for many groups at once."""
+        from src.dalton.channels.feishu import membership  # deferred: membership imports channel_gateway
+
         return await membership.check_feishu_groups_bounded(
             [(t.canonical, t.ident) for t in targets],
             identity,
