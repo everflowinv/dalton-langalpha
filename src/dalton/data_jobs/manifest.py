@@ -82,6 +82,14 @@ class MessageTargetDecl(BaseModel):
     env: str
 
 
+class OutboxContractDecl(BaseModel):
+    """Payload contract checked when building a task's delivery plan."""
+
+    format: Literal["feishu_cards", "items"]
+    item_count: int | None = Field(default=None, ge=1)
+    items_need_text_and_media: bool = False
+
+
 class DataTaskManifestEntry(BaseModel):
     """Single deterministic data task definition loaded from ``manifest.yaml``."""
 
@@ -133,6 +141,9 @@ class DataTaskManifestEntry(BaseModel):
     # (e.g. ``writeback/<name>.json``). When set, that copy also goes to Discord after
     # the main send, to the targets the snapshot lists; the gateway may fetch its files.
     discord_mirror: str | None = None
+    # Payload contract checked at delivery-plan build time (reads the deployed manifest;
+    # deploys update manifest and code together and restart the process).
+    outbox_contract: OutboxContractDecl | None = None
     enabled: bool = False
 
     @model_validator(mode="before")

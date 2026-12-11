@@ -185,6 +185,7 @@ def adjust_batch3_payload(
     workspace_dir: Path | None = None,
     config_workspace_dir: Path | None = None,
     run_artifacts_dir: Path | None = None,
+    redactor: Any | None = None,
 ) -> dict[str, Any] | _SuppressOutbox | None:
     """Return a replacement outbox, ``SUPPRESS_OUTBOX``, or None to keep ``payload``.
 
@@ -206,6 +207,7 @@ def adjust_batch3_payload(
         workspace_dir=workspace_dir,
         config_workspace_dir=config_workspace_dir if config_workspace_dir is not None else workspace_dir,
         run_artifacts_dir=run_artifacts_dir,
+        redactor=redactor,
     )
 
 

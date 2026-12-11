@@ -69,10 +69,10 @@ from src.dalton.data_jobs.manifest import (
 from src.dalton.data_jobs.notification_payloads import (
     DataTaskNotificationError,
     DataTaskNotificationPrepError,
-    T27_JOB_KEY,
-    is_t27_outbox_prepared,
+    is_feishu_cards_outbox,
     prepare_run_outbox_image_metadata,
-    prepare_t27_run_outbox,
+    safe_find_manifest_entry,
+    validate_feishu_cards_outbox,
 )
 from src.dalton.data_jobs.runner_wrapper import (
     DEFAULT_WORKSPACE_DIR,
@@ -5095,42 +5095,73 @@ async def execute_claimed_container_run(
             },
         )
     elif (
-        claimed.job_key == T27_JOB_KEY
-        and evaluation.ok
+        evaluation.ok
         and evaluation.status == "succeeded"
-        and not is_t27_outbox_prepared(outbox_payload)
+        and not is_feishu_cards_outbox(outbox_payload)
     ):
-        md_source = ""
-        if isinstance(outbox_payload, Mapping):
-            md_source = str(
-                outbox_payload.get("text")
-                or outbox_payload.get("feishu_message")
-                or ""
+        manifest_entry = safe_find_manifest_entry(claimed.job_key)
+        if (
+            manifest_entry is not None
+            and manifest_entry.outbox_contract is not None
+            and manifest_entry.outbox_contract.format == "feishu_cards"
+            and manifest_entry.message_builder
+        ):
+            from src.dalton.data_jobs.batch3_messages import (
+                SUPPRESS_OUTBOX,
+                adjust_batch3_payload,
             )
-        if not md_source.strip():
-            md_source = str(outcome.log_tail or "")
-        run_art_dir = paths.backend_run_artifacts_dir(claimed.run_id)
-        try:
-            prepared_t27 = prepare_t27_run_outbox(
-                md_source,
-                workspace_dir=paths.backend_data_root,
-                run_artifacts_dir=run_art_dir,
-            )
-            atomic_write_json(
-                run_art_dir / "outbox.json",
-                prepared_t27,
-                anchor_dir=paths.backend_data_root,
-            )
-            outbox_payload = prepared_t27
-        except (DataTaskNotificationPrepError, DataTaskNotificationError, SafeFsError) as prep_exc:
-            outbox_payload = None
-            evaluation = TaskEvaluationResult(
-                ok=False,
-                status="failed",
-                failure_reason=f"report_preparation_failed: {prep_exc}",
-                warnings=list(evaluation.warnings),
-                details={**evaluation.details, "report_prep_code": prep_exc.code},
-            )
+
+            run_art_dir = paths.backend_run_artifacts_dir(claimed.run_id)
+            try:
+                prepared_cards = adjust_batch3_payload(
+                    job_key=claimed.job_key,
+                    payload=dict(outbox_payload)
+                    if isinstance(outbox_payload, Mapping)
+                    else None,
+                    stdout_text=str(outcome.log_tail or ""),
+                    workspace_dir=paths.backend_data_root,
+                    run_artifacts_dir=run_art_dir,
+                )
+                if (
+                    prepared_cards is None
+                    or prepared_cards is SUPPRESS_OUTBOX
+                    or not isinstance(prepared_cards, Mapping)
+                    or not is_feishu_cards_outbox(prepared_cards)
+                ):
+                    raise DataTaskNotificationPrepError(
+                        f"{claimed.job_key} message_builder did not produce a valid feishu_cards outbox"
+                    )
+                prepared_dict = (
+                    prepare_run_outbox_image_metadata(
+                        prepared_cards,
+                        run_artifacts_dir=run_art_dir,
+                        job_key=claimed.job_key,
+                    )
+                    or dict(prepared_cards)
+                )
+                validate_feishu_cards_outbox(
+                    prepared_dict,
+                    run_artifacts_dir=run_art_dir,
+                )
+                atomic_write_json(
+                    run_art_dir / "outbox.json",
+                    prepared_dict,
+                    anchor_dir=paths.backend_data_root,
+                )
+                outbox_payload = prepared_dict
+            except (
+                DataTaskNotificationPrepError,
+                DataTaskNotificationError,
+                SafeFsError,
+            ) as prep_exc:
+                outbox_payload = None
+                evaluation = TaskEvaluationResult(
+                    ok=False,
+                    status="failed",
+                    failure_reason=f"report_preparation_failed: {prep_exc}",
+                    warnings=list(evaluation.warnings),
+                    details={**evaluation.details, "report_prep_code": prep_exc.code},
+                )
     if (
         evaluation.ok
         and evaluation.status == "succeeded"

@@ -96,6 +96,7 @@ def test_message_builders_declared_for_the_same_tasks() -> None:
         t.job_key: t.message_builder for t in load_data_task_manifest().tasks if t.message_builder
     }
     assert declared == {
+        "asia-leverage-crossview-daily": "asia_leverage_cards",
         "semi-rescue-alert-am": "semi_rescue",
         "semi-rescue-alert-pm": "semi_rescue",
         "semi-bottom-checklist-1030et": "plain_text",
@@ -103,10 +104,19 @@ def test_message_builders_declared_for_the_same_tasks() -> None:
         "e-watch-intraday": "announce_stdout",
         "a-share-bottom-volume-watch": "announce_stdout",
     }
-    assert set(MESSAGE_BUILDERS) == {"plain_text", "announce_stdout", "fde_weekly", "semi_rescue"}
+    assert set(MESSAGE_BUILDERS) == {
+        "plain_text",
+        "announce_stdout",
+        "asia_leverage_cards",
+        "fde_weekly",
+        "semi_rescue",
+    }
     assert set(DELIVERY_WRITEBACKS) == {"etf_discord_mirror", "semi_rescue_alert"}
     # The Everflow builders and writeback come from the deployment's builders.py.
-    assert {MESSAGE_BUILDERS[n].__module__ for n in ("fde_weekly", "semi_rescue")} == {DEPLOYMENT_BUILDERS.__name__}
+    assert {
+        MESSAGE_BUILDERS[n].__module__
+        for n in ("asia_leverage_cards", "fde_weekly", "semi_rescue")
+    } == {DEPLOYMENT_BUILDERS.__name__}
     assert {
         fn.__module__ for fn in DELIVERY_WRITEBACKS["semi_rescue_alert"]
     } == {DEPLOYMENT_BUILDERS.__name__}

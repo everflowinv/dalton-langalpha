@@ -353,6 +353,10 @@ tasks:
     secret_names: []
     freeze_paths: []
     notify_enabled: false
+    outbox_contract:
+      format: "items"
+      item_count: 2
+      items_need_text_and_media: true
     enabled: false
 
   - task_code: "T27"
@@ -375,6 +379,9 @@ tasks:
     freeze_paths: []
     notify_enabled: false
     payload_source: "stdout_markdown"
+    message_builder: "asia_leverage_cards"
+    outbox_contract:
+      format: "feishu_cards"
     enabled: false
 
   - task_code: "T28"

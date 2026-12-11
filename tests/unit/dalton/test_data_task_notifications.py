@@ -27,17 +27,19 @@ import psycopg
 import pytest
 
 from src.dalton.app.router import router as dalton_router
+from src.dalton.data_jobs.batch3_messages import (
+    SUPPRESS_OUTBOX,
+    adjust_batch3_payload,
+    load_deployment_builders,
+)
 from src.dalton.data_jobs.container_runner import build_path_map
 from src.dalton.data_jobs.notification_payloads import (
     DataTaskArtifactError,
     DataTaskArtifactNotFoundError,
     DataTaskNotificationError,
     DataTaskNotificationPrepError,
-    T26_JOB_KEY,
-    T27_JOB_KEY,
     _safe_read_contained_regular_file,
     build_data_task_delivery_plan,
-    prepare_t27_run_outbox,
     read_validated_run_artifact,
 )
 from src.dalton.data_jobs.runner_wrapper import (
@@ -57,6 +59,8 @@ from src.dalton.settings import get_dalton_channel_gateway_url
 from tests.fakes.notify_sender import post_notify_spec
 
 SERVICE_TOKEN = "t" * 40
+T26_JOB_KEY = "us-topbottom-dm-v23"
+T27_JOB_KEY = "asia-leverage-crossview-daily"
 
 
 def _make_synthetic_png(tag: bytes) -> bytes:
@@ -140,7 +144,9 @@ def test_call_site_signatures_bind_cleanly() -> None:
         raw_outbox={},
         run_artifacts_dir=Path("/tmp"),
     )
-    inspect.signature(prepare_t27_run_outbox).bind(
+    deployment_builders = load_deployment_builders()
+    assert deployment_builders is not None
+    inspect.signature(deployment_builders.prepare_t27_run_outbox).bind(
         "# Title",
         workspace_dir=Path("/tmp"),
         run_artifacts_dir=Path("/tmp"),
@@ -430,9 +436,11 @@ async def test_t27_card2_rendering_four_chart_snapshot_immutability_and_missing_
 
     # Local Markdown image link syntax is explicitly rejected
     _write_synthetic_t27_charts(ws_dir)
+    deployment_builders = load_deployment_builders()
+    assert deployment_builders is not None
     md_local_link = md_text + "\n![bad](/tmp/local.png)"
     with pytest.raises(DataTaskNotificationPrepError, match="Local Markdown image links"):
-        prepare_t27_run_outbox(
+        deployment_builders.prepare_t27_run_outbox(
             md_local_link,
             workspace_dir=ws_dir,
             run_artifacts_dir=ws_dir / ".dalton-runs" / str(uuid4()),
@@ -6025,4 +6033,986 @@ async def test_discord_channel_lookup_reads_from_discord_bot_credential_group(
         reset_active_snapshot_for_test()
 
 
+def test_outbox_contract_items_enforced_from_manifest_and_skipped_when_undeclared(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Outbox contract ``format: items`` enforces item count and text/media metadata for declared jobs only."""
+    from src.dalton.data_jobs import manifest as manifest_mod
 
+    base_entry = manifest_mod.load_data_task_manifest().tasks[0]
+    declared_job = "custom-items-contract"
+    undeclared_job = "custom-plain-items-job"
+    fake_manifest = manifest_mod.DataTaskManifest(
+        tasks=[
+            base_entry.model_copy(
+                update={
+                    "task_code": "T901",
+                    "job_key": declared_job,
+                    "outbox_contract": manifest_mod.OutboxContractDecl(
+                        format="items",
+                        item_count=2,
+                        items_need_text_and_media=True,
+                    ),
+                }
+            ),
+            base_entry.model_copy(
+                update={
+                    "task_code": "T902",
+                    "job_key": undeclared_job,
+                    "outbox_contract": None,
+                }
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        manifest_mod,
+        "load_data_task_manifest",
+        create_autospec(
+            manifest_mod.load_data_task_manifest, return_value=fake_manifest
+        ),
+    )
+
+    run_id = str(uuid4())
+    run_dir = tmp_path / ".dalton-runs" / run_id
+    (run_dir / "attachments").mkdir(parents=True)
+    chart0 = _make_synthetic_png(b"CONTRACT-CHART-0")
+    chart1 = _make_synthetic_png(b"CONTRACT-CHART-1")
+    (run_dir / "attachments" / "0.png").write_bytes(chart0)
+    (run_dir / "attachments" / "1.png").write_bytes(chart1)
+
+    valid_item0 = {
+        "index": 0,
+        "text": "Item 0 summary",
+        "media": "attachments/0.png",
+        "chart_bytes": len(chart0),
+        "chart_sha256": hashlib.sha256(chart0).hexdigest(),
+    }
+    valid_item1 = {
+        "index": 1,
+        "text": "Item 1 summary",
+        "media": "attachments/1.png",
+        "chart_bytes": len(chart1),
+        "chart_sha256": hashlib.sha256(chart1).hexdigest(),
+    }
+
+    # 1. Missing one item -> DataTaskNotificationError citing job_key (not "T26")
+    with pytest.raises(DataTaskNotificationError) as exc_count:
+        build_data_task_delivery_plan(
+            run_id=run_id,
+            job_key=declared_job,
+            raw_outbox={"items": [valid_item0]},
+            run_artifacts_dir=run_dir,
+        )
+    assert declared_job in str(exc_count.value)
+    assert "requires exactly 2" in str(exc_count.value)
+    assert "T26" not in str(exc_count.value)
+
+    # 2. Empty text -> DataTaskNotificationError
+    with pytest.raises(DataTaskNotificationError) as exc_text:
+        build_data_task_delivery_plan(
+            run_id=run_id,
+            job_key=declared_job,
+            raw_outbox={"items": [{**valid_item0, "text": "   "}, valid_item1]},
+            run_artifacts_dir=run_dir,
+        )
+    assert declared_job in str(exc_text.value)
+    assert "T26" not in str(exc_text.value)
+
+    # 3. Missing media -> DataTaskArtifactError
+    no_media_item1 = {"index": 1, "text": "Item 1 without chart"}
+    with pytest.raises(DataTaskArtifactError) as exc_media:
+        build_data_task_delivery_plan(
+            run_id=run_id,
+            job_key=declared_job,
+            raw_outbox={"items": [valid_item0, no_media_item1]},
+            run_artifacts_dir=run_dir,
+        )
+    assert declared_job in str(exc_media.value)
+    assert "T26" not in str(exc_media.value)
+
+    # 4. Missing chart_sha256 -> DataTaskArtifactError
+    no_sha_item1 = {k: v for k, v in valid_item1.items() if k != "chart_sha256"}
+    with pytest.raises(DataTaskArtifactError) as exc_sha:
+        build_data_task_delivery_plan(
+            run_id=run_id,
+            job_key=declared_job,
+            raw_outbox={"items": [valid_item0, no_sha_item1]},
+            run_artifacts_dir=run_dir,
+        )
+    assert declared_job in str(exc_sha.value)
+    assert "chart_sha256" in str(exc_sha.value)
+    assert "T26" not in str(exc_sha.value)
+
+    # 5. Missing chart_bytes -> DataTaskArtifactError
+    no_bytes_item1 = {k: v for k, v in valid_item1.items() if k != "chart_bytes"}
+    with pytest.raises(DataTaskArtifactError) as exc_bytes:
+        build_data_task_delivery_plan(
+            run_id=run_id,
+            job_key=declared_job,
+            raw_outbox={"items": [valid_item0, no_bytes_item1]},
+            run_artifacts_dir=run_dir,
+        )
+    assert declared_job in str(exc_bytes.value)
+    assert "chart_bytes" in str(exc_bytes.value)
+    assert "T26" not in str(exc_bytes.value)
+
+    # 6. Undeclared job passes with the same single text-only items payload
+    undeclared_plan = build_data_task_delivery_plan(
+        run_id=run_id,
+        job_key=undeclared_job,
+        raw_outbox={"items": [{"index": 0, "text": "Only one text item"}]},
+        run_artifacts_dir=run_dir,
+    )
+    assert len(undeclared_plan.items) == 1
+    assert undeclared_plan.items[0].kind == "text"
+    assert undeclared_plan.items[0].text == "Only one text item"
+
+
+def test_outbox_contract_feishu_cards_rejects_plain_text_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tasks declaring ``outbox_contract.format == 'feishu_cards'`` reject plain-text outboxes."""
+    from src.dalton.data_jobs import manifest as manifest_mod
+
+    run_id = str(uuid4())
+    run_dir = tmp_path / ".dalton-runs" / run_id
+    run_dir.mkdir(parents=True)
+
+    # Deployed manifest T27 rejects plain-text outbox
+    with pytest.raises(DataTaskNotificationPrepError) as exc_t27:
+        build_data_task_delivery_plan(
+            run_id=run_id,
+            job_key=T27_JOB_KEY,
+            raw_outbox={"text": "unprepared markdown summary"},
+            run_artifacts_dir=run_dir,
+        )
+    assert T27_JOB_KEY in str(exc_t27.value)
+
+    # Custom manifest task declaring format=feishu_cards rejects plain text; undeclared task accepts it
+    base_entry = manifest_mod.load_data_task_manifest().tasks[0]
+    cards_job = "custom-feishu-cards-job"
+    plain_job = "custom-unconstrained-job"
+    fake_manifest = manifest_mod.DataTaskManifest(
+        tasks=[
+            base_entry.model_copy(
+                update={
+                    "task_code": "T903",
+                    "job_key": cards_job,
+                    "outbox_contract": manifest_mod.OutboxContractDecl(
+                        format="feishu_cards"
+                    ),
+                }
+            ),
+            base_entry.model_copy(
+                update={
+                    "task_code": "T904",
+                    "job_key": plain_job,
+                    "outbox_contract": None,
+                }
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        manifest_mod,
+        "load_data_task_manifest",
+        create_autospec(
+            manifest_mod.load_data_task_manifest, return_value=fake_manifest
+        ),
+    )
+
+    with pytest.raises(DataTaskNotificationPrepError) as exc_custom:
+        build_data_task_delivery_plan(
+            run_id=run_id,
+            job_key=cards_job,
+            raw_outbox={"text": "plain text without feishu_cards"},
+            run_artifacts_dir=run_dir,
+        )
+    assert cards_job in str(exc_custom.value)
+
+    plain_plan = build_data_task_delivery_plan(
+        run_id=run_id,
+        job_key=plain_job,
+        raw_outbox={"text": "plain text without feishu_cards"},
+        run_artifacts_dir=run_dir,
+    )
+    assert len(plain_plan.items) == 1
+    assert plain_plan.items[0].kind == "text"
+    assert plain_plan.items[0].text == "plain text without feishu_cards"
+
+
+def test_legacy_t26_text_only_and_card_only_outboxes_still_build_delivery_plan(
+    tmp_path: Path,
+) -> None:
+    """Legacy T26 outboxes with only ``text`` or ``card`` still take the generic branch unchanged."""
+    run_id = str(uuid4())
+    run_dir = tmp_path / ".dalton-runs" / run_id
+    run_dir.mkdir(parents=True)
+
+    text_plan = build_data_task_delivery_plan(
+        run_id=run_id,
+        job_key=T26_JOB_KEY,
+        raw_outbox={"text": "Legacy T26 plain-text digest"},
+        run_artifacts_dir=run_dir,
+    )
+    assert len(text_plan.items) == 1
+    assert text_plan.items[0].kind == "text"
+    assert text_plan.items[0].text == "Legacy T26 plain-text digest"
+
+    card_plan = build_data_task_delivery_plan(
+        run_id=run_id,
+        job_key=T26_JOB_KEY,
+        raw_outbox={
+            "card": {
+                "schema": "2.0",
+                "body": {
+                    "elements": [{"tag": "markdown", "content": "Legacy T26 card"}]
+                },
+            }
+        },
+        run_artifacts_dir=run_dir,
+    )
+    assert len(card_plan.items) == 1
+    assert card_plan.items[0].kind == "feishu_card"
+
+
+def test_read_validated_run_artifact_unaffected_for_existing_artifacts(
+    tmp_path: Path,
+) -> None:
+    """Reading already-persisted run artifacts via ``read_validated_run_artifact`` continues to work."""
+    # Existing T26 items artifacts
+    t26_run_id = str(uuid4())
+    t26_run_dir = tmp_path / ".dalton-runs" / t26_run_id
+    (t26_run_dir / "attachments").mkdir(parents=True)
+    chart0 = _make_synthetic_png(b"EXISTING-T26-0")
+    chart1 = _make_synthetic_png(b"EXISTING-T26-1")
+    (t26_run_dir / "attachments" / "0.png").write_bytes(chart0)
+    (t26_run_dir / "attachments" / "1.png").write_bytes(chart1)
+
+    t26_plan = build_data_task_delivery_plan(
+        run_id=t26_run_id,
+        job_key=T26_JOB_KEY,
+        raw_outbox={
+            "items": [
+                {
+                    "index": 0,
+                    "text": "Existing bottom",
+                    "media": "attachments/0.png",
+                    "chart_bytes": len(chart0),
+                    "chart_sha256": hashlib.sha256(chart0).hexdigest(),
+                },
+                {
+                    "index": 1,
+                    "text": "Existing top",
+                    "media": "attachments/1.png",
+                    "chart_bytes": len(chart1),
+                    "chart_sha256": hashlib.sha256(chart1).hexdigest(),
+                },
+            ]
+        },
+        run_artifacts_dir=t26_run_dir,
+    )
+    art0 = read_validated_run_artifact(
+        run_id=t26_run_id,
+        artifact_id="item0-media0",
+        plan=t26_plan,
+        run_artifacts_dir=t26_run_dir,
+    )
+    art1 = read_validated_run_artifact(
+        run_id=t26_run_id,
+        artifact_id="item1-media0",
+        plan=t26_plan,
+        run_artifacts_dir=t26_run_dir,
+    )
+    assert art0.content == chart0
+    assert art0.sha256 == hashlib.sha256(chart0).hexdigest()
+    assert art1.content == chart1
+    assert art1.sha256 == hashlib.sha256(chart1).hexdigest()
+
+    # Existing T27 feishu_cards snapshot artifact
+    t27_run_id = str(uuid4())
+    t27_run_dir = tmp_path / ".dalton-runs" / t27_run_id
+    (t27_run_dir / "images").mkdir(parents=True)
+    t27_chart = _make_synthetic_png(b"EXISTING-T27-CN")
+    (t27_run_dir / "images" / "t27_0_cn_latest.png").write_bytes(t27_chart)
+
+    t27_plan = build_data_task_delivery_plan(
+        run_id=t27_run_id,
+        job_key=T27_JOB_KEY,
+        raw_outbox={
+            "feishu_cards": [
+                {
+                    "card": {
+                        "schema": "2.0",
+                        "body": {
+                            "elements": [
+                                {"tag": "__img__", "path": "images/t27_0_cn_latest.png"}
+                            ]
+                        },
+                    },
+                    "images": [
+                        {
+                            "placeholder": "images/t27_0_cn_latest.png",
+                            "path": "images/t27_0_cn_latest.png",
+                            "filename": "cn_latest.png",
+                            "size_bytes": len(t27_chart),
+                            "sha256": hashlib.sha256(t27_chart).hexdigest(),
+                        }
+                    ],
+                }
+            ]
+        },
+        run_artifacts_dir=t27_run_dir,
+    )
+    t27_art = read_validated_run_artifact(
+        run_id=t27_run_id,
+        artifact_id="card0-img0",
+        plan=t27_plan,
+        run_artifacts_dir=t27_run_dir,
+    )
+    assert t27_art.content == t27_chart
+    assert t27_art.sha256 == hashlib.sha256(t27_chart).hexdigest()
+
+
+def test_t27_plugin_builder_validation_and_byte_parity(tmp_path: Path) -> None:
+    """Plugin builder enforces 4-chart order, URL marker, and path traversal checks with byte-exact outbox."""
+    ws_dir = tmp_path / "openclaw-data"
+    _write_synthetic_t27_charts(ws_dir)
+    md_text = _make_synthetic_t27_markdown()
+    secret_val = "SK-SYNTHETIC-SECRET-TOKEN-999"
+    md_with_secret = md_text + f"\n- 调试备注：{secret_val}"
+
+    # Byte-exact parity with pre-refactor persist_redacted_outbox output for the fixed synthetic input
+    outbox_path = ws_dir / ".dalton-runs" / "run-fixed" / "outbox.json"
+    persist_redacted_outbox(
+        outbox_path=outbox_path,
+        redactor=SecretRedactor([secret_val]),
+        job_key=T27_JOB_KEY,
+        stdout_text=md_with_secret,
+        workspace_dir=ws_dir,
+    )
+    raw_bytes = outbox_path.read_bytes()
+    assert len(raw_bytes) == 4232
+    assert (
+        hashlib.sha256(raw_bytes).hexdigest()
+        == "075a0163c22f9ba0f8bcfb078bf16654bec7482367d7fe3d6bf94ea786da25b4"
+    )
+
+    run_dir = ws_dir / ".dalton-runs" / str(uuid4())
+
+    # Out-of-order market sections rejected through plugin builder
+    swapped_md = md_text.replace("中国A股", "TMP_KR_HEADING").replace("韩国", "中国A股").replace("TMP_KR_HEADING", "韩国")
+    with pytest.raises(DataTaskNotificationPrepError, match="market order"):
+        adjust_batch3_payload(
+            job_key=T27_JOB_KEY,
+            payload={"text": swapped_md},
+            stdout_text="",
+            workspace_dir=ws_dir,
+            run_artifacts_dir=run_dir,
+        )
+
+    # URL IMG: marker rejected
+    url_md = md_text.replace(
+        "IMG:/Users/everflow/.openclaw/workspace/temp/asia-leverage-crossview/charts/cn_latest.png",
+        "IMG:https://evil.example/cn_latest.png",
+    )
+    with pytest.raises(DataTaskNotificationPrepError) as url_exc:
+        adjust_batch3_payload(
+            job_key=T27_JOB_KEY,
+            payload={"text": url_md},
+            stdout_text="",
+            workspace_dir=ws_dir,
+            run_artifacts_dir=run_dir,
+        )
+    assert url_exc.value.code == "url_rejected"
+
+    # Absolute path outside workspace and relative '..' traversal rejected
+    for bad_marker in ("IMG:/etc/cn_latest.png", "IMG:../outside/cn_latest.png"):
+        escape_md = md_text.replace(
+            "IMG:/Users/everflow/.openclaw/workspace/temp/asia-leverage-crossview/charts/cn_latest.png",
+            bad_marker,
+        )
+        with pytest.raises((DataTaskNotificationPrepError, DataTaskArtifactError)) as esc_exc:
+            adjust_batch3_payload(
+                job_key=T27_JOB_KEY,
+                payload={"text": escape_md},
+                stdout_text="",
+                workspace_dir=ws_dir,
+                run_artifacts_dir=run_dir,
+            )
+        assert esc_exc.value.code == "path_traversal"
+
+
+@pytest.mark.asyncio
+async def test_scheduler_backend_prep_uses_message_builder_when_wrapper_left_plain_outbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Backend supplemental prep runs ``adjust_batch3_payload`` for any task declaring feishu_cards + message_builder."""
+    from datetime import datetime, timezone
+
+    from src.dalton.data_jobs import manifest as manifest_mod
+    from src.dalton.data_jobs import scheduler as sched_mod
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        DataTaskDockerClient,
+    )
+
+    custom_job_key = "custom-asia-cards-task"
+    base_entry = manifest_mod.load_data_task_manifest().by_job_key()[T27_JOB_KEY]
+    custom_manifest = manifest_mod.DataTaskManifest(
+        tasks=[
+            base_entry.model_copy(
+                update={
+                    "task_code": "T927",
+                    "job_key": custom_job_key,
+                    "message_builder": "asia_leverage_cards",
+                    "outbox_contract": manifest_mod.OutboxContractDecl(format="feishu_cards"),
+                }
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        manifest_mod,
+        "load_data_task_manifest",
+        create_autospec(manifest_mod.load_data_task_manifest, return_value=custom_manifest),
+    )
+
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    _write_synthetic_t27_charts(path_map.backend_data_root)
+
+    run_id = str(uuid4())
+    run_dir = path_map.backend_run_artifacts_dir(run_id)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    # Wrapper wrote a plain-text outbox without rendering cards; log_tail has stale/unusable text
+    # so outbox["text"] must take precedence over outcome.log_tail.
+    (run_dir / "outbox.json").write_text(
+        json.dumps({"text": _make_synthetic_t27_markdown()}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    fake_outcome = ContainerInspectionOutcome(
+        container_id="cid-backend-prep-ok",
+        exit_code=0,
+        oom_killed=False,
+        running=False,
+        log_tail="stale log tail without IMG markers",
+    )
+    finalized_calls: list[dict[str, Any]] = []
+
+    async def _fake_finalize(conn: Any, **kwargs: Any) -> tuple[bool, int | None]:
+        finalized_calls.append(kwargs)
+        return True, 0
+
+    monkeypatch.setattr(
+        sched_mod,
+        "start_claimed_container_run",
+        create_autospec(sched_mod.start_claimed_container_run, return_value="cid-backend-prep-ok"),
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "monitor_container_until_exit",
+        create_autospec(sched_mod.monitor_container_until_exit, return_value=(fake_outcome, False)),
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "finalize_task_run",
+        create_autospec(sched_mod.finalize_task_run, side_effect=_fake_finalize),
+    )
+
+    slot = datetime(2026, 11, 9, 10, 0, tzinfo=timezone.utc)
+    claimed_run = sched_mod.ClaimedTaskRun(
+        run_id=run_id,
+        job_key=custom_job_key,
+        generation=1,
+        runner="container",
+        command_argv=["python3", "custom.py"],
+        workdir="/workspace",
+        timeout_seconds=60,
+        no_output_timeout_seconds=60,
+        required_secrets=[],
+        notify_enabled=True,
+        scheduled_slot_utc=slot,
+        deadline_utc=slot,
+    )
+
+    await sched_mod.execute_claimed_container_run(
+        object(),
+        lock_conn=object(),
+        docker_client=create_autospec(DataTaskDockerClient, instance=True),
+        claimed=claimed_run,
+        path_map=path_map,
+    )
+
+    assert len(finalized_calls) == 1
+    evaluation = finalized_calls[0]["evaluation"]
+    assert evaluation.ok is True
+    assert evaluation.status == "succeeded"
+    persisted_outbox = finalized_calls[0]["outbox_payload"]
+    assert isinstance(persisted_outbox, dict)
+    assert len(persisted_outbox["feishu_cards"]) == 1
+    assert [img["filename"] for img in persisted_outbox["feishu_cards"][0]["images"]] == [
+        "cn_latest.png",
+        "kr_latest.png",
+        "jp_latest.png",
+        "tw_latest.png",
+    ]
+    assert json.loads((run_dir / "outbox.json").read_text(encoding="utf-8")) == persisted_outbox
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "builder_behavior",
+    ["raise_prep_error", "return_none", "return_suppress", "return_non_card"],
+)
+async def test_scheduler_backend_prep_fails_run_when_builder_fails_or_returns_invalid(
+    builder_behavior: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Backend supplemental prep fails the run with ``report_preparation_failed`` on error, None, SUPPRESS_OUTBOX, or non-card dict."""
+    from datetime import datetime, timezone
+
+    from src.dalton.data_jobs import batch3_messages as b3_mod
+    from src.dalton.data_jobs import scheduler as sched_mod
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        DataTaskDockerClient,
+    )
+
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    path_map.backend_data_root.mkdir(parents=True, exist_ok=True)
+
+    run_id = str(uuid4())
+    run_dir = path_map.backend_run_artifacts_dir(run_id)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    if builder_behavior == "raise_prep_error":
+        # Missing charts in backend_data_root causes the real asia_leverage_cards builder to raise.
+        log_tail = _make_synthetic_t27_markdown()
+    else:
+        log_tail = "plain text"
+        return_val: Any = {
+            "return_none": None,
+            "return_suppress": SUPPRESS_OUTBOX,
+            "return_non_card": {"text": "still not a feishu_cards dict"},
+        }[builder_behavior]
+        monkeypatch.setattr(
+            b3_mod,
+            "adjust_batch3_payload",
+            create_autospec(b3_mod.adjust_batch3_payload, return_value=return_val),
+        )
+
+    fake_outcome = ContainerInspectionOutcome(
+        container_id="cid-backend-prep-fail",
+        exit_code=0,
+        oom_killed=False,
+        running=False,
+        log_tail=log_tail,
+    )
+    finalized_calls: list[dict[str, Any]] = []
+
+    async def _fake_finalize(conn: Any, **kwargs: Any) -> tuple[bool, int | None]:
+        finalized_calls.append(kwargs)
+        return True, 0
+
+    monkeypatch.setattr(
+        sched_mod,
+        "start_claimed_container_run",
+        create_autospec(sched_mod.start_claimed_container_run, return_value="cid-backend-prep-fail"),
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "monitor_container_until_exit",
+        create_autospec(sched_mod.monitor_container_until_exit, return_value=(fake_outcome, False)),
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "finalize_task_run",
+        create_autospec(sched_mod.finalize_task_run, side_effect=_fake_finalize),
+    )
+
+    slot = datetime(2026, 11, 9, 10, 0, tzinfo=timezone.utc)
+    claimed_run = sched_mod.ClaimedTaskRun(
+        run_id=run_id,
+        job_key=T27_JOB_KEY,
+        generation=1,
+        runner="container",
+        command_argv=["python3", "t27.py"],
+        workdir="/workspace",
+        timeout_seconds=60,
+        no_output_timeout_seconds=60,
+        required_secrets=[],
+        notify_enabled=True,
+        scheduled_slot_utc=slot,
+        deadline_utc=slot,
+    )
+
+    await sched_mod.execute_claimed_container_run(
+        object(),
+        lock_conn=object(),
+        docker_client=create_autospec(DataTaskDockerClient, instance=True),
+        claimed=claimed_run,
+        path_map=path_map,
+    )
+
+    assert len(finalized_calls) == 1
+    evaluation = finalized_calls[0]["evaluation"]
+    assert evaluation.ok is False
+    assert evaluation.status == "failed"
+    assert str(evaluation.failure_reason or "").startswith("report_preparation_failed:")
+    assert finalized_calls[0]["outbox_payload"] is None
+    assert not (run_dir / "outbox.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_backend_prep_rejects_unresolved_img_placeholder_without_writing_outbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Backend supplemental prep reuses delivery card validation and refuses to write cards with missing image refs."""
+    from datetime import datetime, timezone
+
+    from src.dalton.data_jobs import batch3_messages as b3_mod
+    from src.dalton.data_jobs import scheduler as sched_mod
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        DataTaskDockerClient,
+    )
+
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    path_map.backend_data_root.mkdir(parents=True, exist_ok=True)
+
+    run_id = str(uuid4())
+    run_dir = path_map.backend_run_artifacts_dir(run_id)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    broken_cards_outbox = {
+        "summary": "broken card",
+        "feishu_cards": [
+            {
+                "card": {
+                    "schema": "2.0",
+                    "body": {
+                        "elements": [
+                            {"tag": "__img__", "path": "images/missing_chart.png"}
+                        ]
+                    },
+                },
+                "images": [],
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        b3_mod,
+        "adjust_batch3_payload",
+        create_autospec(b3_mod.adjust_batch3_payload, return_value=broken_cards_outbox),
+    )
+
+    fake_outcome = ContainerInspectionOutcome(
+        container_id="cid-backend-prep-unresolved-img",
+        exit_code=0,
+        oom_killed=False,
+        running=False,
+        log_tail="plain text",
+    )
+    finalized_calls: list[dict[str, Any]] = []
+
+    async def _fake_finalize(conn: Any, **kwargs: Any) -> tuple[bool, int | None]:
+        finalized_calls.append(kwargs)
+        return True, 0
+
+    monkeypatch.setattr(
+        sched_mod,
+        "start_claimed_container_run",
+        create_autospec(
+            sched_mod.start_claimed_container_run,
+            return_value="cid-backend-prep-unresolved-img",
+        ),
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "monitor_container_until_exit",
+        create_autospec(
+            sched_mod.monitor_container_until_exit,
+            return_value=(fake_outcome, False),
+        ),
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "finalize_task_run",
+        create_autospec(sched_mod.finalize_task_run, side_effect=_fake_finalize),
+    )
+
+    slot = datetime(2026, 11, 9, 10, 0, tzinfo=timezone.utc)
+    claimed_run = sched_mod.ClaimedTaskRun(
+        run_id=run_id,
+        job_key=T27_JOB_KEY,
+        generation=1,
+        runner="container",
+        command_argv=["python3", "t27.py"],
+        workdir="/workspace",
+        timeout_seconds=60,
+        no_output_timeout_seconds=60,
+        required_secrets=[],
+        notify_enabled=True,
+        scheduled_slot_utc=slot,
+        deadline_utc=slot,
+    )
+
+    await sched_mod.execute_claimed_container_run(
+        object(),
+        lock_conn=object(),
+        docker_client=create_autospec(DataTaskDockerClient, instance=True),
+        claimed=claimed_run,
+        path_map=path_map,
+    )
+
+    assert len(finalized_calls) == 1
+    evaluation = finalized_calls[0]["evaluation"]
+    assert evaluation.ok is False
+    assert evaluation.status == "failed"
+    assert str(evaluation.failure_reason or "").startswith("report_preparation_failed:")
+    assert evaluation.details.get("report_prep_code") == "unresolved_placeholder"
+    assert finalized_calls[0]["outbox_payload"] is None
+    assert not (run_dir / "outbox.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_backend_prep_fills_missing_image_metadata_before_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A builder card whose staged image omits size_bytes/sha256 gets them filled before the shared validation runs."""
+    from datetime import datetime, timezone
+
+    from src.dalton.data_jobs import batch3_messages as b3_mod
+    from src.dalton.data_jobs import scheduler as sched_mod
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        DataTaskDockerClient,
+    )
+
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    path_map.backend_data_root.mkdir(parents=True, exist_ok=True)
+
+    run_id = str(uuid4())
+    run_dir = path_map.backend_run_artifacts_dir(run_id)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    (run_dir / "images").mkdir(parents=True, exist_ok=True)
+    (run_dir / "images" / "chart.png").write_bytes(
+        _make_valid_png_bytes(width=18, height=18, rgb=(20, 90, 180))
+    )
+    broken_cards_outbox = {
+        "summary": "card without image metadata",
+        "feishu_cards": [
+            {
+                "card": {
+                    "schema": "2.0",
+                    "body": {
+                        "elements": [
+                            {"tag": "__img__", "path": "images/chart.png"}
+                        ]
+                    },
+                },
+                "images": [{"placeholder": "images/chart.png", "path": "images/chart.png"}],
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        b3_mod,
+        "adjust_batch3_payload",
+        create_autospec(b3_mod.adjust_batch3_payload, return_value=broken_cards_outbox),
+    )
+
+    fake_outcome = ContainerInspectionOutcome(
+        container_id="cid-backend-prep-fill-metadata",
+        exit_code=0,
+        oom_killed=False,
+        running=False,
+        log_tail="plain text",
+    )
+    finalized_calls: list[dict[str, Any]] = []
+
+    async def _fake_finalize(conn: Any, **kwargs: Any) -> tuple[bool, int | None]:
+        finalized_calls.append(kwargs)
+        return True, 0
+
+    monkeypatch.setattr(
+        sched_mod,
+        "start_claimed_container_run",
+        create_autospec(
+            sched_mod.start_claimed_container_run,
+            return_value="cid-backend-prep-fill-metadata",
+        ),
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "monitor_container_until_exit",
+        create_autospec(
+            sched_mod.monitor_container_until_exit,
+            return_value=(fake_outcome, False),
+        ),
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "finalize_task_run",
+        create_autospec(sched_mod.finalize_task_run, side_effect=_fake_finalize),
+    )
+
+    slot = datetime(2026, 11, 9, 10, 0, tzinfo=timezone.utc)
+    claimed_run = sched_mod.ClaimedTaskRun(
+        run_id=run_id,
+        job_key=T27_JOB_KEY,
+        generation=1,
+        runner="container",
+        command_argv=["python3", "t27.py"],
+        workdir="/workspace",
+        timeout_seconds=60,
+        no_output_timeout_seconds=60,
+        required_secrets=[],
+        notify_enabled=True,
+        scheduled_slot_utc=slot,
+        deadline_utc=slot,
+    )
+
+    await sched_mod.execute_claimed_container_run(
+        object(),
+        lock_conn=object(),
+        docker_client=create_autospec(DataTaskDockerClient, instance=True),
+        claimed=claimed_run,
+        path_map=path_map,
+    )
+
+    assert len(finalized_calls) == 1
+    evaluation = finalized_calls[0]["evaluation"]
+    assert evaluation.ok is True, evaluation.failure_reason
+    written = json.loads((run_dir / "outbox.json").read_text(encoding="utf-8"))
+    image = written["feishu_cards"][0]["images"][0]
+    assert image["size_bytes"] > 0
+    assert len(image["sha256"]) == 64
+
+
+@pytest.mark.asyncio
+async def test_scheduler_bad_manifest_does_not_block_unrelated_run_finalization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When the manifest fails to load, an unrelated succeeded run logs a warning and finalizes normally."""
+    from datetime import datetime, timezone
+
+    from src.dalton.data_jobs import manifest as manifest_mod
+    from src.dalton.data_jobs import scheduler as sched_mod
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        DataTaskDockerClient,
+    )
+    from src.dalton.data_jobs.evaluators import TaskEvaluationResult
+
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    run_id = str(uuid4())
+    run_dir = path_map.backend_run_artifacts_dir(run_id)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "outbox.json").write_text(
+        json.dumps({"text": "unrelated plain text"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    bad_manifest = tmp_path / "bad_manifest.yaml"
+    bad_manifest.write_text("tasks: [unclosed\n", encoding="utf-8")
+    monkeypatch.setattr(manifest_mod, "DEPLOYMENT_MANIFEST_PATH", bad_manifest)
+    manifest_mod.load_data_task_manifest.cache_clear()
+
+    fake_outcome = ContainerInspectionOutcome(
+        container_id="cid-bad-manifest-ok",
+        exit_code=0,
+        oom_killed=False,
+        running=False,
+        log_tail="ok",
+    )
+    finalized_calls: list[dict[str, Any]] = []
+
+    async def _fake_finalize(conn: Any, **kwargs: Any) -> tuple[bool, int | None]:
+        finalized_calls.append(kwargs)
+        return True, 0
+
+    monkeypatch.setattr(
+        sched_mod,
+        "start_claimed_container_run",
+        create_autospec(
+            sched_mod.start_claimed_container_run, return_value="cid-bad-manifest-ok"
+        ),
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "monitor_container_until_exit",
+        create_autospec(
+            sched_mod.monitor_container_until_exit, return_value=(fake_outcome, False)
+        ),
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "evaluate_task_run",
+        create_autospec(
+            sched_mod.evaluate_task_run,
+            return_value=TaskEvaluationResult(ok=True, status="succeeded"),
+        ),
+    )
+    monkeypatch.setattr(
+        sched_mod,
+        "finalize_task_run",
+        create_autospec(sched_mod.finalize_task_run, side_effect=_fake_finalize),
+    )
+
+    slot = datetime(2026, 11, 9, 10, 0, tzinfo=timezone.utc)
+    claimed_run = sched_mod.ClaimedTaskRun(
+        run_id=run_id,
+        job_key="quantum-ew-monitor",
+        generation=1,
+        runner="container",
+        command_argv=["python3", "t32.py"],
+        workdir="/workspace",
+        timeout_seconds=60,
+        no_output_timeout_seconds=60,
+        required_secrets=[],
+        notify_enabled=True,
+        scheduled_slot_utc=slot,
+        deadline_utc=slot,
+    )
+
+    try:
+        with caplog.at_level("WARNING"):
+            await sched_mod.execute_claimed_container_run(
+                object(),
+                lock_conn=object(),
+                docker_client=create_autospec(DataTaskDockerClient, instance=True),
+                claimed=claimed_run,
+                path_map=path_map,
+            )
+    finally:
+        manifest_mod.load_data_task_manifest.cache_clear()
+
+    assert len(finalized_calls) == 1
+    evaluation = finalized_calls[0]["evaluation"]
+    assert evaluation.ok is True
+    assert evaluation.status == "succeeded"
+    assert finalized_calls[0]["outbox_payload"] == {"text": "unrelated plain text"}
+    assert any("Failed to load data-task manifest" in r.message for r in caplog.records)

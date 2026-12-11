@@ -340,25 +340,6 @@ def persist_redacted_outbox(
     if raw_payload is None:
         return None
 
-    if str(job_key) == "asia-leverage-crossview-daily" and workspace_dir is not None:
-        from src.dalton.data_jobs.notification_payloads import (
-            is_t27_outbox_prepared,
-            prepare_t27_run_outbox,
-        )
-
-        if isinstance(raw_payload, dict) and not is_t27_outbox_prepared(raw_payload):
-            md_source = str(
-                raw_payload.get("text")
-                or raw_payload.get("feishu_message")
-                or stripped_stdout
-            )
-            raw_payload = prepare_t27_run_outbox(
-                md_source,
-                workspace_dir=Path(workspace_dir),
-                run_artifacts_dir=outbox_path.parent,
-                redactor=redactor,
-            )
-
     from src.dalton.data_jobs.batch3_messages import SUPPRESS_OUTBOX, adjust_batch3_payload
 
     effective_cfg_ws = (
@@ -373,6 +354,7 @@ def persist_redacted_outbox(
         workspace_dir=Path(workspace_dir) if workspace_dir is not None else None,
         config_workspace_dir=effective_cfg_ws,
         run_artifacts_dir=outbox_path.parent,
+        redactor=redactor,
     )
     if adjusted is SUPPRESS_OUTBOX:
         if outbox_path.is_file() and not outbox_path.is_symlink():
