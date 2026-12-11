@@ -238,11 +238,10 @@ async def _demote_unservable(
 
 
 # DALTON-HOOK(subagent-cross-family-reviewer): dynamically select a cross-family
-# model for the zero-tool `dalton-model-reviewer` subagent based on the effective
-# model of the actual modeling subagent (`general-purpose`), with non-blocking
-# single-family fallback picking another model from the same family and noting
-# "未能异族审查" for the verification ledger.
-MODEL_REVIEWER_AGENT_NAME = "dalton-model-reviewer"
+# model for a reviewer subagent whose bundled package declares
+# `cross_family_of: <subagent>`, based on that subagent's effective model, with
+# non-blocking single-family fallback picking another model from the same
+# family and noting "未能异族审查" for the verification ledger.
 
 
 async def select_verified_model_reviewer_candidate(
@@ -437,19 +436,23 @@ async def resolve_cross_family_model_reviewer(
     verify_candidate: Any = None,
     actual_modeling_model_override: str | None = None,
 ) -> tuple[ResolvedSubagents, dict[str, Any] | None]:
-    """Select a cross-family reviewer model for ``dalton-model-reviewer`` based on
-    the actual modeling subagent's effective model.
+    """Select a cross-family model for the reviewer declaring ``cross_family_of``
+    based on the effective model of the subagent it names.
 
-    Returns ``(updated_roster, meta)`` where ``meta`` is ``None`` if
-    ``dalton-model-reviewer`` is not active for ``role``.
+    Returns ``(updated_roster, meta)`` where ``meta`` is ``None`` if no such
+    reviewer is active for ``role``.
     """
-    if MODEL_REVIEWER_AGENT_NAME not in roster.enabled:
+    from src.dalton.subagent_policy import cross_family_reviewer  # DALTON-HOOK(subagent-cross-family-reviewer)
+
+    pair = cross_family_reviewer(roster)
+    if pair is None:
         return roster, None
-    rev_defn = roster.definitions.get(MODEL_REVIEWER_AGENT_NAME)
+    reviewer_name, compared_name = pair  # DALTON-HOOK(subagent-cross-family-reviewer)
+    rev_defn = roster.definitions.get(reviewer_name)
     if rev_defn is None or role not in rev_defn.roles:
         return roster, None
 
-    gp_defn = roster.definitions.get("general-purpose")
+    gp_defn = roster.definitions.get(compared_name)  # DALTON-HOOK(subagent-cross-family-reviewer)
     actual_modeling_model = (
         (actual_modeling_model_override or "").strip()
         or (gp_defn.model if gp_defn is not None and gp_defn.model else None)
@@ -476,7 +479,7 @@ async def resolve_cross_family_model_reviewer(
 
     definitions = dict(roster.definitions)
     if chosen and _policy_ok(chosen):
-        definitions[MODEL_REVIEWER_AGENT_NAME] = replace(rev_defn, model=chosen)
+        definitions[reviewer_name] = replace(rev_defn, model=chosen)  # DALTON-HOOK(subagent-cross-family-reviewer)
         updated_roster = replace(roster, definitions=definitions)
     else:
         updated_roster = roster

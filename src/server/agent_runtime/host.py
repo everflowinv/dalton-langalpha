@@ -182,6 +182,15 @@ class _McpDiscovery:
         return await discovery_headers_for(config)
 
 
+class _SubagentPolicies:
+    """DALTON-HOOK(toolless-reviewer): the bundled packages' subagent policies."""
+
+    def apply(self, definitions: Mapping[str, Any]) -> Mapping[str, Any]:
+        from src.dalton.subagent_policy import apply_bundled_policies
+
+        return apply_bundled_policies(definitions)
+
+
 HOST = Host(
     commands=_CommandLedger(),
     provenance=_ProvenanceStore(),
@@ -191,4 +200,5 @@ HOST = Host(
     artifacts=_ArtifactRecords(),
     mcp_words=_McpWords(),
     mcp_discovery=_McpDiscovery(),
+    subagent_policies=_SubagentPolicies(),  # DALTON-HOOK(toolless-reviewer)
 )
