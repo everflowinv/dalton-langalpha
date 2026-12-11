@@ -488,7 +488,7 @@
         },
         {
           "company_id": "8299-TT",
-          "ticker": "8299.TW",
+          "ticker": "8299.TWO",
           "bloomberg_ticker": "8299 TT Equity",
           "name": "Phison Electronics",
           "cn_name": "群联",
@@ -2466,7 +2466,7 @@
         },
         {
           "company_id": "5274-TT",
-          "ticker": "5274.TW",
+          "ticker": "5274.TWO",
           "bloomberg_ticker": "5274 TT Equity",
           "name": "ASPEED Technology",
           "cn_name": "信骅",
@@ -2867,7 +2867,7 @@
         },
         {
           "company_id": "3324-TT",
-          "ticker": "3324.TW",
+          "ticker": "3324.TWO",
           "bloomberg_ticker": "3324 TT Equity",
           "name": "AURAS Technology",
           "cn_name": "双鸿",
