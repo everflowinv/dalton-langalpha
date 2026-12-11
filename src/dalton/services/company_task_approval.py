@@ -15,9 +15,6 @@ Implements §6 of ``docs/dalton/design/company-tasks-via-chief-of-staff.md``:
 
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -30,7 +27,9 @@ from fastapi import HTTPException
 from src.dalton.company_identity import COMPANY_SYSTEM_USER_ID, is_company_system_user
 from src.dalton.confirm_tokens import (
     _strip_ascii_whitespace,
+    compute_confirm_token,
     extract_decision_confirm_token,
+    verify_confirm_token,
 )
 from src.dalton.database import company_data_tasks as company_data_db
 from src.dalton.services import company_agent_writes as writes
@@ -136,18 +135,12 @@ def _current_langgraph_config(
 
 def compute_company_task_confirm_token(frozen_plan: Mapping[str, Any]) -> str:
     """Compute a deterministic SHA-256 hex digest bound to ``frozen_plan``."""
-    canonical = {
-        "type": COMPANY_TASK_WRITE_ACTION_TYPE,
-        "frozen_plan": dict(frozen_plan),
-    }
-    encoded = json.dumps(
-        canonical,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
+    return compute_confirm_token(
+        COMPANY_TASK_WRITE_ACTION_TYPE,
+        {"frozen_plan": dict(frozen_plan)},
+        scope_key="type",
         default=str,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    )
 
 
 def _format_routes_display(routes: Sequence[str] | None) -> str:
@@ -164,13 +157,6 @@ def _format_notify_overview(row: Mapping[str, Any]) -> str:
     if not route_list:
         return "开启（无推送目标）"
     return f"开启（{'、'.join(str(r) for r in route_list)}）"
-
-
-def _tokens_equal(left: Any, right: Any) -> bool:
-    """Constant-time token comparison safe for arbitrary UTF-8 (including non-ASCII) strings."""
-    if not isinstance(left, str) or not isinstance(right, str):
-        return False
-    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
 
 
 def _is_company_task_snapshot(snap: Any) -> bool:
@@ -252,7 +238,9 @@ def is_company_task_resume_request(
             if isinstance(raw_snap_token, str)
             else ""
         )
-        if snap_token and any(_tokens_equal(tok, snap_token) for tok in answer_tokens):
+        if snap_token and any(
+            verify_confirm_token(tok, snap_token) for tok in answer_tokens
+        ):
             return True
     return False
 
@@ -1183,7 +1171,7 @@ def verify_company_task_interrupt_resume(
         or not snap_token
         or not isinstance(frozen_plan, Mapping)
         or snap_call_id != req_call_id
-        or not _tokens_equal(snap_token, req_token)
+        or not verify_confirm_token(snap_token, req_token)
     ):
         return False
 
@@ -1198,8 +1186,8 @@ def verify_company_task_interrupt_resume(
         or not returned_token
         or plan_caller != caller_user_id
         or plan_call_id != snap_call_id
-        or not _tokens_equal(returned_token, snap_token)
-        or not _tokens_equal(snap_token, recomputed)
+        or not verify_confirm_token(returned_token, snap_token)
+        or not verify_confirm_token(snap_token, recomputed)
     ):
         raise HTTPException(
             status_code=403,

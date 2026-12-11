@@ -30,6 +30,11 @@ from src.dalton.channel_targets import (
     target_format_error,
 )
 from src.dalton.channels.card_sender import card_sender_for, card_senders
+from src.dalton.confirm_tokens import (
+    compute_confirm_token,
+    extract_decision_confirm_token,
+    verify_confirm_token,
+)
 from src.dalton.database.automation_reports import (
     GENERAL_CARD_REPORT_CAPABILITY_DISABLED_MESSAGE,
     GENERAL_CARD_REPORT_PROFILE,
@@ -1918,31 +1923,29 @@ def compute_report_delivery_confirm_token(
     failure_targets: Sequence[str] | None,
 ) -> str:
     """Compute SHA-256 confirm_token / payload digest binding all three target lists and config_version."""
-    canonical_payload = {
-        "action": str(action or "").strip(),
-        "caller_user_id": str(caller_user_id or "").strip(),
-        "automation_id": str(automation_id or "").strip(),
-        "config_version": _coerce_config_version(config_version),
-        "profile": str(profile or "").strip(),
-        "report_targets": sorted(str(t).strip() for t in report_targets if str(t).strip()),
-        "text_targets": (
-            sorted(str(t).strip() for t in text_targets if str(t).strip())
-            if text_targets is not None
-            else None
-        ),
-        "failure_targets": (
-            sorted(str(t).strip() for t in failure_targets if str(t).strip())
-            if failure_targets is not None
-            else None
-        ),
-    }
-    encoded = json.dumps(
-        canonical_payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return compute_confirm_token(
+        str(action or "").strip(),
+        {
+            "caller_user_id": str(caller_user_id or "").strip(),
+            "automation_id": str(automation_id or "").strip(),
+            "config_version": _coerce_config_version(config_version),
+            "profile": str(profile or "").strip(),
+            "report_targets": sorted(
+                str(t).strip() for t in report_targets if str(t).strip()
+            ),
+            "text_targets": (
+                sorted(str(t).strip() for t in text_targets if str(t).strip())
+                if text_targets is not None
+                else None
+            ),
+            "failure_targets": (
+                sorted(str(t).strip() for t in failure_targets if str(t).strip())
+                if failure_targets is not None
+                else None
+            ),
+        },
+        scope_key="action",
+    )
 
 
 def _hash_confirmation_token(token: str) -> str:
@@ -1998,25 +2001,6 @@ def check_verifiable_web_login_session(
     return True, None
 
 
-def _extract_interrupt_answer_confirm_token(answer: Any) -> str | None:
-    decisions = (
-        answer.get("decisions")
-        if isinstance(answer, Mapping)
-        else getattr(answer, "decisions", None)
-    )
-    if not decisions:
-        return None
-    first = decisions[0]
-    raw = (
-        first.get("confirm_token")
-        if isinstance(first, Mapping)
-        else getattr(first, "confirm_token", None)
-    )
-    if isinstance(raw, str) and raw.strip():
-        return raw.strip()
-    return None
-
-
 def verify_report_delivery_interrupt_resume(
     action_req: Mapping[str, Any],
     answer: Any,
@@ -2039,16 +2023,14 @@ def verify_report_delivery_interrupt_resume(
 
     caller_user_id = str(getattr(principal, "user_id", "") or "").strip()
     expected_token = str(action_req.get("confirm_token") or "").strip()
-    returned_token = _extract_interrupt_answer_confirm_token(answer)
+    returned_token = extract_decision_confirm_token(answer)
     raw_report = action_req.get("report_targets")
     raw_text = action_req.get("text_targets")
     raw_failure = action_req.get("failure_targets")
     token_ok = False
     if (
         caller_user_id
-        and expected_token
-        and returned_token
-        and returned_token == expected_token
+        and verify_confirm_token(returned_token, expected_token)
         and isinstance(raw_report, list)
         and (raw_failure is None or isinstance(raw_failure, list))
         and (raw_text is None or isinstance(raw_text, list))
@@ -2063,7 +2045,7 @@ def verify_report_delivery_interrupt_resume(
             text_targets=raw_text,
             failure_targets=raw_failure,
         )
-        token_ok = expected_token == recomputed
+        token_ok = verify_confirm_token(expected_token, recomputed)
     if not token_ok:
         raise HTTPException(
             status_code=403,

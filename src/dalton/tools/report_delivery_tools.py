@@ -14,6 +14,10 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
 
+from src.dalton.confirm_tokens import (
+    extract_decision_confirm_token,
+    verify_confirm_token,
+)
 from src.dalton.services.report_delivery import (
     ReportDeliveryError,
     clear_report_delivery_config,
@@ -75,26 +79,6 @@ def _error_command(
     }
     payload.update(extra)
     return _tool_command(payload, tool_call_id)
-
-
-def _extract_confirm_token(response: Any) -> str | None:
-    """Extract ``confirm_token`` from ``decisions[0]`` of a ``hitl_confirm`` response."""
-    if not isinstance(response, Mapping):
-        return None
-    decisions = response.get("decisions")
-    if (
-        not isinstance(decisions, Sequence)
-        or isinstance(decisions, (str, bytes))
-        or not decisions
-    ):
-        return None
-    first = decisions[0]
-    if not isinstance(first, Mapping):
-        return None
-    raw_token = first.get("confirm_token")
-    if isinstance(raw_token, str) and raw_token.strip():
-        return raw_token.strip()
-    return None
 
 
 def _format_card_targets(
@@ -383,8 +367,8 @@ def create_report_delivery_tools() -> list[BaseTool]:
                         )
 
                     snap_token = str(pending_snapshot.get("confirm_token") or "")
-                    returned_token = _extract_confirm_token(hitl_response)
-                    if not returned_token or returned_token != snap_token:
+                    returned_token = extract_decision_confirm_token(hitl_response)
+                    if not verify_confirm_token(returned_token, snap_token):
                         return _error_command(
                             "confirm_token_mismatch",
                             CONFIRM_TOKEN_MISMATCH_MESSAGE,
@@ -428,8 +412,8 @@ def create_report_delivery_tools() -> list[BaseTool]:
                     )
                     if (
                         precheck_now.config_version != snap_cv
-                        or returned_token != current_token
-                        or snap_token != current_token
+                        or not verify_confirm_token(returned_token, current_token)
+                        or not verify_confirm_token(snap_token, current_token)
                     ):
                         return _error_command(
                             "confirm_token_mismatch",

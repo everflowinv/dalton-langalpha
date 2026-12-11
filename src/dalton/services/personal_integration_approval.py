@@ -10,13 +10,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-import hashlib
 import hmac
-import json
 import logging
 from typing import Any
 
 from fastapi import HTTPException
+
+from src.dalton.confirm_tokens import compute_confirm_token, verify_confirm_token
 
 from src.dalton.database import user_integrations as db
 from src.dalton.database.user_integrations import IntegrationStatus
@@ -45,14 +45,7 @@ ELICITATION_APPROVAL_TTL_SECONDS = 10 * 60  # 10 minutes (§5.2)
 
 def canonical_payload_sha256(payload: Mapping[str, Any]) -> str:
     """Compute a deterministic SHA-256 hex digest of a normalized action payload."""
-    encoded = json.dumps(
-        dict(payload),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return compute_confirm_token(None, payload, scope_key=None, default=str)
 
 
 def compute_calendar_confirm_token(
@@ -303,9 +296,7 @@ async def verify_personal_integration_interrupt_resume(
     # Verify confirm_token matches
     expected_token = str(action_req.get("confirm_token") or "").strip()
     provided_token = str(decision.get("confirm_token") or "").strip()
-    if expected_token and (
-        not provided_token or not hmac.compare_digest(provided_token, expected_token)
-    ):
+    if expected_token and not verify_confirm_token(provided_token, expected_token):
         raise HTTPException(
             status_code=400,
             detail={

@@ -3323,10 +3323,8 @@ async def test_hitl_confirm_token_rejects_label_change_route_change_task_recreat
     content executes normally and reject does not execute."""
     import src.dalton.access_tiers as access_tiers_mod
     import src.dalton.tools.notify_tools as notify_tools_mod
-    from src.dalton.tools.notify_tools import (
-        _compute_confirm_token,
-        create_notify_tools,
-    )
+    from src.dalton.confirm_tokens import compute_confirm_token
+    from src.dalton.tools.notify_tools import create_notify_tools
     from src.server.database import automation as auto_db
     from src.tools.secretary._commands import hitl_confirm as real_hitl_confirm
 
@@ -3390,12 +3388,15 @@ async def test_hitl_confirm_token_rejects_label_change_route_change_task_recreat
     ) -> tuple[bool, dict[str, Any]]:
         _ = action_type
         assert payload["args"]["推送到"] == ["张三（个人，feishu:user:ou_zhang）"]
-        expected_tok = _compute_confirm_token(
-            action="set_route",
-            user_id="u-internal",
-            automation_id="a-snap-1",
-            route_key="automation:a-snap-1",
-            targets=["feishu:user:ou_zhang"],
+        expected_tok = compute_confirm_token(
+            "set_route",
+            {
+                "user_id": "u-internal",
+                "automation_id": "a-snap-1",
+                "route_key": "automation:a-snap-1",
+                "targets": ["feishu:user:ou_zhang"],
+            },
+            scope_key="action",
         )
         assert payload["confirm_token"] == expected_tok
         # Reassign "张三" to ou_imposter while waiting for approval

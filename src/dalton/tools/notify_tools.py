@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, Literal
@@ -14,6 +12,11 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.types import Command
 
 from src.dalton.access_tiers import is_internal_or_admin
+from src.dalton.confirm_tokens import (
+    compute_confirm_token,
+    extract_decision_confirm_token,
+    verify_confirm_token,
+)
 from src.dalton.llm.model_prefs import (
     DALTON_NOTIFY_ENABLED_KEY,
     DALTON_NOTIFY_OVERRIDES_KEY,
@@ -74,52 +77,47 @@ NOTIFY_CONFIRM_TARGET_CHANGED_ERROR = (
 )
 
 
-def _compute_confirm_token(
+def _notify_confirm_fields(
     *,
-    action: str,
     user_id: str,
     automation_id: str,
     route_key: str,
     targets: Sequence[str],
     value: str = "",
-) -> str:
-    """Compute a deterministic SHA-256 token over normalized confirmation fields."""
-    canonical_payload = {
-        "action": str(action or "").strip(),
+) -> dict[str, Any]:
+    """Normalize notification fields bound into a confirmation card token."""
+    fields: dict[str, Any] = {
         "user_id": str(user_id or "").strip(),
         "automation_id": str(automation_id or "").strip(),
         "route_key": str(route_key or "").strip(),
         "targets": sorted(str(t).strip() for t in targets if str(t).strip()),
     }
     if value:
-        canonical_payload["value"] = value
-    encoded = json.dumps(
-        canonical_payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+        fields["value"] = value
+    return fields
 
 
-def _extract_confirm_token(response: Any) -> str | None:
-    """Extract ``confirm_token`` from ``decisions[0]`` of a ``hitl_confirm`` response."""
-    if not isinstance(response, Mapping):
-        return None
-    decisions = response.get("decisions")
-    if (
-        not isinstance(decisions, Sequence)
-        or isinstance(decisions, (str, bytes))
-        or not decisions
-    ):
-        return None
-    first = decisions[0]
-    if not isinstance(first, Mapping):
-        return None
-    raw_token = first.get("confirm_token")
-    if isinstance(raw_token, str) and raw_token.strip():
-        return raw_token.strip()
-    return None
+def _notify_confirm_token(
+    action: str,
+    *,
+    user_id: str,
+    automation_id: str,
+    route_key: str,
+    targets: Sequence[str],
+    value: str = "",
+) -> str:
+    """Compute a confirmation card token for any ``dalton_notify_settings`` action."""
+    return compute_confirm_token(
+        str(action or "").strip(),
+        _notify_confirm_fields(
+            user_id=user_id,
+            automation_id=automation_id,
+            route_key=route_key,
+            targets=targets,
+            value=value,
+        ),
+        scope_key="action",
+    )
 
 
 def _resolve_caller_user_id(config: RunnableConfig | None = None) -> str | None:
@@ -538,8 +536,8 @@ async def _handle_set_route(
     if delivery_conflict:
         return error_command(delivery_conflict, tool_call_id)
 
-    confirm_token = _compute_confirm_token(
-        action="set_route",
+    confirm_token = _notify_confirm_token(
+        "set_route",
         user_id=user_id,
         automation_id=auto_id,
         route_key=route_key,
@@ -590,7 +588,7 @@ async def _handle_set_route(
             tool_call_id,
         )
 
-    returned_token = _extract_confirm_token(hitl_response)
+    returned_token = extract_decision_confirm_token(hitl_response)
     user_automations_now = await auto_db.list_all_automations(user_id)
     matched_now, ambiguous_now = _match_user_automation(
         user_automations_now, cleaned_auto
@@ -626,8 +624,8 @@ async def _handle_set_route(
         and current_err is None
         and current_targets is not None
     ):
-        current_token = _compute_confirm_token(
-            action="set_route",
+        current_token = _notify_confirm_token(
+            "set_route",
             user_id=user_id,
             automation_id=auto_id_now,
             route_key=route_key_now,
@@ -635,10 +633,8 @@ async def _handle_set_route(
         )
 
     if (
-        not returned_token
-        or current_token is None
-        or returned_token != current_token
-        or confirm_token != current_token
+        not verify_confirm_token(returned_token, current_token)
+        or not verify_confirm_token(confirm_token, current_token)
     ):
         new_list = list(current_targets) if isinstance(current_targets, list) else []
         targets_text = (
@@ -741,8 +737,8 @@ async def _handle_add_personal_target(
     if cleaned_label:
         card_args["名称"] = cleaned_label
 
-    confirm_token = _compute_confirm_token(
-        action="add_personal_target",
+    confirm_token = _notify_confirm_token(
+        "add_personal_target",
         user_id=user_id,
         automation_id="",
         route_key="",
@@ -765,19 +761,8 @@ async def _handle_add_personal_target(
     if not approved:
         return decline_command("用户取消了添加个人推送目标。", tool_call_id)
 
-    returned_token = _extract_confirm_token(hitl_response)
-    current_token = _compute_confirm_token(
-        action="add_personal_target",
-        user_id=user_id,
-        automation_id="",
-        route_key="",
-        targets=[cleaned_target],
-    )
-    if (
-        not returned_token
-        or returned_token != current_token
-        or confirm_token != current_token
-    ):
+    returned_token = extract_decision_confirm_token(hitl_response)
+    if not verify_confirm_token(returned_token, confirm_token):
         return error_command(
             NOTIFY_CONFIRM_TARGET_CHANGED_ERROR,
             tool_call_id,
@@ -828,7 +813,7 @@ def _confirm_once(
     extra: dict[str, Any],
 ) -> tuple[bool, bool]:
     """Show one confirmation card; return ``(approved, token_matches)``."""
-    confirm_token = _compute_confirm_token(**token_fields)
+    confirm_token = _notify_confirm_token(**token_fields)
     approved, hitl_response = hitl_confirm(
         action_type,
         {
@@ -842,7 +827,9 @@ def _confirm_once(
     )
     if not approved:
         return False, False
-    return True, _extract_confirm_token(hitl_response) == confirm_token
+    return True, verify_confirm_token(
+        extract_decision_confirm_token(hitl_response), confirm_token
+    )
 
 
 def _match_personal_target(
@@ -1203,8 +1190,8 @@ async def _handle_test(
         )
     target_list = list(routed)
 
-    confirm_token = _compute_confirm_token(
-        action="test",
+    confirm_token = _notify_confirm_token(
+        "test",
         user_id=user_id,
         automation_id=auto_id,
         route_key=route_key,
@@ -1253,7 +1240,7 @@ async def _handle_test(
             tool_call_id,
         )
 
-    returned_token = _extract_confirm_token(hitl_response)
+    returned_token = extract_decision_confirm_token(hitl_response)
     user_automations_now = await auto_db.list_all_automations(user_id)
     matched_now, ambiguous_now = _match_user_automation(
         user_automations_now, cleaned_auto
@@ -1295,8 +1282,8 @@ async def _handle_test(
         and route_key_now
         and current_targets
     ):
-        current_token = _compute_confirm_token(
-            action="test",
+        current_token = _notify_confirm_token(
+            "test",
             user_id=user_id,
             automation_id=auto_id_now,
             route_key=route_key_now,
@@ -1304,10 +1291,8 @@ async def _handle_test(
         )
 
     if (
-        not returned_token
-        or current_token is None
-        or returned_token != current_token
-        or confirm_token != current_token
+        not verify_confirm_token(returned_token, current_token)
+        or not verify_confirm_token(confirm_token, current_token)
     ):
         new_list = list(current_targets)
         targets_text = "、".join(new_list) if new_list else "不推送"
