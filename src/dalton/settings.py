@@ -25,7 +25,12 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from src.config.env import HOST_IP, LOCAL_DEV_USER_ID
 from src.config.settings import HOST_MODE
-from src.dalton.profile import DeploymentProfile, parse_env_bool, resolve_profile
+from src.dalton.profile import (
+    DeploymentProfile,
+    FALSY_ENV_VALUES,
+    parse_env_bool,
+    resolve_profile,
+)
 from src.dalton.sec_identity import (
     DEFAULT_SEC_USER_AGENT as DEFAULT_SEC_USER_AGENT,
     resolve_sec_user_agent,
@@ -2685,6 +2690,19 @@ def get_stop_backup_close_timeout_s() -> float:
     )
 
 
+def _parse_bool_env_optional(env_var: str) -> bool | None:
+    """Return explicit True/False from ``env_var``, or None when unset/blank/unrecognized."""
+    raw = os.getenv(env_var)
+    if raw is None or not raw.strip():
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned in FALSY_ENV_VALUES:
+        return False
+    if parse_env_bool(cleaned):
+        return True
+    return None
+
+
 def _parse_bool_env_or_section_yaml(
     env_var: str, section: str, yaml_key: str, default: bool = True
 ) -> bool:
@@ -2693,13 +2711,9 @@ def _parse_bool_env_or_section_yaml(
     Kept outside ``DaltonConfig`` so ``DaltonConfig.model_dump()`` stays byte-identical
     for Everflow parity snapshots while honoring both ``dalton.yaml`` and ``dalton.core.yaml``.
     """
-    raw = os.getenv(env_var)
-    if raw is not None and raw.strip():
-        cleaned = raw.strip().lower()
-        if cleaned in ("0", "false", "no", "off"):
-            return False
-        if parse_env_bool(cleaned):
-            return True
+    explicit = _parse_bool_env_optional(env_var)
+    if explicit is not None:
+        return explicit
     raw_yaml = _load_profile_dalton_raw(resolve_profile())
     section_cfg = raw_yaml.get(section)
     if isinstance(section_cfg, Mapping) and isinstance(section_cfg.get(yaml_key), bool):
@@ -2712,25 +2726,25 @@ def _parse_bool_env_or_channels_yaml(env_var: str, yaml_key: str, default: bool 
     return _parse_bool_env_or_section_yaml(env_var, "channels", yaml_key, default=default)
 
 
+def _parse_bool_env(env_var: str, *, default: bool = True) -> bool:
+    """Resolve a boolean switch from ``env_var`` -> ``default`` (unset/blank/unrecognized -> ``default``)."""
+    explicit = _parse_bool_env_optional(env_var)
+    return bool(default) if explicit is None else explicit
+
+
 def is_channel_interactive_actions_enabled() -> bool:
     """Native channel buttons (``DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED``, default on)."""
-    return _parse_bool_env_or_channels_yaml(
-        "DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED", "interactive_actions_enabled", default=True
-    )
+    return _parse_bool_env("DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED", default=True)
 
 
 def is_channel_interrupt_ledger_enabled() -> bool:
     """Channel interrupt-resume ledger (``DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED``, default on)."""
-    return _parse_bool_env_or_channels_yaml(
-        "DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED", "interrupt_ledger_enabled", default=True
-    )
+    return _parse_bool_env("DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED", default=True)
 
 
 def is_channel_bt2_link_recovery_enabled() -> bool:
     """Deliverable-link crash recovery enrolment (``DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED``, default on)."""
-    return _parse_bool_env_or_channels_yaml(
-        "DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED", "bt2_link_recovery_enabled", default=True
-    )
+    return _parse_bool_env("DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED", default=True)
 
 
 def is_redis_diagnostics_enabled() -> bool:

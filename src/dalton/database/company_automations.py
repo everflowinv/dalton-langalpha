@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from typing import Any
 import uuid
 
-from psycopg import AsyncConnection
 from psycopg.rows import dict_row
 
 from src.dalton.access_tiers import UserTier
@@ -482,10 +481,6 @@ def _to_iso_str(val: Any) -> str | None:
     return cleaned if cleaned else None
 
 
-def _is_real_db_conn(conn: Any) -> bool:
-    return isinstance(conn, AsyncConnection)
-
-
 async def lock_and_fetch_user_preferences_for_snapshot(
     user_id: str,
     *,
@@ -494,13 +489,13 @@ async def lock_and_fetch_user_preferences_for_snapshot(
 ) -> dict[str, Any]:
     """Acquire the user's profile advisory lock in ``conn``'s transaction and read ``user_preferences``.
 
-    Skipped when ``notify_storage_mode == 'task_row'`` or ``conn`` is not a database connection.
+    Skipped when ``notify_storage_mode == 'task_row'`` or ``conn`` is ``None``.
     """
     mode = str(notify_storage_mode or "legacy").strip() or "legacy"
     if mode == "task_row":
         return {}
     clean_uid = normalize_scope_text(user_id)
-    if not clean_uid or not _is_real_db_conn(conn):
+    if not clean_uid or conn is None:
         return {}
     from src.server.database.user import lock_user_preferences
 

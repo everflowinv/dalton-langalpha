@@ -7,8 +7,9 @@ import json
 from contextlib import asynccontextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, create_autospec, patch  # DALTON-HOOK(team-model-catalog)
 
+import psycopg  # DALTON-HOOK(team-model-catalog)
 import pytest
 
 from src.server.database import plugin_subagents, plugins
@@ -44,13 +45,15 @@ class _Db:
         self._locks: list[bool] = []
         self.transactions = 0
         self.unlocked_writes: list[str] = []
+        # DALTON-HOOK(team-model-catalog): autospec AsyncConnection/AsyncCursor so catalog lock & SQL run against real signatures
+        self.conn = self._build_conn()
 
     @asynccontextmanager
     async def connection(self, _conn=None):
-        yield self
+        yield self.conn  # DALTON-HOOK(team-model-catalog)
 
     @asynccontextmanager
-    async def transaction(self):
+    async def transaction(self, savepoint_name: str | None = None, force_rollback: bool = False):
         if not self._locks:
             self.transactions += 1
         self._locks.append(False)
@@ -66,14 +69,58 @@ class _Db:
         if not any(self._locks):
             self.unlocked_writes.append(what)
 
-    @asynccontextmanager
-    async def cursor(self, **_kw):
-        yield _Cursor(self)
+    def _build_cursor(self) -> psycopg.AsyncCursor[Any]:
+        # DALTON-HOOK(team-model-catalog): AsyncCursor autospec enforcing real psycopg cursor signatures
+        cur = create_autospec(psycopg.AsyncCursor, instance=True)
+        cur.rowcount = 0
+        cur.fetchall.return_value = []
+        cur.fetchone.return_value = None
+        cur.__aenter__.return_value = cur
+        cur.__aexit__.return_value = None
 
-    async def execute(self, sql: str, params: tuple = ()) -> _Cursor:
-        cur = _Cursor(self)
-        await cur.execute(sql, params)
+        async def _execute(
+            query: Any,
+            params: Any = None,
+            *,
+            prepare: bool | None = None,
+            binary: bool | None = None,
+        ) -> Any:
+            await self._run_sql(cur, str(query), tuple(params or ()))
+            return cur
+
+        cur.execute.side_effect = _execute
         return cur
+
+    def _cursor(
+        self,
+        name: str = "",
+        *,
+        binary: bool = False,
+        row_factory: Any = None,
+        scrollable: bool | None = None,
+        withhold: bool = False,
+    ) -> psycopg.AsyncCursor[Any]:
+        return self._build_cursor()
+
+    async def _execute_conn(
+        self,
+        query: Any,
+        params: Any = None,
+        *,
+        prepare: bool | None = None,
+        binary: bool = False,
+    ) -> psycopg.AsyncCursor[Any]:
+        cur = self._build_cursor()
+        await cur.execute(query, params)
+        return cur
+
+    def _build_conn(self) -> psycopg.AsyncConnection[Any]:
+        # DALTON-HOOK(team-model-catalog): AsyncConnection autospec enforcing real psycopg connection signatures
+        conn = create_autospec(psycopg.AsyncConnection, instance=True)
+        conn.transaction.side_effect = self.transaction
+        conn.cursor.side_effect = self._cursor
+        conn.execute.side_effect = self._execute_conn
+        return conn
 
     def names(self) -> dict[tuple[str, str], str]:
         return {(r["plugin_id"], r["name"]): r["file_text"] for r in self.rows}
@@ -81,24 +128,13 @@ class _Db:
     def keys(self) -> set[tuple[str, str]]:
         return {(o["user_id"], o["base_key"]) for o in self.overrides}
 
-
-class _Cursor:
-    def __init__(self, db: _Db):
-        self.db = db
-        self.rowcount = 0
-        self._all: list[Any] = []
-        self._one: Any = None
-
-    async def fetchall(self):
-        return self._all
-
-    async def fetchone(self):
-        return self._one
-
-    async def execute(self, sql: str, params: tuple = ()) -> None:
-        db = self.db
+    async def _run_sql(self, cur: psycopg.AsyncCursor[Any], sql: str, params: tuple = ()) -> None:
+        db = self
         sql = " ".join(sql.split())
-        if sql.startswith("SELECT pg_advisory_xact_lock"):
+        if sql.startswith("SELECT pg_advisory_xact_lock_shared("):
+            # DALTON-HOOK(team-model-catalog): catalog shared advisory lock precedes user_subagents lock
+            assert db._locks, "the catalog shared lock only holds inside a transaction"
+        elif sql.startswith("SELECT pg_advisory_xact_lock("):
             assert db._locks, "the override lock only holds inside a transaction"
             db._locks[-1] = True
             db.log.append("lock")
@@ -106,13 +142,13 @@ class _Cursor:
             "FROM plugin_subagents s WHERE s.user_id = %s AND s.plugin_id = %s" in sql
         ):
             user, plugin = params
-            self._all = sorted(
+            cur.fetchall.return_value = sorted(
                 (dict(r) for r in db.rows if (r["user_id"], r["plugin_id"]) == (user, plugin)),
                 key=lambda r: r["name"],
             )
         elif sql.startswith("SELECT name, plugin_server_key FROM user_mcp_servers"):
             user, plugin = params
-            self._all = sorted(
+            cur.fetchall.return_value = sorted(
                 (
                     {"name": r["name"], "plugin_server_key": r["plugin_server_key"]}
                     for r in db.servers
@@ -121,24 +157,24 @@ class _Cursor:
                 key=lambda r: r["name"],
             )
         elif sql.startswith("SELECT COUNT(*) FROM plugin_subagents WHERE user_id = %s"):
-            self._one = (sum(r["user_id"] == params[0] for r in db.rows),)
+            cur.fetchone.return_value = (sum(r["user_id"] == params[0] for r in db.rows),)
         elif sql.startswith("INSERT INTO plugin_subagents") and (
             "ON CONFLICT (user_id, name) DO NOTHING" in sql
         ):
             user, plugin, name, fields, instructions, roles, text = params
             if any((r["user_id"], r["name"]) == (user, name) for r in db.rows):
-                self._one = None
+                cur.fetchone.return_value = None
             else:
                 row = _row(user, plugin, name, fields.obj, instructions, roles, text)
                 db.rows.append(row)
-                self._one = dict(row)
+                cur.fetchone.return_value = dict(row)  # DALTON-HOOK(team-model-catalog)
                 db.write("insert subagent")
         elif sql.startswith("UPDATE plugin_subagents SET"):
             fields, instructions, roles, text, user, plugin, name = params
             hit = [r for r in db.rows if (r["user_id"], r["plugin_id"], r["name"]) == (user, plugin, name)]
             for r in hit:
                 r.update(fields=fields.obj, instructions=instructions, roles=roles, file_text=text)
-            self.rowcount = len(hit)
+            cur.rowcount = len(hit)
             db.write("replace subagent")
         elif sql.startswith("DELETE FROM plugin_subagents WHERE user_id = %s AND plugin_id = %s"):
             user, plugin, *only = params
@@ -148,8 +184,8 @@ class _Cursor:
                 and (not only or r["name"] == only[0])
             ]
             db.rows = [r for r in db.rows if r not in gone]
-            self._all = [(r["name"],) for r in gone]
-            self.rowcount = len(gone)
+            cur.fetchall.return_value = [(r["name"],) for r in gone]
+            cur.rowcount = len(gone)
             db.write("delete subagents")
         elif sql.startswith("DELETE FROM user_subagents WHERE user_id = %s AND kind = 'override'"):
             user, arg = params
@@ -166,10 +202,10 @@ class _Cursor:
                 if o["user_id"] == user and o["kind"] == "override" and match(o["base_key"])
             ]
             db.overrides = [o for o in db.overrides if o not in gone]
-            self.rowcount = len(gone)
+            cur.rowcount = len(gone)
             db.write("delete overrides")
         else:
-            raise AssertionError(f"unexpected statement: {sql}")
+            raise AssertionError(f"unexpected statement: {sql}")  # DALTON-HOOK(team-model-catalog)
 
 
 def _row(
@@ -219,8 +255,8 @@ async def test_uninstall_drops_the_plugins_subagents_and_every_override_naming_i
         ],
     )
 
-    async with fake.transaction():
-        deleted = await delete_plugin_subagents(USER, PLUGIN_ID, "demo", conn=fake)
+    async with fake.conn.transaction():  # DALTON-HOOK(team-model-catalog)
+        deleted = await delete_plugin_subagents(USER, PLUGIN_ID, "demo", conn=fake.conn)
 
     assert deleted == ["digest", "screener"]
     assert fake.names() == {(OTHER_PLUGIN_ID, "brief"): V1.decode()}
