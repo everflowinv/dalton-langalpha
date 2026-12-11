@@ -2871,7 +2871,7 @@ async def test_p1_r3_citation_audit_pr_ppt_missing_unopenable_sec_segment_and_un
 ) -> None:
     """R3 Item 1: Citation-based verification covering press release (PASS & FAIL),
     PPTX investor presentation, missing citation, unopenable source, SEC filing with
-    explicit period via real _classify_sec_ticker + resolve_cik + fetch_company_facts,
+    explicit period via real classify_sec_ticker + resolve_cik + fetch_company_facts,
     segment restatement old/new columns + wrong-basis MISSING_EVIDENCE('口径不同') +
     reconciliation row skip, and 亿元 <-> RMB MM unit conversion."""
     from src.dalton.tools.model_audit_tools import run_check_model_numbers
@@ -2988,7 +2988,7 @@ async def test_p1_r3_citation_audit_pr_ppt_missing_unopenable_sec_segment_and_un
         encoding="utf-8",
     )
 
-    # Patch ONLY external HTTP inside dalton_sec_mcp_server so real _classify_sec_ticker ("direct"/"mapped")
+    # Patch ONLY external HTTP inside dalton_sec_mcp_server so real classify_sec_ticker ("direct"/"mapped")
     # + resolve_cik + fetch_company_facts run end-to-end (Codex R2 #1)
     from plugins.dalton_sec import dalton_sec_mcp_server as sec_srv  # type: ignore[import-not-found]
 
@@ -3018,7 +3018,7 @@ async def test_p1_r3_citation_audit_pr_ppt_missing_unopenable_sec_segment_and_un
     backend = _make_backend_autospec(ws)
     res = await run_check_model_numbers(
         model_path="model/BABA-model-v01.xlsx",
-        ticker="9988.HK",  # mapped -> BABA via real _classify_sec_ticker!
+        ticker="9988.HK",  # mapped -> BABA via real classify_sec_ticker!
         research_dir="research/2026-11-29-model-BABA",
         backend=backend,
         provenance_records={},

@@ -8,6 +8,15 @@ from typing import Any, Optional
 
 import httpx
 
+try:
+    from plugins.dalton_sec.dalton_sec_issuer_map import load_sec_issuer_map
+except ModuleNotFoundError as _exc:
+    if _exc.name not in ("plugins", "plugins.dalton_sec", "plugins.dalton_sec.dalton_sec_issuer_map"):
+        raise
+
+    def load_sec_issuer_map(*_args: Any, **_kwargs: Any) -> Any:
+        return None
+
 from src.dalton.autonomy.probes import ProbeSignal
 from src.dalton.autonomy.probes.cnhk import classify_cnhk_ticker
 from src.dalton.coverage import get_user_coverage
@@ -15,77 +24,53 @@ from src.dalton.sec_identity import resolve_sec_user_agent
 
 logger = logging.getLogger(__name__)
 
-_NON_SEC_EXCHANGE_SUFFIXES: tuple[str, ...] = (
-    ".HK",
-    ".SS",
-    ".SZ",
-    ".SH",
-    ".BJ",
-    ".KS",
-    ".KQ",
-    ".T",
-    ".JP",
-    ".TW",
-    ".TWO",
-    ".SI",
-    ".AX",
-    ".DE",
-    ".PA",
-    ".AS",
-    ".BR",
-    ".MI",
-    ".MC",
-    ".SW",
-    ".ST",
-    ".CO",
-    ".OL",
-    ".HE",
-    ".NS",
-    ".BO",
-    ".SA",
-    ".MX",
-    ".KL",
-    ".JK",
-    ".BK",
-    ".NZ",
-    ".TA",
-    ".WA",
-    ".VI",
-    ".L",
-    ".F",
-    ".TO",
-    ".V",
-)
-_NON_SEC_EXCHANGE_PREFIXES: tuple[str, ...] = (
-    "HKG:",
-    "KRX:",
-    "KOSDAQ:",
-    "TYO:",
-    "TSE:",
-    "TWSE:",
-    "SSE:",
-    "SZSE:",
-    "ASX:",
-    "SGX:",
-    "LON:",
-)
+_US_SHARE_CLASS_SUFFIXES: frozenset[str] = frozenset({"A", "B", "C", "US"})
+_MARKET_PREFIX_RE = re.compile(r"^[A-Z]{2,8}:[A-Z0-9._-]+$")
+_MARKET_SUFFIX_RE = re.compile(r"^[A-Z0-9._-]+\.([A-Z]{1,3})$")
+
+
+def _looks_like_non_us_market_ticker(sym: str) -> bool:
+    """Structural fallback when the plugin issuer map file is absent."""
+    if _MARKET_PREFIX_RE.fullmatch(sym):
+        return True
+    match = _MARKET_SUFFIX_RE.fullmatch(sym)
+    return bool(match and match.group(1) not in _US_SHARE_CLASS_SUFFIXES)
+
+
+def resolve_sec_ticker_alias(ticker: str) -> Optional[str]:
+    """Resolve a dual-listed / ADR ticker to its US SEC ticker via plugin declaration."""
+    sym = (ticker or "").strip().upper()
+    if not sym or sym == "UNKNOWN":
+        return None
+    issuer_map = load_sec_issuer_map()
+    if issuer_map is None:
+        return None
+    return issuer_map.resolve_alias(sym)
 
 
 def is_non_sec_ticker(ticker: str) -> bool:
-    """Return True when ``ticker`` denotes a non-US security (e.g. HK/CN/KR/JP/TW/EU) without SEC filings by default."""
+    """Return True when ``ticker`` denotes a non-US security without SEC filings by default.
+
+    Checks the plugin-declared dual-listed map first so ADR/20-F issuers are treated as
+    SEC-supported; otherwise consults ``non_sec_market_patterns`` / ``confirmed_non_sec_issuers``
+    from ``plugins/dalton_sec/sec_issuer_map.json``. When the plugin table is absent, falls
+    back to CN/HK detection and structural market prefix/suffix matching (excluding US share
+    classes such as ``BRK.B`` and ``BRK-B``).
+    """
     sym = (ticker or "").strip().upper()
     if not sym or sym == "UNKNOWN":
         return False
+    issuer_map = load_sec_issuer_map()
+    if issuer_map is not None:
+        kind, _mapped, _market = issuer_map.classify_ticker(sym)
+        if kind == "mapped":
+            return False
+        if kind in ("confirmed_non_sec", "unmapped_non_us"):
+            return True
     cnhk_kind, _ = classify_cnhk_ticker(sym)
     if cnhk_kind in ("cn", "hk"):
         return True
-    if any(sym.endswith(sfx) for sfx in _NON_SEC_EXCHANGE_SUFFIXES):
-        return True
-    if any(sym.startswith(pfx) for pfx in _NON_SEC_EXCHANGE_PREFIXES):
-        return True
-    if re.fullmatch(r"KR\d{5,6}", sym):
-        return True
-    if re.fullmatch(r"\d{4,6}", sym):
+    if issuer_map is None and _looks_like_non_us_market_ticker(sym):
         return True
     return False
 
@@ -197,11 +182,20 @@ async def resolve_company_cik(
         except Exception as e:
             logger.debug("[DALTON_SEC_PROBE] company doc CIK lookup skipped: %s", e)
 
+    orig_sym = (ticker or "").strip().upper()
     local_cik = await _lookup_local_cik(ticker, user_id=user_id, workspace_id=workspace_id)
     if local_cik:
         return local_cik
 
-    sym = (ticker or "").strip().upper()
+    sec_alias = resolve_sec_ticker_alias(ticker)
+    if sec_alias and sec_alias != orig_sym:
+        alias_local_cik = await _lookup_local_cik(
+            sec_alias, user_id=user_id, workspace_id=workspace_id
+        )
+        if alias_local_cik:
+            return alias_local_cik
+
+    sym = (sec_alias or orig_sym).strip().upper()
     if sym in _SEC_TICKERS_CACHE:
         return _SEC_TICKERS_CACHE[sym]
 
@@ -254,7 +248,8 @@ async def probe_sec(
     state = dict(watch_state or {})
     data = submissions_override or state.get("sec_submissions_mock")
 
-    non_sec = is_non_sec_ticker(ticker)
+    sec_alias = resolve_sec_ticker_alias(ticker)
+    non_sec = False if sec_alias else is_non_sec_ticker(ticker)
     cik = await resolve_company_cik(
         ticker,
         watch_state=state,
@@ -309,6 +304,13 @@ async def probe_sec(
     signals: list[ProbeSignal] = []
     newest_accession: Optional[str] = None
 
+    raw_ticker = (ticker or "").strip()
+    display_ticker = (
+        f"{raw_ticker}（SEC: {sec_alias}）"
+        if sec_alias and sec_alias != raw_ticker.upper()
+        else ticker
+    )
+
     for idx, acc in enumerate(accessions[:100]):
         form = forms[idx] if idx < len(forms) else ""
         f_date = filing_dates[idx] if idx < len(filing_dates) else ""
@@ -340,7 +342,7 @@ async def probe_sec(
                 probe="sec",
                 signal_key=f"filing:{acc}",
                 priority=prio,
-                summary=f"{ticker} 新 SEC 披露：{form}（{f_date}，accession={acc}{item_suffix}）",
+                summary=f"{display_ticker} 新 SEC 披露：{form}（{f_date}，accession={acc}{item_suffix}）",
                 payload={
                     "form": form,
                     "accession_number": acc,
