@@ -60,7 +60,6 @@ from typing import Any, Optional
 from harness.core.paths import SandboxLayout
 
 from src.dalton.deployment_credentials import sandbox_scrub_store as _store
-from src.dalton.settings import is_dalton_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -356,9 +355,6 @@ async def scrub_sandbox_on_ready(binding: Any, session: Any) -> bool:
     asset sync without holding a PostgreSQL session lock across sandbox I/O, and
     catches all errors after recording ``status='failed'`` so startup completes.
     """
-    if not is_dalton_enabled():
-        return False
-
     computer_id = str(getattr(binding, "computer_id", "") or "").strip()
     sandbox = getattr(session, "sandbox", None)
     if not computer_id or sandbox is None:
@@ -450,9 +446,7 @@ class SandboxFeishuVaultScrubber:
     # ------------------------------------------------------------ lifecycle
 
     def start(self) -> None:
-        """Start the background scrub loop when Dalton mode is enabled."""
-        if not is_dalton_enabled():
-            return
+        """Start the background scrub loop."""
         if self._loop_task is not None and not self._loop_task.done():
             return
         self._stop_event = asyncio.Event()
@@ -518,9 +512,6 @@ class SandboxFeishuVaultScrubber:
 
     async def sweep_once(self) -> int:
         """Run one bounded batch over running uncleaned computers; return cleaned count."""
-        if not is_dalton_enabled():
-            return 0
-
         from src.server.services.computer_manager import ComputerManager
 
         await self._mark_initial_deferred_stopped()

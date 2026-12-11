@@ -8,13 +8,12 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.dalton.company_identity import reject_company_system_auth
 from src.dalton.coverage import CoverageDataSourceError, list_user_coverage_summary
-from src.dalton.settings import get_dalton_settings
 from src.dalton.watchlist.custom_columns import (
     CUSTOM_REF_PREFIX,
     CustomColumnNotFoundError,
@@ -51,15 +50,9 @@ from src.server.utils.api import CurrentUserId, handle_api_exceptions
 logger = logging.getLogger(__name__)
 
 
-def _require_dalton_enabled() -> None:
-    if not get_dalton_settings().enabled:
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
-
-
 router = APIRouter(
     prefix="/api/v1/dalton/watchlist",
     tags=["Dalton Watchlist"],
-    dependencies=[Depends(_require_dalton_enabled)],
 )
 
 

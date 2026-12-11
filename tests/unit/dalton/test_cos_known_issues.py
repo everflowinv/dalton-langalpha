@@ -237,12 +237,12 @@ def _patch_sharing_env(
     monkeypatch.setattr(ws_db_mod, "get_workspace", get_ws_mock)
     monkeypatch.setattr(ws_files_crud_mod, "db_get_workspace", get_ws_mock)
     if pm_ids:
-        orig_get_settings = dalton_router_mod.get_dalton_settings
+        orig_get_settings = dalton_settings_mod.get_dalton_settings
         fake_settings = orig_get_settings().model_copy(
             update={"pm_user_ids": frozenset(pm_ids)}
         )
         monkeypatch.setattr(
-            dalton_router_mod,
+            dalton_settings_mod,
             "get_dalton_settings",
             create_autospec(orig_get_settings, return_value=fake_settings),
         )

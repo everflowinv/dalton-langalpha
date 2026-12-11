@@ -23,15 +23,9 @@ from src.dalton.services.chat_uploads import (
     prepare_sandbox_object_download,
     receive_chat_upload_part,
 )
-from src.dalton.settings import get_dalton_settings
 from src.server.utils.api import CurrentUserId, handle_api_exceptions
 
 logger = logging.getLogger(__name__)
-
-
-def _require_dalton_enabled() -> None:
-    if not get_dalton_settings().enabled:
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
 
 
 def _require_core_profile() -> None:
@@ -42,7 +36,6 @@ def _require_core_profile() -> None:
 router = APIRouter(
     prefix="/api/v1/dalton/chat-uploads",
     tags=["Dalton Chat Uploads"],
-    dependencies=[Depends(_require_dalton_enabled)],
 )
 
 # Mounted only in standalone core profile (`src/dalton/app/__init__.py`) and blocked
@@ -50,7 +43,7 @@ router = APIRouter(
 sandbox_relay_router = APIRouter(
     prefix="/api/v1/dalton/chat-uploads",
     tags=["Dalton Chat Uploads Sandbox Relay"],
-    dependencies=[Depends(_require_dalton_enabled), Depends(_require_core_profile)],
+    dependencies=[Depends(_require_core_profile)],
 )
 
 

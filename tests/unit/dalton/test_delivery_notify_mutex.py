@@ -1418,11 +1418,6 @@ async def test_put_dalton_automation_create_refuses_builtin_with_web_delivery(
 
     monkeypatch.setattr(
         dalton_router,
-        "_require_dalton_enabled",
-        create_autospec(dalton_router._require_dalton_enabled, return_value=None),
-    )
-    monkeypatch.setattr(
-        dalton_router,
         "_verify_workspace_access",
         create_autospec(dalton_router._verify_workspace_access, return_value=None),
     )
@@ -1615,11 +1610,6 @@ async def test_put_dalton_automation_update_refuses_adding_report_profile_under_
         _ = user_id, conn, prelock_ws
         yield fake_conn
 
-    monkeypatch.setattr(
-        dalton_router,
-        "_require_dalton_enabled",
-        create_autospec(dalton_router._require_dalton_enabled, return_value=None),
-    )
     monkeypatch.setattr(
         dalton_router,
         "_verify_workspace_access",

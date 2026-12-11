@@ -1113,10 +1113,8 @@ async def test_non_admin_cannot_access_or_modify_research_sources_and_admin_writ
     from src.dalton.deployment_credentials import auth as dc_auth
     from src.dalton.deployment_credentials import router as dc_router
 
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("DALTON_AUTH_MODE", "local")
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-enc-key-lane197-32bytes-ok!")
-    monkeypatch.setattr(dc_router, "is_dalton_enabled", create_autospec(dc_router.is_dalton_enabled, return_value=True))
 
     app = FastAPI()
     app.include_router(dc_router.router)

@@ -2903,17 +2903,13 @@ def secret_field_names() -> frozenset[str]:
 def merge_dalton_key_specs(base_specs: Sequence[KeySpec]) -> tuple[KeySpec, ...]:
     """Merge Dalton field specs into upstream ``KeySpec`` tuples without re-entering ``key_specs()``.
 
-    When Dalton mode is disabled, returns ``tuple(base_specs)`` unchanged so upstream
-    OSS deployments keep their exact catalog. When enabled, projects each active
-    ``DaltonDeploymentFieldSpec`` (including all catalog LLM providers so
-    runtime-enabled providers export immediately) to ``KeySpec(name, group, provider)``
-    (plus ``FIRECRAWL_API_KEY_2..16``) and deduplicates by ``name`` preserving
-    first-seen order. ``SANDBOX_PROVIDER`` is managed by ``setup_settings`` as
-    ``PROVIDER_SETTING`` and kept out of ``KeySpec`` to preserve upstream allowlist
-    invariants.
+    Projects each active ``DaltonDeploymentFieldSpec`` (including all catalog
+    LLM providers so runtime-enabled providers export immediately) to
+    ``KeySpec(name, group, provider)`` (plus ``FIRECRAWL_API_KEY_2..16``) and
+    deduplicates by ``name`` preserving first-seen order. ``SANDBOX_PROVIDER``
+    is managed by ``setup_settings`` as ``PROVIDER_SETTING`` and kept out of
+    ``KeySpec`` to preserve upstream allowlist invariants.
     """
-    from src.dalton.settings import is_dalton_enabled
-
     merged: list[KeySpec] = []
     seen: set[str] = set()
     for spec in base_specs:
@@ -2921,9 +2917,6 @@ def merge_dalton_key_specs(base_specs: Sequence[KeySpec]) -> tuple[KeySpec, ...]
             continue
         seen.add(spec.name)
         merged.append(spec)
-
-    if not is_dalton_enabled():
-        return tuple(merged)
 
     from src.server.services.setup_settings.catalog import KeySpec as _KeySpec
 

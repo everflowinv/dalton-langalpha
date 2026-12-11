@@ -490,7 +490,6 @@ def test_r9_item8_csv_export_bounded_wait_recovers_and_marks_still_pending(
     app.dependency_overrides[get_current_user_id] = lambda: "user-csv"
     client = TestClient(app)
 
-    monkeypatch.setattr(watchlist_app, "_require_dalton_enabled", lambda: None)
     monkeypatch.setattr(watchlist_app, "EXPORT_MAX_WAIT_SECONDS", 0.12)
     monkeypatch.setattr(watchlist_app, "EXPORT_POLL_INTERVAL_SECONDS", 0.02)
 

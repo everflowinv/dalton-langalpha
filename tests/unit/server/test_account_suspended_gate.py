@@ -794,21 +794,11 @@ async def test_a_database_error_reading_a_grants_owner_is_not_answered_as_not_fo
 
 
 def _enable_dalton_transcriptions(monkeypatch):
-    from src.dalton import settings as dalton_settings
     from src.dalton.app import transcriptions as transcriptions_app
     from src.dalton.services import transcriptions as svc_transcriptions
 
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
     monkeypatch.setenv("DALTON_TRANSCRIPTION_TICKET_SECRET", "s" * 32)
-    monkeypatch.setattr(
-        transcriptions_app,
-        "get_dalton_settings",
-        create_autospec(
-            dalton_settings.get_dalton_settings,
-            return_value=SimpleNamespace(enabled=True),
-        ),
-    )
     monkeypatch.setattr(
         transcriptions_app,
         "is_transcription_enabled",

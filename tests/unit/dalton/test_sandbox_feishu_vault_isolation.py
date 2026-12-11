@@ -236,7 +236,6 @@ def _clean_isolation_env(monkeypatch: pytest.MonkeyPatch):
         "DALTON_GOOGLE_OAUTH_CLIENT_ID",
     ):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setattr(setup_env, "_at_start", None)
     dc_snapshot.reset_active_snapshot_for_test()
     scrub_mod.SandboxFeishuVaultScrubber.reset_instance()
@@ -1039,16 +1038,6 @@ async def test_scrubber_online_cleanup_retry_deferred_lock_and_cache_sync(
     assert vault_path not in runtimes["sb-clean-v2"].files
     assert scrub_rows[cid_clean]["status"] == "cleaned"
     assert scrub_rows[cid_clean]["provider_ref"] == "sb-clean-v2"
-
-
-def test_scrubber_start_is_inert_when_dalton_disabled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """SandboxFeishuVaultScrubber.start() does not schedule a task on non-Dalton deployments."""
-    monkeypatch.setenv("DALTON_ENABLED", "0")
-    scrubber = scrub_mod.SandboxFeishuVaultScrubber.get_instance()
-    scrubber.start()
-    assert scrubber._loop_task is None
 
 
 # ---------------------------------------------------------------------------

@@ -457,11 +457,6 @@ def test_tier_policy_rest_endpoints_validation_and_conflict(monkeypatch: pytest.
     app.dependency_overrides[get_current_user_id] = lambda: "u-rest-1"
     monkeypatch.setattr(
         watchlist_router_mod,
-        "get_dalton_settings",
-        lambda: type("_S", (), {"enabled": True})(),
-    )
-    monkeypatch.setattr(
-        watchlist_router_mod,
         "get_user_tier_policies",
         create_autospec(
             policies_mod.get_user_tier_policies,
@@ -705,11 +700,6 @@ async def test_tier_policy_commit_uses_real_upsert_validator_across_all_three_pa
     app = FastAPI()
     app.include_router(watchlist_router_mod.router)
     app.dependency_overrides[get_current_user_id] = lambda: uid
-    monkeypatch.setattr(
-        watchlist_router_mod,
-        "get_dalton_settings",
-        lambda: type("_S", (), {"enabled": True})(),
-    )
     client = TestClient(app)
 
     r_prev = client.post(
@@ -981,11 +971,6 @@ async def test_tier_policy_earnings_calendar_defaults_yaml_api_cos_and_d068(
     app = FastAPI()
     app.include_router(watchlist_router_mod.router)
     app.dependency_overrides[get_current_user_id] = lambda: uid
-    monkeypatch.setattr(
-        watchlist_router_mod,
-        "get_dalton_settings",
-        lambda: type("_S", (), {"enabled": True})(),
-    )
     client = TestClient(app)
 
     r_get = client.get("/api/v1/dalton/watchlist/tier-policies")

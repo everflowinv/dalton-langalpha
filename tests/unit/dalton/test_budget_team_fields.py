@@ -32,9 +32,6 @@ def _bearer(token: str = "web-session-jwt") -> HTTPAuthorizationCredentials:
 
 def _patches(stack: ExitStack, *, catalog_admin: bool, auth_enabled: bool = True) -> Any:
     """Supabase login mode (or no login); the cached role says admin, the live check says ``catalog_admin``."""
-    stack.enter_context(
-        patch.object(dalton_router, "_require_dalton_enabled", create_autospec(dalton_router._require_dalton_enabled))
-    )
     stack.enter_context(patch("src.dalton.settings.is_dalton_auth_enabled", return_value=auth_enabled))
     stack.enter_context(
         patch("src.dalton.settings.is_dalton_single_user_oss_mode", return_value=not auth_enabled)

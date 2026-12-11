@@ -4699,7 +4699,6 @@ async def test_ad5_r2_confirmation_issue_requires_same_origin_and_sec_fetch_site
 
     _patch_common_set_deps(monkeypatch, tmp_path=tmp_path, tier="admin", is_feishu_member=True)
     monkeypatch.setenv("DALTON_AUTH_MODE", "local")
-    monkeypatch.setattr(dalton_router, "_require_dalton_enabled", lambda: None)
     monkeypatch.setattr(dalton_router, "require_capability", lambda cap: None)
     assert CapabilityId.CHANNEL_GATEWAY is not None
 
@@ -5085,7 +5084,6 @@ async def test_ad5_r3_passwordless_oss_rejects_precheck_issue_and_rest_confirm_w
     monkeypatch.setattr("src.dalton.auth.is_dalton_supabase_auth_enabled", lambda: False)
     monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
     monkeypatch.delenv("LANGALPHA_OWNER_SECRET", raising=False)
-    monkeypatch.setattr(dalton_router, "_require_dalton_enabled", lambda: None)
     monkeypatch.setattr(dalton_router, "require_capability", lambda _cap: None)
     monkeypatch.setattr(
         automations_app.cli_approval,
