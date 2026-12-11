@@ -1,4 +1,4 @@
-"""OC-1 batch 3: nine OpenClaw script tasks on the data-task layer.
+"""OC-1 batch 3: eight OpenClaw script tasks on the data-task layer.
 
 Expected schedules are hardcoded from the OpenClaw cron export. This file does
 not read ``.agy/``.
@@ -31,11 +31,7 @@ from src.dalton.data_jobs.batch3_messages import (
 from src.dalton.data_jobs.container_runner import build_path_map
 from src.dalton.data_jobs.host_runner import DataTaskHostBridgeClient
 from src.dalton.data_jobs.manifest import load_data_task_manifest
-from src.dalton.data_jobs.notification_payloads import (
-    build_data_task_delivery_plan,
-    prepare_run_outbox_image_metadata,
-    read_validated_run_artifact,
-)
+from src.dalton.data_jobs.notification_payloads import build_data_task_delivery_plan
 from src.dalton.data_jobs.runner_wrapper import SecretRedactor, persist_redacted_outbox
 from src.dalton.data_jobs.scheduler import (
     ClaimedTaskRun,
@@ -83,24 +79,6 @@ WS = "/Users/everflow/.openclaw/workspace"
 # Schedules, timeouts, and the original command string. ``command_argv`` is
 # what Dalton runs: no login shell, and no ``--send``.
 BATCH3_EXPECTATIONS: dict[str, dict[str, object]] = {
-    "T20": {
-        "job_key": "ai-chain-daily",
-        "cron": "50 8 * * *",
-        "timezone": "America/New_York",
-        "timeout_seconds": 900,
-        "no_output_timeout_seconds": 900,
-        "output_max_bytes": 50000,
-        "runner": "container",
-        "host_mode": None,
-        "command": "python3 scripts/cron_command_tasks.py ai-chain-daily",
-        "command_argv": ["python3", "scripts/cron_command_tasks.py", "ai-chain-daily"],
-        "freeze_paths": [
-            "skills/ai-chain/state/daily_push.json",
-            "skills/ai-chain/state/ingest_health.json",
-            "skills/ai-chain/events/bus.jsonl",
-            "research-outputs/*-ai-chain-daily.md",
-        ],
-    },
     "T76": {
         "job_key": "us-etf-monthly-flows",
         "cron": "0 10 3 * *",
@@ -260,7 +238,6 @@ def _overlay():
     module = importlib.util.module_from_spec(spec)
     overrides = {
         "DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID": TRACKING,
-        "DALTON_DATA_TASK_DISCORD_DEV_CHANNEL": DEV,
     }
     prev = {k: os.environ.get(k) for k in overrides}
     os.environ.update(overrides)
@@ -341,36 +318,9 @@ def test_batch3_manifest_matches_openclaw_schedule() -> None:
         assert len(entry.title) <= 30
 
 
-def test_ai_chain_and_vol_and_etf_messages_match_openclaw_helpers() -> None:
+def test_vol_and_etf_messages_match_openclaw_helpers() -> None:
     mod = _overlay()
-    assert mod.DEV == DEV
     assert mod.TRACKING == TRACKING
-
-    summary = "AI 链日报：🟡 一张高优先级卡片"
-    spec = mod.ai_chain_delivery_spec(
-        {
-            "sent": False,
-            "quiet": False,
-            "target": DEV,
-            "summary": summary,
-            "high_cards": ["temp/high.png"],
-        }
-    )
-    assert spec == [
-        {"channel": "discord", "target": DEV, "text": summary, "media": None},
-        {"channel": "discord", "target": DEV, "text": "", "media": "temp/high.png"},
-    ]
-    assert mod.ai_chain_delivery_spec(
-        {"sent": True, "quiet": False, "target": DEV, "summary": summary, "high_cards": ["temp/high.png"]}
-    ) == []
-    assert mod.ai_chain_delivery_spec(
-        {"sent": False, "quiet": True, "target": DEV, "summary": "平静", "high_cards": []}
-    ) == []
-    with pytest.raises(ValueError, match="投递目标与原任务不一致"):
-        mod.ai_chain_delivery_spec(
-            {"sent": False, "quiet": False, "target": "channel:1", "summary": summary, "high_cards": []}
-        )
-    assert mod.ai_chain_failure_text(RuntimeError("采集失败")) == "ai-chain-daily 执行失败：采集失败"
 
     row = {
         "ticker": "^SPX",
@@ -433,7 +383,6 @@ def test_silent_jobs_produce_no_outbox(tmp_path: Path) -> None:
         "fde-hiring-snapshot-daily",
         json.dumps({"ok": True, "snapshot_date": "2026-11-11", "totals": {}, "events": [], "failures": []}),
     ) is None
-    assert _persist(tmp_path, "ai-chain-daily", "NO_REPLY\n") is None
     assert _persist(tmp_path, "semi-rescue-alert-am", json.dumps({"status": "unchanged", "slot": "am"})) is None
     assert _persist(tmp_path, "semi-bottom-checklist-1030et", "NO_REPLY\n") is None
     assert _persist(tmp_path, "fde-hiring-weekly-report", "   \n") is None
@@ -614,33 +563,8 @@ def _openclaw_semi_bytes(value: object) -> bytes:
 
 def test_writeback_only_after_confirmed_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     workspace = tmp_path / "ws"
-    push = workspace / "skills" / "ai-chain" / "state" / "daily_push.json"
-    push.parent.mkdir(parents=True)
-    original = {"sent": False, "summary": "摘要", "target": DEV, "high_cards": []}
-    original_bytes = json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8")
-    push.write_bytes(original_bytes)
-    outbox = {
-        "delivery_writeback": {"kind": "ai_chain_daily_push", "path": "skills/ai-chain/state/daily_push.json"}
-    }
-    ai_run = tmp_path / "run-ai"
-    captured = capture_delivery_writeback_snapshot(outbox, workspace=workspace, run_dir=ai_run)
-    assert captured["writeback_status"] == "pending"
-    assert (ai_run / "writeback" / "daily_push.json").read_bytes() == original_bytes
-    for status in ("pending", "failed", "skipped", "preview_only"):
-        apply_confirmed_delivery_writeback(captured, workspace, status, run_artifacts_dir=ai_run)
-        assert push.read_bytes() == original_bytes
-    apply_confirmed_delivery_writeback(captured, workspace, "dispatched", run_artifacts_dir=ai_run)
-    sent_obj = {**original, "sent": True}
-    sent_bytes = json.dumps(sent_obj, ensure_ascii=False, indent=2).encode("utf-8")
-    assert push.read_bytes() == sent_bytes
-    assert not sent_bytes.endswith(b"\n")
-    apply_confirmed_delivery_writeback(captured, workspace, "dispatched", run_artifacts_dir=ai_run)
-    assert push.read_bytes() == sent_bytes
-    with pytest.raises(ValueError, match="快照"):
-        apply_confirmed_delivery_writeback(captured, workspace, "dispatched")
-
     snap_dir = workspace / "research-outputs" / "semi-rescue-alert" / "am"
-    snap_dir.mkdir(parents=True)
+    snap_dir.mkdir(parents=True, exist_ok=True)
     snap = {
         "generated_hkt": "11/11 08:00",
         "slot": "am",
@@ -771,26 +695,27 @@ def test_writeback_only_after_confirmed_dispatch(tmp_path: Path, monkeypatch: py
     )
 
     with pytest.raises(ValueError):
-        apply_confirmed_delivery_writeback(
-            {"delivery_writeback": {"kind": "ai_chain_daily_push", "path": "../daily_push.json"}},
-            workspace,
-            "dispatched",
+        capture_delivery_writeback_snapshot(
+            {"delivery_writeback": {"kind": "semi_rescue_alert", "dir": "../outside", "slot": "am"}},
+            workspace=workspace,
+            run_dir=tmp_path / "bad-rel",
         )
     with pytest.raises(ValueError):
-        apply_confirmed_delivery_writeback(
-            {"delivery_writeback": {"kind": "ai_chain_daily_push", "path": "/etc/passwd"}},
-            workspace,
-            "dispatched",
+        capture_delivery_writeback_snapshot(
+            {"delivery_writeback": {"kind": "semi_rescue_alert", "dir": "/etc", "slot": "am"}},
+            workspace=workspace,
+            run_dir=tmp_path / "bad-abs",
         )
-    outside = tmp_path / "outside.json"
-    outside.write_text("{}", encoding="utf-8")
-    link = workspace / "linked.json"
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "snapshot.json").write_text("{}", encoding="utf-8")
+    link = workspace / "linked_dir"
     link.symlink_to(outside)
     with pytest.raises(ValueError):
-        apply_confirmed_delivery_writeback(
-            {"delivery_writeback": {"kind": "ai_chain_daily_push", "path": "linked.json"}},
-            workspace,
-            "dispatched",
+        capture_delivery_writeback_snapshot(
+            {"delivery_writeback": {"kind": "semi_rescue_alert", "dir": "linked_dir", "slot": "am"}},
+            workspace=workspace,
+            run_dir=tmp_path / "bad-link",
         )
 
 
@@ -807,7 +732,7 @@ async def test_older_semi_writeback_does_not_overwrite_a_newer_run(
     path_map = build_path_map(host_var_dir=tmp_path / "h", backend_var_dir=tmp_path / "b")
     workspace = path_map.backend_data_root
     snap_dir = workspace / "research-outputs" / "semi-rescue-alert" / "am"
-    snap_dir.mkdir(parents=True)
+    snap_dir.mkdir(parents=True, exist_ok=True)
     news = {
         "selection": [
             {
@@ -1081,26 +1006,26 @@ def test_discord_channel_route_is_not_a_personal_or_feishu_target() -> None:
 
     bag = {
         DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_me_1"],
-        DALTON_NOTIFY_ROUTES_KEY: {"data:ai-chain-daily": [channel]},
+        DALTON_NOTIFY_ROUTES_KEY: {"data:fde-hiring-weekly-report": [channel]},
     }
     validate_dalton_model_preferences(bag)
-    assert bag[DALTON_NOTIFY_ROUTES_KEY]["data:ai-chain-daily"] == [channel]
+    assert bag[DALTON_NOTIFY_ROUTES_KEY]["data:fde-hiring-weekly-report"] == [channel]
     with pytest.raises(TuningError, match="仅支持 feishu:user:<open_id>、discord:user:<数字id> 或 weixin:user:<id>"):
         validate_dalton_model_preferences({DALTON_NOTIFY_TARGETS_KEY: [channel]})
     with pytest.raises(TuningError, match="discord:channel:<数字id>"):
         validate_dalton_model_preferences(
             {
                 DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_me_1"],
-                DALTON_NOTIFY_ROUTES_KEY: {"data:ai-chain-daily": ["discord:channel:abc"]},
+                DALTON_NOTIFY_ROUTES_KEY: {"data:fde-hiring-weekly-report": ["discord:channel:abc"]},
             }
         )
-    assert _new_chat_targets_in_routes({"data:ai-chain-daily": [channel]}) == set()
+    assert _new_chat_targets_in_routes({"data:fde-hiring-weekly-report": [channel]}) == set()
     automation = {
-        "name": "data:ai-chain-daily",
-        "route_key": "data:ai-chain-daily",
+        "name": "data:fde-hiring-weekly-report",
+        "route_key": "data:fde-hiring-weekly-report",
         "metadata": {"dalton_kind": "data_task"},
     }
-    routes = {"data:ai-chain-daily": [channel, "feishu:user:ou_me_1"]}
+    routes = {"data:fde-hiring-weekly-report": [channel, "feishu:user:ou_me_1"]}
     personal = ["feishu:user:ou_me_1"]
     assert resolve_notify_route_targets(
         automation, routes, personal, include_chat_targets=True
@@ -1147,10 +1072,10 @@ def test_host_command_spec_accepts_only_manifest_host_entries(
     assert accepted["cwd"] == str(data)
     assert accepted["workspace_env"] == str(data)
 
-    container_argv = ["python3", "scripts/cron_command_tasks.py", "ai-chain-daily"]
+    container_argv = ["python3", "scripts/cron_command_tasks.py", "us-etf-monthly-flows"]
     rejected = (
         ("not-a-real-job", manifest_argv, data_copy),
-        ("ai-chain-daily", container_argv, WS),
+        ("us-etf-monthly-flows", container_argv, WS),
         ("gs-pb-weekly-rundown", None, data_copy),
         ("gs-pb-weekly-rundown", [], data_copy),
         ("gs-pb-weekly-rundown", ["ok", ""], data_copy),
@@ -1236,7 +1161,7 @@ async def test_host_mirror_is_limited_to_bbg_jobs(
         ("gs-pb-weekly-rundown", {"host_mode": "mirror"}),
         ("gs-pb-weekly-rundown", {}),
         ("not-a-host-job", {"host_mode": "mirror"}),
-        ("ai-chain-daily", {"host_mode": "mirror"}),
+        ("us-etf-monthly-flows", {"host_mode": "mirror"}),
     )
     for index, (job_key, extra) in enumerate(rejected):
         launched.clear()
@@ -1405,12 +1330,12 @@ async def test_authorize_failure_notify_and_skip_discord_group_binding(
     def _row(*, status: str, outbox: object, notify_status: str = "pending_dispatch") -> dict:
         return {
             "run_id": RUN_ID,
-            "job_key": "ai-chain-daily",
+            "job_key": "fde-hiring-weekly-report",
             "status": status,
             "notify_status": notify_status,
             "outbox_payload": outbox,
             "log_tail": None,
-            "def_job_key": "ai-chain-daily",
+            "def_job_key": "fde-hiring-weekly-report",
             "task_enabled": True,
             "task_notify_enabled": True,
         }
@@ -1519,20 +1444,36 @@ def _persisted_writeback_statuses(conn: _ScriptedConn) -> list[str]:
     return found
 
 
-def _ai_chain_original() -> dict:
-    return {"sent": False, "summary": "摘要", "target": DEV, "high_cards": []}
+def _semi_rescue_sample(slot: str = "am") -> dict:
+    return {
+        "generated_hkt": "11/11 08:00",
+        "slot": slot,
+        "verdict": {"emoji": "🟢", "text": "观望"},
+        "indicators": [{"id": "sox", "status": "g"}],
+    }
 
 
-def _stage_ai_chain(workspace: Path, run_dir: Path, payload: dict) -> dict:
-    push = workspace / "skills" / "ai-chain" / "state" / "daily_push.json"
-    push.parent.mkdir(parents=True, exist_ok=True)
-    push.write_bytes(json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
+def _stage_semi_rescue(
+    workspace: Path,
+    run_dir: Path,
+    payload: dict,
+    *,
+    run_id: str,
+    started_at: str = "2026-11-11T00:00:00+00:00",
+) -> dict:
+    snap_dir = workspace / "research-outputs" / "semi-rescue-alert" / str(payload.get("slot") or "am")
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    (snap_dir / "snapshot.json").write_bytes(_openclaw_semi_bytes(payload))
+    (snap_dir / "news.json").write_text("{}", encoding="utf-8")
     return capture_delivery_writeback_snapshot(
         {
-            "text": "摘要",
+            "text": "半导体监测",
             "delivery_writeback": {
-                "kind": "ai_chain_daily_push",
-                "path": "skills/ai-chain/state/daily_push.json",
+                "kind": "semi_rescue_alert",
+                "dir": f"research-outputs/semi-rescue-alert/{payload.get('slot') or 'am'}",
+                "slot": payload.get("slot") or "am",
+                "run_started_at": started_at,
+                "run_id": run_id,
             },
         },
         workspace=workspace,
@@ -1552,118 +1493,35 @@ async def _refuse_send(*_args: object, **_kwargs: object) -> dict[str, object]:
     raise AssertionError("confirmed delivery must not send the notification again")
 
 
-def test_ai_chain_markdown_high_cards_are_discord_file_attachments(tmp_path: Path) -> None:
-    overlay = _overlay()
-    workspace = tmp_path / "ws"
-    cards = workspace / "skills" / "ai-chain" / "state" / "cards"
-    cards.mkdir(parents=True)
-    first_name = "nvda-high.md"
-    second_name = "amd-high.md"
-    first_body = "# NVDA\n\n高影响：供应约束还在。\n"
-    second_body = "# AMD\n\n第二张高影响卡片。\n"
-    (cards / first_name).write_text(first_body, encoding="utf-8")
-    (cards / second_name).write_text(second_body, encoding="utf-8")
-    spec = overlay.ai_chain_delivery_spec(
-        {
-            "sent": False,
-            "summary": "摘要一行",
-            "target": DEV,
-            "high_cards": [
-                f"skills/ai-chain/state/cards/{first_name}",
-                f"skills/ai-chain/state/cards/{second_name}",
-            ],
-        }
-    )
-    run_dir = workspace / ".dalton-runs" / RUN_ID
-    run_rel = tuple(run_dir.relative_to(workspace).parts)
-    items: list[dict] = []
-    for pos, entry in enumerate(spec):
-        item = {
-            "index": pos,
-            "channel": entry["channel"],
-            "target": entry["target"],
-            "text": entry["text"],
-            "preserve_exact_text": True,
-        }
-        media = entry.get("media")
-        if media:
-            src = overlay._validate_workspace_chart(
-                media, workspace, workspace, allowed_suffixes=overlay.AI_CHAIN_CARD_SUFFIXES,
-            )
-            original_name = Path(src.name).name
-            retained = overlay._ensure_safe_workspace_subpath(
-                workspace, (*run_rel, "attachments", str(pos), original_name)
-            )
-            retained.parent.mkdir(parents=True, exist_ok=True)
-            chart_bytes, chart_sha = overlay._atomic_copy_chart(src, retained)
-            item["media"] = f"attachments/{pos}/{original_name}"
-            item["filename"] = original_name
-            item["chart_bytes"] = chart_bytes
-            item["chart_sha256"] = chart_sha
-        items.append(item)
-    assert [item.get("filename") for item in items] == [None, first_name, second_name]
-    assert (run_dir / "attachments" / "1" / first_name).read_text(encoding="utf-8") == first_body
-    assert (run_dir / "attachments" / "2" / second_name).read_text(encoding="utf-8") == second_body
-
-    prepared = prepare_run_outbox_image_metadata(
-        {"text": "摘要一行", "items": items},
-        run_artifacts_dir=run_dir,
-        job_key="ai-chain-daily",
-    )
-    assert prepared is not None
-    plan = build_data_task_delivery_plan(
-        run_id=RUN_ID,
-        job_key="ai-chain-daily",
-        raw_outbox=prepared,
-        run_artifacts_dir=run_dir,
-    )
-    assert [item.kind for item in plan.items] == ["text", "text_and_file", "text_and_file"]
-    assert plan.items[0].text == "摘要一行"
-    loaded = []
-    for item in plan.items[1:]:
-        assert item.artifact is not None
-        assert item.artifact.filename.endswith(".md")
-        assert item.artifact.mime_type == "text/markdown"
-        loaded.append(
-            read_validated_run_artifact(
-                run_id=RUN_ID,
-                artifact_id=item.artifact.artifact_id,
-                plan=plan,
-                run_artifacts_dir=run_dir,
-            )
-        )
-    assert [item.filename for item in loaded] == [first_name, second_name]
-    assert [item.mime_type for item in loaded] == ["text/markdown", "text/markdown"]
-    assert loaded[0].content == first_body.encode("utf-8")
-    assert loaded[1].content == second_body.encode("utf-8")
-    assert loaded[0].content.startswith(b"# NVDA")
-
-
 @pytest.mark.asyncio
 async def test_confirmed_dispatch_retries_writeback_without_resending(
     tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     path_map = build_path_map(host_var_dir=tmp_path / "h", backend_var_dir=tmp_path / "b")
     workspace = path_map.backend_data_root
-    original = _ai_chain_original()
-    sent_bytes = json.dumps({**original, "sent": True}, ensure_ascii=False, indent=2).encode("utf-8")
-    captured = _stage_ai_chain(workspace, path_map.backend_run_artifacts_dir(RUN_ID), original)
+    original = _semi_rescue_sample()
+    expected_bytes = _openclaw_semi_bytes(original)
+    captured = _stage_semi_rescue(
+        workspace,
+        path_map.backend_run_artifacts_dir(RUN_ID),
+        original,
+        run_id=RUN_ID,
+    )
     conn = _ScriptedConn()
     status = await dispatch_data_task_run_notification(
         conn,
         lock_conn=_ScriptedConn(),
         run_id=RUN_ID,
-        job_key="ai-chain-daily",
+        job_key="semi-rescue-alert-am",
         db_outbox_payload=captured,
         path_map=path_map,
         evaluate_eligibility_fn=_allow_eligibility,
         fetch_deliveries_fn=_already_sent,
         post_notify_fn=_refuse_send,
     )
-    push = workspace / "skills" / "ai-chain" / "state" / "daily_push.json"
+    last_path = workspace / "state" / "semi-rescue-alert" / "last.json"
     assert status == "dispatched"
-    assert push.read_bytes() == sent_bytes
+    assert last_path.read_bytes() == expected_bytes
     assert _persisted_writeback_statuses(conn) == ["done"]
 
     failed_conn = _ScriptedConn()
@@ -1671,7 +1529,7 @@ async def test_confirmed_dispatch_retries_writeback_without_resending(
         failed_conn,
         lock_conn=_ScriptedConn(),
         run_id=RUN_FAIL,
-        job_key="ai-chain-daily",
+        job_key="semi-rescue-alert-am",
         db_outbox_payload=captured,
         path_map=path_map,
         evaluate_eligibility_fn=_allow_eligibility,
@@ -1679,16 +1537,22 @@ async def test_confirmed_dispatch_retries_writeback_without_resending(
         post_notify_fn=_refuse_send,
     )
     assert failed_status == "dispatched"
-    assert push.read_bytes() == sent_bytes
+    assert last_path.read_bytes() == expected_bytes
     assert _persisted_writeback_statuses(failed_conn) == ["failed"]
 
-    push.write_bytes(json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8"))
-    interrupted = _stage_ai_chain(workspace, path_map.backend_run_artifacts_dir(RUN_RETRY), original)
+    last_path.unlink()
+    interrupted = _stage_semi_rescue(
+        workspace,
+        path_map.backend_run_artifacts_dir(RUN_RETRY),
+        original,
+        run_id=RUN_RETRY,
+        started_at="2026-11-11T01:00:00+00:00",
+    )
     retry_conn = _ScriptedConn(
         [
             {
                 "run_id": RUN_RETRY,
-                "job_key": "ai-chain-daily",
+                "job_key": "semi-rescue-alert-am",
                 "outbox_payload": interrupted,
             }
         ]
@@ -1700,7 +1564,7 @@ async def test_confirmed_dispatch_retries_writeback_without_resending(
         post_notify_fn=_refuse_send,
     )
     assert retried == [(RUN_RETRY, "done")]
-    assert push.read_bytes() == sent_bytes
+    assert last_path.read_bytes() == expected_bytes
     assert _persisted_writeback_statuses(retry_conn) == ["done"]
     assert any("IN ('pending', 'failed')" in sql for sql in retry_conn.sql)
     again = await retry_unfinished_delivery_writebacks(
@@ -1710,26 +1574,7 @@ async def test_confirmed_dispatch_retries_writeback_without_resending(
         post_notify_fn=_refuse_send,
     )
     assert again == [(RUN_RETRY, "done")]
-    assert push.read_bytes() == sent_bytes
-
-    push.write_bytes(json.dumps(original, ensure_ascii=False, indent=2).encode("utf-8"))
-    late = _stage_ai_chain(workspace, path_map.backend_run_artifacts_dir(RUN_LATE), original)
-    later_bytes = json.dumps({"sent": False, "summary": "后一次运行"}, ensure_ascii=False).encode("utf-8")
-    push.write_bytes(later_bytes)
-    late_conn = _ScriptedConn(
-        [{"run_id": RUN_LATE, "job_key": "ai-chain-daily", "outbox_payload": late}]
-    )
-    caplog.set_level(logging.WARNING, logger=DEPLOYMENT_BUILDERS.__name__)
-    overwritten = await retry_unfinished_delivery_writebacks(
-        late_conn,
-        lock_conn=_ScriptedConn(),
-        path_map=path_map,
-        post_notify_fn=_refuse_send,
-    )
-    assert overwritten == [(RUN_LATE, "done")]
-    assert push.read_bytes() == later_bytes
-    assert _persisted_writeback_statuses(late_conn) == ["done"]
-    assert any("does not match snapshot" in record.message for record in caplog.records)
+    assert last_path.read_bytes() == expected_bytes
 
     empty = _ScriptedConn([])
     assert await retry_unfinished_delivery_writebacks(
@@ -1752,10 +1597,13 @@ def _writeback_updates(conn: _ScriptedConn) -> list[dict]:
 async def test_writeback_failure_stops_after_attempt_limit(tmp_path: Path) -> None:
     path_map = build_path_map(host_var_dir=tmp_path / "h", backend_var_dir=tmp_path / "b")
     workspace = path_map.backend_data_root
-    original = _ai_chain_original()
-    captured = _stage_ai_chain(workspace, path_map.backend_run_artifacts_dir(RUN_ID), original)
-    push = workspace / "skills" / "ai-chain" / "state" / "daily_push.json"
-    original_bytes = push.read_bytes()
+    original = _semi_rescue_sample()
+    captured = _stage_semi_rescue(
+        workspace,
+        path_map.backend_run_artifacts_dir(RUN_ID),
+        original,
+        run_id=RUN_ID,
+    )
     crossing = dict(captured)
     crossing["writeback_status"] = "failed"
     crossing["writeback_attempts"] = WRITEBACK_FAILURE_ATTEMPT_LIMIT - 1
@@ -1766,7 +1614,7 @@ async def test_writeback_failure_stops_after_attempt_limit(tmp_path: Path) -> No
         raise AssertionError("an abandoned writeback must not send")
 
     crossing_conn = _ScriptedConn(
-        [{"run_id": RUN_FAIL, "job_key": "ai-chain-daily", "outbox_payload": crossing}]
+        [{"run_id": RUN_FAIL, "job_key": "semi-rescue-alert-am", "outbox_payload": crossing}]
     )
     assert await retry_unfinished_delivery_writebacks(
         crossing_conn,
@@ -1775,7 +1623,7 @@ async def test_writeback_failure_stops_after_attempt_limit(tmp_path: Path) -> No
         post_notify_fn=_must_not_post,
     ) == [(RUN_FAIL, "abandoned")]
     assert posted == []
-    assert push.read_bytes() == original_bytes
+    assert not (workspace / "state" / "semi-rescue-alert" / "last.json").exists()
     crossing_update = _writeback_updates(crossing_conn)[-1]
     assert crossing_update["status"] == "abandoned"
     assert crossing_update["attempts"] == WRITEBACK_FAILURE_ATTEMPT_LIMIT
@@ -1786,7 +1634,7 @@ async def test_writeback_failure_stops_after_attempt_limit(tmp_path: Path) -> No
     old_last = b'{"slot":"old"}\n'
     (state / "last.json").write_bytes(old_last)
     snap_dir = workspace / "research-outputs" / "semi-rescue-alert" / "am"
-    snap_dir.mkdir(parents=True)
+    snap_dir.mkdir(parents=True, exist_ok=True)
     newer = {
         "generated_hkt": "11/11 20:00",
         "slot": "pm",
@@ -2076,12 +1924,12 @@ async def test_discord_channel_target_must_be_guild_text(
     rows = {
         "run": {
             "run_id": RUN_ID,
-            "job_key": "ai-chain-daily",
+            "job_key": "fde-hiring-weekly-report",
             "status": "succeeded",
             "notify_status": "pending_dispatch",
             "outbox_payload": {"text": "ok"},
             "log_tail": None,
-            "def_job_key": "ai-chain-daily",
+            "def_job_key": "fde-hiring-weekly-report",
             "task_enabled": True,
             "task_notify_enabled": True,
         }

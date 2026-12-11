@@ -13,7 +13,6 @@ DALTON_OUTBOX_FILE in tmpfs.
 - DALTON_DATA_TASK_FEISHU_SEMI_CHAT_ID      飞书 Semi 群 chat_id（兼容 DALTON_FEISHU_SEMI_CHAT_ID）
 - DALTON_DATA_TASK_FEISHU_ASIA_TARGET       飞书 Market Alert 目标（兼容 DALTON_FEISHU_ASIA_TARGET，如 chat:oc_...）
 - DALTON_DATA_TASK_DISCORD_DM_TARGET        Discord 个人私聊目标（如 user:<id>）
-- DALTON_DATA_TASK_DISCORD_DEV_CHANNEL      Discord Dev 频道目标（如 channel:<id>）
 """
 from __future__ import annotations
 
@@ -95,7 +94,6 @@ TRACKING = _get_config_value('DALTON_DATA_TASK_FEISHU_TRACKING_CHAT_ID', 'DALTON
 SEMI = _get_config_value('DALTON_DATA_TASK_FEISHU_SEMI_CHAT_ID', 'DALTON_FEISHU_SEMI_CHAT_ID')
 ASIA = _get_config_value('DALTON_DATA_TASK_FEISHU_ASIA_TARGET', 'DALTON_FEISHU_ASIA_TARGET')
 V_DM = _get_config_value('DALTON_DATA_TASK_DISCORD_DM_TARGET')
-DEV = _get_config_value('DALTON_DATA_TASK_DISCORD_DEV_CHANNEL')
 
 
 def _require_tracking() -> str:
@@ -114,10 +112,6 @@ def _require_v_dm() -> str:
     return _require_config('DALTON_DATA_TASK_DISCORD_DM_TARGET', V_DM)
 
 
-def _require_dev() -> str:
-    return _require_config('DALTON_DATA_TASK_DISCORD_DEV_CHANNEL', DEV)
-
-
 # Tasks whose scripts stage their own Feishu card (feishu_send_card.py under
 # DALTON_NO_DIRECT_SEND=1); this module only runs them.
 SIMPLE = ('softbank-nav-monitor', 'tsmc-adr-premium')
@@ -129,7 +123,7 @@ def _build_simple_commands(name: str) -> list[list[str]]:
     if name == 'tsmc-adr-premium':
         return [['python3', 'scripts/tsmc_adr_premium.py', '--feishu', _require_semi()]]
     raise KeyError(name)
-SPECIAL = ['ai-chain-daily', 'e-watch-daily', 'pt-watchlist-asia', 'pt-watchlist-us',
+SPECIAL = ['e-watch-daily', 'pt-watchlist-asia', 'pt-watchlist-us',
            'china-2c-hk-monitor', 'china-2c-us-monitor', 'us-topbottom-dm-v23',
            'vol-surface-daily-snapshot', 'us-etf-monthly-flows']
 TASKS = sorted([*SIMPLE, *SPECIAL])
@@ -140,10 +134,9 @@ US_TOPBOTTOM_COLLECTORS: tuple[tuple[str, str], ...] = (
     ('us-top-monitor', 'skills/us-top-monitor/scripts/us_top_monitor_cli.py'),
 )
 US_TOPBOTTOM_SKILLS = tuple(skill for skill, _ in US_TOPBOTTOM_COLLECTORS)
-# Charts are images. ``.md`` is only an ai-chain high-severity card, and ``.txt``
-# is only the e-watch full report. Other tasks, including T26, stay on images.
+# Charts are images. ``.txt`` is only the e-watch full report. Other tasks,
+# including T26, stay on images.
 ALLOWED_CHART_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.gif'})
-AI_CHAIN_CARD_SUFFIXES = ALLOWED_CHART_SUFFIXES | {'.md'}
 E_WATCH_REPORT_SUFFIXES = ALLOWED_CHART_SUFFIXES | {'.txt'}
 DEFAULT_CONTAINER_PYTHON_BIN = '/app/.venv/bin/python'
 DEFAULT_TMPFS_OUTBOX_DIR = Path('/run/dalton-outbox')
@@ -554,7 +547,6 @@ def _resolve_dalton_python_bin() -> str:
 
 
 ETF_DRY_RUN_BANNER = '--- 飞书卡片 JSON (Dry Run) ---'
-AI_CHAIN_TASK = 'ai-chain-daily'
 ETF_TASK = 'us-etf-monthly-flows'
 VOL_SURFACE_TASK = 'vol-surface-daily-snapshot'
 E_WATCH_DAILY_TASK = 'e-watch-daily'
@@ -563,29 +555,6 @@ PT_WATCHLIST_TASKS = ('pt-watchlist-asia', 'pt-watchlist-us')
 CHINA_2C_TASKS = ('china-2c-hk-monitor', 'china-2c-us-monitor')
 PT_TASK_CODES = {'pt-watchlist-asia': 'T41', 'pt-watchlist-us': 'T23'}
 CHINA_TASK_CODES = {'china-2c-hk-monitor': 'T43', 'china-2c-us-monitor': 'T24'}
-
-
-def ai_chain_delivery_spec(obj):
-    """OpenClaw plan items for one ``daily_push.json`` object, before media path checks.
-
-    ``plan()`` and the Dalton preview both use this so the Discord text, order,
-    and target stay the same string the cron adapter would build.
-    """
-    if not obj.get('sent') and (not obj.get('quiet') or '🟡' in obj.get('summary', '')):
-        dev = _require_dev()
-        if obj['target'] != dev:
-            raise ValueError('ai-chain 投递目标与原任务不一致')
-        spec = [{'channel': 'discord', 'target': dev, 'text': obj['summary'], 'media': None}]
-        spec += [
-            {'channel': 'discord', 'target': dev, 'text': '', 'media': p}
-            for p in obj['high_cards']
-        ]
-        return spec
-    return []
-
-
-def ai_chain_failure_text(exc):
-    return f'{AI_CHAIN_TASK} 执行失败：{exc}'
 
 
 def format_vol_surface_gap(row):
@@ -679,48 +648,6 @@ def _run_workspace_argv(argv, ws_root, accepted=(0,), timeout=540):
     return result
 
 
-def _write_ai_chain_failure_outbox(exc):
-    text = ai_chain_failure_text(exc)
-    try:
-        dev = _require_dev()
-        ws_root, raw_ws = _resolve_dalton_workspace()
-        run_id = _resolve_dalton_run_id()
-        run_dir = _resolve_dalton_run_dir(ws_root, run_id, raw_ws=raw_ws)
-        staging = _resolve_staging_outbox_path(run_dir, run_id)
-    except Exception:
-        return
-    _atomic_write_json(staging, {
-        'schema_version': 1,
-        'task_code': 'T20',
-        'job_key': AI_CHAIN_TASK,
-        'channel': 'discord',
-        'target': dev,
-        'text': text,
-        'notify_on_failure': True,
-        'items': [{
-            'index': 0,
-            'channel': 'discord',
-            'target': dev,
-            'text': text,
-            'preserve_exact_text': True,
-        }],
-        'preserve_exact_text': True,
-    })
-
-
-def run_dalton_ai_chain_preview():
-    """Produce ai-chain Discord items. ``sent`` is set only after Dalton confirms delivery."""
-    try:
-        return _run_dalton_ai_chain_preview_body()
-    except BlockingIOError:
-        print('NO_REPLY')
-        return 0
-    except Exception as exc:
-        _write_ai_chain_failure_outbox(exc)
-        print(ai_chain_failure_text(exc))
-        return 1
-
-
 def _acquire_preview_lock(ws_root, task_name):
     state_dir = _ensure_safe_workspace_subpath(
         ws_root, ('state', 'cron-command', task_name), create_parents=True,
@@ -739,71 +666,6 @@ def _acquire_preview_lock(ws_root, task_name):
         os.close(fd)
         raise
     return fd
-
-
-def _run_dalton_ai_chain_preview_body():
-    ws_root, raw_ws = _resolve_dalton_workspace()
-    run_id = _resolve_dalton_run_id()
-    run_dir = _resolve_dalton_run_dir(ws_root, run_id, raw_ws=raw_ws)
-    staging = _resolve_staging_outbox_path(run_dir, run_id)
-    lock_fd = None
-    try:
-        lock_fd = _acquire_preview_lock(ws_root, AI_CHAIN_TASK)
-        _run_workspace_argv(['bash', 'skills/ai-chain/run.sh', '--json', 'daily-run'], ws_root)
-        push_path = _ensure_safe_workspace_subpath(
-            ws_root, ('skills', 'ai-chain', 'state', 'daily_push.json'),
-        )
-        obj = json.loads(push_path.read_text(encoding='utf-8'))
-        spec = ai_chain_delivery_spec(obj)
-        if not spec:
-            print('NO_REPLY')
-            return 0
-        run_rel = tuple(run_dir.relative_to(ws_root).parts)
-        outbox_items = []
-        for pos, entry in enumerate(spec):
-            item = {
-                'index': pos,
-                'channel': entry['channel'],
-                'target': entry['target'],
-                'text': entry['text'],
-                'preserve_exact_text': True,
-            }
-            media = entry.get('media')
-            if media:
-                src = _validate_workspace_chart(
-                    media, ws_root, raw_ws, allowed_suffixes=AI_CHAIN_CARD_SUFFIXES,
-                )
-                original_name = Path(src.name).name
-                retained = _ensure_safe_workspace_subpath(
-                    ws_root, (*run_rel, 'attachments', str(pos), original_name),
-                )
-                retained.parent.mkdir(parents=True, exist_ok=True)
-                chart_bytes, chart_sha = _atomic_copy_chart(src, retained)
-                item['media'] = f'attachments/{pos}/{original_name}'
-                item['filename'] = original_name
-                item['chart_bytes'] = chart_bytes
-                item['chart_sha256'] = chart_sha
-            outbox_items.append(item)
-        dev = _require_dev()
-        _atomic_write_json(staging, {
-            'schema_version': 1,
-            'task_code': 'T20',
-            'job_key': AI_CHAIN_TASK,
-            'run_id': run_id,
-            'channel': 'discord',
-            'target': dev,
-            'text': '\n\n'.join(item['text'] for item in outbox_items if item.get('text')),
-            'items': outbox_items,
-            'delivery_writeback': {
-                'kind': 'ai_chain_daily_push',
-                'path': 'skills/ai-chain/state/daily_push.json',
-            },
-        })
-        print('NO_REPLY')
-        return 0
-    finally:
-        if lock_fd is not None:
-            os.close(lock_fd)
 
 
 def run_dalton_etf_preview():
@@ -1453,8 +1315,6 @@ def main():
         except Exception as exc:
             print(f'{args.task} 执行失败：{exc}', file=sys.stderr)
             return 1
-    if args.task == AI_CHAIN_TASK:
-        return run_dalton_ai_chain_preview()
     if args.task == ETF_TASK:
         return run_dalton_etf_preview()
     if args.task == VOL_SURFACE_TASK:

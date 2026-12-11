@@ -42,8 +42,8 @@ FINDATA_SKILL = CODE_ROOT / "skills" / "findata-analyst"
 CN_HK_SKILL = CODE_ROOT / "skills" / "cn-hk-findata"
 STATE_DIR = DATA_ROOT / "state" / "company-filings-alert"
 STATE_FILE = STATE_DIR / "last_check.json"
-# Structured dump of detected filings for downstream consumers (ai-chain event
-# ingestion). Distinct from last_check.json, which only holds per-ticker bookmarks.
+# Structured dump of detected filings for downstream consumers. Distinct from
+# last_check.json, which only holds per-ticker bookmarks.
 FILINGS_DUMP = STATE_DIR / "filings.json"
 
 # Filing types to monitor, grouped by category
@@ -80,7 +80,7 @@ def save_state(state: dict):
 
 def save_filings_dump(all_results: list, scan_time: str) -> int:
     """Persist a flat, structured list of detected filings for downstream
-    consumers (ai-chain ingest_filings). Keep the enrichment fields too so a
+    consumers. Keep the enrichment fields too so a
     cron can recover the announcement substance from this file if its captured
     command output is unavailable. Written every scan (empty list when nothing
     new) so the consumer always sees a valid file."""

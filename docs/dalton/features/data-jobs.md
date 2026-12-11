@@ -6,7 +6,7 @@
 
 - **是否可用由能力 `CapabilityId.DATA_JOBS` 决定**（`src/dalton/capabilities.py`）：Everflow 形态默认开启，独立核心安装默认关闭。能力开启时调度循环启动，数据任务的接口与「自动化」页里的数据任务条目可用。开关按这个顺序取值：环境变量 `DALTON_CAP_DATA_JOBS=true|false`、配置文件的 `capabilities.data_jobs`、形态默认值。
 - **内存保护**：最低空闲内存保护阈值 `min_free_mem_mb: 1280`。
-- **单任务默认安全阀**：登记在 `plugins/dalton_data/data_jobs/manifest.yaml` 里的任务（当前共 42 项）默认都以 `enabled: false` 合入。真正在不在生产跑，看数据库 `dalton_data_task_defs` 表的运行期开关，免得合一次代码就把新任务意外拉起来。
+- **单任务默认安全阀**：登记在 `plugins/dalton_data/data_jobs/manifest.yaml` 里的任务（当前共 41 项）默认都以 `enabled: false` 合入。真正在不在生产跑，看数据库 `dalton_data_task_defs` 表的运行期开关，免得合一次代码就把新任务意外拉起来。
 - **表结构**：迁移 `d029_data_tasks` 建了三张表——`dalton_data_task_defs`（任务定义同步）、`dalton_data_task_slot`（调度槽位防重）和 `dalton_data_task_runs`（执行历史与输出摘要）。
 
 ## 2. Manifest 字段契约（`DataTaskManifestEntry`）

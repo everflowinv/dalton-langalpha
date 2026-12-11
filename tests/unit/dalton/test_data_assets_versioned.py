@@ -304,10 +304,6 @@ def test_cron_command_tasks_fail_fast_on_missing_targets(
         mod._build_simple_commands("tsmc-adr-premium")
     with pytest.raises(ValueError, match="DALTON_DATA_TASK_DISCORD_DM_TARGET"):
         mod.e_watch_daily_delivery_spec({"messages": ["hi"], "report_file": "temp/r.txt"})
-    with pytest.raises(ValueError, match="DALTON_DATA_TASK_DISCORD_DEV_CHANNEL"):
-        mod.ai_chain_delivery_spec(
-            {"sent": False, "quiet": False, "target": "channel:1", "summary": "s", "high_cards": []}
-        )
 
 
 def test_etf_and_pt_keys_unified_between_entry_and_script(tmp_path: Path) -> None:

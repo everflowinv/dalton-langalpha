@@ -541,32 +541,6 @@ tasks:
 
   # OC-1 batch 3. Schedules match the OpenClaw cron export. All stay disabled
   # until a side-by-side preview is accepted. batch_no stays in 1..4.
-  - task_code: "T20"
-    job_key: "ai-chain-daily"
-    title: "AI 产业链事件与动态追踪"
-    batch_no: 1
-    runner: "container"
-    cron: "50 8 * * *"
-    timezone: "America/New_York"
-    timeout_seconds: 900
-    no_output_timeout_seconds: 900
-    output_max_bytes: 50000
-    cwd: "${DALTON_DATA_TASK_WORKSPACE}"
-    command: "python3 scripts/cron_command_tasks.py ai-chain-daily"
-    command_argv:
-      - "python3"
-      - "scripts/cron_command_tasks.py"
-      - "ai-chain-daily"
-    secret_names: []
-    freeze_paths:
-      - "skills/ai-chain/state/daily_push.json"
-      - "skills/ai-chain/state/ingest_health.json"
-      - "skills/ai-chain/events/bus.jsonl"
-      - "research-outputs/*-ai-chain-daily.md"
-    notify_enabled: false
-    text_attachments: [".md"]
-    enabled: false
-
   - task_code: "T76"
     job_key: "us-etf-monthly-flows"
     title: "美股 ETF 资金净流入月榜"
