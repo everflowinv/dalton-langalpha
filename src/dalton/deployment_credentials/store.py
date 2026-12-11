@@ -1304,7 +1304,10 @@ async def write_settings(
                 # Enabling DALTON_CAP_TRANSCRIPTION="true" requires transcription object
                 # storage and DALTON_TRANSCRIPTION_TOKEN to be configured in the environment.
                 if normalized.get(DALTON_CAP_TRANSCRIPTION_KEY) == "true":
-                    from src.dalton.settings import get_dalton_transcription_token
+                    from src.dalton.settings import (
+                        get_dalton_transcription_token,
+                        is_local_transcription_ticket_secret_satisfied,
+                    )
                     from src.dalton.transcription_storage import (
                         is_transcription_storage_configured,
                     )
@@ -1318,6 +1321,15 @@ async def write_settings(
                                 {
                                     "setting_name": DALTON_CAP_TRANSCRIPTION_KEY,
                                     "reason": "transcription_prerequisites_missing",
+                                }
+                            ]
+                        )
+                    if not is_local_transcription_ticket_secret_satisfied():
+                        raise DeploymentSettingValidationError(
+                            [
+                                {
+                                    "setting_name": DALTON_CAP_TRANSCRIPTION_KEY,
+                                    "reason": "transcription_ticket_secret_missing",
                                 }
                             ]
                         )

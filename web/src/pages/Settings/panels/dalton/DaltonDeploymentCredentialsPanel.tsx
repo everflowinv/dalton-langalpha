@@ -774,6 +774,10 @@ const SAVE_REFUSAL_WORDS: ReadonlyArray<{ reason: string; messageKey: string }> 
     messageKey: 'settings:dalton.deploymentCredentials.errTranscriptionPrereqMissing',
   },
   {
+    reason: 'transcription_ticket_secret_missing',
+    messageKey: 'settings:dalton.deploymentCredentials.errTranscriptionTicketSecretMissing',
+  },
+  {
     reason: 'invalid_embedding_provider',
     messageKey: 'settings:dalton.deploymentCredentials.errInvalidEmbeddingProvider',
   },

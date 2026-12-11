@@ -842,6 +842,20 @@ def _is_loopback_bind_address(raw: str) -> bool:
         return False
 
 
+def is_local_transcription_ticket_secret_satisfied(
+    *,
+    auth_mode: str | None = None,
+) -> bool:
+    """Return True unless ``DALTON_AUTH_MODE=local`` lacks a >=32-byte ``DALTON_TRANSCRIPTION_TICKET_SECRET``."""
+    mode = get_dalton_auth_mode() if auth_mode is None else auth_mode
+    if mode != "local":
+        return True
+    return (
+        len(get_dalton_transcription_ticket_secret().encode("utf-8"))
+        >= MIN_TRANSCRIPTION_TICKET_SECRET_BYTES
+    )
+
+
 def validate_dalton_auth_config() -> str:
     """Fail-closed startup validation for ``DALTON_AUTH_MODE`` (Standalone Core §4.2 #1).
 
@@ -907,17 +921,21 @@ def validate_dalton_auth_config() -> str:
                         "via Caddy edge gateway) and align PUBLIC_APP_URL / DALTON_FRONTEND_URL "
                         "with SERVER_BASE_URL."
                     )
-        if parse_env_bool(os.getenv("DALTON_TRANSCRIPTION_ENABLED")):
+        from src.dalton.capabilities import CapabilityId, effective_capabilities
+
+        if CapabilityId.TRANSCRIPTION in effective_capabilities(
+            profile=profile,
+            transcription_storage_configured=True,
+        ) and not is_local_transcription_ticket_secret_satisfied(auth_mode=mode):
             ticket_secret_bytes = len(
                 get_dalton_transcription_ticket_secret().encode("utf-8")
             )
-            if ticket_secret_bytes < MIN_TRANSCRIPTION_TICKET_SECRET_BYTES:
-                raise DaltonStartupConfigError(
-                    "DALTON_AUTH_MODE=local with DALTON_TRANSCRIPTION_ENABLED=true requires "
-                    f"a dedicated DALTON_TRANSCRIPTION_TICKET_SECRET of at least "
-                    f"{MIN_TRANSCRIPTION_TICKET_SECRET_BYTES} bytes (got {ticket_secret_bytes}). "
-                    "Generate one with `openssl rand -hex 32`."
-                )
+            raise DaltonStartupConfigError(
+                "DALTON_AUTH_MODE=local with transcription capability enabled requires "
+                f"a dedicated DALTON_TRANSCRIPTION_TICKET_SECRET of at least "
+                f"{MIN_TRANSCRIPTION_TICKET_SECRET_BYTES} bytes (got {ticket_secret_bytes}). "
+                "Generate one with `openssl rand -hex 32`."
+            )
     edge_tls_bind = os.getenv("DALTON_EDGE_TLS_BIND", "").strip()
     if (
         profile is DeploymentProfile.CORE
@@ -1345,6 +1363,10 @@ def get_dalton_transcription_ticket_hmac_key() -> bytes | None:
     - Predictable dev seed fallback is kept ONLY in explicit ``oss`` development mode.
     """
     if is_dalton_local_auth_enabled():
+        # The startup check runs before web-saved switches load, so a short
+        # secret is refused here too: callers answer 503 instead of signing.
+        if not is_local_transcription_ticket_secret_satisfied(auth_mode="local"):
+            return None
         seed = get_dalton_transcription_ticket_secret()
     else:
         seed = (

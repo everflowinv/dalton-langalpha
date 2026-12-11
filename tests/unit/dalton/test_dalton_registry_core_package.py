@@ -227,23 +227,42 @@ def test_profile_override_replaces_required_capabilities(
     )
 
 
-@pytest.mark.parametrize(("profile", "hidden"), [("core", True), ("everflow", False)])
-def test_visibility_env_switch_comes_from_the_everflow_plugin_override(
-    monkeypatch: pytest.MonkeyPatch, profile: str, hidden: bool
+@pytest.mark.parametrize("profile", ["core", "everflow"])
+@pytest.mark.parametrize(
+    ("env_var", "storage_configured", "hidden"),
+    [
+        ("DALTON_CAP_TRANSCRIPTION", True, False),
+        ("DALTON_TRANSCRIPTION_ENABLED", True, False),
+        ("DALTON_CAP_TRANSCRIPTION", False, True),
+        ("DALTON_TRANSCRIPTION_ENABLED", False, True),
+    ],
+)
+def test_transcript_polish_visibility_uses_transcription_capability_in_all_profiles(
+    monkeypatch: pytest.MonkeyPatch,
+    profile: str,
+    env_var: str,
+    storage_configured: bool,
+    hidden: bool,
 ):
-    """The env switch shows the skill only where the plugin override declares it;
-    the shared SKILL.md carries no profile-specific field."""
+    """Both profiles follow SKILL.md's ``visible_with_capabilities: [transcription]``;
+    both ``DALTON_CAP_TRANSCRIPTION`` and the legacy alias show the skill when storage is ready."""
     from src.dalton import settings as dalton_settings
 
     for key in (
         "DALTON_CAP_TRANSCRIPTION",
+        "DALTON_TRANSCRIPTION_ENABLED",
         "DALTON_ASR_STORAGE_ENDPOINT_URL",
         "DALTON_ASR_STORAGE_BUCKET_NAME",
         "DALTON_ASR_STORAGE_ACCESS_KEY_ID",
         "DALTON_ASR_STORAGE_SECRET_ACCESS_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv(env_var, "1")
+    if storage_configured:
+        monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://127.0.0.1:9000")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "asr-bucket")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_ACCESS_KEY_ID", "ak")
+        monkeypatch.setenv("DALTON_ASR_STORAGE_SECRET_ACCESS_KEY", "sk")
     _set_profile(monkeypatch, profile)
     dalton_settings.get_dalton_config.cache_clear()
     try:

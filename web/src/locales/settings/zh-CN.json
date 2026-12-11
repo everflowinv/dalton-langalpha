@@ -926,6 +926,7 @@
       "cancelSwitchDraft": "撤销草稿",
       "errOwnerDisabled": "请先开启所属能力开关或确认对应模型厂商已启用，再保存该配置项。",
       "errTranscriptionPrereqMissing": "启用语音转写前，请先在服务器 .env 中配置转写对象存储与 DALTON_TRANSCRIPTION_TOKEN。",
+      "errTranscriptionTicketSecretMissing": "本地认证模式下启用语音转写前，请先在服务器 .env 中配置至少 32 字节的 DALTON_TRANSCRIPTION_TICKET_SECRET。",
       "errInvalidEmbeddingProvider": "请选择受支持的向量嵌入提供商（openai 或 gemini）。",
       "errInvalidEmbeddingTaskType": "向量 task_type（任务类型）参数格式有误，请核对后重试。",
       "errInvalidEmbeddingConfig": "向量嵌入参数组合无效，请核对提供商、模型与维度配置。",

@@ -122,6 +122,7 @@ def _clean_auth_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DALTON_ALLOW_DEV_OSS_AUTH", raising=False)
     monkeypatch.delenv("DALTON_EDGE_TLS_BIND", raising=False)
     monkeypatch.delenv("JWT_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("DALTON_CAP_TRANSCRIPTION", raising=False)
     monkeypatch.delenv("DALTON_TRANSCRIPTION_ENABLED", raising=False)
     monkeypatch.delenv("DALTON_TRANSCRIPTION_TICKET_SECRET", raising=False)
     monkeypatch.delenv("INTERNAL_SERVICE_TOKEN", raising=False)
@@ -343,10 +344,38 @@ class TestAuthModeStartupValidationAndTranscriptionSecret:
         ):
             validate_dalton_auth_config()
 
+        # 3b. A short secret never signs in local mode, whatever the startup check saw
+        monkeypatch.setenv("DALTON_TRANSCRIPTION_TICKET_SECRET", "short-secret")
+        assert get_dalton_transcription_ticket_hmac_key() is None
+
         # 4. With dedicated >=32-byte secret, startup passes and HMAC key is derived
         monkeypatch.setenv("DALTON_TRANSCRIPTION_TICKET_SECRET", TEST_TICKET_SECRET)
         assert validate_dalton_auth_config() == "local"
         assert get_dalton_transcription_ticket_hmac_key() is not None
+
+    def test_transcription_ticket_secret_hardening_with_cap_env_only(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.setenv("JWT_SIGNING_SECRET", TEST_JWT_SECRET)
+        monkeypatch.delenv("DALTON_TRANSCRIPTION_ENABLED", raising=False)
+        monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "1")
+
+        with pytest.raises(
+            DaltonStartupConfigError, match="DALTON_TRANSCRIPTION_TICKET_SECRET"
+        ):
+            validate_dalton_auth_config()
+
+        # Explicit DALTON_CAP_TRANSCRIPTION=false overrides legacy alias
+        monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "true")
+        monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "false")
+        assert validate_dalton_auth_config() == "local"
+
+        # With DALTON_CAP_TRANSCRIPTION=1 and dedicated >=32-byte secret, startup passes
+        monkeypatch.delenv("DALTON_TRANSCRIPTION_ENABLED", raising=False)
+        monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "1")
+        monkeypatch.setenv("DALTON_TRANSCRIPTION_TICKET_SECRET", TEST_TICKET_SECRET)
+        assert validate_dalton_auth_config() == "local"
 
     @pytest.mark.asyncio
     async def test_startup_db_hook_seeds_bootstrap_and_skips_local_dev_user_in_local_mode(
