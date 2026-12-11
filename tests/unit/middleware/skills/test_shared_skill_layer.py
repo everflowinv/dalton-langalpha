@@ -44,18 +44,25 @@ def _shipped_dependents() -> list[str]:
 
 @pytest.mark.parametrize("name", _shipped_dependents())
 def test_skill_that_reads_the_layer_declares_it(name):
-    assert LAYER in builtin_skills()[name].requires
+    # DALTON-HOOK(skills-registry): surviving upstream skills remap research-conventions -> dalton-conventions.
+    from harness.agent.middleware.skills.dalton_registry import SUPERSEDED_UPSTREAM_SKILLS
+
+    expected = LAYER if name in SUPERSEDED_UPSTREAM_SKILLS else DALTON_LAYER
+    assert expected in builtin_skills()[name].requires
 
 
 def test_layer_survives_its_own_disable(monkeypatch):
     """The switch that takes the layer away is the dependent's, not its own."""
-    # DALTON-HOOK(skills-registry): enable upstream research layer for this contract test
+    # DALTON-HOOK(skills-registry): research-conventions and comps-analysis are superseded;
+    # surviving upstream dcf-model depends on dalton-conventions instead.
     monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
-    assert resolve_disabled_skills({LAYER}) == frozenset()
+    assert resolve_disabled_skills({DALTON_LAYER}) == frozenset()
 
-    registry = build_effective_skill_registry(disabled_skills={LAYER})
-    assert LAYER in registry
-    assert "comps-analysis" in registry
+    registry = build_effective_skill_registry(disabled_skills={DALTON_LAYER})
+    assert LAYER not in registry
+    assert "comps-analysis" not in registry
+    assert DALTON_LAYER in registry
+    assert "dcf-model" in registry
 
 
 def test_layer_goes_when_every_dependent_is_off(monkeypatch):
@@ -71,29 +78,30 @@ def test_layer_goes_when_every_dependent_is_off(monkeypatch):
 
 
 def test_disabling_a_dependent_keeps_the_layer(monkeypatch):
-    # DALTON-HOOK(skills-registry): enable upstream research layer for this contract test
+    # DALTON-HOOK(skills-registry): dcf-model depends on dalton-conventions; research-conventions stays hidden.
     monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
-    registry = build_effective_skill_registry(disabled_skills={"comps-analysis"})
-    assert "comps-analysis" not in registry
-    assert LAYER in registry
+    registry = build_effective_skill_registry(disabled_skills={"dcf-model"})
+    assert "dcf-model" not in registry
+    assert LAYER not in registry
+    assert DALTON_LAYER in registry
 
 
 @pytest.mark.asyncio
 async def test_sandbox_sync_keeps_the_layer(tmp_path, monkeypatch):
     """The sync reads the same rule, so the mandated read finds a file."""
-    # DALTON-HOOK(skills-registry): enable upstream research layer for this contract test
+    # DALTON-HOOK(skills-registry): surviving upstream dcf-model keeps dalton-conventions in sandbox sync.
     monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
-    for name in (LAYER, "comps-analysis"):
+    for name in (DALTON_LAYER, "dcf-model"):
         (tmp_path / name).mkdir()
         (tmp_path / name / "SKILL.md").write_text("body", encoding="utf-8")
 
     names = await _collect_local_skill_names(
-        [str(tmp_path)], disabled=frozenset({LAYER})
+        [str(tmp_path)], disabled=frozenset({DALTON_LAYER})
     )
-    assert names == {LAYER, "comps-analysis"}
+    assert names == {DALTON_LAYER, "dcf-model"}
 
     names = await _collect_local_skill_names(
-        [str(tmp_path)], disabled=frozenset({LAYER, *_dependents()})
+        [str(tmp_path)], disabled=frozenset({DALTON_LAYER, *_dalton_dependents()})
     )
     assert names == set()
 

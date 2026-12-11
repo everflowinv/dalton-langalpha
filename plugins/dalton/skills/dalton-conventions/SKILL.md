@@ -1,6 +1,7 @@
 ---
 name: dalton-conventions
 description: "Dalton 投研方法论总纲：规定覆盖阶段问题、六级来源层级与去重、专家合规、模型期间、风险收益、五词结论与中文规范。产出 Dalton 交付物、模型或改知识层前必读，也适用于聊天中解释涨跌、事件或分歧；纯规范读取，轻量快速。"
+supersedes_upstream: [research-conventions]
 ---
 
 # Dalton 投研方法论

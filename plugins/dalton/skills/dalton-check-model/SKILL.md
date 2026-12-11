@@ -3,6 +3,7 @@ name: dalton-check-model
 description: "只读审计现有财务模型：检查结构、公式、三表勾稽、来源核对与假设合理性，并输出分级问题清单（不改动原模型）。需要核查外部或已有模型时使用。"
 command: dalton-check-model
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [check-model]
 ---
 
 # Model Checker

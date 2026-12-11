@@ -197,18 +197,46 @@ _DALTON_SKILL_SPECS: tuple[tuple[str, str | None, tuple[str, ...]], ...] = tuple
     for name, meta in _DECLARED.items()
 )
 
-# Upstream task skills a Dalton skill replaces (``supersedes_upstream``).
-# Always hidden in every Dalton profile (both Core and Everflow) via `_superseded_gate`.
-SUPERSEDED_UPSTREAM_SKILLS: frozenset[str] = frozenset(
-    upstream for meta in _DECLARED.values() for upstream in _str_tuple(meta.get("supersedes_upstream"))
+# Upstream skill -> superseding Dalton skill, derived from ``supersedes_upstream`` frontmatter.
+SUPERSEDED_UPSTREAM_REPLACEMENTS: Mapping[str, str] = MappingProxyType(
+    {
+        upstream: name
+        for name, meta in _DECLARED.items()
+        for upstream in _str_tuple(meta.get("supersedes_upstream"))
+    }
+)
+
+# Sub-file overrides where a superseded upstream skill's reference maps to a
+# differently named file under the superseding Dalton skill.
+SUPERSEDED_UPSTREAM_FILE_REPLACEMENTS: Mapping[tuple[str, str], str] = MappingProxyType(
+    {
+        ("research-conventions", "references/evidence.md"): "references/evidence-and-sources.md",
+        ("research-conventions", "references/intake.md"): "references/writing.md",
+        ("research-conventions", "references/judgment.md"): "references/risk-reward.md",
+    }
+)
+
+# Upstream skills unconditionally hidden in every Dalton profile (both Core and
+# Everflow) via `_superseded_gate`: the 19 research skills replaced by Dalton
+# skills (``supersedes_upstream``) plus ``order-execution`` (Dalton never binds
+# brokerage order tools in either profile; see ``DALTON-HOOK(hide-trading)``).
+SUPERSEDED_UPSTREAM_SKILLS: frozenset[str] = frozenset(SUPERSEDED_UPSTREAM_REPLACEMENTS) | frozenset(
+    {"order-execution"}
 )
 
 # Subset controlled by `CapabilityId.UPSTREAM_RESEARCH_SKILLS` (Core default on,
-# Everflow default off): the 8 non-superseded research skills plus `onboarding`.
-# The 13 `SUPERSEDED_UPSTREAM_SKILLS` remain unconditionally hidden in Core too.
+# Everflow default off): the 2 remaining research skills plus `onboarding`.
+# The 20 `SUPERSEDED_UPSTREAM_SKILLS` remain unconditionally hidden in Core too.
 UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS: frozenset[str] = (
     UPSTREAM_RESEARCH_BUNDLE_SKILLS - SUPERSEDED_UPSTREAM_SKILLS
 ) | frozenset({"onboarding"})
+
+
+def remap_superseded_requires(requires: tuple[str, ...]) -> tuple[str, ...]:
+    """Redirect dependencies on superseded upstream skills to their Dalton replacements."""
+    if not requires or not any(req in SUPERSEDED_UPSTREAM_REPLACEMENTS for req in requires):
+        return requires
+    return tuple(dict.fromkeys(SUPERSEDED_UPSTREAM_REPLACEMENTS.get(req, req) for req in requires))
 
 _HIDDEN_DALTON_SKILLS: frozenset[str] = frozenset(
     name for name, meta in _DECLARED.items() if meta.get("hidden") is True

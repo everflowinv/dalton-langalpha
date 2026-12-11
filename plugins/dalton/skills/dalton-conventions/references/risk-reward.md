@@ -26,7 +26,7 @@ Dalton 的研究框架遵循适用的投资授权（默认基本面多头导向�
 
 ## 2. 三情景估值与隐含 IRR（Three-Scenario Valuation & IRR）
 
-所有覆盖阶段（初筛、财报前瞻 Preview、多空讨论快速版与完整稿、完整覆盖备忘录 Investment Memo）及目标价更新，都必须给出 **Base（基准）/ Bull（乐观）/ Bear（悲观）** 三个情景，不得只给单一目标价（当方向为 `no_view`〔暂不表态／无法识别〕时可免填三情景：商业模式或估值范围无法识别时，按 §4 写明无法识别什么与 30 天内的复核日期）。快速阶段允许**轻量计算**——在 `states[].calc` 中用 `method="eps_pe"`（填 `eps` 区间、`multiple` 区间、`basis`、`period` 与 `sources`）或 `method="reference"`（填 `price_range` 与指向模型单元格或计算类证据的 `ref`），只要求写明各自的来源和口径、可复算。**情景权重区间可选**（`weight_bounds`）：仅在有客观依据（历史基率、二元事件、在 `rationale` 中注明为“风险中性”口径的期权隐含概率）时填写，无依据则不写，严禁编造概率；在 `rationale` 中标注为“风险中性”口径的期权隐含概率仅作展示参考，**不能直接用来支撑 `high`（高确信）**（见 §6）。三情景与赔率卡同步写入 `thesis.underwriting`（先 `knowledge_update(doc="thesis", dry_run=True)` 查看赔率计算摘要，再正式写；完整结构化样例见 `.agents/skills/dalton-knowledge/references/structured-write-example.md`），报告正文保留给人读的赔率卡，数字与 `thesis.underwriting` 一致。
+所有覆盖阶段（初筛、财报前瞻 Preview、多空讨论快速版与完整稿、完整覆盖备忘录 Investment Memo）及目标价更新，都必须给出 **Base（基准）/ Bull（乐观）/ Bear（悲观）** 三个情景，不得只给单一目标价（当方向为 `no_view`〔暂不表态／无法识别〕时可免填三情景：商业模式或估值范围无法识别时，按 §4 写明无法识别什么与 30 天内的复核日期）。快速阶段允许**轻量计算**——在 `states[].calc` 中用 `method="eps_pe"`（填 `eps` 区间、`multiple` 区间、`basis`、`period` 与 `sources`）或 `method="reference"`（填 `price_range` 与指向模型单元格或计算类证据的 `ref`），只要求写明各自的来源和口径、可复算。**情景权重区间可选**（`weight_bounds`）：仅在有客观依据（历史基率、二元事件、在 `rationale` 中注明为“风险中性”口径的期权隐含概率）时填写，无依据则不写，严禁编造概率；在 `rationale` 中标注为“风险中性”口径的期权隐含概率仅作展示参考，**不能直接用来支撑 `high`（高确信）**（见 §6）。**概率加权完备性规则**：发布概率加权公允价值前，各情景必须互斥、覆盖全部可能结果且概率合计为 1；不满足时不输出加权公允价值，改为不加权地列出各情景，标明为示意偏态（illustrative skew）及不完备原因。三情景与赔率卡同步写入 `thesis.underwriting`（先 `knowledge_update(doc="thesis", dry_run=True)` 查看赔率计算摘要，再正式写；完整结构化样例见 `.agents/skills/dalton-knowledge/references/structured-write-example.md`），报告正文保留给人读的赔率卡，数字与 `thesis.underwriting` 一致。
 
 1. **情景由业务驱动因子（Drivers）定义，而非单纯给估值倍数加减 20%**：
    - **Base Case（基准情景）**：基于当前最具把握的证据链推导的收入、利润率与自由现金流路径，搭配合理的稳态估值倍数。
@@ -57,6 +57,7 @@ Dalton 的研究框架遵循适用的投资授权（默认基本面多头导向�
 - **持有与观望**：`hold`（持有）、`watch`（观察等待更好买点或关键证据落地）、`pass`（放弃覆盖/不参与）。
 - **减仓与退出**：`trim`（部分获利或因赔率下降减仓）、`exit`（逻辑兑现完毕或基本面证伪清仓）。
 - **做空与平仓**：`short`（建立空头仓位，须附时间窗与催化剂）、`cover`（空头平仓）。
+- **加仓类词的前提**：`initiate`、`add`、`press` 只在手上已有实时价格、估值锚，且催化剂落在本次估值期限内时使用；缺任何一项时改用 `watch`，并在同一句写明缺的输入。
 
 ### 3.2 对冲、风险剥离与反方裁决（Hedging & Counterargument Verdict）
 - 当个股多头逻辑受到非核心宏观因子、板块 Beta 或单一外部风险干扰时，分析师应在报告的对冲或风险一节提出**配对交易或对冲建议**（例如：做多具备 Alpha 的个股，同时用同组板块 ETF 或基本面走弱的同业公司对冲行业 Beta）。

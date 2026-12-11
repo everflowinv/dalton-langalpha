@@ -12494,6 +12494,7 @@ name: dalton-check-model
 description: "只读审计现有财务模型：检查结构、公式、三表勾稽、来源核对与假设合理性，并输出分级问题清单（不改动原模型）。需要核查外部或已有模型时使用。"
 command: dalton-check-model
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [check-model]
 ---
 
 # Model Checker
@@ -16223,6 +16224,7 @@ name: dalton-comps-analysis
 description: "可比公司估值分析：筛选可比组、对齐经营指标与估值倍数、统计分布并推导隐含估值区间。需要横向对比同业估值或做可比表时使用。"
 command: dalton-comps-analysis
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [comps-analysis]
 ---
 
 # Comparable Company Analysis
@@ -16515,6 +16517,7 @@ The build script writes this sheet **last**, once the peer block and the statist
 ---
 name: dalton-conventions
 description: "Dalton 投研方法论总纲：规定覆盖阶段问题、六级来源层级与去重、专家合规、模型期间、风险收益、五词结论与中文规范。产出 Dalton 交付物、模型或改知识层前必读，也适用于聊天中解释涨跌、事件或分歧；纯规范读取，轻量快速。"
+supersedes_upstream: [research-conventions]
 ---
 
 # Dalton 投研方法论
@@ -17404,7 +17407,7 @@ Dalton 的研究框架遵循适用的投资授权（默认基本面多头导向�
 
 ## 2. 三情景估值与隐含 IRR（Three-Scenario Valuation & IRR）
 
-所有覆盖阶段（初筛、财报前瞻 Preview、多空讨论快速版与完整稿、完整覆盖备忘录 Investment Memo）及目标价更新，都必须给出 **Base（基准）/ Bull（乐观）/ Bear（悲观）** 三个情景，不得只给单一目标价（当方向为 `no_view`〔暂不表态／无法识别〕时可免填三情景：商业模式或估值范围无法识别时，按 §4 写明无法识别什么与 30 天内的复核日期）。快速阶段允许**轻量计算**——在 `states[].calc` 中用 `method="eps_pe"`（填 `eps` 区间、`multiple` 区间、`basis`、`period` 与 `sources`）或 `method="reference"`（填 `price_range` 与指向模型单元格或计算类证据的 `ref`），只要求写明各自的来源和口径、可复算。**情景权重区间可选**（`weight_bounds`）：仅在有客观依据（历史基率、二元事件、在 `rationale` 中注明为“风险中性”口径的期权隐含概率）时填写，无依据则不写，严禁编造概率；在 `rationale` 中标注为“风险中性”口径的期权隐含概率仅作展示参考，**不能直接用来支撑 `high`（高确信）**（见 §6）。三情景与赔率卡同步写入 `thesis.underwriting`（先 `knowledge_update(doc="thesis", dry_run=True)` 查看赔率计算摘要，再正式写；完整结构化样例见 `.agents/skills/dalton-knowledge/references/structured-write-example.md`），报告正文保留给人读的赔率卡，数字与 `thesis.underwriting` 一致。
+所有覆盖阶段（初筛、财报前瞻 Preview、多空讨论快速版与完整稿、完整覆盖备忘录 Investment Memo）及目标价更新，都必须给出 **Base（基准）/ Bull（乐观）/ Bear（悲观）** 三个情景，不得只给单一目标价（当方向为 `no_view`〔暂不表态／无法识别〕时可免填三情景：商业模式或估值范围无法识别时，按 §4 写明无法识别什么与 30 天内的复核日期）。快速阶段允许**轻量计算**——在 `states[].calc` 中用 `method="eps_pe"`（填 `eps` 区间、`multiple` 区间、`basis`、`period` 与 `sources`）或 `method="reference"`（填 `price_range` 与指向模型单元格或计算类证据的 `ref`），只要求写明各自的来源和口径、可复算。**情景权重区间可选**（`weight_bounds`）：仅在有客观依据（历史基率、二元事件、在 `rationale` 中注明为“风险中性”口径的期权隐含概率）时填写，无依据则不写，严禁编造概率；在 `rationale` 中标注为“风险中性”口径的期权隐含概率仅作展示参考，**不能直接用来支撑 `high`（高确信）**（见 §6）。**概率加权完备性规则**：发布概率加权公允价值前，各情景必须互斥、覆盖全部可能结果且概率合计为 1；不满足时不输出加权公允价值，改为不加权地列出各情景，标明为示意偏态（illustrative skew）及不完备原因。三情景与赔率卡同步写入 `thesis.underwriting`（先 `knowledge_update(doc="thesis", dry_run=True)` 查看赔率计算摘要，再正式写；完整结构化样例见 `.agents/skills/dalton-knowledge/references/structured-write-example.md`），报告正文保留给人读的赔率卡，数字与 `thesis.underwriting` 一致。
 
 1. **情景由业务驱动因子（Drivers）定义，而非单纯给估值倍数加减 20%**：
    - **Base Case（基准情景）**：基于当前最具把握的证据链推导的收入、利润率与自由现金流路径，搭配合理的稳态估值倍数。
@@ -17435,6 +17438,7 @@ Dalton 的研究框架遵循适用的投资授权（默认基本面多头导向�
 - **持有与观望**：`hold`（持有）、`watch`（观察等待更好买点或关键证据落地）、`pass`（放弃覆盖/不参与）。
 - **减仓与退出**：`trim`（部分获利或因赔率下降减仓）、`exit`（逻辑兑现完毕或基本面证伪清仓）。
 - **做空与平仓**：`short`（建立空头仓位，须附时间窗与催化剂）、`cover`（空头平仓）。
+- **加仓类词的前提**：`initiate`、`add`、`press` 只在手上已有实时价格、估值锚，且催化剂落在本次估值期限内时使用；缺任何一项时改用 `watch`，并在同一句写明缺的输入。
 
 ### 3.2 对冲、风险剥离与反方裁决（Hedging & Counterargument Verdict）
 - 当个股多头逻辑受到非核心宏观因子、板块 Beta 或单一外部风险干扰时，分析师应在报告的对冲或风险一节提出**配对交易或对冲建议**（例如：做多具备 Alpha 的个股，同时用同组板块 ETF 或基本面走弱的同业公司对冲行业 Beta）。
@@ -17608,7 +17612,7 @@ Dalton 的研究框架遵循适用的投资授权（默认基本面多头导向�
 - 通用的判断与写作规则见系统提示词的研究写作部分。
 - **段落先给结论，再写证据与传导**：每段围绕一个论点展开，第一句直接写结论，随后用带期间的事实数字和业务机制说明它如何影响收入、margin（利润率）、FCF（自由现金流）或估值倍数；证伪与改判条件集中放在「跟踪」节（多空讨论 Debate 的「我的判断」下就近一句），不在每个自然段末尾机械重复。
 - **多阶影响分行写与表格合并行规则**：一阶（直接）、二阶、三阶影响分行或分段呈现，分别标明把握程度；直接影响写清传导渠道和最先落到的报表科目，二阶影响写明中间谁的行为会发生变化，说不清传导渠道的先补查资料再定论。敞口、驱动或比较表中，两家公司只有**传导渠道、最先落到的报表行、影响方向**三者完全相同才合并成一行；同一公司通过两条方向或滞后不同的渠道受影响时，同样分拆成两行。
-- **开工前提问（intake）纪律**：开工前最多向用户提 3 个问题（只问会改变交付物形态、覆盖范围、评估期限或已有文件处理方式的分叉），每题给出 2–3 个选项且将推荐项放第一位；作为其他工作流或研究总监委派的子步骤运行时直接沿用上游参数，不再向用户提问；开工后边推进边交付，不中途停等用户，采用的默认值写在交付消息里。
+- **开工前提问（intake）纪律**：开工前最多向用户提 3 个问题（只问会改变交付物形态、覆盖范围、评估期限或已有文件处理方式的分叉），每题给出 2–3 个选项且将推荐项放第一位；用户跳过或未回复时采用推荐项并作为默认假设说明；作为其他工作流或研究总监委派的子步骤运行时直接沿用上游参数，不再向用户提问；开工后边推进边交付，不中途停等用户，采用的默认值写在交付消息里。
 
 ---
 
@@ -27592,6 +27596,7 @@ name: dalton-model
 description: "建立或维护公司财务模型（Excel）：在用户模型上滚动更新或按基金标准格式新建，并对照一致预期（consensus）。用户要求建模型、更新模型、加季度、改预测、核对模型、对比一致预期时使用。"
 command: dalton-model
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [3-statements, model-update]
 ---
 
 # 公司财务建模（`dalton-model`）
@@ -28803,6 +28808,7 @@ name: dalton-portfolio-diagnosis
 description: "对照用户投资画像体检个人持仓组合：诊断集中度、行业/地区/资产敞口、现金与币种结构、波动率/贝塔/回撤匹配度，并给出后续建议。"
 command: dalton-portfolio-diagnosis
 depends_on_skills: [dalton-conventions]
+supersedes_upstream: [portfolio-diagnosis]
 ---
 
 # Portfolio Diagnosis

@@ -29,7 +29,7 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, Response, Up
 
 from harness.agent.middleware.skills import (
     build_effective_skill_registry,
-    builtin_skills,
+    get_skill,  # DALTON-HOOK(skills-registry)
     list_skills,
     resolve_skill_dir,
 )
@@ -555,7 +555,8 @@ async def _apply_user_command_edit(
 
     # A registry name is definitively the platform tier: user skill names can
     # never equal builtin names (reserved at upload).
-    skill = builtin_skills().get(name)
+    # DALTON-HOOK(skills-registry): get_skill skips hidden/superseded platform skills on update
+    skill = get_skill(name)
     if skill is not None:
         return await _apply_platform_command_edit(user_id, skill, command)
 
@@ -586,7 +587,8 @@ async def _apply_workspace_command_edit(
         raise HTTPException(status_code=409, detail=str(e))
     if row is not None:
         return _user_row_to_info(row)
-    if name in builtin_skills() or await get_user_skill(user_id, name) is not None:
+    # DALTON-HOOK(skills-registry): get_skill skips hidden/superseded platform skills on workspace update
+    if get_skill(name) is not None or await get_user_skill(user_id, name) is not None:
         raise HTTPException(
             status_code=409,
             detail="This skill is inherited; rename its command in Plugins",
@@ -620,7 +622,8 @@ async def patch_skill(
     if row is not None:
         return _user_row_to_info(row)
 
-    skill = builtin_skills().get(name)
+    # DALTON-HOOK(skills-registry): get_skill skips hidden/superseded platform skills on update
+    skill = get_skill(name)
     if skill is None:
         raise HTTPException(status_code=404, detail="Skill not found")
     disabled = await set_builtin_skill_disabled(user_id, name, disabled=not body.enabled)
@@ -963,7 +966,8 @@ async def patch_workspace_skill(
             info.disabled_scope = "workspace"
         return info
 
-    skill = builtin_skills().get(name)
+    # DALTON-HOOK(skills-registry): get_skill skips hidden/superseded platform skills on workspace update
+    skill = get_skill(name)
     if skill is None:
         raise HTTPException(status_code=404, detail="Skill not found")
     user_disabled = name in await get_disabled_builtin_skills(user_id)

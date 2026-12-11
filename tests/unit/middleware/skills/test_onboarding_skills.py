@@ -15,6 +15,7 @@ import yaml
 from harness.agent.middleware.skills.content import (
     SkillRequest,
     build_skill_content,
+    load_skill_content,  # DALTON-HOOK(skills-registry)
     resolve_skill_dir,
 )
 from harness.agent.middleware.skills.registry import (
@@ -72,9 +73,14 @@ def test_portfolio_diagnosis_is_a_user_visible_skill():
     assert skill.hidden is False
     assert skill.tool_names == ()
     assert skill.skill_md_path == "skills/portfolio-diagnosis/SKILL.md"
-    assert get_command_to_skill_map()["portfolio-diagnosis"] == "portfolio-diagnosis"
-    assert "portfolio-diagnosis" in {s["name"] for s in list_skills()}
-    assert "portfolio-diagnosis" not in skills_outside_sandbox()
+    # DALTON-HOOK(skills-registry): portfolio-diagnosis is superseded by dalton-portfolio-diagnosis.
+    assert get_skill("portfolio-diagnosis") is None
+    assert "portfolio-diagnosis" not in get_command_to_skill_map().values()
+    assert "portfolio-diagnosis" not in {s["name"] for s in list_skills()}
+    assert "portfolio-diagnosis" in skills_outside_sandbox()
+    assert get_command_to_skill_map()["dalton-portfolio-diagnosis"] == "dalton-portfolio-diagnosis"
+    assert "dalton-portfolio-diagnosis" in {s["name"] for s in list_skills()}
+    assert "dalton-portfolio-diagnosis" not in skills_outside_sandbox()
 
 
 def test_onboarding_stays_hidden_but_resolves_by_name():
@@ -94,9 +100,11 @@ def test_onboarding_description_matches_its_frontmatter(shipped_skill_md):
     assert frontmatter["description"] == builtin_skills()["onboarding"].description
 
 
-@pytest.mark.parametrize("name", ["onboarding", "portfolio-diagnosis"])
+# DALTON-HOOK(skills-registry): portfolio-diagnosis is superseded by dalton-portfolio-diagnosis.
+@pytest.mark.parametrize("name", ["onboarding", "dalton-portfolio-diagnosis"])
 def test_skill_dir_resolves_to_the_shipped_bundle(name, shipped_skill_md):
     assert resolve_skill_dir(name) == shipped_skill_md(name).parent
+    assert resolve_skill_dir("portfolio-diagnosis") is None
 
 
 @pytest.mark.parametrize("instruction", [PROPOSE, SCREENSHOTS, FIRST_TASK])
@@ -115,9 +123,12 @@ def test_kickoff_loads_the_onboarding_body_alone_with_its_instruction(instructio
 
 
 def test_onboarding_points_at_the_diagnosis_skill_that_ships(shipped_skill_md):
-    body = _body(shipped_skill_md)
-    assert ".agents/skills/portfolio-diagnosis/SKILL.md" in body
-    assert shipped_skill_md("portfolio-diagnosis").is_file()
+    # DALTON-HOOK(skills-registry): assembled onboarding redirects superseded portfolio-diagnosis to dalton-portfolio-diagnosis.
+    body = load_skill_content("onboarding")
+    assert body is not None
+    assert ".agents/skills/dalton-portfolio-diagnosis/SKILL.md" in body
+    assert ".agents/skills/portfolio-diagnosis/SKILL.md" not in body
+    assert shipped_skill_md("dalton-portfolio-diagnosis").is_file()
 
 
 @pytest.mark.parametrize(

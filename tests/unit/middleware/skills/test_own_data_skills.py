@@ -21,8 +21,9 @@ OWN_DATA = {"dalton-portfolio-diagnosis", "dashboard-page", "onboarding", "x-api
     {"portfolio-diagnosis"} if _FINANCE else set()
 )
 # The ones the registry knows: finance's skills when finance runs, plus dalton-portfolio-diagnosis.
+# DALTON-HOOK(skills-registry): portfolio-diagnosis is superseded by dalton-portfolio-diagnosis.
 REGISTERED = {"dalton-portfolio-diagnosis"} | (
-    {"portfolio-diagnosis", "dashboard-page", "onboarding"} if _FINANCE else set()
+    {"dashboard-page", "onboarding"} if _FINANCE else set()
 )
 
 

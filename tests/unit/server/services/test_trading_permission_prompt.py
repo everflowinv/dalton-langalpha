@@ -413,3 +413,19 @@ def test_a_thread_built_before_the_pointer_hears_it_as_a_row():
     [line] = _diff({"name": "Demo"}, {**profile, "trading_order_skill": True})
     assert line.startswith("Trading permission: ")
     assert POINTER in line
+
+
+@pytest.mark.parametrize("app_env", ["dalton", "core"])
+def test_dalton_build_omits_order_skill_pointer_across_profiles(monkeypatch, app_env):
+    # DALTON-HOOK(hide-trading): order-execution is unconditionally hidden in
+    # SUPERSEDED_UPSTREAM_SKILLS, so PROFILE.at_build leaves trading_order_skill
+    # False and the trading permission prompt never points to order-execution.
+    from harness.agent.middleware.skills.registry import build_effective_skill_registry
+    from src.packs.finance.profile import PROFILE
+
+    monkeypatch.setenv("APP_ENV", app_env)
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    profile = _profile(_resolved(moomoo=_plan("moomoo", AUTONOMOUS)))
+    built = {**profile, **PROFILE.at_build(profile, build_effective_skill_registry())}
+    assert built["trading_order_skill"] is False
+    assert POINTER not in _section(built)

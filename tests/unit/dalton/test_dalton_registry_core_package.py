@@ -159,17 +159,19 @@ _PINNED_CAPABILITIES: dict[str, tuple[str, ...]] = {
 }
 
 
-# Upstream skills hidden as superseded before Dalton skills declared them.
+# Upstream skills hidden as superseded (19 via Dalton `supersedes_upstream` +
+# `order-execution` under `DALTON-HOOK(hide-trading)`).
 _PINNED_SUPERSEDED: frozenset[str] = frozenset({
-    "catalyst-calendar", "check-deck", "company-profile", "competitive-analysis",
+    "3-statements", "catalyst-calendar", "check-deck", "check-model",
+    "company-profile", "competitive-analysis", "comps-analysis",
     "earnings-analysis", "earnings-preview", "idea-generation", "impact-analysis",
-    "initiating-coverage", "morning-note", "sector-overview", "thesis-tracker",
-    "trade-pitch",
+    "initiating-coverage", "model-update", "morning-note", "order-execution",
+    "portfolio-diagnosis", "research-conventions", "sector-overview",
+    "thesis-tracker", "trade-pitch",
 })
 
 _PINNED_CAPABILITY_GATED_UPSTREAM: frozenset[str] = frozenset({
-    "3-statements", "check-model", "comps-analysis", "dcf-model", "market-watch",
-    "model-update", "onboarding", "portfolio-diagnosis", "research-conventions",
+    "dcf-model", "market-watch", "onboarding",
 })
 
 
