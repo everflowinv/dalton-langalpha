@@ -8119,3 +8119,277 @@ def test_thesis_delta_commit_serializes_with_bullbear_collect_via_shared_lock(
     assert finished.is_set()
     assert rc_box["rc"] == 0
     assert _read_json(tracker / "last_run.json")["run_id"] == "20261110-2100"
+
+
+def _make_fictional_tracker_skill(skill_dir: Path, ticker: str = "BBB") -> Path:
+    """Create a minimal fake bullbear-tracker skill dir for a fictional ticker."""
+    (skill_dir / "config").mkdir(parents=True, exist_ok=True)
+    (skill_dir / "references").mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "ticker": ticker,
+        "card": {
+            "title_prefix": f"📈 {ticker} 跟踪｜",
+            "subtitle": f"Fictional {ticker}",
+            "tag": ticker,
+            "header_template": "blue",
+            "tag_color": "blue",
+        },
+        "sources": {
+            "internal_routes": [],
+            "sec_forms": [],
+            "alphaengine": False,
+            "consensus": False,
+            "price": False,
+            "earnings_calendar": False,
+            "x": False,
+            "news": False,
+        },
+    }
+    (skill_dir / "config" / f"{ticker}.json").write_text(
+        json.dumps(cfg, ensure_ascii=False), encoding="utf-8"
+    )
+    (skill_dir / "references" / f"{ticker.lower()}-rules.md").write_text(
+        f"# {ticker}\n", encoding="utf-8"
+    )
+    (skill_dir / "references" / "common-rules.md").write_text(
+        "# Common\n", encoding="utf-8"
+    )
+    return skill_dir
+
+
+def _write_fictional_model_workspace(
+    ws: Path,
+    *,
+    ticker: str = "BBB",
+    shared_inputs: list[dict[str, Any]] | None = None,
+    agenda_questions: list[dict[str, Any]] | None = None,
+) -> Path:
+    """Populate a fictional workspace with a valid workbook and models.json."""
+    import openpyxl
+
+    model_rel = f"model/{ticker}-model-v02.xlsx"
+    model_path = ws / model_rel
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    wb = openpyxl.Workbook()
+    wb.active.title = "Model"
+    wb.active["A1"] = "Diluted EPS"
+    wb.active["B1"] = 5.0
+    wb.save(model_path)
+
+    version: dict[str, Any] = {
+        "id": "v02",
+        "path": model_rel,
+        "created_at": "2026-11-05T10:00:00+00:00",
+        "reason": "季度更新",
+        "recalculated": True,
+        "actuals_through": {
+            "period": "3Q26",
+            "period_end": "2026-09-30",
+            "source": "manual",
+        },
+        "key_outputs": [
+            {
+                "name": "Diluted EPS",
+                "cell": "Model!B1",
+                "value": 5.0,
+                "unit": "per_share",
+                "period": "FY2027",
+                "kind": "output",
+                "basis": "Non-GAAP",
+            }
+        ],
+    }
+    if shared_inputs is not None:
+        version["shared_inputs"] = shared_inputs
+    (ws / "data" / "models.json").write_text(
+        json.dumps(
+            {"schema_version": 1, "current": "v02", "versions": [version]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    if agenda_questions is not None:
+        (ws / "data" / "agenda.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "as_of": "2026-11-10T10:00:00+00:00",
+                    "open_questions": agenda_questions,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    return ws
+
+
+def test_collect_packet_carries_shared_summary_and_keeps_plain_model_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """有共用假设的虚构夹具在数据包中带上汇总句；无共用假设夹具输出与改动前一致。"""
+    fake_skill = _make_fictional_tracker_skill(tmp_path / "skill", ticker="BBB")
+    monkeypatch.setattr(collect_mod, "SKILL_DIR", fake_skill)
+    _patch_clock(monkeypatch, {"now": FROZEN})
+    _patch_transport(monkeypatch, {"mode": "bridge"})
+    _patch_bridge(
+        monkeypatch,
+        lambda tool, args, timeout=120: {"ok": True, "data": {"results": [], "rows": []}},
+    )
+
+    ws_aaa = "11111111-0000-4000-8000-000000000001"
+    ws_ccc = "33333333-0000-4000-8000-000000000003"
+    shared_inputs = [
+        {
+            "name": "AAA 股权总价值",
+            "cell": "Model!B1",
+            "ref": {
+                "workspace_id": ws_aaa,
+                "doc_key": "models",
+                "version_no": 3,
+                "entry_id": "equity_value",
+                "relation": "assumes",
+            },
+            "owner_label": "AAA v03",
+            "owner_value": 500.0,
+            "own_value": 500.0,
+            "unit": "USD_bn",
+            "period": "FY2027",
+            "adopted": True,
+        },
+        {
+            "name": "AAA 算力供给",
+            "ref": {
+                "workspace_id": ws_aaa,
+                "doc_key": "models",
+                "version_no": 3,
+                "entry_id": "supply_fy2027",
+                "relation": "assumes",
+            },
+            "own_value": 100.0,
+            "unit": "USD_bn",
+            "period": "FY2027",
+            "pair_id": "compute_pair",
+            "side": "a",
+        },
+        {
+            "name": "CCC 算力采购",
+            "ref": {
+                "workspace_id": ws_ccc,
+                "doc_key": "models",
+                "version_no": 2,
+                "entry_id": "demand_fy2027",
+                "relation": "assumes",
+            },
+            "own_value": 120.0,
+            "unit": "USD_bn",
+            "period": "FY2027",
+            "pair_id": "compute_pair",
+            "side": "b",
+        },
+    ]
+    agenda_questions = [
+        {
+            "id": "q-shared-1",
+            "question": "【模型】共用假设待复核：AAA 股权总价值已更新到 v04",
+            "status": "open",
+            "urgency": "this_week",
+            "origin": "model",
+            "source_ref": {
+                "workspace_id": ws_aaa,
+                "doc_key": "models",
+                "version_no": 4,
+                "entry_id": "equity_value",
+                "relation": "assumes",
+            },
+        }
+    ]
+
+    # 1. Fixture WITH shared assumptions -> packet.json and packet.md include the summary line.
+    ws_shared = _write_fictional_model_workspace(
+        _workspace(tmp_path / "with_shared", ticker="BBB"),
+        ticker="BBB",
+        shared_inputs=shared_inputs,
+        agenda_questions=agenda_questions,
+    )
+    code_s, payload_s = _run(
+        capsys,
+        ["collect", "--workspace-dir", str(ws_shared), "--run-id", "20261110-2250"],
+        ticker="BBB",
+    )
+    assert code_s == 0 and payload_s["ok"] is True
+    pk_shared = _read_json(ws_shared / "research" / "tracker" / "20261110-2250" / "packet.json")
+    md_shared = (ws_shared / "research" / "tracker" / "20261110-2250" / "packet.md").read_text(
+        encoding="utf-8"
+    )
+
+    expected_summary = (
+        "本模型引用 3 个共用假设，其中 1 条待复核；1 个对账对里 1 个对不上；"
+        "详情可运行 `python3 .agents/skills/dalton-model/scripts/model_shared.py --workspace .`。"
+    )
+    house_shared = pk_shared["house_model"]
+    assert house_shared["has_model"] is True
+    assert house_shared["shared_inputs"] == shared_inputs
+    assert expected_summary in house_shared["hints"]
+    assert f"> {expected_summary}" in house_shared["md"]
+    house_section_shared = md_shared[md_shared.index("\n## 本方模型\n") : md_shared.index("\n## 内部库\n")]
+    assert f"> {expected_summary}" in house_section_shared
+
+    # 2. Fixture WITHOUT shared assumptions -> output matches pre-change shape with no shared hint.
+    ws_plain = _write_fictional_model_workspace(
+        _workspace(tmp_path / "without_shared", ticker="BBB"),
+        ticker="BBB",
+    )
+    code_p, payload_p = _run(
+        capsys,
+        ["collect", "--workspace-dir", str(ws_plain), "--run-id", "20261110-2250"],
+        ticker="BBB",
+    )
+    assert code_p == 0 and payload_p["ok"] is True
+    pk_plain = _read_json(ws_plain / "research" / "tracker" / "20261110-2250" / "packet.json")
+    md_plain = (ws_plain / "research" / "tracker" / "20261110-2250" / "packet.md").read_text(
+        encoding="utf-8"
+    )
+
+    house_plain = pk_plain["house_model"]
+    assert house_plain["has_model"] is True
+    assert house_plain["shared_inputs"] == []
+    assert house_plain["todos"] == []
+    for token in ("共用假设", "对账对", "共用输出", "model_shared.py"):
+        assert not any(token in h for h in house_plain["hints"])
+        assert token not in house_plain["md"]
+        assert token not in md_plain
+
+    # Stripping the shared fields/hints from the shared packet yields the exact plain packet.
+    comparable_shared = dict(house_shared)
+    comparable_shared["shared_inputs"] = []
+    comparable_shared["todos"] = []
+    comparable_shared["hints"] = [
+        h
+        for h in house_shared["hints"]
+        if h != expected_summary and "条模型待办" not in h
+    ]
+    comparable_shared["md"] = (
+        "\n".join(
+            line
+            for line in house_shared["md"].splitlines()
+            if line != f"> {expected_summary}" and "条模型待办" not in line
+        )
+        + "\n"
+    )
+    assert comparable_shared == house_plain
+    assert {k: v for k, v in pk_shared.items() if k != "house_model"} == {
+        k: v for k, v in pk_plain.items() if k != "house_model"
+    }
+
+    # 3. Workspace with no registered model remains identical to _NO_MODEL_STATUS.
+    ws_empty = _workspace(tmp_path / "no_model", ticker="BBB")
+    code_e, payload_e = _run(
+        capsys,
+        ["collect", "--workspace-dir", str(ws_empty), "--run-id", "20261110-2250"],
+        ticker="BBB",
+    )
+    assert code_e == 0 and payload_e["ok"] is True
+    pk_empty = _read_json(ws_empty / "research" / "tracker" / "20261110-2250" / "packet.json")
+    assert pk_empty["house_model"] == _NO_MODEL_STATUS
