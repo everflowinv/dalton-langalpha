@@ -29,7 +29,7 @@
 | `DALTON_DATA_TASK_FEISHU_SENTIMENT_CHAT_ID` | `DALTON_SENTIMENT_DIGEST_CHAT_ID`, `SENTIMENT_DIGEST_CHAT_ID` | 情绪看板每日速览（`sentiment_dashboard_digest.sh`）飞书接收群 `chat_id` |
 | `DALTON_DATA_TASK_FEISHU_A_SHARE_DM_TARGET` | — | A 股底部放量监控（T38）飞书私聊目标（`user:<open_id>`），由任务清单的 `message_target.env` 声明 |
 | `DALTON_DATA_TASK_DISCORD_DM_TARGET` | — | Discord 个人私聊目标（`user:<id>`，`e_watch_monitor.py`、`cron_command_tasks.py` 读取；消息类任务由任务清单的 `message_target.env` 声明） |
-| `DALTON_DATA_TASK_DISCORD_DEV_CHANNEL` | — | Discord Dev 频道目标（`channel:<id>`，`ai-chain-daily`、`fde-hiring-weekly-report` 统一读取） |
+| `DALTON_DATA_TASK_DISCORD_DEV_CHANNEL` | — | Discord Dev 频道目标（`channel:<id>`，`fde-hiring-weekly-report` 读取；AI 产业链日报由技能 `dalton-ai-chain-daily` 的自动任务产出） |
 | `DALTON_DATA_TASK_DISCORD_SEMI_BOTTOM_CHANNEL` | — | Discord 半导体底部清单频道目标（`channel:<id>`，`semi-bottom-checklist-1030et` 使用） |
 | `SEC_USER_AGENT` | — | SEC EDGAR API 请求头 `User-Agent`（供 T16/T36 半导体早晚报查询；后端按 `SEC_USER_AGENT`、`EDGAR_IDENTITY` 解析出的值转发进任务容器，也可写在 `config/data_tasks.env`） |
 | `DALTON_DATA_TASK_GS_PB_PYTHON` | — | 宿主机高盛 PB 周报（T58 `gs-pb-weekly-rundown`）专用 venv Python 绝对路径，由宿主任务运行器（`scripts/dalton/research_runtime/host_runner/`）展开 |

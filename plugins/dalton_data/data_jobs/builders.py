@@ -316,29 +316,9 @@ def _adjust_semi_rescue(
     }
 
 
-def _openclaw_json_bytes(value: Any, *, default: Any = None) -> bytes:
-    """Match OpenClaw ``write_json``: indent 2, ``ensure_ascii=False``, no trailing newline.
-
-    ai-chain's writer does not pass ``default``. Semi's writer passes ``default=str``.
-    """
-    if default is None:
-        text = json.dumps(value, ensure_ascii=False, indent=2)
-    else:
-        text = json.dumps(value, ensure_ascii=False, indent=2, default=default)
-    return text.encode("utf-8")
-
-
-def _capture_ai_chain_snapshot(
-    _payload: Mapping[str, Any], spec: dict[str, Any], workspace: Path, snap_dir: Path
-) -> None:
-    raw = str(spec.get("path") or "skills/ai-chain/state/daily_push.json")
-    path = _contained(workspace, raw, must_exist=True)
-    if path.name != "daily_push.json":
-        raise ValueError(f"ai-chain 写回路径必须是 daily_push.json：{raw}")
-    data = path.read_bytes()
-    _atomic_write_bytes(snap_dir / "daily_push.json", data)
-    spec["snapshot_rel"] = "writeback/daily_push.json"
-    spec["snapshot_sha256"] = _snapshot_sha256(data)
+def _openclaw_json_bytes(value: Any) -> bytes:
+    """Match OpenClaw ``write_json``: indent 2, ``ensure_ascii=False``, no trailing newline, ``default=str``."""
+    return json.dumps(value, ensure_ascii=False, indent=2, default=str).encode("utf-8")
 
 
 def _capture_semi_snapshot(
@@ -368,42 +348,6 @@ def _capture_semi_snapshot(
     _atomic_write_bytes(snap_dir / "news.json", news_bytes)
     spec["snapshot_rel"] = "writeback/snapshot.json"
     spec["snapshot_sha256"] = _snapshot_sha256(snap_bytes)
-
-
-def _write_ai_chain_sent(
-    workspace: Path,
-    spec: Mapping[str, Any],
-    run_artifacts_dir: Path | None,
-) -> None:
-    raw = str(spec.get("path") or "skills/ai-chain/state/daily_push.json")
-    path = _contained(workspace, raw, must_exist=True)
-    if path.name != "daily_push.json":
-        raise ValueError(f"ai-chain 写回路径必须是 daily_push.json：{raw}")
-    snap_dir = _writeback_snapshot_dir(run_artifacts_dir)
-    snap_file = snap_dir / "daily_push.json"
-    if snap_file.is_symlink() or not snap_file.is_file():
-        raise ValueError("ai-chain 写回快照不存在")
-    snap_bytes = snap_file.read_bytes()
-    snap_obj = json.loads(snap_bytes.decode("utf-8"))
-    if not isinstance(snap_obj, dict):
-        raise ValueError("ai-chain 写回快照不是对象")
-    live_bytes = path.read_bytes()
-    live_obj = json.loads(live_bytes.decode("utf-8"))
-    if not isinstance(live_obj, dict):
-        raise ValueError("daily_push.json 不是对象")
-    sent_obj = {**snap_obj, "sent": True}
-    if live_obj == sent_obj:
-        return
-    snap_hash = str(spec.get("snapshot_sha256") or _snapshot_sha256(snap_bytes))
-    live_hash = _snapshot_sha256(live_bytes)
-    if live_hash != snap_hash:
-        logger.warning(
-            "ai-chain daily_push.json hash %s does not match snapshot %s; skipping sent writeback",
-            live_hash,
-            snap_hash,
-        )
-        return
-    _atomic_write_bytes(path, _openclaw_json_bytes(sent_obj))
 
 
 def _semi_history_record(snap: Mapping[str, Any]) -> dict[str, Any]:
@@ -635,7 +579,7 @@ def _update_news_seen(path: Path, news: Mapping[str, Any], *, now: float) -> Non
         seen = pruned
     if not changed:
         return
-    _atomic_write_bytes(path, _openclaw_json_bytes(seen, default=str))
+    _atomic_write_bytes(path, _openclaw_json_bytes(seen))
 
 
 def _discord_target_from_mirror(raw: Mapping[str, Any]) -> str | None:
@@ -772,7 +716,6 @@ MESSAGE_BUILDERS = {
 
 # ``delivery_writeback.kind`` -> (capture before send, apply after a confirmed send).
 DELIVERY_WRITEBACKS = {
-    "ai_chain_daily_push": (_capture_ai_chain_snapshot, _write_ai_chain_sent),
     "semi_rescue_alert": (_capture_semi_snapshot, _write_semi_rescue_state),
     # The ETF card's Discord copy, made by the workspace's mirror helper (``discord_mirror`` in the manifest).
     "etf_discord_mirror": (_capture_etf_mirror, _etf_mirror_targets),

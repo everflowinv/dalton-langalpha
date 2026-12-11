@@ -104,11 +104,11 @@ def test_message_builders_declared_for_the_same_tasks() -> None:
         "a-share-bottom-volume-watch": "announce_stdout",
     }
     assert set(MESSAGE_BUILDERS) == {"plain_text", "announce_stdout", "fde_weekly", "semi_rescue"}
-    assert set(DELIVERY_WRITEBACKS) == {"etf_discord_mirror", "ai_chain_daily_push", "semi_rescue_alert"}
-    # The two Everflow builders and writebacks come from the deployment's builders.py.
+    assert set(DELIVERY_WRITEBACKS) == {"etf_discord_mirror", "semi_rescue_alert"}
+    # The Everflow builders and writeback come from the deployment's builders.py.
     assert {MESSAGE_BUILDERS[n].__module__ for n in ("fde_weekly", "semi_rescue")} == {DEPLOYMENT_BUILDERS.__name__}
     assert {
-        fn.__module__ for kind in ("ai_chain_daily_push", "semi_rescue_alert") for fn in DELIVERY_WRITEBACKS[kind]
+        fn.__module__ for fn in DELIVERY_WRITEBACKS["semi_rescue_alert"]
     } == {DEPLOYMENT_BUILDERS.__name__}
 
 
@@ -160,7 +160,7 @@ def test_task_codes_resolve_like_job_keys(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_task_without_builder_keeps_payload() -> None:
-    assert adjust_batch3_payload(job_key="ai-chain-daily", payload={"x": 1}, stdout_text="hi") is None
+    assert adjust_batch3_payload(job_key="e-watch-daily", payload={"x": 1}, stdout_text="hi") is None
     assert adjust_batch3_payload(job_key="not-a-task", payload={"x": 1}, stdout_text="hi") is None
 
 
@@ -229,7 +229,7 @@ def test_only_the_etf_task_declares_discord_mirror() -> None:
     declared = [t.job_key for t in load_data_task_manifest().tasks if t.discord_mirror]
     assert declared == ["us-etf-monthly-flows"]
     assert discord_mirror_enabled("us-etf-monthly-flows") is True
-    assert discord_mirror_enabled("ai-chain-daily") is False
+    assert discord_mirror_enabled("e-watch-daily") is False
     assert discord_mirror_enabled("not-a-task") is False
 
 
@@ -258,7 +258,7 @@ def test_old_etf_run_without_writeback_kind_still_plans_its_mirror(tmp_path: Pat
         )
 
     assert [item.text for item in plan("us-etf-monthly-flows").items] == ["镜像正文"]
-    assert "镜像正文" not in [item.text for item in plan("ai-chain-daily").items]
+    assert "镜像正文" not in [item.text for item in plan("e-watch-daily").items]
 
 
 # Every setting Core forwarded into task containers before the task-named ones moved to the

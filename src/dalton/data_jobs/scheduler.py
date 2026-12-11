@@ -2287,7 +2287,7 @@ def resolve_notify_status(
     `notify_status` is always `'preview_only'` regardless of `notify_enabled`.
 
     ``notify_on_failure`` keeps an outbox that OpenClaw itself would send on
-    failure (ai-chain DEV text, FDE weekly failure text). Other failed runs
+    failure (FDE weekly failure text). Other failed runs
     stay ``skipped``. Live dispatch still requires ``notify_enabled``.
     """
     failure_notify = (
@@ -6075,7 +6075,6 @@ async def _complete_confirmed_delivery_writeback(
 
     A Discord mirror is a separate gateway send to the snapshotted targets.
     File failures and mirror failures return ``failed`` so the scan can retry.
-    A superseded ai-chain file is ``done`` inside ``apply`` and is not retried.
     """
     from src.dalton.data_jobs.batch3_messages import apply_confirmed_delivery_writeback
 

@@ -469,7 +469,7 @@
 | `DALTON_CAP_TMTB` | `src/dalton/capabilities.py` | TMT 行业通讯专有源能力开关 | `src/dalton/capabilities.py` | 每次请求动态求值 | 修改 `.env` 后重建 `backend` 容器 | 否 |
 | `DALTON_CAP_FUNDA_AI` | `src/dalton/capabilities.py` | Funda AI 基本面数据库能力开关 | `src/dalton/capabilities.py` | 每次请求动态求值 | 修改 `.env` 后重建 `backend` 容器 | 否 |
 | `DALTON_CAP_FEISHU_DOCS` | `src/dalton/capabilities.py` | 经研究桥读写内部飞书云文档与知识库能力开关 | `src/dalton/capabilities.py` | 每次请求动态求值 | 修改 `.env` 后重建 `backend` 容器 | 否 |
-| `DALTON_CAP_DATA_JOBS` | `src/dalton/capabilities.py` | Everflow 内部 42 项定时数据采集巡检任务开关 | `src/dalton/capabilities.py` | 每次请求与调度器启动读取 | 修改 `.env` 后重建 `backend` 容器 | 否 |
+| `DALTON_CAP_DATA_JOBS` | `src/dalton/capabilities.py` | Everflow 内部 41 项定时数据采集巡检任务开关 | `src/dalton/capabilities.py` | 每次请求与调度器启动读取 | 修改 `.env` 后重建 `backend` 容器 | 否 |
 | `DALTON_CAP_FUND_AUTOMATIONS` | `src/dalton/capabilities.py` | 基金内部早报与持仓跟踪专属工作流开关 | `src/dalton/capabilities.py` | 每次请求动态求值 | 修改 `.env` 后重建 `backend` 容器 | 否 |
 | `DALTON_CAP_PROBLEM_REPORTS` | `src/dalton/capabilities.py` | 内部智能体问题工单上报工具 `report_issue` 开关 | `src/dalton/capabilities.py` | 每次请求动态求值 | 修改 `.env` 后重建 `backend` 容器 | 否 |
 | `DALTON_CAP_NATIVE_OAUTH_SYNC` | `src/dalton/capabilities.py` | 内部订阅制模型（`*-oauth`）账号池同步能力开关 | `src/dalton/capabilities.py` | 每次请求与加载模型覆盖层时 | 修改 `.env` 后重建 `backend` 容器 | 否 |

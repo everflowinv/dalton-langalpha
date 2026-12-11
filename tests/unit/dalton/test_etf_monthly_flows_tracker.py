@@ -215,7 +215,7 @@ def test_manifest_titles_and_t76_has_no_backend_secrets_or_schedule_times() -> N
 
     # Updated titles must not embed clock times, weekdays, or calendar dates.
     updated_codes = {
-        "T21", "T22", "T26", "T32", "T40", "T44", "T52", "T54", "T20", "T76",
+        "T21", "T22", "T26", "T32", "T40", "T44", "T52", "T54", "T76",
         "T42", "T58", "T9", "T73", "T36", "T16", "T83", "T35", "T2", "T41",
         "T23", "T43", "T24", "T38", "T34", "T60", "T61",
     }
