@@ -94,7 +94,6 @@ class Phase1FakeDB:
         self.channel_identities: list[dict[str, Any]] = []
         self.channel_bind_codes: list[dict[str, Any]] = []
         self.channel_weixin_accounts: list[dict[str, Any]] = []
-        self.channel_weixin_context_tokens: list[dict[str, Any]] = []
         self.channel_session_generations: list[dict[str, Any]] = []
         self.channel_thread_watches: list[dict[str, Any]] = []
         self.channel_action_tokens: list[dict[str, Any]] = []
@@ -151,7 +150,6 @@ class Phase1FakeDB:
             "channel_identities": self.channel_identities,
             "channel_bind_codes": self.channel_bind_codes,
             "channel_weixin_accounts": self.channel_weixin_accounts,
-            "channel_weixin_context_tokens": self.channel_weixin_context_tokens,
             "channel_session_generations": self.channel_session_generations,
             "channel_thread_watches": self.channel_thread_watches,
             "channel_action_tokens": self.channel_action_tokens,
@@ -278,10 +276,6 @@ class Phase1FakeDB:
             {"user_id": ADMIN_A, "platform": "feishu", "platform_user_id": "ou_admin"},
         ]
         self.channel_bind_codes = [{"code_hash": "bc1", "user_id": uid}]
-        self.channel_weixin_context_tokens = [
-            {"platform_user_id": "wx_target"},
-            {"platform_user_id": "wx_other"},
-        ]
         self.channel_session_generations = [
             {"platform": "feishu", "scope_key": "dm:ou_target", "dalton_user_id": uid, "generation": 3, "override_workspace_id": "ws1", "pending_interrupt": {"id": 1}},
         ]
@@ -610,17 +604,6 @@ class Phase1FakeDB:
                     uid = str(params[0])
                     if uid in db.channel_user_settings:
                         db.channel_user_settings[uid]["apps"] = {}
-                    return cur
-                if "DELETE FROM dalton_channel_weixin_context_tokens" in sql:
-                    uid = str(params[0])
-                    wx_ids = {
-                        r["platform_user_id"]
-                        for r in db.channel_identities
-                        if r["user_id"] == uid and r["platform"] == "weixin"
-                    }
-                    db.channel_weixin_context_tokens = [
-                        r for r in db.channel_weixin_context_tokens if r["platform_user_id"] not in wx_ids
-                    ]
                     return cur
                 if sql.startswith("DELETE FROM dalton_channel_identities"):
                     uid = str(params[0])
@@ -1514,7 +1497,6 @@ async def test_phase1_modes_cleanup_and_lock_order(
     assert db.channel_user_settings[target_uid]["apps"] == {}
     assert all(r["user_id"] != target_uid for r in db.channel_identities)
     assert db.channel_bind_codes == []
-    assert [r["platform_user_id"] for r in db.channel_weixin_context_tokens] == ["wx_other"]
     assert db.channel_session_generations[0]["generation"] == 4
     assert db.channel_session_generations[0]["override_workspace_id"] is None
     assert db.channel_thread_watches[0]["watch_active"] is False

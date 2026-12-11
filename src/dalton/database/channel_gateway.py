@@ -192,7 +192,6 @@ class _WeixinSettingsLockSetChanged(Exception):
 
 
 _weixin_settings_discovery_hook: Callable[[], Awaitable[None]] | None = None
-_weixin_before_sender_lock_hook: Callable[[], Awaitable[None]] | None = None
 
 
 def _sorted_user_ids(*groups: Any) -> list[str]:
@@ -206,40 +205,6 @@ def _sorted_user_ids(*groups: Any) -> list[str]:
             if cleaned:
                 found.add(cleaned)
     return sorted(found)
-
-
-async def _weixin_identity_user_ids_in_tx(
-    cur: Any, platform_user_id: str | None
-) -> set[str]:
-    cleaned = str(platform_user_id or "").strip()
-    if not cleaned:
-        return set()
-    await cur.execute(
-        """
-        SELECT user_id FROM dalton_channel_identities
-        WHERE platform = %s AND platform_user_id = %s
-        """,
-        ("weixin", cleaned),
-    )
-    return {
-        str(row["user_id"])
-        for row in await cur.fetchall()
-        if row.get("user_id")
-    }
-
-
-async def _weixin_saved_state_owner_ids_in_tx(cur: Any) -> set[str]:
-    await cur.execute(
-        """
-        SELECT owner_user_id, login_owner_user_id
-        FROM dalton_channel_weixin_state
-        WHERE singleton_id = 1
-        """
-    )
-    row = await cur.fetchone()
-    if not row:
-        return set()
-    return set(_sorted_user_ids(row.get("owner_user_id"), row.get("login_owner_user_id")))
 
 
 async def _lock_user_settings_rows_in_tx(cur: Any, user_ids: Any) -> frozenset[str]:
@@ -259,44 +224,6 @@ async def _lock_user_settings_rows_in_tx(cur: Any, user_ids: Any) -> frozenset[s
             (lock_uid,),
         )
     return frozenset(locked)
-
-
-async def _preview_weixin_bind_settings_users(
-    cur: Any,
-    *,
-    owner_user_ids: Any = None,
-    platform_user_id: str | None = None,
-    include_saved_state_owners: bool = False,
-) -> set[str]:
-    """Read the users a bind will need, then let a test change that set.
-
-    The hook runs after the unlocked read and before any settings lock. The
-    returned set is the pre-hook set. The caller locks that set, takes the
-    singleton, and reads again.
-    """
-    found = set(_sorted_user_ids(owner_user_ids))
-    if include_saved_state_owners:
-        found.update(await _weixin_saved_state_owner_ids_in_tx(cur))
-    found.update(await _weixin_identity_user_ids_in_tx(cur, platform_user_id))
-    hook = _weixin_settings_discovery_hook
-    if hook is not None:
-        await hook()
-    return found
-
-
-async def _require_weixin_bind_settings_subset(
-    cur: Any,
-    *,
-    owner_user_id: str | None,
-    platform_user_id: str | None,
-    already_locked: frozenset[str],
-) -> None:
-    required = set(await _weixin_identity_user_ids_in_tx(cur, platform_user_id))
-    owner = str(owner_user_id or "").strip()
-    if owner:
-        required.add(owner)
-    if not required.issubset(already_locked):
-        raise _WeixinSettingsLockSetChanged()
 
 
 def _is_retryable_tx_error(exc: BaseException) -> bool:
@@ -2037,81 +1964,12 @@ def _strip_sensitive_from_raw_payload(raw_payload: dict[str, Any] | None) -> dic
     return cleaned
 
 
-def _normalize_weixin_status(status: str | None, *, configured: bool = True) -> str:
-    """Normalize Weixin bot lifecycle status across DB and API layers."""
-    if not configured:
-        return "unconfigured"
-    s = str(status or "active").strip().lower()
-    if s in ("expired", "session_expired"):
-        return "expired"
-    if s in ("active", "connected"):
-        return "active"
-    if s == "unconfigured":
-        return "unconfigured"
-    return s
-
-
 _CONTEXT_ORDER_SOURCES = ("protocol", "platform_time", "receive")
 
 
 def _context_order_source(source: str | None) -> str:
     cleaned = str(source or "").strip()
     return cleaned if cleaned in _CONTEXT_ORDER_SOURCES else ""
-
-
-def _context_order_supersedes(
-    incoming_source: str,
-    incoming_value: int,
-    existing_source: str,
-    existing_value: int,
-    *,
-    protocol_high: int | None = None,
-    platform_time_high: int | None = None,
-) -> bool:
-    """Whether a newly registered message replaces the saved context token.
-
-    Each field keeps its own high-water. A later message may install a
-    different field, including a message with neither protocol seq nor
-    platform time, but an older value of a field already seen does not
-    replace the current token. The two fields are not compared as numbers.
-    Replay and bind must not call this.
-    """
-    existing = _context_order_source(existing_source)
-    incoming = _context_order_source(incoming_source)
-    if incoming == "receive":
-        return True
-    if incoming == "protocol":
-        high = int(existing_value or 0) if existing == "protocol" else 0
-        if protocol_high is not None:
-            high = max(high, int(protocol_high))
-        return int(incoming_value or 0) > high
-    if incoming == "platform_time":
-        high = int(existing_value or 0) if existing == "platform_time" else 0
-        if platform_time_high is not None:
-            high = max(high, int(platform_time_high))
-        return int(incoming_value or 0) > high
-    return False
-
-
-def _saved_context_order_supersedes(
-    incoming_source: str,
-    incoming_value: int,
-    existing_source: str,
-    existing_value: int,
-) -> bool:
-    """Whether a stored order is newer than the current token.
-
-    Protocol seq, platform time, and receive revisions are compared only with
-    the same field. A larger number from another field does not replace the
-    current token. An empty saved source does not outrank a real one.
-    """
-    existing = _context_order_source(existing_source)
-    incoming = _context_order_source(incoming_source)
-    if not existing:
-        return bool(incoming)
-    if incoming != existing:
-        return False
-    return incoming_value > existing_value
 
 
 def _positive_context_seq(raw_val: Any) -> int | None:
@@ -2160,461 +2018,6 @@ def _payload_marks_invalid_inbound(payload: Any) -> bool:
         return True
     reason = payload.get("rejected_reason") or payload.get("deny_reason")
     return reason == "invalid_inbound_event"
-
-
-def _weixin_context_lock_key(
-    bot_id: str, bot_generation: int, platform_user_id: str
-) -> str:
-    """Advisory-lock name for one bot generation and sender."""
-    return (
-        "dalton_weixin_context:"
-        f"{str(bot_id).strip()}:{int(bot_generation)}:{str(platform_user_id).strip()}"
-    )
-
-
-async def _lock_weixin_context_sender_in_tx(
-    cur: Any,
-    *,
-    bot_id: str,
-    bot_generation: int,
-    platform_user_id: str,
-) -> None:
-    """Serialize first-row creation and later updates for one sender.
-
-    Reentrant in the same transaction. Callers that lock several senders
-    pass them in `(bot, generation, sender)` order.
-    """
-    await cur.execute(
-        "SELECT pg_advisory_xact_lock(hashtext(%s))",
-        (_weixin_context_lock_key(bot_id, bot_generation, platform_user_id),),
-    )
-
-
-async def _lock_weixin_context_token_rows_in_tx(
-    cur: Any,
-    *,
-    bot_ids: list[str] | None = None,
-    keep_bot_id: str | None = None,
-    keep_generation: int | None = None,
-    platform_user_id: str | None = None,
-) -> None:
-    """Lock token rows before a generation reset or unbind deletes them."""
-    if platform_user_id:
-        await cur.execute(
-            """
-            SELECT ilink_bot_id, bot_generation, platform_user_id
-            FROM dalton_channel_weixin_context_tokens
-            WHERE platform_user_id = %s
-            ORDER BY ilink_bot_id, bot_generation, platform_user_id
-            """,
-            (str(platform_user_id).strip(),),
-        )
-    else:
-        await cur.execute(
-            """
-            SELECT ilink_bot_id, bot_generation, platform_user_id
-            FROM dalton_channel_weixin_context_tokens
-            WHERE ilink_bot_id = ANY(%s)
-              AND NOT (ilink_bot_id = %s AND bot_generation = %s)
-            ORDER BY ilink_bot_id, bot_generation, platform_user_id
-            """,
-            (list(bot_ids or []), keep_bot_id or "", int(keep_generation or 0)),
-        )
-    for row in await cur.fetchall():
-        await _lock_weixin_context_sender_in_tx(
-            cur,
-            bot_id=str(row["ilink_bot_id"]),
-            bot_generation=int(row["bot_generation"]),
-            platform_user_id=str(row["platform_user_id"]),
-        )
-
-
-async def _get_active_weixin_bot_in_tx(
-    cur: Any, *, lock_generation: bool = False
-) -> tuple[str | None, int, str]:
-    """Return `(ilink_bot_id, bot_generation, normalized_status)` for the singleton Weixin bot.
-
-    `lock_generation` takes `FOR SHARE` so a confirm or account switch that
-    holds `FOR UPDATE` cannot publish a new generation until this transaction
-    finishes writing the generation it read.
-    """
-    share = " FOR SHARE" if lock_generation else ""
-    await cur.execute(
-        f"""
-        SELECT ilink_bot_id, bot_generation, status
-        FROM dalton_channel_weixin_state
-        WHERE singleton_id = 1{share}
-        """
-    )
-    row = await cur.fetchone()
-    if not row:
-        return None, 1, "unconfigured"
-    bot_id = str(row["ilink_bot_id"]).strip() if row.get("ilink_bot_id") else None
-    bot_gen = int(row.get("bot_generation") or 1)
-    status = _normalize_weixin_status(row.get("status"), configured=bool(bot_id))
-    return bot_id, bot_gen, status
-
-
-async def _upsert_weixin_context_token_in_tx(
-    cur: Any,
-    *,
-    enc_key: str,
-    bot_id: str,
-    bot_generation: int,
-    platform_user_id: str,
-    context_token: str,
-    incoming_seq: int | None = None,
-    incoming_source: str | None = None,
-) -> tuple[bool, int]:
-    """Store the context token for a newly registered message.
-
-    Protocol seq and platform time each keep a high-water on this bot
-    generation and sender, including while the other field is current. A
-    message with neither field still takes the next receive revision. The
-    sender advisory lock covers the first row, and the conflict update never
-    stores a smaller high. Replay of an existing message never reaches this
-    function.
-    """
-    cleaned_bot_id = str(bot_id or "").strip()
-    cleaned_puid = str(platform_user_id or "").strip()
-    cleaned_token = str(context_token or "").strip()
-    if not cleaned_bot_id or not cleaned_puid or not cleaned_token:
-        return False, 0
-
-    await _lock_weixin_context_sender_in_tx(
-        cur,
-        bot_id=cleaned_bot_id,
-        bot_generation=int(bot_generation),
-        platform_user_id=cleaned_puid,
-    )
-    await cur.execute(
-        """
-        SELECT seq, seq_source, protocol_seq_high, platform_time_high
-        FROM dalton_channel_weixin_context_tokens
-        WHERE ilink_bot_id = %s AND bot_generation = %s AND platform_user_id = %s
-        FOR UPDATE
-        """,
-        (cleaned_bot_id, int(bot_generation), cleaned_puid),
-    )
-    existing = await cur.fetchone()
-    source = _context_order_source(incoming_source)
-    value = _positive_context_seq(incoming_seq) if source in ("protocol", "platform_time") else None
-    if source in ("protocol", "platform_time") and value is None:
-        source = ""
-
-    protocol_high = 0
-    platform_high = 0
-    if existing is not None:
-        existing_seq = int(existing.get("seq") or 0)
-        existing_source = _context_order_source(existing.get("seq_source"))
-        protocol_high = int(existing.get("protocol_seq_high") or 0)
-        platform_high = int(existing.get("platform_time_high") or 0)
-        if existing_source == "protocol":
-            protocol_high = max(protocol_high, existing_seq)
-        elif existing_source == "platform_time":
-            platform_high = max(platform_high, existing_seq)
-        if not source:
-            source = "receive"
-            value = existing_seq + 1 if existing_source == "receive" else 1
-        if not _context_order_supersedes(
-            source,
-            int(value or 0),
-            existing_source,
-            existing_seq,
-            protocol_high=protocol_high,
-            platform_time_high=platform_high,
-        ):
-            return False, existing_seq
-        effective_seq = int(value or 0)
-    else:
-        if not source:
-            source = "receive"
-            value = 1
-        effective_seq = int(value or 1)
-
-    if source == "protocol":
-        protocol_high = effective_seq
-    elif source == "platform_time":
-        platform_high = effective_seq
-
-    await cur.execute(
-        """
-        INSERT INTO dalton_channel_weixin_context_tokens (
-            ilink_bot_id, bot_generation, platform_user_id,
-            encrypted_context_token, seq, seq_source,
-            protocol_seq_high, platform_time_high, updated_at
-        )
-        VALUES (%s, %s, %s, pgp_sym_encrypt(%s, %s), %s, %s, %s, %s, NOW())
-        ON CONFLICT (ilink_bot_id, bot_generation, platform_user_id) DO UPDATE SET
-            encrypted_context_token = EXCLUDED.encrypted_context_token,
-            seq = CASE
-                WHEN EXCLUDED.seq_source = 'receive' THEN
-                    CASE
-                        WHEN dalton_channel_weixin_context_tokens.seq_source = 'receive'
-                        THEN dalton_channel_weixin_context_tokens.seq + 1
-                        ELSE 1
-                    END
-                ELSE EXCLUDED.seq
-            END,
-            seq_source = EXCLUDED.seq_source,
-            protocol_seq_high = GREATEST(
-                dalton_channel_weixin_context_tokens.protocol_seq_high,
-                CASE
-                    WHEN dalton_channel_weixin_context_tokens.seq_source = 'protocol'
-                    THEN dalton_channel_weixin_context_tokens.seq
-                    ELSE 0
-                END,
-                EXCLUDED.protocol_seq_high,
-                CASE
-                    WHEN EXCLUDED.seq_source = 'protocol' THEN EXCLUDED.seq
-                    ELSE 0
-                END
-            ),
-            platform_time_high = GREATEST(
-                dalton_channel_weixin_context_tokens.platform_time_high,
-                CASE
-                    WHEN dalton_channel_weixin_context_tokens.seq_source = 'platform_time'
-                    THEN dalton_channel_weixin_context_tokens.seq
-                    ELSE 0
-                END,
-                EXCLUDED.platform_time_high,
-                CASE
-                    WHEN EXCLUDED.seq_source = 'platform_time' THEN EXCLUDED.seq
-                    ELSE 0
-                END
-            ),
-            updated_at = NOW()
-        WHERE EXCLUDED.seq_source = 'receive'
-           OR (
-                EXCLUDED.seq_source = 'protocol'
-                AND EXCLUDED.seq > GREATEST(
-                    dalton_channel_weixin_context_tokens.protocol_seq_high,
-                    CASE
-                        WHEN dalton_channel_weixin_context_tokens.seq_source = 'protocol'
-                        THEN dalton_channel_weixin_context_tokens.seq
-                        ELSE 0
-                    END
-                )
-              )
-           OR (
-                EXCLUDED.seq_source = 'platform_time'
-                AND EXCLUDED.seq > GREATEST(
-                    dalton_channel_weixin_context_tokens.platform_time_high,
-                    CASE
-                        WHEN dalton_channel_weixin_context_tokens.seq_source = 'platform_time'
-                        THEN dalton_channel_weixin_context_tokens.seq
-                        ELSE 0
-                    END
-                )
-              )
-        RETURNING seq, seq_source
-        """,
-        (
-            cleaned_bot_id,
-            int(bot_generation),
-            cleaned_puid,
-            cleaned_token,
-            enc_key,
-            effective_seq,
-            source,
-            protocol_high,
-            platform_high,
-        ),
-    )
-    wrote = getattr(cur, "rowcount", None)
-    if isinstance(wrote, int) and wrote == 0:
-        await cur.execute(
-            """
-            SELECT seq, seq_source, protocol_seq_high, platform_time_high
-            FROM dalton_channel_weixin_context_tokens
-            WHERE ilink_bot_id = %s AND bot_generation = %s AND platform_user_id = %s
-            """,
-            (cleaned_bot_id, int(bot_generation), cleaned_puid),
-        )
-        current = await cur.fetchone()
-        if existing is not None:
-            fallback_seq = int(existing.get("seq") or 0)
-        else:
-            fallback_seq = 0
-        return False, int(current["seq"]) if current else fallback_seq
-
-    stored = await cur.fetchone()
-    if isinstance(stored, dict) and stored.get("seq") is not None:
-        effective_seq = int(stored["seq"])
-        if stored.get("seq_source"):
-            source = str(stored["seq_source"])
-
-    await cur.execute(
-        """
-        UPDATE dalton_channel_identities
-        SET weixin_context_token = NULL,
-            encrypted_weixin_context_token = pgp_sym_encrypt(%s, %s),
-            weixin_context_bot_id = %s,
-            weixin_context_bot_generation = %s,
-            weixin_context_seq = %s,
-            weixin_context_seq_source = %s,
-            weixin_context_updated_at = NOW(),
-            updated_at = NOW()
-        WHERE platform = 'weixin'
-          AND platform_user_id = %s
-          AND (
-              weixin_context_bot_id IS DISTINCT FROM %s
-              OR weixin_context_bot_generation IS DISTINCT FROM %s
-              OR weixin_context_seq_source IS DISTINCT FROM %s
-              OR (
-                  weixin_context_seq_source = %s
-                  AND COALESCE(weixin_context_seq, 0) < %s
-              )
-          )
-        """,
-        (
-            cleaned_token,
-            enc_key,
-            cleaned_bot_id,
-            int(bot_generation),
-            effective_seq,
-            source,
-            cleaned_puid,
-            cleaned_bot_id,
-            int(bot_generation),
-            source,
-            source,
-            effective_seq,
-        ),
-    )
-    return True, effective_seq
-
-
-def _context_candidate(
-    source: str | None,
-    value: int | None,
-    token: Any,
-) -> tuple[str, int, str] | None:
-    plain = _plain_weixin_token(token)
-    if not plain:
-        return None
-    return (_context_order_source(source), int(value or 0), plain)
-
-
-def _prefer_saved_context_candidate(
-    current: tuple[str, int, str] | None,
-    incoming: tuple[str, int, str] | None,
-) -> tuple[str, int, str] | None:
-    """Keep the current token unless the other copy is newer in the same field."""
-    if incoming is None:
-        return current
-    if current is None:
-        return incoming
-    if _saved_context_order_supersedes(incoming[0], incoming[1], current[0], current[1]):
-        return incoming
-    return current
-
-
-async def _resolve_latest_weixin_context_token_in_tx(
-    cur: Any,
-    *,
-    enc_key: str,
-    bot_id: str | None,
-    bot_generation: int,
-    platform_user_id: str | None,
-    inbound_message_id: str | None = None,
-) -> str | None:
-    """Return the current context token for this bot generation and sender.
-
-    The context-token row is the current token. Identity and the named inbound
-    message are copies. A copy replaces it only when the same field is strictly
-    newer. Protocol seq, platform time, and receive revisions are not compared
-    with each other.
-    """
-    cleaned_bot_id = str(bot_id or "").strip()
-    cleaned_puid = str(platform_user_id or "").strip()
-    if not cleaned_bot_id or not cleaned_puid:
-        return None
-
-    chosen: tuple[str, int, str] | None = None
-
-    await cur.execute(
-        """
-        SELECT pgp_sym_decrypt(encrypted_context_token, %s) AS context_token,
-               COALESCE(seq, 0) AS seq,
-               seq_source
-        FROM dalton_channel_weixin_context_tokens
-        WHERE ilink_bot_id = %s AND bot_generation = %s AND platform_user_id = %s
-        """,
-        (enc_key, cleaned_bot_id, int(bot_generation), cleaned_puid),
-    )
-    ctx_row = await cur.fetchone()
-    if ctx_row:
-        chosen = _prefer_saved_context_candidate(
-            chosen,
-            _context_candidate(
-                ctx_row.get("seq_source"),
-                int(ctx_row.get("seq") or 0),
-                ctx_row.get("context_token"),
-            ),
-        )
-
-    await cur.execute(
-        """
-        SELECT pgp_sym_decrypt(encrypted_weixin_context_token, %s) AS context_token,
-               COALESCE(weixin_context_seq, 0) AS seq,
-               weixin_context_seq_source AS seq_source
-        FROM dalton_channel_identities
-        WHERE platform = 'weixin'
-          AND platform_user_id = %s
-          AND weixin_context_bot_id = %s
-          AND weixin_context_bot_generation = %s
-          AND encrypted_weixin_context_token IS NOT NULL
-        """,
-        (enc_key, cleaned_puid, cleaned_bot_id, int(bot_generation)),
-    )
-    id_row = await cur.fetchone()
-    if id_row:
-        chosen = _prefer_saved_context_candidate(
-            chosen,
-            _context_candidate(
-                id_row.get("seq_source"),
-                int(id_row.get("seq") or 0),
-                id_row.get("context_token"),
-            ),
-        )
-
-    if inbound_message_id:
-        await cur.execute(
-            """
-            SELECT pgp_sym_decrypt(encrypted_weixin_context_token, %s) AS context_token,
-                   COALESCE(weixin_context_seq, 0) AS seq,
-                   raw_payload
-            FROM dalton_channel_inbound_events
-            WHERE platform = 'weixin'
-              AND message_id = %s
-              AND weixin_context_bot_id = %s
-              AND weixin_context_bot_generation = %s
-              AND encrypted_weixin_context_token IS NOT NULL
-            """,
-            (enc_key, str(inbound_message_id).strip(), cleaned_bot_id, int(bot_generation)),
-        )
-        in_row = await cur.fetchone()
-        if in_row and in_row.get("context_token"):
-            raw_payload = in_row.get("raw_payload")
-            if isinstance(raw_payload, str):
-                try:
-                    parsed = json.loads(raw_payload)
-                except json.JSONDecodeError:
-                    parsed = None
-                raw_payload = parsed if isinstance(parsed, dict) else None
-            order = _extract_weixin_context_order(
-                raw_payload if isinstance(raw_payload, dict) else None
-            )
-            if order is not None:
-                chosen = _prefer_saved_context_candidate(
-                    chosen,
-                    _context_candidate(order[0], order[1], in_row.get("context_token")),
-                )
-            elif chosen is None:
-                chosen = _context_candidate("", int(in_row.get("seq") or 0), in_row.get("context_token"))
-
-    return chosen[2] if chosen is not None else None
 
 
 def _serialize_inbound_row(
@@ -2749,10 +2152,6 @@ async def register_and_resolve_inbound(
                 raw_payload=raw_payload,
                 external_topic_id=external_topic_id,
                 root_message_id=root_message_id,
-                weixin_context_token=weixin_context_token,
-                weixin_bot_id=weixin_bot_id,
-                weixin_bot_generation=weixin_bot_generation,
-                weixin_context_seq=weixin_context_seq,
                 gateway_epoch=gateway_epoch,
                 require_gateway_epoch=require_gateway_epoch,
                 conn=attempt_conn,
@@ -3657,10 +3056,6 @@ async def _register_and_resolve_inbound_once(
     raw_payload: dict[str, Any] | None = None,
     external_topic_id: str | None = None,
     root_message_id: str | None = None,
-    weixin_context_token: str | None = None,
-    weixin_bot_id: str | None = None,
-    weixin_bot_generation: int | None = None,
-    weixin_context_seq: int | None = None,
     gateway_epoch: int | None = None,
     require_gateway_epoch: bool = False,
     conn: Any = None,
@@ -3677,14 +3072,6 @@ async def _register_and_resolve_inbound_once(
     req_uuid = normalize_uuid(request_key) or str(
         uuid5(DALTON_CHANNEL_NAMESPACE, f"{cleaned_platform}:{cleaned_msg_id}")
     )
-    eff_ctx_token = (
-        str(weixin_context_token).strip()
-        if weixin_context_token
-        else str((raw_payload or {}).get("weixin_context_token") or "").strip() or None
-    )
-    incoming_order = _extract_weixin_context_order(raw_payload, weixin_context_seq)
-    incoming_seq = incoming_order[1] if incoming_order is not None else None
-    incoming_source = incoming_order[0] if incoming_order is not None else None
     payload_dict = _sanitize_native_payload_dict(
         _strip_sensitive_from_raw_payload(raw_payload)
     )
@@ -3695,12 +3082,6 @@ async def _register_and_resolve_inbound_once(
     if cleaned_root_msg_id:
         payload_dict["root_message_id"] = cleaned_root_msg_id
 
-    is_weixin_group = cleaned_platform == "weixin" and (
-        cleaned_chat_type == "group"
-        or bool(str(payload_dict.get("group_id") or "").strip())
-        or cleaned_address.startswith("weixin:group:")
-        or cleaned_scope.startswith("chat:")
-    )
     is_invalid_inbound = (
         _payload_marks_invalid_inbound(payload_dict)
         or not cleaned_puid
@@ -3875,16 +3256,11 @@ async def _register_and_resolve_inbound_once(
                     if isinstance(existing_payload, dict) and existing_payload.get("deny_reason"):
                         ex_deny_reason = str(existing_payload["deny_reason"])
                     if existing["status"] == "ignored" and not ex_deny_reason:
-                        if is_weixin_group:
-                            ex_deny_reason = "weixin_group_unsupported"
-                        elif is_invalid_inbound or _payload_marks_invalid_inbound(existing_payload):
+                        if is_invalid_inbound or _payload_marks_invalid_inbound(existing_payload):
                             ex_deny_reason = "invalid_inbound_event"
                         elif not existing.get("dalton_user_id"):
                             ex_deny_reason = "not_linked"
-                    if existing["status"] == "ignored" and ex_deny_reason in (
-                        "weixin_group_unsupported",
-                        "invalid_inbound_event",
-                    ):
+                    if existing["status"] == "ignored" and ex_deny_reason == "invalid_inbound_event":
                         return _serialize_inbound_row(
                             existing,
                             existing_status="ignored",
@@ -3935,9 +3311,7 @@ async def _register_and_resolve_inbound_once(
                     ex_chat_type = str(
                         existing.get("chat_type") or cleaned_chat_type
                     ).strip().lower()
-                    if ex_chat_type == "group" and (
-                        ex_tier == "external" or cleaned_platform == "weixin"
-                    ):
+                    if ex_chat_type == "group" and ex_tier == "external":
                         return _serialize_inbound_row(
                             existing,
                             existing_status=existing["status"],
@@ -4011,27 +3385,7 @@ async def _register_and_resolve_inbound_once(
 
                 inbound_row = dict(inserted)
 
-                # 1b. Early durable rejection for Weixin group messages or invalid inbound payloads
-                if is_weixin_group:
-                    payload_dict["deny_reason"] = "weixin_group_unsupported"
-                    await cur.execute(
-                        """
-                        UPDATE dalton_channel_inbound_events
-                        SET status = 'ignored', raw_payload = %s, updated_at = NOW()
-                        WHERE platform = %s AND message_id = %s
-                        RETURNING *
-                        """,
-                        (Jsonb(payload_dict), cleaned_platform, cleaned_msg_id),
-                    )
-                    inbound_row = dict(await cur.fetchone())
-                    return _serialize_inbound_row(
-                        inbound_row,
-                        existing_status=None,
-                        linked=False,
-                        allowed=False,
-                        deny_reason="weixin_group_unsupported",
-                    )
-
+                # 1b. Early durable rejection for invalid inbound payloads
                 if is_invalid_inbound:
                     payload_dict["deny_reason"] = "invalid_inbound_event"
                     await cur.execute(
@@ -4051,60 +3405,6 @@ async def _register_and_resolve_inbound_once(
                         allowed=False,
                         deny_reason="invalid_inbound_event",
                     )
-
-                # 1c. For valid Weixin DM messages, persist encrypted context_token with Bot & monotonic seq guard
-                if cleaned_platform == "weixin" and eff_ctx_token:
-                    active_bot_id, active_bot_gen, _ = await _get_active_weixin_bot_in_tx(
-                        cur, lock_generation=True
-                    )
-                    req_bot_id = str(weixin_bot_id or payload_dict.get("ilink_bot_id") or "").strip() or None
-                    req_bot_gen = (
-                        int(weixin_bot_generation)
-                        if weixin_bot_generation is not None
-                        else (
-                            int(payload_dict["bot_generation"])
-                            if payload_dict.get("bot_generation") is not None
-                            else None
-                        )
-                    )
-                    eff_bot_id = active_bot_id or req_bot_id or "default"
-                    eff_bot_gen = active_bot_gen if active_bot_id else (req_bot_gen or 1)
-                    bot_matches = (
-                        (active_bot_id is None or req_bot_id is None or req_bot_id == active_bot_id)
-                        and (active_bot_id is None or req_bot_gen is None or req_bot_gen == active_bot_gen)
-                    )
-                    if bot_matches:
-                        enc_key = get_encryption_key()
-                        _, stored_seq = await _upsert_weixin_context_token_in_tx(
-                            cur,
-                            enc_key=enc_key,
-                            bot_id=eff_bot_id,
-                            bot_generation=eff_bot_gen,
-                            platform_user_id=cleaned_puid,
-                            context_token=eff_ctx_token,
-                            incoming_seq=incoming_seq,
-                            incoming_source=incoming_source,
-                        )
-                        await cur.execute(
-                            """
-                            UPDATE dalton_channel_inbound_events
-                            SET encrypted_weixin_context_token = pgp_sym_encrypt(%s, %s),
-                                weixin_context_bot_id = %s,
-                                weixin_context_bot_generation = %s,
-                                weixin_context_seq = %s,
-                                updated_at = NOW()
-                            WHERE platform = %s AND message_id = %s
-                            """,
-                            (
-                                eff_ctx_token,
-                                enc_key,
-                                eff_bot_id,
-                                eff_bot_gen,
-                                stored_seq,
-                                cleaned_platform,
-                                cleaned_msg_id,
-                            ),
-                        )
 
                 # 2. Lookup identity binding
                 await cur.execute(
@@ -4140,9 +3440,7 @@ async def _register_and_resolve_inbound_once(
 
                 # 3. External member group chat veto
                 user_tier = await get_user_tier(dalton_user_id, conn=owned_conn)
-                if cleaned_chat_type == "group" and (
-                    user_tier == "external" or cleaned_platform == "weixin"
-                ):
+                if cleaned_chat_type == "group" and user_tier == "external":
                     await cur.execute(
                         """
                         UPDATE dalton_channel_inbound_events
@@ -4599,62 +3897,6 @@ def _plain_weixin_token(value: Any) -> str | None:
     return text or None
 
 
-async def _saved_weixin_bind_message_in_tx(
-    cur: Any,
-    *,
-    enc_key: str,
-    platform: str,
-    inbound_message_id: str | None,
-    bot_id: str,
-    bot_generation: int,
-) -> dict[str, Any] | None:
-    """Load one inbound when its bot id and generation match the active bot.
-
-    The message order comes from that payload's `seq` or `create_time_ms`.
-    `weixin_context_seq` on the row can name a later token already stored for
-    this bot generation, so it is not this message's order.
-    """
-    cleaned_mid = str(inbound_message_id or "").strip()
-    if not cleaned_mid:
-        return None
-    await cur.execute(
-        """
-        SELECT raw_payload,
-               weixin_context_seq,
-               weixin_context_bot_id,
-               weixin_context_bot_generation,
-               pgp_sym_decrypt(encrypted_weixin_context_token, %s) AS inbound_context_token
-        FROM dalton_channel_inbound_events
-        WHERE message_id = %s AND platform = %s
-        """,
-        (enc_key, cleaned_mid, platform),
-    )
-    row = await cur.fetchone()
-    if not row:
-        return None
-    inbound_bot = str(row.get("weixin_context_bot_id") or "").strip() or None
-    inbound_gen = row.get("weixin_context_bot_generation")
-    if inbound_bot is not None and inbound_bot != bot_id:
-        return None
-    if inbound_gen is not None and int(inbound_gen) != int(bot_generation):
-        return None
-    raw_payload = row.get("raw_payload")
-    if isinstance(raw_payload, str):
-        try:
-            parsed = json.loads(raw_payload)
-        except json.JSONDecodeError:
-            parsed = None
-        raw_payload = parsed if isinstance(parsed, dict) else None
-    elif not isinstance(raw_payload, dict):
-        raw_payload = None
-    order = _extract_weixin_context_order(raw_payload)
-    return {
-        "seq": order[1] if order is not None else None,
-        "seq_source": order[0] if order is not None else None,
-        "context_token": _plain_weixin_token(row.get("inbound_context_token")),
-    }
-
-
 async def _bind_identity_in_tx(
     cur: Any,
     *,
@@ -4663,26 +3905,9 @@ async def _bind_identity_in_tx(
     platform_user_id: str,
     platform_username: str | None = None,
     platform_tenant_key: str | None = None,
-    weixin_context_token: str | None = None,
-    weixin_bot_id: str | None = None,
-    weixin_bot_generation: int | None = None,
-    weixin_context_seq: int | None = None,
-    inbound_message_id: str | None = None,
     settings_already_locked: frozenset[str] | None = None,
 ) -> int:
-    """Bind `(user_id, platform)` to `platform_user_id`, advance existing generations, and initialize settings.
-
-    A Weixin bind reads the saved message's own order fields. That saved order
-    replaces the current token only when it is strictly newer in the same
-    field. The identity then copies the current token and that token's source
-    and value. An older message does not replace the current token.
-
-    Settings locks come before the Weixin singleton. A caller that already holds
-    the singleton passes `settings_already_locked` and this function does not
-    take another settings lock. After the sender lock, the bind reads the
-    owners again. A user who was not in the locked set raises
-    `_WeixinSettingsLockSetChanged` before any identity change.
-    """
+    """Bind `(user_id, platform)` to `platform_user_id`, advance existing generations, and initialize settings."""
     reject_company_system_auth(user_id)
     if str(platform or "").strip().lower() == "weixin":
         raise HTTPException(
@@ -4732,15 +3957,6 @@ async def _bind_identity_in_tx(
     else:
         if not required_users.issubset(settings_already_locked):
             raise _WeixinSettingsLockSetChanged()
-        held_settings = settings_already_locked
-    if platform == "weixin":
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "code": "weixin_uses_qr_login",
-                "message": "个人微信已切换为每人扫码连接，不再使用绑定码。",
-            },
-        )
     # If another Dalton user was previously bound to this same (platform, platform_user_id), unbind them and bump their generation
     await cur.execute(
         """
@@ -4776,213 +3992,62 @@ async def _bind_identity_in_tx(
             (platform, old_uid),
         )
 
-    eff_wx_token: str | None = None
-    eff_wx_bot_id: str | None = None
-    eff_wx_bot_gen: int | None = None
-    eff_wx_seq = 0
-    eff_wx_source = "protocol"
+    await cur.execute(
+        """
+        INSERT INTO dalton_channel_identities (
+            user_id, platform, platform_user_id, platform_username,
+            platform_tenant_key, created_at, updated_at
+        )
+        VALUES (%s, %s, %s, %s, %s, NOW(), NOW())
+        ON CONFLICT (user_id, platform) DO UPDATE SET
+            platform_user_id = EXCLUDED.platform_user_id,
+            platform_username = COALESCE(EXCLUDED.platform_username, dalton_channel_identities.platform_username),
+            platform_tenant_key = COALESCE(EXCLUDED.platform_tenant_key, dalton_channel_identities.platform_tenant_key),
+            updated_at = NOW()
+        """,
+        (
+            user_id,
+            platform,
+            platform_user_id,
+            platform_username,
+            platform_tenant_key,
+        ),
+    )
+    if platform == "feishu":
+        # Record binding-owned Feishu App ID (from active gateway runtime or get_credential_group)
+        # inside a savepoint so pre-d064 schemas stay compatible.
+        try:
+            from src.dalton.database import user_integrations as ui_db
+            from src.dalton.deployment_credentials.catalog import FEISHU_APP_ID_KEY
+            from src.dalton.deployment_credentials.snapshot import get_credential_group
 
-    if platform == "weixin":
-        active_bot_id, active_bot_gen, _ = await _get_active_weixin_bot_in_tx(cur)
-        eff_wx_bot_id = str(weixin_bot_id or active_bot_id or "default").strip()
-        eff_wx_bot_gen = (
-            int(weixin_bot_generation)
-            if weixin_bot_generation is not None
-            else int(active_bot_gen or 1)
-        )
-        bot_matches = (
-            active_bot_id is None
-            or (
-                (weixin_bot_id is None or str(weixin_bot_id).strip() == active_bot_id)
-                and (weixin_bot_generation is None or int(weixin_bot_generation) == int(active_bot_gen))
+            eff_app_id: str | None = None
+            has_live_gw, live_app_id = await ui_db.get_active_channel_gateway_feishu_app_id(
+                conn=cur.connection
             )
-        )
-        enc_key = get_encryption_key()
-        bind_token = _plain_weixin_token(weixin_context_token)
-        bind_order = _extract_weixin_context_order(None, weixin_context_seq)
-        bind_seq = bind_order[1] if bind_order is not None else None
-        bind_source = bind_order[0] if bind_order is not None else None
-        if bot_matches:
-            saved_message = await _saved_weixin_bind_message_in_tx(
-                cur,
-                enc_key=enc_key,
-                platform=platform,
-                inbound_message_id=inbound_message_id,
-                bot_id=eff_wx_bot_id,
-                bot_generation=int(eff_wx_bot_gen),
-            )
-            if saved_message is not None:
-                if saved_message["seq"] is not None and saved_message["seq_source"]:
-                    bind_seq = int(saved_message["seq"])
-                    bind_source = str(saved_message["seq_source"])
-                if bind_token is None and saved_message["context_token"]:
-                    bind_token = saved_message["context_token"]
-        if bind_token and bot_matches:
-            await cur.execute(
-                """
-                SELECT seq, seq_source FROM dalton_channel_weixin_context_tokens
-                WHERE ilink_bot_id = %s AND bot_generation = %s AND platform_user_id = %s
-                FOR UPDATE
-                """,
-                (eff_wx_bot_id, int(eff_wx_bot_gen), platform_user_id),
-            )
-            existing_token = await cur.fetchone()
-            store_message_token = existing_token is None or (
-                bind_seq is not None
-                and bind_source is not None
-                and _saved_context_order_supersedes(
-                    bind_source,
-                    int(bind_seq),
-                    _context_order_source(existing_token.get("seq_source")),
-                    int(existing_token.get("seq") or 0),
-                )
-            )
-            if store_message_token:
-                _, eff_wx_seq = await _upsert_weixin_context_token_in_tx(
-                    cur,
-                    enc_key=enc_key,
-                    bot_id=eff_wx_bot_id,
-                    bot_generation=eff_wx_bot_gen,
-                    platform_user_id=platform_user_id,
-                    context_token=bind_token,
-                    incoming_seq=bind_seq,
-                    incoming_source=bind_source,
-                )
-        if bot_matches:
-            await cur.execute(
-                """
-                SELECT pgp_sym_decrypt(encrypted_context_token, %s) AS context_token,
-                       COALESCE(seq, 0) AS seq,
-                       seq_source
-                FROM dalton_channel_weixin_context_tokens
-                WHERE ilink_bot_id = %s AND bot_generation = %s AND platform_user_id = %s
-                """,
-                (enc_key, eff_wx_bot_id, eff_wx_bot_gen, platform_user_id),
-            )
-            ctx_row = await cur.fetchone()
-            plain_token = (
-                _plain_weixin_token(ctx_row.get("context_token")) if ctx_row else None
-            )
-            if ctx_row and plain_token:
-                eff_wx_token = plain_token
-                eff_wx_seq = int(ctx_row.get("seq") or 0)
-                eff_wx_source = str(ctx_row.get("seq_source") or "protocol")
-            elif bind_token:
-                eff_wx_token = bind_token
-                eff_wx_seq = int(bind_seq or 1)
-                eff_wx_source = bind_source or "receive"
-
-    if platform == "weixin" and eff_wx_token:
-        enc_key = get_encryption_key()
-        await cur.execute(
-            """
-            INSERT INTO dalton_channel_identities (
-                user_id, platform, platform_user_id, platform_username,
-                platform_tenant_key, weixin_context_token,
-                encrypted_weixin_context_token, weixin_context_bot_id,
-                weixin_context_bot_generation, weixin_context_seq,
-                weixin_context_seq_source,
-                weixin_context_updated_at, created_at, updated_at
-            )
-            VALUES (
-                %s, %s, %s, %s, %s, NULL,
-                pgp_sym_encrypt(%s, %s), %s, %s, %s, %s, NOW(), NOW(), NOW()
-            )
-            ON CONFLICT (user_id, platform) DO UPDATE SET
-                platform_user_id = EXCLUDED.platform_user_id,
-                platform_username = COALESCE(EXCLUDED.platform_username, dalton_channel_identities.platform_username),
-                platform_tenant_key = COALESCE(EXCLUDED.platform_tenant_key, dalton_channel_identities.platform_tenant_key),
-                weixin_context_token = NULL,
-                encrypted_weixin_context_token = EXCLUDED.encrypted_weixin_context_token,
-                weixin_context_bot_id = EXCLUDED.weixin_context_bot_id,
-                weixin_context_bot_generation = EXCLUDED.weixin_context_bot_generation,
-                weixin_context_seq = EXCLUDED.weixin_context_seq,
-                weixin_context_seq_source = EXCLUDED.weixin_context_seq_source,
-                weixin_context_updated_at = NOW(),
-                updated_at = NOW()
-            """,
-            (
-                user_id,
-                platform,
-                platform_user_id,
-                platform_username,
-                platform_tenant_key,
-                eff_wx_token,
-                enc_key,
-                eff_wx_bot_id,
-                eff_wx_bot_gen,
-                eff_wx_seq,
-                eff_wx_source,
-            ),
-        )
-    else:
-        await cur.execute(
-            """
-            INSERT INTO dalton_channel_identities (
-                user_id, platform, platform_user_id, platform_username,
-                platform_tenant_key, weixin_context_token,
-                encrypted_weixin_context_token, weixin_context_bot_id,
-                weixin_context_bot_generation, weixin_context_seq,
-                weixin_context_seq_source,
-                weixin_context_updated_at, created_at, updated_at
-            )
-            VALUES (%s, %s, %s, %s, %s, NULL, NULL, NULL, NULL, 0, '', NULL, NOW(), NOW())
-            ON CONFLICT (user_id, platform) DO UPDATE SET
-                platform_user_id = EXCLUDED.platform_user_id,
-                platform_username = COALESCE(EXCLUDED.platform_username, dalton_channel_identities.platform_username),
-                platform_tenant_key = COALESCE(EXCLUDED.platform_tenant_key, dalton_channel_identities.platform_tenant_key),
-                weixin_context_token = NULL,
-                encrypted_weixin_context_token = NULL,
-                weixin_context_bot_id = NULL,
-                weixin_context_bot_generation = NULL,
-                weixin_context_seq = 0,
-                weixin_context_seq_source = '',
-                weixin_context_updated_at = NULL,
-                updated_at = NOW()
-            """,
-            (
-                user_id,
-                platform,
-                platform_user_id,
-                platform_username,
-                platform_tenant_key,
-            ),
-        )
-        if platform == "feishu":
-            # Record binding-owned Feishu App ID (from active gateway runtime or get_credential_group)
-            # inside a savepoint so pre-d064 schemas stay compatible.
-            try:
-                from src.dalton.database import user_integrations as ui_db
-                from src.dalton.deployment_credentials.catalog import FEISHU_APP_ID_KEY
-                from src.dalton.deployment_credentials.snapshot import get_credential_group
-
-                eff_app_id: str | None = None
-                has_live_gw, live_app_id = await ui_db.get_active_channel_gateway_feishu_app_id(
-                    conn=cur.connection
-                )
-                if has_live_gw and live_app_id:
-                    eff_app_id = live_app_id
-                else:
-                    fg = get_credential_group("feishu_app")
-                    if fg.ready:
-                        eff_app_id = str(fg.values.get(FEISHU_APP_ID_KEY) or "").strip() or None
-                if eff_app_id:
-                    await cur.execute("SAVEPOINT sp_dalton_feishu_app_id")
-                    try:
-                        await cur.execute(
-                            """
-                            UPDATE dalton_channel_identities
-                            SET feishu_app_id = %s
-                            WHERE user_id = %s AND platform = 'feishu'
-                            """,
-                            (eff_app_id, user_id),
-                        )
-                        await cur.execute("RELEASE SAVEPOINT sp_dalton_feishu_app_id")
-                    except Exception:
-                        await cur.execute("ROLLBACK TO SAVEPOINT sp_dalton_feishu_app_id")
-                        await cur.execute("RELEASE SAVEPOINT sp_dalton_feishu_app_id")
-            except Exception:
-                pass
+            if has_live_gw and live_app_id:
+                eff_app_id = live_app_id
+            else:
+                fg = get_credential_group("feishu_app")
+                if fg.ready:
+                    eff_app_id = str(fg.values.get(FEISHU_APP_ID_KEY) or "").strip() or None
+            if eff_app_id:
+                await cur.execute("SAVEPOINT sp_dalton_feishu_app_id")
+                try:
+                    await cur.execute(
+                        """
+                        UPDATE dalton_channel_identities
+                        SET feishu_app_id = %s
+                        WHERE user_id = %s AND platform = 'feishu'
+                        """,
+                        (eff_app_id, user_id),
+                    )
+                    await cur.execute("RELEASE SAVEPOINT sp_dalton_feishu_app_id")
+                except Exception:
+                    await cur.execute("ROLLBACK TO SAVEPOINT sp_dalton_feishu_app_id")
+                    await cur.execute("RELEASE SAVEPOINT sp_dalton_feishu_app_id")
+        except Exception:
+            pass
 
     # Advance any existing session_generations rows for (platform, user_id)
     await cur.execute(
@@ -5246,9 +4311,6 @@ async def consume_bind_code_or_unbind(
             platform_user_id=platform_user_id,
             platform_username=platform_username,
             platform_tenant_key=platform_tenant_key,
-            weixin_context_token=weixin_context_token,
-            weixin_bot_id=weixin_bot_id,
-            weixin_bot_generation=weixin_bot_generation,
             inbound_message_id=inbound_message_id,
             code=code,
             is_group=is_group,
@@ -5272,9 +4334,6 @@ async def _consume_bind_code_or_unbind_once(
     platform_user_id: str | None = None,
     platform_username: str | None = None,
     platform_tenant_key: str | None = None,
-    weixin_context_token: str | None = None,
-    weixin_bot_id: str | None = None,
-    weixin_bot_generation: int | None = None,
     inbound_message_id: str | None = None,
     code: str | None = None,
     is_group: bool = False,
@@ -5293,7 +4352,6 @@ async def _consume_bind_code_or_unbind_once(
     inbound_cleaned = str(inbound_message_id or "").strip() or None
     message_cleaned = str(message_id or "").strip() or None
     cleaned_msg_id = inbound_cleaned or message_cleaned
-    cleaned_inbound_mid = cleaned_msg_id
     cleaned_chat_type = (
         str(chat_type or ("group" if is_group else "dm")).strip().lower()
         or ("group" if is_group else "dm")
@@ -5410,29 +4468,6 @@ async def _consume_bind_code_or_unbind_once(
                             command_reply_pending=True,
                             raw_payload=raw_payload,
                         )
-                        plain_token = _plain_weixin_token(weixin_context_token)
-                        if plain_token and cleaned_platform == "weixin":
-                            enc_key = get_encryption_key()
-                            await cur.execute(
-                                """
-                                UPDATE dalton_channel_inbound_events
-                                SET encrypted_weixin_context_token = pgp_sym_encrypt(%s, %s),
-                                    weixin_context_bot_id = %s,
-                                    weixin_context_bot_generation = %s,
-                                    weixin_context_seq = %s,
-                                    updated_at = NOW()
-                                WHERE platform = %s AND message_id = %s
-                                """,
-                                (
-                                    plain_token,
-                                    enc_key,
-                                    str(weixin_bot_id or "").strip() or "default",
-                                    int(weixin_bot_generation or 1),
-                                    0,
-                                    cleaned_platform,
-                                    cleaned_msg_id,
-                                ),
-                            )
                     saved = await _record_consumed_bind_result_in_tx(
                         cur,
                         platform=cleaned_platform,
@@ -5537,10 +4572,6 @@ async def _consume_bind_code_or_unbind_once(
                         platform_user_id=cleaned_puid,
                         platform_username=platform_username,
                         platform_tenant_key=platform_tenant_key,
-                        weixin_context_token=weixin_context_token,
-                        weixin_bot_id=weixin_bot_id,
-                        weixin_bot_generation=weixin_bot_generation,
-                        inbound_message_id=cleaned_inbound_mid,
                     )
                     return await _finish_bind_result(
                         {
@@ -5590,25 +4621,6 @@ async def _consume_bind_code_or_unbind_once(
                     )
                     s_row = await cur.fetchone()
 
-                    sender_puid = cleaned_puid
-                    if cleaned_platform == "weixin" and not sender_puid:
-                        await cur.execute(
-                            """
-                            SELECT platform_user_id FROM dalton_channel_identities
-                            WHERE user_id = %s AND platform = %s
-                            """,
-                            (target_uid, cleaned_platform),
-                        )
-                        pre_id = await cur.fetchone()
-                        if pre_id and pre_id.get("platform_user_id"):
-                            sender_puid = str(pre_id["platform_user_id"])
-                    if cleaned_platform == "weixin" and sender_puid:
-                        # Lock the sender before the identity row. The high-water
-                        # lives on the token rows deleted below.
-                        await _lock_weixin_context_token_rows_in_tx(
-                            cur, platform_user_id=sender_puid
-                        )
-
                     await cur.execute(
                         """
                         DELETE FROM dalton_channel_identities
@@ -5618,19 +4630,6 @@ async def _consume_bind_code_or_unbind_once(
                         (target_uid, cleaned_platform),
                     )
                     deleted_id = await cur.fetchone()
-                    eff_deleted_puid = (
-                        str(deleted_id["platform_user_id"])
-                        if deleted_id and deleted_id.get("platform_user_id")
-                        else cleaned_puid
-                    )
-                    if cleaned_platform == "weixin" and eff_deleted_puid:
-                        await cur.execute(
-                            """
-                            DELETE FROM dalton_channel_weixin_context_tokens
-                            WHERE platform_user_id = %s
-                            """,
-                            (eff_deleted_puid,),
-                        )
 
                     if not deleted_id and cleaned_puid:
                         dm_scope = f"dm:{cleaned_puid}"
