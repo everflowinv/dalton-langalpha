@@ -1550,7 +1550,7 @@ async def test_purge_mutex_incomplete_layers_all_services_guard_and_resume_loop(
 
     card_conn = _FakeConn(
         _FakeCursor(
-            fetchone_seq=[{"tbl": "dalton_conversation_cards"}, {"version": 1}],
+            fetchone_seq=[{"tbl": "dalton_conversation_cards"}],
             fetchall_seq=[
                 [{"card_id": "c1", "date_et": "2026-11-26", "rendered_locations": [{"workspace_id": "w1", "path": "a.md"}], "tickers": []}],
             ],
@@ -1560,17 +1560,7 @@ async def test_purge_mutex_incomplete_layers_all_services_guard_and_resume_loop(
         render_mod.render_and_write_conversation_digests,
         side_effect=RuntimeError("render boom"),
     )
-    read_conn = _FakeConn(
-        _FakeCursor(
-            fetchone_seq=[
-                # Phase A SELECT FOR UPDATE
-                {"version": 1, "rendered_version": 0, "writer_gen": 0, "is_busy": False},
-                # Phase A UPDATE claim RETURNING
-                {"version": 1, "writer_gen": 1},
-            ],
-            fetchall_seq=[[]],
-        )
-    )
+    read_conn = _FakeConn(_FakeCursor(fetchall_seq=[[]]))
 
     @asynccontextmanager
     async def _read_remaining_conn(_conn=None):
@@ -1580,10 +1570,9 @@ async def test_purge_mutex_incomplete_layers_all_services_guard_and_resume_loop(
         patch.object(render_mod, "render_and_write_conversation_digests", render_spy),
         patch.object(purge_mod, "get_db_connection", _read_remaining_conn),
     ):
-        plan = await purge_mod._collect_conversation_card_purge_plan(card_conn, tid, user_id="u1")
+        plan = await purge_mod._collect_conversation_card_purge_plan(card_conn, tid)
         assert plan is not None
         assert plan.card_ids == ["c1"]
-        assert plan.min_versions == {"2026-11-26": 1}
         render_spy.assert_not_awaited()
         with advisory_lock_http_guard(True):
             with track_advisory_lock("purge_thread", 123):
@@ -2789,3 +2778,153 @@ async def test_snapshot_fork_preserves_personal_touches_and_purge_covers_fork_an
     assert updated_clean == 0
     kept_snap = serde.loads_typed(blob_store[("", "messages", "v1")])
     assert kept_snap.value[0].content == "safe pre-touch"
+
+
+@pytest.mark.asyncio
+async def test_purge_digest_redraw_rewrites_remaining_cards_and_removes_empty_date():
+    """Simplified purge digest redraw:
+    1. On a date with surviving active cards, re-renders and overwrites the Markdown file
+       (and upserts ``workspace_files``) containing only surviving cards.
+    2. On a date with zero surviving active cards, deletes the digest file via ``rm -f``
+       and removes its ``workspace_files`` row.
+    """
+    from harness.agent.backends.sandbox import SandboxBackend
+    from src.dalton.conversations import render as render_mod
+
+    date_keep = "2026-11-26"
+    date_empty = "2026-11-27"
+    keep_path = render_mod.topic_conversation_path(date_keep)
+    empty_path = render_mod.topic_conversation_path(date_empty)
+
+    surviving_card = {
+        "card_id": "card-keep",
+        "source_type": "conversation",
+        "agent": "main",
+        "session_id": "sess-keep",
+        "quote_event_id": "ev-keep",
+        "ts": "2026-11-26T15:00:00+00:00",
+        "date_et": date_keep,
+        "tickers": [],
+        "entities": [],
+        "sectors": ["AI"],
+        "topic_label": "Surviving topic",
+        "type": "opinion",
+        "claim": "PUBLIC_KEEP_ONLY",
+        "quote": "PUBLIC_KEEP_ONLY verbatim quote",
+        "figures": [],
+        "cited_sources": [],
+        "speaker": {"name": "Owner", "role": "owner"},
+        "speaker_role": "owner",
+        "confidence": 0.9,
+        "status": "active",
+        "rendered_locations": [{"target": "home", "workspace_id": "ws-home", "path": keep_path}],
+    }
+
+    plan = purge_mod._ConversationCardDigestPlan(
+        thread_id="t-purged",
+        card_ids=["card-retracted-1", "card-retracted-2"],
+        affected_dates=[date_keep, date_empty],
+        retracted_stubs=[
+            {
+                "card_id": "card-retracted-1",
+                "date_et": date_keep,
+                "status": "retracted",
+                "tickers": [],
+                "rendered_locations": [{"target": "home", "workspace_id": "ws-home", "path": keep_path}],
+            },
+            {
+                "card_id": "card-retracted-2",
+                "date_et": date_empty,
+                "status": "retracted",
+                "tickers": [],
+                "rendered_locations": [{"target": "home", "workspace_id": "ws-home", "path": empty_path}],
+            },
+        ],
+    )
+
+    read_cursor = _FakeCursor(fetchall_seq=[[surviving_card], []])
+    read_conn = _FakeConn(read_cursor)
+
+    @asynccontextmanager
+    async def _get_conn(_c=None):
+        yield read_conn
+
+    written_files: dict[str, str] = {}
+    removed_cmds: list[str] = []
+
+    backend = create_autospec(SandboxBackend, instance=True)
+
+    async def _awrite(rel_path: str, text: str) -> bool:
+        written_files[rel_path] = text
+        return True
+
+    async def _aexec(cmd: str) -> SimpleNamespace:
+        removed_cmds.append(cmd)
+        return SimpleNamespace(exit_code=0, output="")
+
+    backend.awrite_text.side_effect = _awrite
+    backend.aexecute.side_effect = _aexec
+    backend.normalize_path.side_effect = lambda rel: f"/ws/home/{rel}"
+
+    upsert_spy = create_autospec(render_mod.bulk_upsert_files, return_value=1)
+    delete_spy = create_autospec(render_mod.delete_file_rows, return_value=1)
+
+    with (
+        patch.object(purge_mod, "get_db_connection", _get_conn),
+        patch.object(
+            render_mod,
+            "_resolve_workspace_map",
+            create_autospec(render_mod._resolve_workspace_map, return_value=({}, "ws-home")),
+        ),
+        patch.object(
+            render_mod,
+            "_resolve_workspace_backend",
+            create_autospec(render_mod._resolve_workspace_backend, return_value=backend),
+        ),
+        patch.object(render_mod, "bulk_upsert_files", upsert_spy),
+        patch.object(render_mod, "delete_file_rows", delete_spy),
+    ):
+        await purge_mod._execute_conversation_card_digest_redraw(plan, user_id="u1")
+
+    # Date with surviving card -> rewritten with ONLY surviving card, never removed
+    assert keep_path in written_files
+    assert "PUBLIC_KEEP_ONLY" in written_files[keep_path]
+    assert "card-retracted-1" not in written_files[keep_path]
+    assert upsert_spy.await_count == 1
+    assert upsert_spy.call_args.args[0] == "ws-home"
+
+    # Date with zero remaining active cards -> file deleted & workspace_files row deleted
+    assert empty_path not in written_files
+    assert any(f"rm -f /ws/home/{empty_path}" == cmd for cmd in removed_cmds)
+    assert delete_spy.await_count == 1
+    assert delete_spy.call_args.args == ("ws-home", [empty_path])
+
+
+def test_d081_migration_drops_and_recreates_digest_version_table():
+    """Migration d081 drops the retired digest version table and recreates it on downgrade."""
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[3]
+    up = subprocess.run(
+        [sys.executable, "-m", "alembic", "-c", "src/dalton/alembic.ini", "upgrade", "d080:d081", "--sql"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert up.returncode == 0, f"alembic upgrade --sql failed:\n{up.stderr}"
+    assert "DROP TABLE IF EXISTS dalton_conversation_digest_versions" in up.stdout
+
+    down = subprocess.run(
+        [sys.executable, "-m", "alembic", "-c", "src/dalton/alembic.ini", "downgrade", "d081:d080", "--sql"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert down.returncode == 0, f"alembic downgrade --sql failed:\n{down.stderr}"
+    assert "CREATE TABLE IF NOT EXISTS dalton_conversation_digest_versions" in down.stdout
+    assert "PRIMARY KEY (user_id, date_et)" in down.stdout

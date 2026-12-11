@@ -242,7 +242,6 @@ async def _open_wired_live_pool(
             await conn.execute(
                 """
                 TRUNCATE TABLE
-                    dalton_conversation_digest_versions,
                     dalton_conversation_cards,
                     dalton_integration_webhook_events,
                     dalton_integration_purge_ledger,
@@ -547,7 +546,6 @@ def test_d064_migration_upgrade_head_and_downgrade_roundtrip(dalton_schema, test
             "dalton_thread_integration_touches",
             "dalton_integration_purge_ledger",
             "dalton_integration_webhook_events",
-            "dalton_conversation_digest_versions",
         ):
             r = conn.execute("SELECT to_regclass(%s)", (f"public.{tbl}",)).fetchone()
             assert r is not None and r[0] is not None
@@ -2424,22 +2422,20 @@ async def test_concurrent_two_ledgers_same_thread_union_redaction_and_gen_plus_f
 
 
 # ---------------------------------------------------------------------------
-# 16. Real PostgreSQL concurrent same-member purges + digest version/lease fencing (d065)
+# 16. Real PostgreSQL purge digest rewrite & empty-date file removal
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reject_stale_writer(
+async def test_purge_rewrites_digest_with_surviving_cards_and_deletes_when_empty(
     gws_live_pool,
     tmp_path: Path,
 ):
-    """Real PostgreSQL test for d065 ``dalton_conversation_digest_versions``:
-    1. Two concurrent purges for the same member retract distinct cards on the same ``date_et``
-       and run real ``render_and_write_conversation_digests`` with ``_DigestWriteGuard`` against
-       a shared fake sandbox backend and real ``workspace_files`` table; final sandbox file and
-       ``workspace_files`` row contain ONLY the surviving card and ``rendered_version == version``.
-    2. A stale writer whose lease expired and was superseded by a newer clean write is atomically
-       rejected BEFORE writing the sandbox file or updating ``workspace_files``.
+    """Real PostgreSQL test for simplified purge conversation digest handling:
+    1. Purging a thread whose card shares a date with a surviving card re-renders and
+       overwrites both the sandbox file and ``workspace_files`` row with only surviving cards.
+    2. Purging the last remaining card on that date removes the sandbox file and deletes
+       its ``workspace_files`` row.
     """
     from src.dalton.conversations import render as render_mod
     from src.server.database.home_workspace import get_home_workspace_id
@@ -2450,23 +2446,21 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
         gws_live_pool, user_id=seed_uid, workspace_id=get_home_workspace_id(seed_uid)
     )
     tid_b = str(uuid.uuid4())
-    tid_keep = str(uuid.uuid4())
     async with gws_live_pool.connection() as conn:
         await conn.execute(
             "UPDATE workspaces SET name = 'Home' WHERE workspace_id = %s::uuid",
             (wid_home,),
         )
-        for idx, tid_extra in enumerate((tid_b, tid_keep), start=1):
-            await conn.execute(
-                """
-                INSERT INTO conversation_threads (
-                    conversation_thread_id, workspace_id, user_id, current_status,
-                    msg_type, thread_index, title, created_at, updated_at
-                )
-                VALUES (%s::uuid, %s::uuid, %s, 'completed', 'ptc', %s, 'test', NOW(), NOW())
-                """,
-                (tid_extra, wid_home, uid, idx),
+        await conn.execute(
+            """
+            INSERT INTO conversation_threads (
+                conversation_thread_id, workspace_id, user_id, current_status,
+                msg_type, thread_index, title, created_at, updated_at
             )
+            VALUES (%s::uuid, %s::uuid, %s, 'completed', 'ptc', 1, 'test', NOW(), NOW())
+            """,
+            (tid_b, wid_home, uid),
+        )
         today_row = await (await conn.execute("SELECT CURRENT_DATE::text")).fetchone()
         today_str = str(today_row[0])
 
@@ -2477,21 +2471,21 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
         user_id=uid,
         provider="feishu",
         service="calendar",
-        oauth_client_id="cli_d065_cal",
-        provider_account_id="ou-d065-1",
+        oauth_client_id="cli_digest_cal",
+        provider_account_id="ou-digest-1",
         granted_scopes="offline_access",
-        access_token="at-d065-cal",
-        refresh_token="rt-d065-cal",
+        access_token="at-digest-cal",
+        refresh_token="rt-digest-cal",
     )
     mail = await ui_db.upsert_connection(
         user_id=uid,
         provider="feishu",
         service="mail",
-        oauth_client_id="cli_d065_mail",
-        provider_account_id="ou-d065-1",
+        oauth_client_id="cli_digest_mail",
+        provider_account_id="ou-digest-1",
         granted_scopes="offline_access",
-        access_token="at-d065-mail",
-        refresh_token="rt-d065-mail",
+        access_token="at-digest-mail",
+        refresh_token="rt-digest-mail",
     )
     await ui_db.record_touch(
         thread_id=tid_a,
@@ -2501,7 +2495,7 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
         auth_epoch=cal.auth_epoch,
         turn_index=0,
         user_id=uid,
-        provider_account_id="ou-d065-1",
+        provider_account_id="ou-digest-1",
     )
     await ui_db.record_touch(
         thread_id=tid_b,
@@ -2511,18 +2505,15 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
         auth_epoch=mail.auth_epoch,
         turn_index=0,
         user_id=uid,
-        provider_account_id="ou-d065-1",
+        provider_account_id="ou-digest-1",
     )
 
     digest_path = render_mod.topic_conversation_path(today_str)
     await _seed_conversation_card(
-        gws_live_pool, card_id="card-d065-a", thread_id=tid_a, workspace_id=wid_home, claim="SECRET_CAL_A"
+        gws_live_pool, card_id="card-digest-a", thread_id=tid_a, workspace_id=wid_home, claim="SECRET_CAL_A"
     )
     await _seed_conversation_card(
-        gws_live_pool, card_id="card-d065-b", thread_id=tid_b, workspace_id=wid_home, claim="SECRET_MAIL_B"
-    )
-    await _seed_conversation_card(
-        gws_live_pool, card_id="card-d065-keep", thread_id=tid_keep, workspace_id=wid_home, claim="PUBLIC_KEEP_ONLY"
+        gws_live_pool, card_id="card-digest-b", thread_id=tid_b, workspace_id=wid_home, claim="SURVIVING_B"
     )
     async with gws_live_pool.connection() as conn:
         await conn.execute(
@@ -2533,7 +2524,7 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
             """,
             (
                 Jsonb([{"target": "home", "workspace_id": wid_home, "path": digest_path}]),
-                ["card-d065-a", "card-d065-b", "card-d065-keep"],
+                ["card-digest-a", "card-digest-b"],
             ),
         )
 
@@ -2546,7 +2537,6 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
             return str(self.root / rel_path)
 
         async def awrite_text(self, rel_path: str, text: str) -> bool:
-            await asyncio.sleep(0.03)
             p = self.root / rel_path
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text, encoding="utf-8")
@@ -2565,6 +2555,9 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
                 output=(out_b + err_b).decode("utf-8", errors="replace"),
             )
 
+        def exists_rel(self, rel_path: str) -> bool:
+            return (self.root / rel_path).exists()
+
         def read_rel(self, rel_path: str) -> str:
             p = self.root / rel_path
             return p.read_text(encoding="utf-8") if p.exists() else ""
@@ -2574,27 +2567,20 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
     async def _resolve_mem_backend(_ws_id: str, *, user_id: str | None = None) -> _LocalPosixBackend:
         return mem_backend
 
+    # Step 1: Purge calendar thread -> digest rewritten with ONLY SURVIVING_B
     p1 = await begin_disconnect(uid, "feishu", "calendar")
-    p2 = await begin_disconnect(uid, "feishu", "mail")
-
     with patch.object(
         render_mod,
         "_resolve_workspace_backend",
         create_autospec(render_mod._resolve_workspace_backend, side_effect=_resolve_mem_backend),
     ):
-        res1, res2 = await asyncio.gather(
-            finish_disconnect_locked(p1),
-            finish_disconnect_locked(p2),
-        )
+        res1 = await finish_disconnect_locked(p1)
 
     assert res1 is not None and res1.local_purge_status == LocalPurgeStatus.COMPLETED
-    assert res2 is not None and res2.local_purge_status == LocalPurgeStatus.COMPLETED
-
-    # Both sandbox file and workspace_files DB index must contain ONLY PUBLIC_KEEP_ONLY.
-    final_file = mem_backend.read_rel(digest_path)
-    assert "PUBLIC_KEEP_ONLY" in final_file
-    assert "SECRET_CAL_A" not in final_file
-    assert "SECRET_MAIL_B" not in final_file
+    assert mem_backend.exists_rel(digest_path)
+    mid_file = mem_backend.read_rel(digest_path)
+    assert "SURVIVING_B" in mid_file
+    assert "SECRET_CAL_A" not in mid_file
 
     async with gws_live_pool.connection() as conn:
         wf_row = await (
@@ -2608,44 +2594,20 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
             )
         ).fetchone()
         assert wf_row is not None
-        assert "PUBLIC_KEEP_ONLY" in str(wf_row[0])
+        assert "SURVIVING_B" in str(wf_row[0])
         assert "SECRET_CAL_A" not in str(wf_row[0])
-        assert "SECRET_MAIL_B" not in str(wf_row[0])
 
-        ver_row = await (
-            await conn.execute(
-                """
-                SELECT version, rendered_version, writer_gen, inflight_until
-                FROM dalton_conversation_digest_versions
-                WHERE user_id = %s AND date_et = %s::date
-                """,
-                (uid, today_str),
-            )
-        ).fetchone()
-        assert ver_row is not None
-        cur_ver, cur_rendered, cur_wg, cur_inflight = ver_row
-        assert int(cur_ver) >= 2
-        assert int(cur_rendered) == int(cur_ver)
-        assert cur_inflight is None
+    # Step 2: Purge mail thread (last card on that date) -> file & workspace_files row deleted
+    p2 = await begin_disconnect(uid, "feishu", "mail")
+    with patch.object(
+        render_mod,
+        "_resolve_workspace_backend",
+        create_autospec(render_mod._resolve_workspace_backend, side_effect=_resolve_mem_backend),
+    ):
+        res2 = await finish_disconnect_locked(p2)
 
-    # Part 2: Prove stale writer cannot overwrite newer clean digest after lease takeover
-    stale_guard = purge_mod._DigestWriteGuard(
-        user_id=uid,
-        date_et=today_str,
-        expected_version=int(cur_ver) - 1,
-        writer_gen=max(1, int(cur_wg) - 1),
-        lease_seconds=30,
-    )
-    with pytest.raises(render_mod.StaleDigestWriteError):
-        await render_mod.write_conversation_file_to_backend(
-            wid_home,
-            digest_path,
-            "STALE OVERWRITE WITH SECRET_CAL_A",
-            backend=mem_backend,
-            write_guard=stale_guard,
-            date_et=today_str,
-        )
-    assert "SECRET_CAL_A" not in mem_backend.read_rel(digest_path)
+    assert res2 is not None and res2.local_purge_status == LocalPurgeStatus.COMPLETED
+    assert not mem_backend.exists_rel(digest_path)
     async with gws_live_pool.connection() as conn:
         wf_after = await (
             await conn.execute(
@@ -2653,5 +2615,4 @@ async def test_concurrent_same_member_purges_coordinate_digest_versions_and_reje
                 (wid_home, digest_path),
             )
         ).fetchone()
-        assert wf_after is not None
-        assert "SECRET_CAL_A" not in str(wf_after[0])
+        assert wf_after is None
