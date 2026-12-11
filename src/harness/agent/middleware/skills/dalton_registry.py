@@ -12,6 +12,7 @@ import time. Fields this module reads besides ``description``:
 - ``feature``: feature flag key (as upstream ``market-watch``).
 - ``hidden``: activated programmatically only, out of listings.
 - ``supersedes_upstream``: upstream skills this one replaces; they stay hidden.
+- ``gated_upstream_skills``: upstream skills gated with ``UPSTREAM_RESEARCH_SKILLS``.
 - ``visible_with_capabilities``: the skill is hidden unless one of these
   capabilities is on.
 A deployment plugin may change a skill for one profile with a
@@ -104,13 +105,6 @@ def _plugin_skills_requiring(
 UPSTREAM_RESEARCH_BUNDLE_SKILLS: frozenset[str] = _plugin_skills_requiring(
     CapabilityId.UPSTREAM_RESEARCH_SKILLS
 )
-
-# Upstream `onboarding` (in `langalpha-service`) fires at the exact same
-# first-run moment as `dalton-onboarding` and routes to brokerage connect.
-# Full set hidden in Everflow (all 21 `langalpha-research` skills + `onboarding`).
-UPSTREAM_RESEARCH_GATED_SKILLS: frozenset[str] = UPSTREAM_RESEARCH_BUNDLE_SKILLS | frozenset({
-    "onboarding",
-})
 
 
 def read_skill_frontmatter(name: str, *, skills_dir: Path = DALTON_SKILLS_DIR) -> dict:
@@ -224,12 +218,38 @@ SUPERSEDED_UPSTREAM_SKILLS: frozenset[str] = frozenset(SUPERSEDED_UPSTREAM_REPLA
     {"order-execution"}
 )
 
-# Subset controlled by `CapabilityId.UPSTREAM_RESEARCH_SKILLS` (Core default on,
-# Everflow default off): the 2 remaining research skills plus `onboarding`.
-# The 20 `SUPERSEDED_UPSTREAM_SKILLS` remain unconditionally hidden in Core too.
-UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS: frozenset[str] = (
-    UPSTREAM_RESEARCH_BUNDLE_SKILLS - SUPERSEDED_UPSTREAM_SKILLS
-) | frozenset({"onboarding"})
+def _declared_gated_upstream_skills(declared: Mapping[str, dict]) -> frozenset[str]:
+    return frozenset(
+        upstream
+        for meta in declared.values()
+        for upstream in _str_tuple(meta.get("gated_upstream_skills"))
+    )
+
+
+def _capability_gated_upstream_skills(declared: Mapping[str, dict]) -> frozenset[str]:
+    """Upstream skills that follow ``CapabilityId.UPSTREAM_RESEARCH_SKILLS``: the
+    research bundle plus declared ``gated_upstream_skills``, minus the
+    ``SUPERSEDED_UPSTREAM_SKILLS`` that stay unconditionally hidden (one subtraction
+    over both candidate sets keeps that precedence)."""
+    return (
+        UPSTREAM_RESEARCH_BUNDLE_SKILLS | _declared_gated_upstream_skills(declared)
+    ) - SUPERSEDED_UPSTREAM_SKILLS
+
+
+# Upstream skills declared via ``gated_upstream_skills`` frontmatter to follow
+# ``CapabilityId.UPSTREAM_RESEARCH_SKILLS`` (Core default on, Everflow off).
+_GATED_UPSTREAM_SKILLS: frozenset[str] = _declared_gated_upstream_skills(_DECLARED)
+
+# Full set hidden when ``UPSTREAM_RESEARCH_SKILLS`` is off (the upstream research
+# bundle plus any upstream skills declared via ``gated_upstream_skills``).
+UPSTREAM_RESEARCH_GATED_SKILLS: frozenset[str] = (
+    UPSTREAM_RESEARCH_BUNDLE_SKILLS | _GATED_UPSTREAM_SKILLS
+)
+
+# Subset controlled by ``CapabilityId.UPSTREAM_RESEARCH_SKILLS`` (Core default on,
+# Everflow default off). The ``SUPERSEDED_UPSTREAM_SKILLS`` remain unconditionally
+# hidden in Core too.
+UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS: frozenset[str] = _capability_gated_upstream_skills(_DECLARED)
 
 
 def remap_superseded_requires(requires: tuple[str, ...]) -> tuple[str, ...]:

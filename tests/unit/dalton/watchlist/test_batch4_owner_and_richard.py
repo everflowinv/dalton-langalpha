@@ -879,33 +879,70 @@ def test_standalone_release_excludes_dalton_richard_earnings() -> None:
     assert "plugins/dalton/skills/dalton-richard-earnings" in exclusions.RELEASE_DENY_PATHS
 
 
-def test_cos_tool_and_prompt_gate_industry_weekly_radar_on_everflow_profile(
+def test_cos_tool_and_prompt_gate_industry_weekly_radar_on_declared_report_skills(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from harness.agent.middleware.skills import dalton_registry
     from harness.agent.prompts import PromptLoader
-    from src.dalton import capabilities as caps_mod
+    from src.dalton import report_skills as report_skills_mod
     from src.dalton.tools.coverage_tools import build_coverage_tools
 
-    real_caps = caps_mod.effective_capabilities()
-    with_fund = frozenset(real_caps | {caps_mod.CapabilityId.FUND_AUTOMATIONS})
-    without_fund = frozenset(real_caps - {caps_mod.CapabilityId.FUND_AUTOMATIONS})
+    skills_with = tmp_path / "with_radar"
+    (skills_with / "sample-radar").mkdir(parents=True)
+    (skills_with / "sample-radar" / "SKILL.md").write_text(
+        "---\nname: sample-radar\ndescription: x\nreport_radar: industry_weekly\n---\n",
+        encoding="utf-8",
+    )
+    skills_without = tmp_path / "without_radar"
+    (skills_without / "plain-skill").mkdir(parents=True)
+    (skills_without / "plain-skill" / "SKILL.md").write_text(
+        "---\nname: plain-skill\ndescription: x\n---\n",
+        encoding="utf-8",
+    )
 
-    # fund_automations on (Everflow default) -> shows industry weekly Radar guidance
-    monkeypatch.setattr(caps_mod, "effective_capabilities", lambda: with_fund)
-    tool_ef = build_coverage_tools(role="chief_of_staff")[0]
-    assert "行业周报" in tool_ef.description
-    assert "降档" in tool_ef.description
-    assert "超过 5 只" in tool_ef.description
+    real_disabled = dalton_registry.disabled_dalton_skills
+    try:
+        # Exposed skill declares report_radar: industry_weekly -> shows guidance in both places
+        monkeypatch.setattr(dalton_registry, "DALTON_SKILLS_DIR", skills_with)
+        monkeypatch.setattr(
+            dalton_registry,
+            "disabled_dalton_skills",
+            create_autospec(real_disabled, return_value=frozenset()),
+        )
+        report_skills_mod.clear_report_skills_cache()
+        assert report_skills_mod.is_industry_weekly_radar_enabled() is True
 
-    rendered_ef = PromptLoader().render("components/chief_of_staff.md.j2")
-    assert "行业周报" in rendered_ef
-    assert "降档" in rendered_ef
-    assert "超过 5 只" in rendered_ef
+        tool_on = build_coverage_tools(role="chief_of_staff")[0]
+        assert "行业周报" in tool_on.description
+        assert "降档" in tool_on.description
+        assert "超过 5 只" in tool_on.description
 
-    # fund_automations off (core default) -> omits the industry weekly Radar sentence
-    monkeypatch.setattr(caps_mod, "effective_capabilities", lambda: without_fund)
-    tool_core = build_coverage_tools(role="chief_of_staff")[0]
-    assert "行业周报" not in tool_core.description
+        rendered_on = PromptLoader().render("components/chief_of_staff.md.j2")
+        assert "行业周报" in rendered_on
+        assert "降档" in rendered_on
+        assert "超过 5 只" in rendered_on
 
-    rendered_core = PromptLoader().render("components/chief_of_staff.md.j2")
-    assert "行业周报" not in rendered_core
+        # Same skill disabled -> guidance omitted in both places
+        monkeypatch.setattr(
+            dalton_registry,
+            "disabled_dalton_skills",
+            create_autospec(real_disabled, return_value=frozenset({"sample-radar"})),
+        )
+        assert report_skills_mod.is_industry_weekly_radar_enabled() is False
+        assert "行业周报" not in build_coverage_tools(role="chief_of_staff")[0].description
+        assert "行业周报" not in PromptLoader().render("components/chief_of_staff.md.j2")
+
+        # No skill declares report_radar: industry_weekly -> guidance omitted in both places
+        monkeypatch.setattr(dalton_registry, "DALTON_SKILLS_DIR", skills_without)
+        monkeypatch.setattr(
+            dalton_registry,
+            "disabled_dalton_skills",
+            create_autospec(real_disabled, return_value=frozenset()),
+        )
+        report_skills_mod.clear_report_skills_cache()
+        assert report_skills_mod.is_industry_weekly_radar_enabled() is False
+        assert "行业周报" not in build_coverage_tools(role="chief_of_staff")[0].description
+        assert "行业周报" not in PromptLoader().render("components/chief_of_staff.md.j2")
+    finally:
+        report_skills_mod.clear_report_skills_cache()

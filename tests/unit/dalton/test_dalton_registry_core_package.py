@@ -200,6 +200,56 @@ def test_declared_superseded_upstream_skills_match_the_pinned_set():
     assert UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS == _PINNED_CAPABILITY_GATED_UPSTREAM
 
 
+def test_gated_upstream_skills_derived_once_from_frontmatter(tmp_path: Path):
+    from harness.agent.middleware.skills import dalton_registry
+
+    assert dalton_registry._GATED_UPSTREAM_SKILLS == frozenset({"onboarding"})
+    assert dalton_registry.UPSTREAM_RESEARCH_GATED_SKILLS == (
+        dalton_registry.UPSTREAM_RESEARCH_BUNDLE_SKILLS | dalton_registry._GATED_UPSTREAM_SKILLS
+    )
+    assert dalton_registry.UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS == (
+        dalton_registry.UPSTREAM_RESEARCH_BUNDLE_SKILLS - SUPERSEDED_UPSTREAM_SKILLS
+    ) | dalton_registry._GATED_UPSTREAM_SKILLS
+
+    stripped_dir = _copy_skills(tmp_path, "dalton-onboarding")
+    declared_without = dalton_registry.loaded_dalton_skill_frontmatter(stripped_dir)
+    assert dalton_registry._declared_gated_upstream_skills(declared_without) == frozenset()
+
+    (stripped_dir / "dalton-conventions" / "SKILL.md").write_text(
+        "---\nname: dalton-conventions\ndescription: x\ngated_upstream_skills: [custom-upstream]\n---\n",
+        encoding="utf-8",
+    )
+    declared_moved = dalton_registry.loaded_dalton_skill_frontmatter(stripped_dir)
+    assert dalton_registry._declared_gated_upstream_skills(declared_moved) == frozenset(
+        {"custom-upstream"}
+    )
+
+
+def test_superseded_upstream_skills_stay_excluded_from_gated_upstream_skills(
+    tmp_path: Path,
+):
+    from harness.agent.middleware.skills import dalton_registry
+
+    assert dalton_registry.UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS.isdisjoint(
+        SUPERSEDED_UPSTREAM_SKILLS
+    )
+
+    overlap_dir = _copy_skills(tmp_path, "dalton-onboarding")
+    (overlap_dir / "dalton-conventions" / "SKILL.md").write_text(
+        "---\n"
+        "name: dalton-conventions\n"
+        "description: x\n"
+        "supersedes_upstream: [research-conventions]\n"
+        "gated_upstream_skills: [custom-upstream, trade-pitch, order-execution]\n"
+        "---\n",
+        encoding="utf-8",
+    )
+    declared_overlap = dalton_registry.loaded_dalton_skill_frontmatter(overlap_dir)
+    gated = dalton_registry._capability_gated_upstream_skills(declared_overlap)
+    assert "custom-upstream" in gated
+    assert gated.isdisjoint(SUPERSEDED_UPSTREAM_SKILLS)
+
+
 def test_declared_capabilities_match_the_pinned_table():
     actual = {
         name: tuple(cap.value for cap in (req if isinstance(req, tuple) else (req,)))

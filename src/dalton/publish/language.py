@@ -546,6 +546,7 @@ async def _run_check_language_locked(
                 model=model,
                 workspace_id=workspace_id,
                 thread_id=thread_id,
+                resend_subscription_once=True,
                 deadline=deadline,
             )
         if not res.ok:

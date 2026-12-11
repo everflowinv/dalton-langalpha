@@ -29,17 +29,10 @@ logger = logging.getLogger(__name__)
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
-# R2a-2 (2026-10-28 HSAI×15 / Visa×5): cheap, idempotent assist tasks that may
-# re-send after an indeterminate journal row. These tasks call one explicit
-# model without ``fallback_models``, so the own-chain subscription allowance
-# never applied and a single ConnectError locked the task's journal row
-# "indeterminate" forever (every retry hit the same invocation_id and was
-# refused with "可能已经计费").
-_RESEND_AFTER_INDETERMINATE_TASKS = frozenset({"language.review"})
-
-# R2a fix1: the allowlisted re-send is cumulative-capped in the journal — the
-# original send plus ONE re-send per request hash. Without the cap every
-# check_language call re-sent the same possibly-charged request forever.
+# R2a fix1: the explicit subscription re-send (`resend_subscription_once=True`)
+# is cumulative-capped in the journal — the original send plus ONE re-send per
+# request hash. Without the cap repeated retries would re-send the same
+# possibly-charged request forever.
 _RESEND_AFTER_INDETERMINATE_MAX_ATTEMPTS = 2
 
 
@@ -275,12 +268,23 @@ async def assist_json(
     workspace_id: str | None = None,
     thread_id: str | None = None,
     resend_indeterminate: bool = False,
+    resend_subscription_once: bool = False,
     persist_raw: bool = True,
     skip_journal: bool = False,
     fallback_models: list[str] | None = None,
     deadline: float | None = None,
 ) -> AssistResult:
     """Invoke a cheap/subscription LLM for structured JSON judgment, cached in Postgres.
+
+    ``resend_subscription_once`` lets an idempotent caller opt a subscription-billed
+    model into re-sending after an indeterminate journal row, cumulatively capped at
+    ``_RESEND_AFTER_INDETERMINATE_MAX_ATTEMPTS`` attempts per request hash (original
+    send plus one re-send); cash-billed models are never re-sent under this rule.
+    When both ``resend_subscription_once=True`` and ``resend_indeterminate=True`` are
+    passed, the explicit subscription re-send rule takes precedence: subscription-billed
+    models use the capped re-send rule and cash-billed models are never re-sent.
+    When ``resend_subscription_once`` is ``False``, ``resend_indeterminate`` keeps its
+    existing uncapped opt-in semantics.
 
     ``fallback_models`` replaces the shared assist fallbacks for a task that names its
     own model chain. For such a chain each candidate is judged by its own billing: a
@@ -332,23 +336,18 @@ async def assist_json(
             return resolve_model_billing_and_provider(m)[0] == "oauth"
 
         def _resend_for(m: str) -> bool:
+            # Explicit subscription-only rule takes precedence over
+            # `resend_indeterminate`: cash-billed models are never re-sent.
+            if resend_subscription_once:
+                return _is_subscription(m)
             if resend_indeterminate:
-                return True
-            # R2a-2: a whitelisted cheap/idempotent task may re-send once per
-            # call after an indeterminate result even without its own model
-            # chain — same subscription-only guard, so a cash-billed model
-            # keeps the double-charge protection.
-            if task in _RESEND_AFTER_INDETERMINATE_TASKS and _is_subscription(m):
                 return True
             return own_chain and _is_subscription(m)
 
         def _resend_cap_for(m: str) -> int | None:
-            # The cumulative cap binds only the allowlist allowance: a caller
-            # that opted in explicitly, or the audit chain's own subscription
-            # rule, keeps its own (uncapped) policy.
-            if resend_indeterminate or own_chain:
-                return None
-            if task in _RESEND_AFTER_INDETERMINATE_TASKS and _is_subscription(m):
+            # The cumulative cap binds the explicit subscription re-send rule;
+            # plain `resend_indeterminate` and own-chain fallbacks stay uncapped.
+            if resend_subscription_once and _is_subscription(m):
                 return _RESEND_AFTER_INDETERMINATE_MAX_ATTEMPTS
             return None
 

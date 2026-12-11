@@ -154,6 +154,16 @@ def report_skills() -> Mapping[str, ReportSkill]:
     return {s.name: s for s in _enabled_declarations() if s.declares_profiles}
 
 
+def declared_report_radars() -> frozenset[str]:
+    """Every ``report_radar`` kind declared by currently exposed report skills."""
+    return frozenset(skill.radar for skill in _enabled_declarations() if skill.radar)
+
+
+def is_industry_weekly_radar_enabled() -> bool:
+    """Whether any exposed report skill declares ``report_radar: industry_weekly``."""
+    return "industry_weekly" in declared_report_radars()
+
+
 def declared_report_profiles() -> frozenset[str]:
     """Every report profile the exposed skills declare, helper-only profiles included.
 

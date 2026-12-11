@@ -86,16 +86,22 @@ def _patch_complete(monkeypatch: pytest.MonkeyPatch, behaviour) -> list[dict[str
 async def test_language_review_subscription_model_is_resent_after_indeterminate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """One ConnectError used to lock the review chunk's journal row forever; the
-    language-review task now opts into the same subscription resend allowance the
-    own-chain rule gives the audit chain."""
+    """Callers passing resend_subscription_once=True opt subscription-billed
+    models into the capped resend allowance after an indeterminate journal row."""
     calls = _patch_complete(monkeypatch, _ok)
     res = await assist_json(
-        "language.review", "x", {"excerpt": "chunk"}, SCHEMA, user_id="u1", model=LANG_SUB
+        "language.review",
+        "x",
+        {"excerpt": "chunk"},
+        SCHEMA,
+        user_id="u1",
+        model=LANG_SUB,
+        resend_subscription_once=True,
     )
     assert res.ok and res.model == LANG_SUB
     assert [c["request_model"] for c in calls] == [LANG_SUB]
     assert calls[0]["resend_indeterminate"] is True
+    assert calls[0]["resend_max_attempts"] == 2
 
 
 @pytest.mark.asyncio
@@ -104,22 +110,32 @@ async def test_language_review_resends_at_most_once_per_call(monkeypatch: pytest
     the result is indeterminate again — no retry loop."""
     calls = _patch_complete(monkeypatch, _indeterminate)
     res = await assist_json(
-        "language.review", "x", {"excerpt": "chunk"}, SCHEMA, user_id="u1", model=LANG_SUB
+        "language.review",
+        "x",
+        {"excerpt": "chunk"},
+        SCHEMA,
+        user_id="u1",
+        model=LANG_SUB,
+        resend_subscription_once=True,
     )
     assert not res.ok and res.status == "indeterminate"
     assert len(calls) == 1
+    assert calls[0]["resend_indeterminate"] is True
+    assert calls[0]["resend_max_attempts"] == 2
 
 
 @pytest.mark.asyncio
 async def test_audit_and_other_purposes_keep_the_double_charge_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A single-model audit call (no own chain) and any other purpose stay on the
-    old rule: indeterminate rows are NOT re-sent."""
+    """Without resend_subscription_once=True, every single-model call —
+    including language.review — stays on the double-charge guard."""
     calls = _patch_complete(monkeypatch, _indeterminate)
+    await assist_json("language.review", "x", {}, SCHEMA, user_id="u1", model=LANG_SUB)
     await assist_json("audit.judge", "x", {}, SCHEMA, user_id="u1", model=LANG_SUB)
     await assist_json("conversation_extract", "x", {}, SCHEMA, user_id="u1", model=LANG_SUB)
-    assert [c["resend_indeterminate"] for c in calls] == [False, False]
+    assert [c["resend_indeterminate"] for c in calls] == [False, False, False]
+    assert [c["resend_max_attempts"] for c in calls] == [None, None, None]
 
 
 @pytest.mark.asyncio
@@ -127,8 +143,61 @@ async def test_cash_language_model_keeps_the_double_charge_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls = _patch_complete(monkeypatch, _indeterminate)
-    await assist_json("language.review", "x", {}, SCHEMA, user_id="u1", model=CASH)
+    await assist_json(
+        "language.review",
+        "x",
+        {},
+        SCHEMA,
+        user_id="u1",
+        model=CASH,
+        resend_subscription_once=True,
+    )
     assert calls[0]["resend_indeterminate"] is False
+    assert calls[0]["resend_max_attempts"] is None
+
+
+@pytest.mark.asyncio
+async def test_resend_subscription_once_takes_precedence_over_resend_indeterminate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When both flags are passed, resend_subscription_once wins: cash models
+    are never re-sent and subscription models keep the cumulative attempt cap.
+    Plain resend_indeterminate=True without the new flag keeps its old rule."""
+    calls = _patch_complete(monkeypatch, _indeterminate)
+    await assist_json(
+        "language.review",
+        "x",
+        {},
+        SCHEMA,
+        user_id="u1",
+        model=CASH,
+        resend_indeterminate=True,
+        resend_subscription_once=True,
+    )
+    await assist_json(
+        "language.review",
+        "x",
+        {},
+        SCHEMA,
+        user_id="u1",
+        model=LANG_SUB,
+        resend_indeterminate=True,
+        resend_subscription_once=True,
+    )
+    await assist_json(
+        "audit.judge",
+        "x",
+        {},
+        SCHEMA,
+        user_id="u1",
+        model=CASH,
+        resend_indeterminate=True,
+    )
+    assert [(c["resend_indeterminate"], c["resend_max_attempts"]) for c in calls] == [
+        (False, None),
+        (True, 2),
+        (True, None),
+    ]
 
 
 # --------------------------------------- dalton_complete layer: the ledger note
@@ -483,9 +552,10 @@ async def test_language_review_recovers_end_to_end_after_indeterminate(
         workspace_id="ws-1", draft_path=DRAFT, round=1, backend=_backend(files), user_id="user-1"
     )
     assert second["ok"] is True, second["message"]
-    # Both sends were allowed to repeat the same request (resend_indeterminate),
-    # and there was exactly one send per check_language call — no retry loop.
+    # Both sends were allowed to repeat the same request (resend_indeterminate)
+    # under the cumulative attempt cap, and there was one send per call.
     assert [c["resend_indeterminate"] for c in calls] == [True, True]
+    assert [c["resend_max_attempts"] for c in calls] == [2, 2]
     doc_json = f"{DRAFT}.language.json"
     assert doc_json in files and len(json.loads(files[doc_json])["rounds"]) == 1
 
@@ -840,14 +910,22 @@ async def test_replay_worker_records_no_resend_event(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
-async def test_assist_passes_the_cumulative_cap_only_for_the_allowlisted_task(
+async def test_assist_passes_the_cumulative_cap_only_for_resend_subscription_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """assist_json threads the journal cap (original + one re-send) for the
-    language-review task only: an explicit opt-in and the audit chain keep
-    their own uncapped policy."""
+    """assist_json threads the journal cap (original + one re-send) only when
+    resend_subscription_once=True on a subscription model: plain resend_indeterminate
+    and own-chain fallbacks keep their own uncapped policy."""
     calls = _patch_complete(monkeypatch, _indeterminate)
-    await assist_json("language.review", "x", {}, SCHEMA, user_id="u1", model=LANG_SUB)
+    await assist_json(
+        "language.review",
+        "x",
+        {},
+        SCHEMA,
+        user_id="u1",
+        model=LANG_SUB,
+        resend_subscription_once=True,
+    )
     await assist_json("audit.judge", "x", {}, SCHEMA, user_id="u1", model=LANG_SUB)
     await assist_json(
         "audit.judge", "x", {}, SCHEMA, user_id="u1", model=LANG_SUB, fallback_models=[SUB_FB]

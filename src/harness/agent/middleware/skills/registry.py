@@ -246,10 +246,11 @@ def _builtins(parts: tuple[AgentPart, ...]) -> _Builtins:
     # 1. `SUPERSEDED_UPSTREAM_SKILLS` (20 skills: 19 replaced by Dalton workflows
     #    plus `order-execution` under `hide-trading`) stay unconditionally off
     #    in both Core and Everflow.
-    # 2. `UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS` (the 2 remaining research
-    #    skills + upstream `onboarding`) follow `CapabilityId.UPSTREAM_RESEARCH_SKILLS`
-    #    (Core default on, Everflow default off), with superseded `requires`
-    #    redirected to their Dalton replacements.
+    # 2. `UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS` (the remaining non-superseded
+    #    research skills + any upstream skills declared via `gated_upstream_skills`)
+    #    follow `CapabilityId.UPSTREAM_RESEARCH_SKILLS` (Core default on, Everflow
+    #    default off), with superseded `requires` redirected to their Dalton
+    #    replacements.
     for name, defn in DALTON_SKILL_DEFINITIONS.items():
         if name not in skills:
             order.append(name)
