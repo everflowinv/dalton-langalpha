@@ -241,6 +241,7 @@ class PromptLoader:
             is_batch4_connectors_enabled,
             is_ops_jobs_enabled,
         )
+        from src.dalton.report_skills import is_industry_weekly_radar_enabled
         from src.dalton.settings import (
             get_brand_name,
             is_computer_cli_tokens_enabled,  # DALTON-HOOK(computer-cli-tokens-off)
@@ -276,11 +277,8 @@ class PromptLoader:
             "ops_jobs_enabled",
             is_ops_jobs_enabled(capabilities=active_caps),
         )
-        # DALTON-HOOK(watchlist): gate industry-weekly Radar quick-add prompt guidance on fund automations
-        context.setdefault(
-            "industry_weekly_radar_enabled",
-            CapabilityId.FUND_AUTOMATIONS in active_caps,
-        )
+        # DALTON-HOOK(watchlist): gate industry-weekly Radar quick-add prompt guidance on exposed report_radar skills
+        context.setdefault("industry_weekly_radar_enabled", is_industry_weekly_radar_enabled())
         context.setdefault(
             "data_jobs_enabled",
             CapabilityId.DATA_JOBS in active_caps,

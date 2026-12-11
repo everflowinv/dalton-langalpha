@@ -369,9 +369,9 @@ def build_coverage_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
                 code="coverage_tool_error",
             )
 
-    from src.dalton.capabilities import CapabilityId, has_capability
+    from src.dalton.report_skills import is_industry_weekly_radar_enabled
 
-    if has_capability(CapabilityId.FUND_AUTOMATIONS):
+    if is_industry_weekly_radar_enabled():
         dalton_coverage.description = (
             f"{dalton_coverage.description}\n"
             '- 各垂直赛道行业周报筛出的重点公司，可用 `add` 配合 `tier="radar"` 加入用户本人雷达档'
