@@ -971,7 +971,7 @@ async def test_submit_automation_report_upgrades_failed_oversized_single_card(
     from contextlib import asynccontextmanager
     from unittest.mock import create_autospec
     from uuid import uuid4
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         feishu_card_serialized_utf8_bytes,
         markdown_to_card_chunks,
         markdown_to_card_elements,
@@ -1188,7 +1188,7 @@ async def test_submit_automation_report_upgrades_failed_oversized_single_card(
 
 def test_prepare_automation_report_content_splits_oversized_single_cards() -> None:
     """Any report profile (X accounts, tracker, weekly movers, humanoid, VIP news) splits oversized single cards."""
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         feishu_card_serialized_utf8_bytes,
         is_feishu_card_within_envelope,
@@ -1232,7 +1232,7 @@ async def test_submit_automation_report_upgrade_preserves_old_rows_on_auth_failu
     from contextlib import asynccontextmanager
     from unittest.mock import create_autospec
     from uuid import uuid4
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         markdown_to_card_chunks,
         markdown_to_card_elements,
     )
@@ -1387,7 +1387,7 @@ async def test_submit_automation_report_upgrades_single_oversized_section_over_3
     from contextlib import asynccontextmanager
     from unittest.mock import create_autospec
     from uuid import uuid4
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         feishu_card_serialized_utf8_bytes,
         markdown_to_card_chunks,
@@ -1552,7 +1552,7 @@ async def test_submit_automation_report_upgrades_single_oversized_section_over_3
 def test_prepare_automation_report_content_refuses_unsplittable_element_and_handles_panel_31002() -> None:
     """prepare_automation_report_content rejects unsplittable oversized cards with card_limit_exceeded
     before gateway submission, and splits ~31002-byte collapsible_panel cards cleanly."""
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         feishu_card_serialized_utf8_bytes,
         is_feishu_card_within_envelope,
@@ -2043,7 +2043,7 @@ async def test_submit_automation_report_presubmit_card_limit_exceeded_includes_r
     from unittest.mock import create_autospec
     from uuid import uuid4
 
-    from src.dalton.data_jobs.notification_payloads import FEISHU_CARD_MAX_BYTES
+    from src.dalton.channels.feishu.cards import FEISHU_CARD_MAX_BYTES
 
     user_id = str(uuid4())
     ws_id = str(uuid4())

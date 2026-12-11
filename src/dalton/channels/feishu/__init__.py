@@ -1,8 +1,8 @@
 """Feishu card sender, registered on ``CHANNEL_FEISHU`` in the capability table.
 
 It wraps the existing Feishu card modules (normalize and validate in
-``src/dalton/notify/``, size limits and splitting in
-``src/dalton/data_jobs/notification_payloads.py``, which data tasks also use).
+``src/dalton/notify/``, size limits, rendering and splitting in
+``src/dalton/channels/feishu/cards.py``).
 The group membership check is in ``membership`` and goes through the gateway.
 """
 
@@ -53,7 +53,7 @@ class FeishuCardSender:
 
     def fits_one_message(self, card: Mapping[str, Any]) -> bool:
         """Within the gateway's byte, element and table limits for one Feishu card."""
-        from src.dalton.data_jobs.notification_payloads import (
+        from src.dalton.channels.feishu.cards import (
             is_feishu_card_within_envelope,
         )
 
@@ -61,19 +61,19 @@ class FeishuCardSender:
 
     def split_card(self, card: Mapping[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
         """Split by sections and tables into cards that each fit; ``card_limit_exceeded`` otherwise."""
-        from src.dalton.data_jobs.notification_payloads import (
-            DataTaskNotificationError,
+        from src.dalton.channels.feishu.cards import (
+            FeishuCardError,
             split_feishu_card_to_chunks,
         )
 
         try:
             return split_feishu_card_to_chunks(card), None
-        except DataTaskNotificationError as exc:
+        except FeishuCardError as exc:
             return [], exc.code or "card_limit_exceeded"
 
     def body_fingerprint(self, cards: Sequence[Mapping[str, Any]]) -> str:
         """Ignores split numbering, continuation markers and repeated table headers."""
-        from src.dalton.data_jobs.notification_payloads import (
+        from src.dalton.channels.feishu.cards import (
             extract_feishu_cards_body_fingerprint,
         )
 

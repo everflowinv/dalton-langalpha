@@ -19,6 +19,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
+from src.dalton.channels.feishu.cards import (
+    FeishuCardError,
+    extract_markdown_h1_title,
+    is_feishu_card_within_envelope,
+    markdown_to_card_chunks,
+    markdown_to_card_elements,
+)
 from src.dalton.data_jobs.batch3_messages import (
     SUPPRESS_OUTBOX,
     _adjust_plain_discord,
@@ -35,6 +42,7 @@ from src.dalton.data_jobs.manifest import DEFAULT_WORKSPACE_DIR, DataTaskManifes
 from src.dalton.data_jobs.notification_payloads import (
     MARKDOWN_LOCAL_IMAGE_RE,
     DataTaskArtifactError,
+    DataTaskNotificationError,
     DataTaskNotificationPrepError,
     _atomic_write_snapshot_file,
     _card_contains_raw_img_marker,
@@ -42,11 +50,7 @@ from src.dalton.data_jobs.notification_payloads import (
     _detect_validated_image_mime,
     _normalize_strict_relative_parts,
     _safe_read_contained_regular_file,
-    extract_markdown_h1_title,
-    is_feishu_card_within_envelope,
     is_feishu_cards_outbox,
-    markdown_to_card_chunks,
-    markdown_to_card_elements,
 )
 
 logger = logging.getLogger(__name__)
@@ -291,18 +295,20 @@ def _adjust_semi_rescue(
         tag="半导体",
         tag_color="indigo",
     )
-    cards = (
-        [card]
-        if is_feishu_card_within_envelope(card)
-        else markdown_to_card_chunks(
-            markdown,
-            title,
-            subtitle,
-            header_template=str(verdict.get("template") or "indigo"),
-            tag="半导体",
-            tag_color="indigo",
-        )
-    )
+    if is_feishu_card_within_envelope(card):
+        cards = [card]
+    else:
+        try:
+            cards = markdown_to_card_chunks(
+                markdown,
+                title,
+                subtitle,
+                header_template=str(verdict.get("template") or "indigo"),
+                tag="半导体",
+                tag_color="indigo",
+            )
+        except FeishuCardError as exc:
+            raise DataTaskNotificationError(str(exc), code=exc.code) from exc
     feishu_cards: list[dict[str, Any]] = []
     for idx, c in enumerate(cards):
         card_images = _stage_card_images(
@@ -891,7 +897,10 @@ def prepare_t27_run_outbox(
     rewritten_md = "\n".join(rewritten_lines)
 
     title = extract_markdown_h1_title(effective_md, "亚洲四地杠杆/拥挤度监控")
-    cards = markdown_to_card_chunks(markdown=rewritten_md, title=title)
+    try:
+        cards = markdown_to_card_chunks(markdown=rewritten_md, title=title)
+    except FeishuCardError as exc:
+        raise DataTaskNotificationError(str(exc), code=exc.code) from exc
 
     img_nodes = [
         node

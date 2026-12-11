@@ -17,7 +17,7 @@ from src.dalton.channel_targets import (
 from src.dalton.channels.card_sender import PreparedCards, card_item_kinds
 from src.dalton.channels.feishu import SENDER as FEISHU_SENDER
 from src.dalton.channels.feishu import membership as feishu_membership
-from src.dalton.data_jobs import notification_payloads as payloads
+from src.dalton.channels.feishu import cards as feishu_cards
 from src.dalton.database import automation_reports as reports
 from src.dalton.database import data_task_notifications as dtn
 from src.dalton.services import report_delivery as rd_svc
@@ -64,7 +64,7 @@ def test_feishu_sender_size_limits_split_and_fingerprint_wrap_the_card_modules()
     assert FEISHU_SENDER.fits_one_message(_LONG_CARD) is False
     chunks, err = FEISHU_SENDER.split_card(_LONG_CARD)
     assert err is None
-    assert chunks == payloads.split_feishu_card_to_chunks(_LONG_CARD)
+    assert chunks == feishu_cards.split_feishu_card_to_chunks(_LONG_CARD)
     assert len(chunks) > 1 and all(FEISHU_SENDER.fits_one_message(c) for c in chunks)
     assert FEISHU_SENDER.body_fingerprint(chunks) == FEISHU_SENDER.body_fingerprint([_LONG_CARD])
     assert FEISHU_SENDER.card_target_formats == ("feishu:chat:oc_*", "feishu:user:ou_*")

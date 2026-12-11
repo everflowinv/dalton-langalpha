@@ -924,13 +924,8 @@ async def test_enrich_terminal_rows_reads_persisted_channel_error_message() -> N
     assert "属性=content" in alert["failure_text"]
 
 
-def test_card_limits_share_single_definition_with_notification_payloads() -> None:
+def test_card_limits_share_single_definition_with_feishu_cards() -> None:
     from src.dalton.channels.feishu import cards as feishu_cards
-    from src.dalton.data_jobs import notification_payloads as payloads
 
     assert cv.FEISHU_CARD_MAX_BYTES is feishu_cards.FEISHU_CARD_MAX_BYTES
-    assert cv.FEISHU_CARD_MAX_BYTES is payloads.FEISHU_CARD_MAX_BYTES
     assert cv.FEISHU_CARD_MAX_ELEMENTS is feishu_cards.FEISHU_CARD_MAX_ELEMENTS
-    assert cv.FEISHU_CARD_MAX_ELEMENTS is payloads.FEISHU_CARD_MAX_ELEMENTS
-    assert payloads.FEISHU_CARD_TABLE_LIMIT is feishu_cards.FEISHU_CARD_TABLE_LIMIT
-    assert payloads._GATEWAY_IMG_KEY_PROBE is feishu_cards._GATEWAY_IMG_KEY_PROBE

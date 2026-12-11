@@ -1100,7 +1100,7 @@ def test_x_accounts_daily_card_io_splits_oversized_report_and_locks_render_card_
     tmp_path: Path,
 ) -> None:
     """Oversized X accounts daily markdown (>33 KB) splits into compliant cards via card_io."""
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         FEISHU_CARD_MAX_ELEMENTS,
         FEISHU_CARD_TABLE_LIMIT,

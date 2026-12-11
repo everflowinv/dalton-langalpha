@@ -1209,7 +1209,7 @@ async def test_ai_finance_oversized_report_splits_and_submits_compliant_cards(
     tmp_path: Path,
 ) -> None:
     """ai_finance_reports + ai_finance_report_tools split oversized >30KB dailies into compliant cards."""
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         feishu_card_gateway_utf8_bytes,
     )
@@ -1503,7 +1503,7 @@ def test_ai_finance_mixed_batch_sends_every_card_through_the_splitter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A batch with one oversized card splits every card in order, small ones included (same bytes as before the channel move)."""
-    from src.dalton.data_jobs.notification_payloads import split_feishu_card_to_chunks
+    from src.dalton.channels.feishu.cards import split_feishu_card_to_chunks
 
     filler = "\n".join(
         f"{idx}. 补充跟踪条目：AI 金融大模型推理成本下降、云厂资本开支上行与风控系统改造分析详情。"

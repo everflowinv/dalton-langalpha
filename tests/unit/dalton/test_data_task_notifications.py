@@ -5021,7 +5021,7 @@ def test_feishu_card_limit_constants_match_gateway_source() -> None:
     import re
     from pathlib import Path
 
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         FEISHU_CARD_MAX_ELEMENTS,
     )
@@ -5039,7 +5039,7 @@ def test_feishu_card_limit_constants_match_gateway_source() -> None:
 
 
 def test_markdown_to_card_chunks_splits_oversized_sections_and_single_large_section() -> None:
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         FEISHU_CARD_MAX_ELEMENTS,
         feishu_card_serialized_utf8_bytes,
@@ -5063,7 +5063,7 @@ def test_python_gateway_and_data_copy_table_limit_constants_and_gateway_rules() 
     """Locks FEISHU_CARD_TABLE_LIMIT parity and gateway __img__/table-limit/repeating-header splitting."""
     import importlib.util
     import re
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         FEISHU_CARD_MAX_ELEMENTS,
         FEISHU_CARD_TABLE_LIMIT,
@@ -5274,7 +5274,7 @@ async def test_scheduler_first_attempt_records_card_limit_exceeded(
 def test_blockquote_tables_counted_and_oversized_table_row_keeps_header_or_truncates() -> None:
     """Blockquoted tables count toward FEISHU_CARD_TABLE_LIMIT, >2000 char rows keep headers,
     and >single-card-limit rows truncate with （本行过长已截断） rather than headerless text."""
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         count_markdown_tables,
         feishu_card_serialized_utf8_bytes,
@@ -5343,7 +5343,7 @@ def test_blockquote_tables_counted_and_oversized_table_row_keeps_header_or_trunc
 
 def test_single_section_over_30kb_fingerprint_parity() -> None:
     """A single >30KB section (prose or table) produces the same body fingerprint whether old single card or split."""
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         extract_feishu_cards_body_fingerprint,
         feishu_card_serialized_utf8_bytes,
@@ -5499,7 +5499,7 @@ def test_single_column_tables_and_feishu_send_card_long_table_rows() -> None:
     """Single-column GFM tables count toward FEISHU_CARD_TABLE_LIMIT, and feishu_send_card.py
     repeats table headers and truncates oversized single rows just like backend."""
     import importlib.util
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         count_markdown_tables,
         feishu_card_serialized_utf8_bytes,
@@ -5585,9 +5585,9 @@ def test_collapsible_panel_overhead_and_unsplittable_element_rejection() -> None
     """Collapsible panel JSON overhead is included when splitting (31002-byte repro),
     and unsplittable oversized elements are rejected before returning from split_feishu_card_to_chunks."""
     import importlib.util
-    from src.dalton.data_jobs.notification_payloads import (
-        DataTaskNotificationError,
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
+        FeishuCardError,
         feishu_card_serialized_utf8_bytes,
         is_feishu_card_within_envelope,
         split_feishu_card_to_chunks,
@@ -5686,7 +5686,7 @@ def test_collapsible_panel_overhead_and_unsplittable_element_rejection() -> None
             ]
         },
     }
-    with pytest.raises(DataTaskNotificationError) as exc_info:
+    with pytest.raises(FeishuCardError) as exc_info:
         split_feishu_card_to_chunks(unsplittable_card)
     assert exc_info.value.code == "card_limit_exceeded"
     with pytest.raises(ValueError):
@@ -5697,7 +5697,7 @@ def test_continuation_heading_fingerprint_parity_with_font_tags_and_bold_boundar
     """Fingerprint stays identical across single card, split cards, and resplit card when:
     1) an oversized >30KB section has <font ...>-wrapped headings (notation or colored title);
     2) a bold-opening body paragraph falls directly on a 2000-char element boundary or after a table."""
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         extract_feishu_cards_body_fingerprint,
         feishu_card_serialized_utf8_bytes,

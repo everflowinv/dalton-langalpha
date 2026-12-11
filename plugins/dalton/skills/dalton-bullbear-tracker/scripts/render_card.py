@@ -19,7 +19,7 @@ from typing import Any, Optional, Tuple
 CARD_MARKDOWN_MAX_CHARS = 2000
 CARD_BODY_MAX_CHARS = 3000
 # Keep synchronized with FEISHU_CARD_MAX_BYTES / FEISHU_CARD_MAX_ELEMENTS /
-# FEISHU_CARD_TABLE_LIMIT in src/dalton/data_jobs/notification_payloads.py and format.ts
+# FEISHU_CARD_TABLE_LIMIT in src/dalton/channels/feishu/cards.py and format.ts
 FEISHU_CARD_MAX_BYTES = 30_720
 FEISHU_CARD_MAX_ELEMENTS = 200
 FEISHU_CARD_TABLE_LIMIT = 5
