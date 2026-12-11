@@ -2844,3 +2844,27 @@ def test_split_collapsible_section_keeps_continuations_collapsed() -> None:
 
     plain = RENDER._split_oversized_section("核心结论", body, fits_fn=fits)
     assert [p["title"] for p in plain[1:]] == ["核心结论（续）"] * (len(plain) - 1)
+
+
+def test_shared_assumption_rules_single_source_and_company_asymmetries() -> None:
+    common = (SKILL / "references/common-rules.md").read_text(encoding="utf-8")
+    assert "共用假设（跨模型引用）」小节「报告写法」表" in common
+    assert "盈利预测修正" in common
+    assert "待复核" in common
+    # Phrasing table lives only in dalton-model/SKILL.md; pending review is not a model-edit trigger.
+    assert "待下次更新采纳" not in common
+    assert "AAA 估值沿用" not in common
+    assert "共用假设的拥有方出了新版本" not in common
+
+    ant = (SKILL / "references/ant-rules.md").read_text(encoding="utf-8")
+    assert "Microsoft / Azure" in ant
+    assert "主要战略股东与云厂商持股重估" not in ant
+
+    meta = (SKILL / "references/meta-rules.md").read_text(encoding="utf-8")
+    assert "向谷歌采购 TPU" in meta
+    assert "重大外部算力与芯片采购合同" not in meta
+    assert "外部算力采购" not in meta
+
+    spcx = (SKILL / "references/spcx-rules.md").read_text(encoding="utf-8")
+    assert "谷歌 / Alphabet 持股" in spcx
+    assert "主要机构股东持股" not in spcx
