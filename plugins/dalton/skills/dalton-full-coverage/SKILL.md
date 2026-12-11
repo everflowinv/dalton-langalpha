@@ -100,7 +100,7 @@ Workflow 返回后，主智能体按以下 6 步完成收尾（完成契约在�
   - **`drivers`**：更新核心业务驱动树变量、模型敏感度与高频跟踪指标；
   - **`management`**：写入 C4 支线整理的 12 季指引兑现历史（`guidance_history`）与指引风格定性结论（`guidance_style`：保守/中性/激进、收入还是利润更保守、全年修正节奏）；
   - **`lessons`**：若完整覆盖推翻了初次覆盖中的某项早期判断，记录一条经验教训（错误类型、适用条件、反例与证据）；
-  - **`models`**：按 `.agents/skills/dalton-model/SKILL.md` 先调用 `knowledge_read(doc="models")` 取 `latest_version_no`，再调用 `knowledge_update(doc="models", ...)` 登记本次最终模型路径（取 workflow 返回的 `model` 字段，与 `research/<D>-fc/model_dump/model-verification.json` 终态一致）、`created_at`、`reason`、`recalculated` 与关键输出单元格（`key_outputs`），并将 `current` 指向最新版本号；若模型终态为「带问题交付」，在向 PM 汇报的回复最顶部原样列出 `model_dump/remaining-issues.md` 内容；
+  - **`models`**：按 `.agents/skills/dalton-model/SKILL.md`「三、收尾登记、完成核对与回复格式」第 1 条先调用 `knowledge_read(doc="models")` 取 `latest_version_no`，再调用 `knowledge_update(doc="models", ...)` 登记本次最终模型路径（取 workflow 返回的 `model` 字段，与 `research/<D>-fc/model_dump/model-verification.json` 终态一致）、`created_at`、`reason`、`recalculated`、`actuals_through` 与关键输出单元格 `key_outputs`（按 `dalton-model/SKILL.md` 的推荐清单填写，供 `model_status.py` 统一读取本方模型数字，并按需补填拥有方 `shared_id` 与引用方 `shared_inputs`，字段写法见 `.agents/skills/dalton-knowledge/SKILL.md`「模型登记的可选字段」），并将 `current` 指向最新版本号；若模型终态为「带问题交付」，在向 PM 汇报的回复最顶部原样列出 `model_dump/remaining-issues.md` 内容；
   - **`company`**：将 `coverage_stage` 更新为 `"full"`。
 - 调用 **`knowledge_append_verdict`**：
   - 对照初次覆盖的 thesis 给出正式五词结论（通常为 `THESIS_STRENGTHENED` / `THESIS_WEAKENED` / `NEW_THESIS` / `THESIS_BROKEN` / `NO_CHANGE`）；

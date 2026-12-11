@@ -24,6 +24,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 1. **读基金方法论与公司知识层**
    - 读 `.agents/skills/dalton-conventions/SKILL.md`。
    - 按 `.agents/skills/dalton-knowledge/SKILL.md` 读序读取当前工作区的 `agent.md`、`thesis.md`、`debate.md`、`drivers.md`。
+   - 读本方模型状态：运行 `python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir . --latest-disclosed <最新已披露季度>`（不知道最新已披露季度时省略 --latest-disclosed；读不到模型时照常运行）；模型落后处理见 `.agents/skills/dalton-model/SKILL.md`「运行开头看模型是否落后」，来源标注见 `.agents/skills/dalton-conventions/references/model-standards.md`「本方数字与来源标注」。
    - 若已有历史 `debate.md`，本轮以**增量更新与对比**为主：重点核查哪些 debate 的倾向或置信度发生了变化、原因是什么（新证据 vs 已 price in），禁止忽略旧结论直接覆盖。
    - **首次覆盖时执行叙事收敛（全列 → 删减 → 下挖底层驱动）**：初次覆盖一家公司、知识层尚无 `debate`（分歧档案）时，先把市场上流传的叙事**全部列出**（不加筛选，含互相矛盾的说法）；再**删减到 2–3 个可研究、真正决定价值的驱动变量（driver）**，逐条写明删除理由；每个驱动变量再**往下挖一层底层驱动**，写明观察指标与数据来源。收敛结果作为本轮"主要分歧"段的输入，并写入知识层 `debate` 与 `drivers`（驱动变量档案）初稿；后续季度重估只做增量更新，不再重跑全量收敛。
 
@@ -67,9 +68,9 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ```markdown
 **结论**：方向｜确信度｜行动分类与限制变量——一句话给立场与核心依据（正文中文表述按 `.agents/skills/dalton-conventions/references/risk-reward.md` §4 与 `.agents/skills/dalton-conventions/references/writing.md` §2 执行）
-**市场叙事与预期门槛**（3–5 行要点）：市场在交易什么；卖方一致预期（Street）/ 买方预期门槛（bogey / whisper）/ 我方判断（House）各自的门槛数字与口径（按 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §4–§5 区分身份）；附 7/30/90 天修正轨迹与隐含费用空间（流程第 2 步产出）
+**市场叙事与预期门槛**（3–5 行要点）：市场在交易什么；卖方一致预期（Street）/ 买方预期门槛（bogey / whisper）/ 我方判断（House）各自的门槛数字与口径（按 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §4–§5 与 `.agents/skills/dalton-conventions/references/model-standards.md`「本方数字与来源标注」区分身份；有本方模型时 House 一栏取自 `model_status.py` 输出，没有模型时写明本方数字为「本轮估算」）；附 7/30/90 天修正轨迹与 `implied_model.py` 产出的隐含费用空间（标为「一致预期倒推」）
 **主要分歧**（聚焦 2–3 个 debate，最多 3 个，禁止硬凑，每个一行）：分歧变量｜传导路径（仅 EPS / 仅倍数 / 两者）｜Bull 怎么看（带来源）｜Bear 怎么看（带来源）｜我的倾向与置信度（若与上一版不同，写明变化原因）
-**赔率卡**：三情景（bear 悲观 / base 基准 / bull 乐观）EPS × 倍数 = 价格带 ＋ 两行测试权重（base 25% / 50%）下的所需胜率与中文四选一裁决（计算规则、边界写法与正文中文规范按 `.agents/skills/dalton-conventions/references/risk-reward.md` §2 执行，仅使用有来源支撑的区间，不编造概率点值）
+**赔率卡**：三情景（bear 悲观 / base 基准 / bull 乐观）EPS × 倍数 = 价格带 ＋ 两行测试权重（base 25% / 50%）下的所需胜率与中文四选一裁决（计算规则、边界写法与正文中文规范按 `.agents/skills/dalton-conventions/references/risk-reward.md` §2 执行，仅使用有来源支撑的区间，不编造概率点值；有本方模型时基准情景 EPS 取自本方模型，并在知识层基准情景 `underwriting.states[].calc.sources` 填 `kind="model_cell"` 指向对应 EPS 单元格；没有模型时写明本方数字为「本轮估算」）
 **三层保护与失效条件**：生存（资金链 / 融资需求）｜价值（机制与区间）｜路径（跌到价值区之间会发生什么），各一句，并写明保护在什么条件下失效；遵守 `.agents/skills/dalton-conventions/references/risk-reward.md` §6 的硬规则——不输出单一"底价"、回购授权不算托底（只认实际股本缩减）、EPS × 倍数后不得再加全部净现金、SBC（股票期权报酬）只算一次、历史低谷倍数只作价值层输入并写明为何仍适用、融资需求可写"未知"但写未知不得宣称生存保护充分
 **非线性四问**：按 `.agents/skills/dalton-conventions/references/nonlinear.md` 四类检查表逐项核对——倍数 regime（定价规则）切换｜业务驱动变量（driver）非线性或凸性｜拥挤持仓 + 催化剂｜反身性；无信号时一行写明"本轮没有可承保的非线性机会"
 **投委会四问（含改判条件）、默认前提自检与来源**：投委会四问（每问 1–2 句）——① 什么在改变客户行为和公司的经济性？② 为什么这个解释比竞争解释更可信？③ 市场在哪个环节判断错了？④ 看到什么我会认错（上调与下调改判条件各至少一条）；默认前提自检——结论若仅靠"默认会复苏 / 默认管理层会兑现 / 默认政策会好转 / 默认利润率会回到历史水平 / 默认新业务会成功"支撑，降为低确信或补齐证据；来源——按信源类别（<!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->内部研究库 / <!-- /DALTON_CAP --><!-- DALTON_CAP:company_wiki -->公司 Wiki / <!-- /DALTON_CAP -->卖方研报与点评 / <!-- DALTON_CAP:guidepoint -->专家访谈纪要 / <!-- /DALTON_CAP -->一手披露与一致预期）交代实际材料，未取得数据按 `.agents/skills/dalton-conventions/references/writing.md` §2 第 5 条只写一次
@@ -114,7 +115,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
      }
      ```
    - Workflow 内部自动执行 6 个派发阶段：
-     - **阶段 1（准备）**：跑 `.agents/skills/dalton-financial-lenses/scripts/anchors.py` 锁定市值与汇率（`anchors.json`）；跑 `.agents/skills/dalton-bullbear/scripts/fincheck.py` 生成资产负债表触发项与 Capex 体检（`fincheck.md`）；存一致预期快照并跑 `implied_model.py`（`consensus.md`）；锁定价格锚（`price.md`）。
+     - **阶段 1（准备）**：跑 `.agents/skills/dalton-financial-lenses/scripts/anchors.py` 锁定市值与汇率（`anchors.json`）；跑 `.agents/skills/dalton-bullbear/scripts/fincheck.py` 生成资产负债表触发项与 Capex 体检（`fincheck.md`）；存一致预期快照并跑 `implied_model.py`（`consensus.md`，倒推结果标为「一致预期倒推」）；跑 `python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir .`（已知最新已披露季度时传 `--latest-disclosed <季度>`）读取本方模型状态（存 `model-status.json`，读不到时照常运行；模型落后处理见 `.agents/skills/dalton-model/SKILL.md`「运行开头看模型是否落后」）；锁定价格锚（`price.md`）。
      - **阶段 2（股东回报支线）**：按 `references/return-branch.md` 与 `return_score.py` 产出第一节（`return.md`，≤40 行）、第九节附录（`return_appendix.md`，≤30 行）与 5 条摘要（`return_summary.md`）。
      - **阶段 3（主稿）**：按 `references/v42-structure.md` 和 `templates/bullbear.md` 撰写 `main.md`，跑 `scripts/bb_check.py` 修到 0 WARN。
      - **阶段 4（合并与审稿）**：把 `return.md` 插入 `<!-- INSERT:return -->`、`return_appendix.md` 插入 `<!-- INSERT:return_appendix -->`，生成 `drafts/<as_of>-bullbear.md`，复跑 `bb_check.py` 到 0 WARN，并派 `dalton-reviewer` 独立审稿（含核查“`## 引用` 表存在且每个 `[引用N]` / `[回报引用N]` 都能在表里找到”）。
