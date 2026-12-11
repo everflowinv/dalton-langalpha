@@ -10277,6 +10277,63 @@ _stop_on_reexec_handshake_failure() {
   return 1
 }
 
+_check_post_deploy_data_assets_drift() {
+  local timeout_s="${1:-60}" py="" drift_script="${REPO_ROOT}/scripts/dalton/ops/prod/check_data_assets_drift.py"
+  local drift_json="" drift_rc=0 warn_msg=""
+  if [ ! -f "$drift_script" ]; then
+    echo "WARN: 数据工作区漂移检查跳过：未找到 ${drift_script}" >&2
+    return 0
+  fi
+  if ! py=$(_resolve_deploy_python 2>/dev/null); then
+    echo "WARN: 数据工作区漂移检查跳过：未找到可用的 Python >= 3.11" >&2
+    return 0
+  fi
+  drift_json=$(
+    PYTHONIOENCODING=utf-8 _run_cmd_bounded_timeout "$timeout_s" \
+      "$py" -B "$drift_script" \
+      --repo-dir "${REPO_ROOT}/scripts/dalton/data_assets" \
+      --var-dir "${REPO_ROOT}/var/dalton/openclaw-data" \
+      --json 2>/dev/null
+  ) || drift_rc=$?
+  if [ "$drift_rc" -eq 124 ]; then
+    echo "WARN: 数据工作区漂移检查超时（${timeout_s}s），不影响本次部署" >&2
+    return 0
+  fi
+  if [ "$drift_rc" -ne 0 ] && [ "$drift_rc" -ne 1 ]; then
+    echo "WARN: 数据工作区漂移检查执行失败（exit=${drift_rc}），不影响本次部署" >&2
+    return 0
+  fi
+  if ! warn_msg=$(
+    printf '%s' "$drift_json" | PYTHONIOENCODING=utf-8 "$py" -B -c '
+import json, sys
+data = json.load(sys.stdin)
+drifted, repo_only = data["drifted"], data["repo_only"]
+if not isinstance(drifted, list) or not isinstance(repo_only, list):
+    sys.exit(2)
+items = [f"漂移: {p}" for p in drifted] + [f"只在仓库: {p}" for p in repo_only]
+if not items:
+    sys.exit(0)
+bar = "=" * 72
+lines = [
+    bar,
+    f"WARNING: 数据工作区 var/dalton/openclaw-data/ 落后于仓库（drifted={len(drifted)}, repo_only={len(repo_only)}）",
+    *(f"  - {p}" for p in items[:10]),
+    *([f"  ... 共 {len(items)} 项（仅展示前 10 项）"] if len(items) > 10 else []),
+    "下一步同步命令：",
+    "  bash scripts/dalton/seed_openclaw_data.sh --dry-run",
+    "  bash scripts/dalton/seed_openclaw_data.sh --apply",
+    bar,
+]
+sys.stdout.write("\n".join(lines) + "\n")
+' 2>/dev/null
+  ); then
+    echo "WARN: 数据工作区漂移检查输出解析失败，不影响本次部署" >&2
+    return 0
+  fi
+  [ -n "$warn_msg" ] && printf '%s\n' "$warn_msg"
+  return 0
+}
+
 run_deploy_main() {
   local LOG before after out build_rc cur reused target_heads post_ff_head pre_restart_heads gw_diff_rc gw_rev_rc gw_tree_write_ok=0
   local running_deploy_sha="" running_wait_idle_sha="" wait_idle_in_script_dir=0 scripts_changed_rc=0
@@ -11551,6 +11608,7 @@ run_deploy_main() {
   if [ "$_state_cleanup_failed" = "1" ] || [ "${HOST_DAEMON_UNDRAIN_FAILED:-0}" = "1" ]; then
     exit 1
   fi
+  _check_post_deploy_data_assets_drift || true
 }
 
 _resolve_first_rollout_pre_ff() {
