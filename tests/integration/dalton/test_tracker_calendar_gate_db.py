@@ -194,8 +194,6 @@ async def test_tracker_calendar_gate_real_pg_authorization_rejections_and_succes
     monkeypatch.setenv("DALTON_GCAL_BACKEND", "official_mcp")
     monkeypatch.setenv("DALTON_GCAL_CALENDAR_ID", CALENDAR_ID)
     monkeypatch.setenv("DALTON_CAP_FUND_AUTOMATIONS", "true")
-    monkeypatch.setattr(tc_router, "is_dalton_enabled", lambda: True)
-    monkeypatch.setattr(tc_router, "require_capability", lambda *a, **k: None)
 
     now = datetime.now(UTC)
     ro_row = IntegrationRow(

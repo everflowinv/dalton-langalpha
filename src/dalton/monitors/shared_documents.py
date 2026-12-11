@@ -282,9 +282,7 @@ async def is_artifact_managed_by_shared_document_in_cur(
     cur: Any, artifact_id: str, *, entry_path: str | None = None
 ) -> bool:
     """Return True when *artifact_id* is managed by ``dalton_shared_documents`` inside an open tx."""
-    from src.dalton.settings import is_dalton_enabled
-
-    if not is_dalton_enabled() or is_html_entry_path(entry_path):
+    if is_html_entry_path(entry_path):
         return False
     await cur.execute(
         """
@@ -302,9 +300,7 @@ async def refuse_keep_updated_if_managed_by_shared_document(
     artifact_id: str, *, entry_path: str | None = None
 ) -> None:
     """Refuse enabling legacy ``share_links.keep_updated`` once managed by shared documents."""
-    from src.dalton.settings import is_dalton_enabled
-
-    if not is_dalton_enabled() or is_html_entry_path(entry_path):
+    if is_html_entry_path(entry_path):
         return
     if await get_shared_document_by_artifact_id(artifact_id) is not None:
         raise HTTPException(
@@ -1136,9 +1132,7 @@ async def authorize_unshared_link_via_dalton_document(
     Raises 401 ``members_only`` for signed-out visitors of colleague/team documents,
     returns ``True`` for authorized signed-in viewers, and ``False`` otherwise.
     """
-    from src.dalton.settings import is_dalton_enabled
-
-    if not artifact_id or not is_dalton_enabled() or is_html_entry_path(path):
+    if not artifact_id or is_html_entry_path(path):
         return False
     verdict = await resolve_shared_document_for_link(artifact_id, viewer_id)
     if verdict == "sign_in":

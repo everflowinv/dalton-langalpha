@@ -56,7 +56,7 @@ from src.dalton.deployment_credentials.auth import (
     refuse_non_web_session,
     require_deployment_admin_session,
 )
-from src.dalton.settings import get_dalton_settings, is_dalton_enabled
+from src.dalton.settings import get_dalton_settings
 from src.server.dependencies.principal import CurrentPrincipal
 from src.server.utils.api import (
     CurrentUserId,
@@ -294,8 +294,6 @@ async def get_public_config_endpoint(
     )
     from src.dalton.user_locale import default_user_locale
 
-    if not is_dalton_enabled():
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
     response.headers["Cache-Control"] = "no-store"
 
     profile = resolve_profile()
@@ -1072,8 +1070,6 @@ async def get_budget_today_endpoint(user_id: CurrentUserId) -> dict[str, Any]:
 async def list_team_workspaces_endpoint(
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    if not is_dalton_enabled():
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
     from src.dalton.access_tiers import get_user_tier
     from src.dalton.settings import (
         is_colleague_dispatch_enabled,
@@ -1113,8 +1109,6 @@ async def get_workspace_sharing_endpoint(
     workspace_id: str,
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    if not is_dalton_enabled():
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
     from src.server.database.home_workspace import is_home_stand_in_row, is_reserved_row
     from src.dalton.access_tiers import classify_owner_tier, get_user_tier, is_admin_user
     from src.dalton.settings import (
@@ -1696,8 +1690,6 @@ async def update_workspace_settings_endpoint(
 async def get_user_sharing_settings_endpoint(
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    if not is_dalton_enabled():
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
     from src.dalton.access_tiers import get_user_tier
     from src.dalton.settings import (
         is_colleague_dispatch_enabled,

@@ -197,8 +197,6 @@ def _configure_gate_env(
     monkeypatch.setenv("DALTON_GCAL_BACKEND", backend_mode)
     monkeypatch.setenv("DALTON_GCAL_CALENDAR_ID", CALENDAR_ID)
     monkeypatch.setenv("DALTON_CAP_FUND_AUTOMATIONS", "true")
-    monkeypatch.setattr(tc_router, "is_dalton_enabled", lambda: True)
-    monkeypatch.setattr(tc_router, "require_capability", lambda *a, **k: None)
 
 
 def _build_local_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> rb.ResearchDataBridge:

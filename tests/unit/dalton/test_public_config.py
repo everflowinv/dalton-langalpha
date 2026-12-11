@@ -222,17 +222,6 @@ class TestPublicConfigEndpoint:
         assert resp.json()["brand_name"] == "Live Snapshot Brand"
         brand_spy.assert_called_once_with()
 
-    def test_returns_404_when_dalton_disabled(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _reset_env(monkeypatch)
-        monkeypatch.setenv("DALTON_ENABLED", "false")
-
-        client = _make_unauthenticated_client()
-        resp = client.get("/api/v1/dalton/public-config")
-
-        assert resp.status_code == 404
-
     def test_brand_name_catalog_spec_requires_no_restart(self) -> None:
         spec = get_field_spec(BRAND_NAME_KEY)
         assert spec is not None

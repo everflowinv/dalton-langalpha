@@ -91,20 +91,19 @@ def resolve_sec_user_agent() -> tuple[str, bool]:
 
     In Dalton backend workers after ``setup_settings`` has taken its startup snapshot,
     resolves strictly via ``get_credential_group("sec_identity")`` so header validation,
-    env locks, and web updates/clears share one single source of truth. Non-Dalton
-    deployments, pre-boot callers, and standalone subprocesses fall back to ``os.environ``
-    using the same ``validate_sec_user_agent_header`` check.
+    env locks, and web updates/clears share one single source of truth. Pre-boot
+    callers and standalone subprocesses fall back to ``os.environ`` using the same
+    ``validate_sec_user_agent_header`` check.
     """
-    dalton_active = False
+    snapshot_ready = False
     try:
-        from src.dalton.settings import is_dalton_enabled
         from src.server.services.setup_settings import environment as setup_env
 
-        dalton_active = bool(is_dalton_enabled()) and setup_env._at_start is not None
+        snapshot_ready = setup_env._at_start is not None
     except Exception:
-        dalton_active = False
+        snapshot_ready = False
 
-    if dalton_active:
+    if snapshot_ready:
         try:
             from src.dalton.deployment_credentials.snapshot import get_credential_group
 
