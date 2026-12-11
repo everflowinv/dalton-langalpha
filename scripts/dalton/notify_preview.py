@@ -2,8 +2,8 @@
 """Preview a Dalton Feishu Card Schema 2.0 notification by printing the card JSON.
 
 Usage:
-    .venv/bin/python scripts/dalton/notify_preview.py --automation dalton-googl-earn-2026q1-t0 --execution exec-123
-    .venv/bin/python scripts/dalton/notify_preview.py --automation dalton-googl-earn-2026q1-t0 --execution exec-123 --sample
+    .venv/bin/python scripts/dalton/notify_preview.py --automation dalton-googl-earn-2026q1-t0 --kind earnings_t0 --ticker GOOGL --execution exec-123
+    .venv/bin/python scripts/dalton/notify_preview.py --automation dalton-googl-earn-2026q1-t0 --kind earnings_t0 --ticker GOOGL --execution exec-123 --sample
 """
 
 from __future__ import annotations
@@ -172,6 +172,8 @@ def run_preview(
     *,
     automation_name: str,
     execution_id: str,
+    dalton_kind: str,
+    ticker: str | None = None,
     verdict_word: str | None = None,
     final_text: str | None = None,
     thread_id: str | None = None,
@@ -179,10 +181,16 @@ def run_preview(
     sample: bool = False,
 ) -> dict[str, Any]:
     """Build the Feishu Card 2.0 JSON the backend would store. This does not send."""
-    classification = classify_automation_for_notify({"name": automation_name})
+    # Raw values go in as-is: the classifier owns kind and ticker normalisation.
+    meta: dict[str, Any] = {"dalton_kind": dalton_kind}
+    if ticker:
+        meta["ticker"] = ticker
+    classification = classify_automation_for_notify(
+        {"name": automation_name, "metadata": meta}
+    )
     if classification is None:
         raise ValueError(
-            f"Automation {automation_name!r} is not in the 4 pushable notification categories"
+            f"Automation {automation_name!r} (dalton_kind={dalton_kind!r}) is not in a pushable notification category"
         )
 
     used_excerpt = False
@@ -242,6 +250,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Execution ID to preview",
     )
     parser.add_argument(
+        "--kind",
+        required=True,
+        help="Required metadata.dalton_kind (e.g. earnings_t0, price_move, calendar, director_weekly)",
+    )
+    parser.add_argument(
+        "--ticker",
+        default=None,
+        help="Optional metadata.ticker (e.g. GOOGL)",
+    )
+    parser.add_argument(
         "--sample",
         action="store_true",
         help="Use built-in sample text instead of loading result_excerpt from database",
@@ -278,6 +296,8 @@ def main(argv: list[str] | None = None) -> int:
         rendered = run_preview(
             automation_name=args.automation,
             execution_id=args.execution,
+            dalton_kind=args.kind,
+            ticker=args.ticker,
             verdict_word=args.verdict,
             final_text=args.text,
             thread_id=args.thread_id,

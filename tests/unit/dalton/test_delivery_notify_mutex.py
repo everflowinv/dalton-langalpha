@@ -467,7 +467,7 @@ async def test_lifecycle_save_validation_rejects_conflicting_delivery_config(
     monkeypatch.setattr(lifecycle_mod, "check_delivery", check_delivery_mock)
     monkeypatch.setattr(auto_db, "create_automation", create_db_mock)
 
-    # 1. Creating a built-in dalton-* automation with delivery_config.methods is refused
+    # 1. Creating a built-in dalton_kind automation with delivery_config.methods is refused
     create_payload = AutomationCreate(
         name="dalton-nvda-earn-2026q3-t0",
         trigger_type="cron",
@@ -476,6 +476,7 @@ async def test_lifecycle_save_validation_rejects_conflicting_delivery_config(
         instruction="Check earnings",
         workspace_id=ws_id,
         delivery_config=DeliveryConfig(methods=["feishu"]),
+        metadata={"dalton_kind": "earnings_t0", "ticker": "NVDA"},
     )
     with pytest.raises(lifecycle_mod.AutomationRefusal) as create_exc:
         await lifecycle_mod.create_automation(
@@ -1925,7 +1926,10 @@ async def test_patch_one_shot_clear_report_profile_and_set_web_delivery_succeeds
 ) -> None:
     """One PATCH clearing report_profile and setting delivery_config.methods succeeds while keeping in-lock re-verification."""
     from src.dalton.database import company_automations as ca_db
-    from src.dalton.notify.delivery_mutex import BUILTIN_DELIVERY_CONFLICT_MSG
+    from src.dalton.notify.delivery_mutex import (
+        BUILTIN_DELIVERY_CONFLICT_MSG,
+        REPORT_PROFILE_DELIVERY_CONFLICT_MSG,
+    )
     from src.dalton.services import report_delivery as rd_svc
     from src.server.services.automations.lifecycle import AutomationRefusal
 
@@ -1976,7 +1980,7 @@ async def test_patch_one_shot_clear_report_profile_and_set_web_delivery_succeeds
             }
         }
     }
-    locked_name_override: dict[str, str | None] = {"name": None}
+    locked_delivery_override: dict[str, Any] = {"delivery_config": None}
     executed_sqls: list[str] = []
     updated_snapshot: dict[str, Any] = {}
 
@@ -2000,8 +2004,8 @@ async def test_patch_one_shot_clear_report_profile_and_set_web_delivery_succeeds
                 self._one = dict(stored_prefs_row)
             elif "FROM automations" in norm and "FOR UPDATE" in norm:
                 row_copy = dict(stored_row)
-                if locked_name_override["name"] is not None:
-                    row_copy["name"] = locked_name_override["name"]
+                if locked_delivery_override["delivery_config"] is not None:
+                    row_copy["delivery_config"] = locked_delivery_override["delivery_config"]
                 self._one = row_copy
             elif "FROM automations" in norm:
                 self._one = dict(stored_row)
@@ -2160,37 +2164,239 @@ async def test_patch_one_shot_clear_report_profile_and_set_web_delivery_succeeds
     sync_routes_mock.assert_awaited_once()
     assert sync_routes_mock.await_args.kwargs["change"].profile is None
 
-    # 2. In-lock re-verification is preserved: if the FOR UPDATE row was concurrently renamed
-    #    to a built-in dalton-* task, the same one-shot switch is still refused under row lock.
+    # 2a. Clearing report_profile while setting delivery_config.methods on a task that
+    #     declares metadata.dalton_kind is still refused as a built-in conflict.
     executed_sqls.clear()
     sync_routes_mock.reset_mock()
-    locked_name_override["name"] = "dalton-nvda-earn-2026q3-t0"
-
-    clear_change_2 = await rd_svc.validate_report_profile_change(
+    stored_builtin_row = {
+        **stored_row,
+        "metadata": {**old_meta, "dalton_kind": "earnings_t0", "ticker": "NVDA"},
+    }
+    clear_change_builtin = await rd_svc.validate_report_profile_change(
         owner_uid,
-        stored_row,
+        stored_builtin_row,
         None,
         via_rest=True,
         confirmed=False,
         action="update",
-        after_metadata={},
+        after_metadata={"dalton_kind": "earnings_t0", "ticker": "NVDA"},
     )
-    with pytest.raises(AutomationRefusal) as lock_exc:
+    with pytest.raises(AutomationRefusal) as builtin_exc:
         await rd_svc.execute_report_profile_rest_mutation(
-            change=clear_change_2,
+            change=clear_change_builtin,
             actor_user_id=owner_uid,
             expected_config_version=1,
             mutate_fn=lambda db_conn: lifecycle_mod.update_automation(
                 automation_id=auto_id,
                 user_id=owner_uid,
                 fields={
-                    "metadata": clear_change_2.after_metadata,
+                    "metadata": clear_change_builtin.after_metadata,
                     "delivery_config": {"methods": ["feishu"]},
                 },
+                current=stored_builtin_row,
                 conn=db_conn,
             ),
         )
-    assert str(lock_exc.value) == BUILTIN_DELIVERY_CONFLICT_MSG
+    assert str(builtin_exc.value) == BUILTIN_DELIVERY_CONFLICT_MSG
+    assert not any("UPDATE automations SET" in s for s in executed_sqls)
+    sync_routes_mock.assert_not_awaited()
+
+    # 2b. In-lock re-verification is preserved: if the FOR UPDATE row concurrently gained
+    #     delivery_config.methods while setting report_profile, the write is refused under row lock.
+    executed_sqls.clear()
+    sync_routes_mock.reset_mock()
+    monkeypatch.setattr(
+        rd_svc,
+        "list_caller_dm_identities",
+        create_autospec(
+            rd_svc.list_caller_dm_identities,
+            return_value=[
+                {"target": "feishu:user:ou_alice", "platform": "feishu"},
+                {"target": "discord:user:424242424242424242", "platform": "discord"},
+            ],
+        ),
+    )
+    stored_row["metadata"] = {}
+    locked_delivery_override["delivery_config"] = {"methods": ["feishu"]}
+    set_profile_change = await rd_svc.validate_report_profile_change(
+        owner_uid,
+        stored_row,
+        old_meta["report_profile"],
+        via_rest=True,
+        confirmed=True,
+        action="update",
+        after_metadata=dict(old_meta),
+    )
+    with pytest.raises(AutomationRefusal) as lock_exc:
+        await rd_svc.execute_report_profile_rest_mutation(
+            change=set_profile_change,
+            actor_user_id=owner_uid,
+            expected_config_version=1,
+            mutate_fn=lambda db_conn: lifecycle_mod.update_automation(
+                automation_id=auto_id,
+                user_id=owner_uid,
+                fields={"metadata": set_profile_change.after_metadata},
+                conn=db_conn,
+            ),
+        )
+    assert str(lock_exc.value) == REPORT_PROFILE_DELIVERY_CONFLICT_MSG
     assert any("FOR UPDATE" in s and "FROM automations" in s for s in executed_sqls)
     assert not any("UPDATE automations SET" in s for s in executed_sqls)
     sync_routes_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_plain_task_named_dalton_director_weekly_without_dalton_kind_saves_and_does_not_lock_channel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plain automation named 'dalton-director-weekly' without metadata.dalton_kind saves normally
+    with delivery_config.methods and resolves to category='custom' (channel not locked), while an
+    automation declaring metadata.dalton_kind='director_weekly' is still refused by delivery_mutex."""
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    import psycopg
+
+    from src.dalton.database import company_automations as ca_db
+    from src.dalton.database import team_model_catalog as catalog_db
+    from src.dalton.notify.delivery_mutex import BUILTIN_DELIVERY_CONFLICT_MSG
+    import src.dalton.settings as dalton_settings_mod
+    from src.server.models.automation import AutomationResponse
+
+    ws_id = "44444444-4444-4444-8444-444444444444"
+    auto_id = str(uuid4())
+    now = datetime.now(UTC)
+    fake_conn = create_autospec(psycopg.AsyncConnection, instance=True)
+
+    monkeypatch.setattr(
+        lifecycle_mod,
+        "_placement",
+        create_autospec(lifecycle_mod._placement, return_value=ws_id),
+    )
+    monkeypatch.setattr(
+        lifecycle_mod,
+        "require_target_ownership",
+        create_autospec(lifecycle_mod.require_target_ownership, return_value=None),
+    )
+    monkeypatch.setattr(
+        lifecycle_mod,
+        "check_claude_code_hosted",
+        create_autospec(lifecycle_mod.check_claude_code_hosted, return_value=None),
+    )
+    monkeypatch.setattr(
+        lifecycle_mod,
+        "_reconcile_reasoning_effort",
+        create_autospec(lifecycle_mod._reconcile_reasoning_effort, return_value=(False, None)),
+    )
+    monkeypatch.setattr(
+        lifecycle_mod,
+        "check_delivery",
+        create_autospec(lifecycle_mod.check_delivery, return_value=["feishu"]),
+    )
+    monkeypatch.setattr(
+        catalog_db,
+        "acquire_catalog_shared_lock",
+        create_autospec(catalog_db.acquire_catalog_shared_lock, return_value=None),
+    )
+    monkeypatch.setattr(
+        dalton_settings_mod,
+        "is_coverage_units_enabled",
+        create_autospec(dalton_settings_mod.is_coverage_units_enabled, return_value=False),
+    )
+    monkeypatch.setattr(
+        ca_db,
+        "resolve_automation_scope_for_write",
+        create_autospec(ca_db.resolve_automation_scope_for_write, return_value="personal"),
+    )
+
+    saved_row = {
+        "automation_id": auto_id,
+        "user_id": "user-alice",
+        "workspace_id": ws_id,
+        "name": "dalton-director-weekly",
+        "trigger_type": "cron",
+        "cron_expression": "0 10 * * 6",
+        "timezone": "UTC",
+        "instruction": "My personal weekly notes",
+        "thread_strategy": "new",
+        "status": "active",
+        "max_failures": 3,
+        "failure_count": 0,
+        "delivery_config": {"methods": ["feishu"]},
+        "metadata": {},
+        "created_at": now,
+        "updated_at": now,
+    }
+    create_db_mock = create_autospec(auto_db.create_automation, return_value=saved_row)
+    monkeypatch.setattr(auto_db, "create_automation", create_db_mock)
+
+    # 1. Plain task named 'dalton-director-weekly' without dalton_kind saves normally with delivery_config.methods
+    created = await lifecycle_mod.create_automation(
+        user_id="user-alice",
+        data=AutomationCreate(
+            name="dalton-director-weekly",
+            trigger_type="cron",
+            cron_expression="0 10 * * 6",
+            timezone="UTC",
+            instruction="My personal weekly notes",
+            workspace_id=ws_id,
+            delivery_config=DeliveryConfig(methods=["feishu"]),
+            metadata={},
+        ),
+        conn=fake_conn,
+        delivery_checked=True,
+    )
+    assert created == saved_row
+    create_db_mock.assert_awaited_once()
+
+    # Updating the same plain task keeps delivery_config unlocked
+    monkeypatch.setattr(
+        auto_db,
+        "get_automation",
+        create_autospec(auto_db.get_automation, return_value=saved_row),
+    )
+    prepared = await lifecycle_mod.prepare_owned_automation_update(
+        automation_id=auto_id,
+        user_id="user-alice",
+        fields={"delivery_config": {"methods": ["feishu"]}},
+        model_pref={},
+        delivery_checked=True,
+    )
+    assert prepared is not None
+    assert prepared.update_kwargs["delivery_config"] == {"methods": ["feishu"]}
+
+    # Response notification category is 'custom' with empty routes -> edit form does not lock channel
+    resp = AutomationResponse.model_validate(saved_row)
+    await notify_dispatch.populate_automation_notify_state(
+        "user-alice",
+        [resp],
+        resolve_overrides_fn=create_autospec(
+            notify_dispatch.resolve_dalton_notify_overrides, return_value={}
+        ),
+        resolve_routes_fn=create_autospec(
+            notify_dispatch.resolve_dalton_notify_routes, return_value={}
+        ),
+    )
+    assert resp.dalton_notify_category == "custom"
+    assert resp.dalton_notify_route_targets == []
+
+    # 2. Task explicitly declaring metadata.dalton_kind='director_weekly' is still refused
+    create_db_mock.reset_mock()
+    with pytest.raises(lifecycle_mod.AutomationRefusal) as exc_info:
+        await lifecycle_mod.create_automation(
+            user_id="user-alice",
+            data=AutomationCreate(
+                name="dalton-director-weekly",
+                trigger_type="cron",
+                cron_expression="0 10 * * 6",
+                timezone="UTC",
+                instruction="Managed director weekly",
+                workspace_id=ws_id,
+                delivery_config=DeliveryConfig(methods=["feishu"]),
+                metadata={"dalton_kind": "director_weekly"},
+            ),
+            delivery_checked=True,
+        )
+    assert exc_info.value.field == "delivery_config"
+    assert str(exc_info.value) == BUILTIN_DELIVERY_CONFLICT_MSG
+    create_db_mock.assert_not_awaited()

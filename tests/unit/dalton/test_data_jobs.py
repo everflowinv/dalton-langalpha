@@ -4530,8 +4530,22 @@ def test_pr04_data_task_notify_classification_and_route_keys() -> None:
         requires_non_no_change_verdict=False,
     )
 
-    # 2. Recognized via name starting with "data:" (even without metadata)
-    cls_name = classify_automation_for_notify({"name": "data:softbank-nav-monitor"})
+    # 2. Without metadata.dalton_kind, bare "data:" name or route_key is not classified as data_task
+    assert classify_automation_for_notify({"name": "data:softbank-nav-monitor"}) is None
+    assert (
+        classify_automation_for_notify(
+            {"name": "", "route_key": "data:tsmc-adr-premium"}
+        )
+        is None
+    )
+
+    # 3. Scope resolves from route_key / name when metadata.dalton_kind == "data_task"
+    cls_name = classify_automation_for_notify(
+        {
+            "name": "data:softbank-nav-monitor",
+            "metadata": {"dalton_kind": "data_task"},
+        }
+    )
     assert isinstance(cls_name, NotifyClassification)
     assert not isinstance(cls_name, dict)
     assert cls_name == NotifyClassification(
@@ -4541,9 +4555,12 @@ def test_pr04_data_task_notify_classification_and_route_keys() -> None:
         requires_non_no_change_verdict=False,
     )
 
-    # 3. Recognized via route_key starting with "data:"
     cls_route = classify_automation_for_notify(
-        {"name": "", "route_key": "data:tsmc-adr-premium"}
+        {
+            "name": "",
+            "route_key": "data:tsmc-adr-premium",
+            "metadata": {"dalton_kind": "data_task"},
+        }
     )
     assert isinstance(cls_route, NotifyClassification)
     assert not isinstance(cls_route, dict)

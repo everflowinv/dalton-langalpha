@@ -181,7 +181,11 @@ async def _run_price_move_notify(
     stubs = _dispatch_stubs()
     verdict_fn = create_autospec(get_verdict_for_execution, return_value=verdict_row)
     pushed = await on_automation_settled(
-        automation={"name": "dalton-meta-move-down", "user_id": "u-1"},
+        automation={
+            "name": "dalton-meta-move-down",
+            "user_id": "u-1",
+            "metadata": {"dalton_kind": "price_move", "ticker": "META"},
+        },
         execution_id="exec-move-payoff",
         thread_id="th-payoff",
         final_text=final_text,
@@ -248,7 +252,10 @@ async def test_price_move_no_change_without_odds_move_stays_muted() -> None:
 
 def test_title_override_only_replaces_the_headline() -> None:
     classification_move = classify_automation_for_notify(
-        {"name": "dalton-meta-move-down"}
+        {
+            "name": "dalton-meta-move-down",
+            "metadata": {"dalton_kind": "price_move", "ticker": "META"},
+        }
     )
     assert classification_move is not None
     message = format_notify_message(
@@ -281,7 +288,7 @@ def test_title_override_only_replaces_the_headline() -> None:
     default_card = build_feishu_notify_card(
         classification_move, verdict_word="THESIS_WEAKENED"
     )
-    assert default_card["header"]["title"]["content"] == "META · 股价异动"
+    assert default_card["header"]["title"]["content"] == "META · 重大股价异动"
 
 
 @pytest.mark.asyncio
@@ -765,7 +772,11 @@ async def test_price_move_unlock_reads_only_this_workspaces_verdict() -> None:
 
     verdict_fn.side_effect = _workspace_pinned_lookup
     pushed = await on_automation_settled(
-        automation={"name": "dalton-meta-move-down", "user_id": "u-1"},
+        automation={
+            "name": "dalton-meta-move-down",
+            "user_id": "u-1",
+            "metadata": {"dalton_kind": "price_move", "ticker": "META"},
+        },
         execution_id="exec-move-x",
         thread_id="th-x",
         final_text="板块普跌。本工作区无赔率变化记录。",
@@ -793,7 +804,11 @@ async def test_price_move_unlock_reads_only_this_workspaces_verdict() -> None:
         },
     }
     pushed_own = await on_automation_settled(
-        automation={"name": "dalton-meta-move-down", "user_id": "u-1"},
+        automation={
+            "name": "dalton-meta-move-down",
+            "user_id": "u-1",
+            "metadata": {"dalton_kind": "price_move", "ticker": "META"},
+        },
         execution_id="exec-move-y",
         thread_id="th-y",
         final_text="板块普跌。股价跌破三情景价带下沿，赔率变化已复核。",
@@ -856,7 +871,11 @@ async def test_price_move_unlock_ignores_later_other_trigger_verdict_of_same_run
 
     verdict_fn.side_effect = _trigger_scoped_lookup
     pushed = await on_automation_settled(
-        automation={"name": "dalton-meta-move-down", "user_id": "u-1"},
+        automation={
+            "name": "dalton-meta-move-down",
+            "user_id": "u-1",
+            "metadata": {"dalton_kind": "price_move", "ticker": "META"},
+        },
         execution_id="exec-move-mixed",
         thread_id="th-mixed",
         final_text="异动归因完成；另处理了一条议程事项。",

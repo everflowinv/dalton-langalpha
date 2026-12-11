@@ -906,7 +906,11 @@ async def test_ordinary_settlement_still_sends_generic_notification(
     )
     url = create_autospec(get_dalton_frontend_url, return_value="https://dalton.example.com")
     pushed = await notify_dispatch.on_automation_settled(
-        automation={"name": "dalton-googl-move-down", "user_id": "u-1"},
+        automation={
+            "name": "dalton-googl-move-down",
+            "user_id": "u-1",
+            "metadata": {"dalton_kind": "price_move", "ticker": "GOOGL"},
+        },
         execution_id="exec-ordinary",
         thread_id="th-ordinary",
         final_text="核心客户订单下滑。短期营收面临下修风险。建议跟踪后续指引。",

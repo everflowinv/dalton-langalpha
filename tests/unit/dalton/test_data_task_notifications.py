@@ -895,6 +895,7 @@ async def test_gateway_transport_and_wrapping_layers_preserve_uncertain_state_an
             "automation_id": str(uuid4()),
             "user_id": "pm-synth-1",
             "name": "dalton-nvda-earn-2026q3-t0",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "NVDA"},
         },
         execution_id=str(uuid4()),
         final_text="## 结论\n合成财报点评",
