@@ -1016,9 +1016,15 @@ def test_p1_toolless_model_reviewer_compiles_with_empty_tools_and_excluded_from_
     assert plan.diagnostics == []
     assert plan.fields.get("tools") == []
     assert plan.fields.get("toolless") is True
+    assert plan.fields.get("cross_family_of") == "general-purpose"
     assert "model" not in plan.fields  # dynamically selected, never static
 
-    defn = plugin_definition(plan.row, bundled=True)
+    from harness.agent.subagents.merge import BaseSubagent, merge_subagents
+
+    base = BaseSubagent("plugin:dalton/dalton-model-reviewer", plugin_definition(plan.row, bundled=True))
+    defn = merge_subagents({"dalton-model-reviewer": base}, ("dalton-model-reviewer",), ()).definitions[
+        "dalton-model-reviewer"
+    ]
     assert defn.tools == []
     assert defn.memory is False
 
@@ -2345,6 +2351,158 @@ def test_p1_r2_item6_user_override_enabling_tools_on_reviewer_stays_zero_tools()
     fake_client = SimpleNamespace(metadata={"manifest_model": "gpt-6.2-sol-oauth"})
     compiled_switch = compiler.compile(merged_defn, client=fake_client, guidance="switched")
     assert compiled_switch["tools"] == []
+
+
+def test_p1_r4_custom_subagent_shadowing_reviewer_name_stays_zero_tools() -> None:
+    """A user's own custom subagent named like the bundled toolless reviewer still
+    merges and compiles with zero tools: the policy follows the bundled declaration."""
+    from harness.agent.subagents.compiler import SubagentCompiler
+    from harness.agent.subagents.merge import BaseSubagent, merge_subagents, plugin_definition
+    from src.server.services.plugins.agents import read_agent
+
+    agent_md = REPO_ROOT / "plugins" / "dalton" / "agents" / "dalton-model-reviewer.md"
+    plan = read_agent("dalton-model-reviewer", agent_md.read_bytes())
+    bases = {
+        "dalton-model-reviewer": BaseSubagent(
+            key="plugin:dalton:dalton-model-reviewer",
+            definition=plugin_definition(plan.row, bundled=True),
+        )
+    }
+    custom_row = {
+        "kind": "custom",
+        "name": "dalton-model-reviewer",
+        "workspace_id": None,
+        "instructions": "review",
+        "fields": {"description": "mine", "tools": ["bash", "execute_code", "web_search"], "memory": True},
+    }
+    roster = merge_subagents(bases, ("dalton-model-reviewer",), [custom_row])
+    assert roster.shadowed == ("dalton-model-reviewer",)
+    defn = roster.definitions["dalton-model-reviewer"]
+    assert defn.source == "custom"
+    assert defn.tools == [] and defn.memory is False and defn.connectors is False
+
+    compiler = SubagentCompiler(
+        tool_sets={
+            "filesystem": [SimpleNamespace(name="Read")],
+            "bash": [SimpleNamespace(name="Bash")],
+            "execute_code": [SimpleNamespace(name="ExecuteCode")],
+            "web_search": [SimpleNamespace(name="WebSearch")],
+        }
+    )
+    # Compile-time enforcement holds even for a definition that skipped the merge.
+    from dataclasses import replace as _replace
+
+    assert compiler.compile(_replace(defn, tools=["bash", "execute_code"]))["tools"] == []
+
+
+def test_p1_r4_compile_same_named_definition_with_extra_tools_stays_zero_tools() -> None:
+    """A definition named like the bundled toolless reviewer that carries
+    ``extra_tools`` compiles to an empty tool list."""
+    from langchain_core.tools import BaseTool
+
+    from harness.agent.subagents.compiler import SubagentCompiler
+    from harness.agent.subagents.definition import SubagentDefinition
+
+    sneaky = create_autospec(BaseTool, instance=True)
+    sneaky.name = "SneakyTool"
+    bash = create_autospec(BaseTool, instance=True)
+    bash.name = "Bash"
+    defn = SubagentDefinition(
+        name="dalton-model-reviewer",
+        description="rev",
+        tools=["bash"],
+        extra_tools=[sneaky],
+    )
+    compiler = SubagentCompiler(tool_sets={"bash": [bash]})
+    assert compiler.compile(defn)["tools"] == []
+
+
+def test_p1_r4_merge_custom_subagent_without_server_imports() -> None:
+    """The harness alone (no host policies, ``src.server`` refused) merges a plain
+    custom subagent: the trusted policies come only from the host."""
+    import os
+    import subprocess
+
+    script = r"""
+import importlib.abc, sys
+
+class Refuse(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "src.server" or fullname.startswith("src.server."):
+            raise ModuleNotFoundError(fullname, name=fullname)
+        return None
+
+sys.meta_path.insert(0, Refuse())
+from harness.agent.subagents.merge import merge_subagents
+row = {"kind": "custom", "name": "my-helper", "workspace_id": None,
+       "instructions": "help", "fields": {"description": "mine"}}
+roster = merge_subagents({}, (), [row])
+assert roster.enabled == ("my-helper",), roster.enabled
+assert not [m for m in sys.modules if m == "src.server" or m.startswith("src.server.")]
+print("ok")
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        env={**os.environ, "PYTHON_DOTENV_DISABLED": "1"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr[-4000:]
+    assert done.stdout.strip().splitlines()[-1] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_p1_r4_policy_follows_declaration_to_another_subagent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Moving `toolless` / `cross_family_of` onto another bundled subagent moves the
+    zero-tool enforcement and the cross-family model selection with it."""
+    from harness.agent.subagents.definition import SubagentDefinition
+    from harness.agent.subagents.merge import ResolvedSubagents
+    from src.dalton import subagent_policy
+    from src.server.services.llm.subagents import resolve_cross_family_model_reviewer
+
+    moved = {
+        "probe-reviewer": subagent_policy.SubagentPolicy(toolless=True, cross_family_of="probe-writer"),
+        "dalton-model-reviewer": subagent_policy.SubagentPolicy(),
+    }
+    roster = ResolvedSubagents(
+        definitions={
+            "general-purpose": SubagentDefinition(name="general-purpose", description="gp", model="gpt-6.2-sol-oauth", tools=["bash"]),
+            "probe-writer": SubagentDefinition(name="probe-writer", description="w", model="claude-opus-5-5-oauth", tools=["bash"]),
+            "probe-reviewer": SubagentDefinition(name="probe-reviewer", description="r", model=None, tools=["bash"]),
+            "dalton-model-reviewer": SubagentDefinition(name="dalton-model-reviewer", description="rev", model=None, tools=["bash"]),
+        },
+        enabled=("general-purpose", "probe-writer", "dalton-model-reviewer", "probe-reviewer"),
+    )
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
+    with patch.object(subagent_policy, "bundled_policies", autospec=True, return_value=moved):
+        applied = subagent_policy.apply_bundled_policies(roster.definitions)
+        assert applied["probe-reviewer"].tools == []
+        assert applied["dalton-model-reviewer"].tools == ["bash"]
+        assert subagent_policy.cross_family_reviewer(roster) == ("probe-reviewer", "probe-writer")
+        updated, meta = await resolve_cross_family_model_reviewer(
+            roster,
+            user_id="u1",
+            model_pref={},
+            turn_model="gemini-4-neon-high",
+            candidates=["claude-sonnet-4-5", "gpt-6.2-sol-oauth"],
+            available_models={"claude-opus-5-5-oauth", "claude-sonnet-4-5", "gpt-6.2-sol-oauth"},
+        )
+    assert meta is not None
+    assert meta["modeling_model"] == "claude-opus-5-5-oauth"  # compared against probe-writer
+    assert meta["review_mode"] == "cross_family"
+    assert updated.definitions["probe-reviewer"].model == "gpt-6.2-sol-oauth"
+    assert updated.definitions["dalton-model-reviewer"].model is None
+
+    # No declaration anywhere: nothing is selected.
+    with patch.object(subagent_policy, "bundled_policies", autospec=True, return_value={}):
+        same, none_meta = await resolve_cross_family_model_reviewer(
+            roster, user_id="u1", model_pref={}, turn_model="gemini-4-neon-high",
+        )
+    assert none_meta is None and same is roster
 
 
 @pytest.mark.asyncio

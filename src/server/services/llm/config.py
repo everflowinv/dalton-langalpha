@@ -1060,8 +1060,8 @@ async def resolve_llm_config(
 
     # Only the agent's build compiles subagents, so only it builds their clients.
     # DALTON-HOOK(subagent-cross-family-reviewer): dynamically pick a cross-family
-    # model for `dalton-model-reviewer` based on the actual modeling subagent's
-    # effective model (with non-blocking single-family fallback).
+    # model for the reviewer declaring `cross_family_of` based on the compared
+    # subagent's effective model (with non-blocking single-family fallback).
     if slot == "primary" and config.subagents.resolved is not None:
         from .subagents import resolve_cross_family_model_reviewer
 
@@ -1130,15 +1130,21 @@ async def resolve_llm_config(
             policy=policy,
         )
         # DALTON-HOOK(subagent-cross-family-reviewer): if the preferred model for
-        # `dalton-model-reviewer` failed client construction (demoted to Inherit)
-        # or `general-purpose` was demoted onto a different model, walk remaining
-        # candidates through TaskModelGate to bind the next verified-available model.
-        if (
-            config.subagents.resolved is not None
-            and "dalton-model-reviewer" in config.subagents.resolved.enabled
-        ):
-            _rev_defn = config.subagents.resolved.definitions.get("dalton-model-reviewer")
-            _rev_key = "subagent:dalton-model-reviewer"
+        # the reviewer declaring `cross_family_of` failed client construction
+        # (demoted to Inherit) or the compared subagent was demoted onto a different
+        # model, walk remaining candidates through TaskModelGate to bind the next
+        # verified-available model.
+        from src.dalton.subagent_policy import cross_family_reviewer
+
+        _rev_pair = (
+            cross_family_reviewer(config.subagents.resolved)
+            if config.subagents.resolved is not None
+            else None
+        )
+        if _rev_pair is not None:
+            _rev_name, _compared_name = _rev_pair
+            _rev_defn = config.subagents.resolved.definitions.get(_rev_name)
+            _rev_key = f"subagent:{_rev_name}"
             if (
                 _rev_defn is not None
                 and role in _rev_defn.roles
@@ -1147,8 +1153,8 @@ async def resolve_llm_config(
                 from harness.config.agent import TaskAsk, TaskModelRefused
                 from .subagents import select_verified_model_reviewer_candidate
 
-                _gp_client = config.subsidiary_llm_clients.get("subagent:general-purpose")
-                _gp_defn = config.subagents.resolved.definitions.get("general-purpose")
+                _gp_client = config.subsidiary_llm_clients.get(f"subagent:{_compared_name}")  # DALTON-HOOK(subagent-cross-family-reviewer)
+                _gp_defn = config.subagents.resolved.definitions.get(_compared_name)
                 _eff_gp_model = (
                     (card_model(model_pref, _gp_client, (_gp_defn.model if _gp_defn else None) or selection.effective_model) or {}).get("id")
                     if _gp_client is not None
@@ -1157,7 +1163,7 @@ async def resolve_llm_config(
 
                 async def _verify_via_gate(cand_name: str) -> Any:
                     resolved_tm = await config.task_models.resolve(
-                        TaskAsk(model=cand_name), "dalton-model-reviewer"
+                        TaskAsk(model=cand_name), _rev_name  # DALTON-HOOK(subagent-cross-family-reviewer)
                     )
                     if resolved_tm is None or isinstance(resolved_tm, TaskModelRefused):
                         return None
@@ -1180,7 +1186,7 @@ async def resolve_llm_config(
                     if getattr(_verified_tm, "guidance", None):
                         config.role_prompt_guidance[_rev_key] = _verified_tm.guidance
                     _defs = dict(config.subagents.resolved.definitions)
-                    _defs["dalton-model-reviewer"] = replace(_rev_defn, model=_chosen_rev)
+                    _defs[_rev_name] = replace(_rev_defn, model=_chosen_rev)  # DALTON-HOOK(subagent-cross-family-reviewer)
                     config.subagents.resolved = replace(
                         config.subagents.resolved, definitions=_defs
                     )

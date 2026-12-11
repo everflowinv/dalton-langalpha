@@ -36,8 +36,9 @@ REGENERATE = "uv run python scripts/variant/contract.py --write"
 # hooks in harness/pack_api (colleague-access CallContext.caller_user_id,
 # hide-trading SubagentDefinition.brokerages='off', bundled_plugin,
 # deployment-credentials blueprints, MCP registry helpers, archive support,
-# wakeup created_by_run_id). Upstream's CONTRACT.txt stays untouched; any
-# unlisted or stale difference still fails the test.
+# wakeup created_by_run_id, toolless-reviewer Host.subagent_policies).
+# Upstream's CONTRACT.txt stays untouched; any unlisted or stale difference
+# still fails the test.
 _DALTON_CONTRACT_DELTAS: frozenset[tuple[str, str, str | None, str | None]] = frozenset({
     (
         "harness.agent.parts",
@@ -81,6 +82,8 @@ _DALTON_CONTRACT_DELTAS: frozenset[tuple[str, str, str | None, str | None]] = fr
         None,
         "harness.agent.subagents.definition.SubagentDefinition.bundled_plugin: field #22 bool = False",
     ),
+    # toolless-reviewer: the host lends the bundled packages' subagent policies.
+    ("public modules", "added", None, "harness.agent.host.SubagentPolicies"),
     ("public modules", "added", None, "harness.config.plugins.BundledDeploymentBlueprint"),
     ("public modules", "added", None, "harness.config.plugins.bundled_deployment_blueprints"),
     ("public modules", "added", None, "harness.config.utils.merge_mcp_servers"),

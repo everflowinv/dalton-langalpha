@@ -235,6 +235,10 @@ def _read(loaded: Mapping[str, Any], body: str, plan: AgentPlan) -> None:
     if loaded.get("toolless") is True:
         fields["toolless"] = True
         fields["tools"] = []
+    # DALTON-HOOK(subagent-cross-family-reviewer): keep the subagent a reviewer
+    # must differ in model family from; only bundled packages' value is honored.
+    if isinstance(loaded.get("cross_family_of"), str) and loaded["cross_family_of"].strip():
+        fields["cross_family_of"] = loaded["cross_family_of"].strip()
     model = _model(loaded.get("model"), plan)
     if model is not None:
         fields["model"] = model
@@ -272,7 +276,7 @@ def _read(loaded: Mapping[str, Any], body: str, plan: AgentPlan) -> None:
         fields["preferred_connectors"] = list(dict.fromkeys([*fields.get("preferred_connectors", []), *servers]))
     plan.fields = fields
 
-    ignored = [str(k) for k in loaded if k not in (*_VALUE_KEYS, *_QUIET_KEYS, "description", "tools", "toolless", "model", "skills")]  # DALTON-HOOK(toolless-reviewer)
+    ignored = [str(k) for k in loaded if k not in (*_VALUE_KEYS, *_QUIET_KEYS, "description", "tools", "toolless", "cross_family_of", "model", "skills")]  # DALTON-HOOK(toolless-reviewer)
     if ignored:
         plan.diagnostics.append(_diag(
             plan.name, "keys_ignored",

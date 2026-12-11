@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import structlog
 
+from harness.agent.host import host  # DALTON-HOOK(toolless-reviewer)
 from harness.agent.middleware.runtime_context.profile import turn_keys
 from harness.agent.middleware.skills.content import load_skill_content
 from harness.agent.middleware.skills.registry import SkillDefinition
@@ -290,12 +291,10 @@ class SubagentCompiler:
         ``client`` and ``guidance`` run it on a model one Task names, over
         the client and scaffolding its definition would get.
         """
-        # DALTON-HOOK(toolless-reviewer): enforce zero tools on dalton-model-reviewer
-        # at the final compilation boundary so both normal dispatch and compile_on
-        # model-switch rebuilds always produce tools == [] even with user overrides.
-        from harness.agent.subagents.merge import enforce_toolless_reviewer
-
-        definition = enforce_toolless_reviewer(definition)
+        # DALTON-HOOK(toolless-reviewer): re-apply the host's trusted subagent policies
+        # (zero tools) at compilation, for a definition that never went through the merge.
+        if (policies := host().subagent_policies) is not None:
+            definition = policies.apply({definition.name: definition})[definition.name]
         if guidance is None:
             guidance = self._guidance(definition)
         # A credentialed user's resolved client outranks the definition's

@@ -213,6 +213,14 @@ class McpDiscovery(Protocol):
         has nothing to lend yet. They never leave this process."""
 
 
+# DALTON-HOOK(toolless-reviewer): policies the application's trusted packages
+# declare per subagent (zero tools), applied over a finished roster.
+@runtime_checkable
+class SubagentPolicies(Protocol):
+    def apply(self, definitions: Mapping[str, Any]) -> Mapping[str, Any]:
+        """``definitions`` with each declared policy applied, the rest as given."""
+
+
 @dataclass(frozen=True)
 class Host:
     """The services the application lends every agent this process builds;
@@ -226,6 +234,7 @@ class Host:
     artifacts: ArtifactRecords | None = None
     mcp_words: McpWords | None = None
     mcp_discovery: McpDiscovery | None = None
+    subagent_policies: SubagentPolicies | None = None  # DALTON-HOOK(toolless-reviewer)
 
 
 _host = Host()
