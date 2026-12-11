@@ -253,7 +253,7 @@ def _wire_ledger_and_bridge(
     )
     # A1 总开关：这些用例测的是转写本体行为，统一打开总开关（存储已由下方
     # is_transcription_storage_configured 替身置真）。
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     monkeypatch.setattr(
         db_transcriptions,
         "create_transcription_job",

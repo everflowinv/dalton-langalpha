@@ -147,8 +147,8 @@ _CASES: dict[str, tuple[dict[str, str], dict[str, str]]] = {
         {"DALTON_GOOGLE_OAUTH_CLIENT_SECRET": "saved-secret"},
     ),
     "general_alias_lock": (
-        {"DALTON_TRANSCRIPTION_ENABLED": "true"},
-        {"DALTON_CAP_TRANSCRIPTION": "false"},
+        {"GOOGLE_API_KEY": "env-google-key"},
+        {"GEMINI_API_KEY": "saved-gemini-key"},
     ),
     "general_blank_env_not_lock": (
         {"DALTON_GOOGLE_OAUTH_CLIENT_ID": "  "},

@@ -281,7 +281,6 @@ def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
         "DALTON_CAP_COLLEAGUE_SHARING",
         "DALTON_CAP_CONVERSATION_ARCHIVE",
         "DALTON_CAP_TRANSCRIPTION",
-        "DALTON_TRANSCRIPTION_ENABLED",
         "DALTON_CAP_CHANNEL_GATEWAY",
         "DALTON_CAP_CHANNEL_FEISHU",
         "DALTON_CAP_CHANNEL_DISCORD",
@@ -4848,7 +4847,7 @@ class TestBatch4Step4cDeploymentCredentials:
         assert len(all_llm_specs) == 22
         assert len(active_llm_specs) == 13
         assert len(dc_catalog.BATCH4_LLM_SECRET_ENV_NAMES) == 22
-        assert len(dc_catalog.BATCH4_ENV_LOCK_ALIASES) == 2
+        assert len(dc_catalog.BATCH4_ENV_LOCK_ALIASES) == 1
         b4_spec_names = {s.name for s in dc_catalog.BATCH4_FIELD_SPECS} | {s.name for s in all_llm_specs}
         assert len(b4_spec_names) == 36
         assert "OPENAI_BASE_URL" not in b4_spec_names
@@ -4871,7 +4870,7 @@ class TestBatch4Step4cDeploymentCredentials:
         assert "FMP_API_KEY" not in dc_catalog.DEPLOYMENT_SECRET_ENV_NAMES
         assert "FMP_API_KEY" not in dalton_settings.SERVER_ONLY_CREDENTIAL_ENV_NAMES
 
-    def test_batch4_profile_visibility_and_two_env_lock_aliases(
+    def test_batch4_profile_visibility_and_env_lock_aliases(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         key_specs.cache_clear()
@@ -4939,7 +4938,7 @@ class TestBatch4Step4cDeploymentCredentials:
             "_at_start",
             {
                 "GOOGLE_API_KEY": "google-legacy-key-0001",
-                "DALTON_TRANSCRIPTION_ENABLED": "true",
+                "DALTON_CAP_TRANSCRIPTION": "true",
             },
         )
         g_core_no_archive = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
@@ -4965,7 +4964,7 @@ class TestBatch4Step4cDeploymentCredentials:
         for wk in whisper_keys:
             assert core_fields[wk]["requires_restart"] == "transcription_hint"
 
-        # Both Batch 4 compatibility env-lock aliases lock their corresponding groups/fields as env readonly.
+        # Compatibility alias and direct env key lock their corresponding groups/fields as env readonly.
         assert core_fields["GEMINI_API_KEY"]["source"] == "env"
         assert core_fields["GEMINI_API_KEY"]["readonly"] is True
         assert core_fields["GEMINI_API_KEY"]["locked_by_env_key"] == "GOOGLE_API_KEY"
@@ -4973,7 +4972,7 @@ class TestBatch4Step4cDeploymentCredentials:
         assert core_fields["DALTON_CAP_TRANSCRIPTION"]["readonly"] is True
         assert (
             core_fields["DALTON_CAP_TRANSCRIPTION"]["locked_by_env_key"]
-            == "DALTON_TRANSCRIPTION_ENABLED"
+            == "DALTON_CAP_TRANSCRIPTION"
         )
 
         # Attempting PUT on any alias-locked field returns 409 env_locked.
@@ -5716,7 +5715,7 @@ class TestBatch4Step4cDeploymentCredentials:
             "_at_start",
             {
                 "GOOGLE_API_KEY": "AIza-google-alias-not-real-0003",
-                "DALTON_TRANSCRIPTION_ENABLED": "true",
+                "DALTON_CAP_TRANSCRIPTION": "true",
             },
         )
         key_specs.cache_clear()
@@ -5754,7 +5753,7 @@ class TestBatch4Step4cDeploymentCredentials:
         assert fields["DALTON_CAP_TRANSCRIPTION"]["source"] == "env"
         assert fields["DALTON_CAP_TRANSCRIPTION"]["readonly"] is True
         assert fields["DALTON_CAP_TRANSCRIPTION"]["configured"] is True
-        assert fields["DALTON_CAP_TRANSCRIPTION"]["locked_by_env_key"] == "DALTON_TRANSCRIPTION_ENABLED"
+        assert fields["DALTON_CAP_TRANSCRIPTION"]["locked_by_env_key"] == "DALTON_CAP_TRANSCRIPTION"
         assert fields["DALTON_CAP_TRANSCRIPTION"]["value"] == "true"
 
         # 3. Probes read the exact same normalized group values.

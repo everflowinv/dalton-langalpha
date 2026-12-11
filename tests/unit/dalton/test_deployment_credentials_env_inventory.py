@@ -381,8 +381,8 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
             overlap = inv[left] & inv[right]
             assert overlap == set(), f"Categories {left} and {right} overlap: {sorted(overlap)}"
 
-    baseline_total = sum(len(inv[c]) for c in categories)  # lane 492 dropped DALTON_COVERAGE_UNITS_ENABLED, DALTON_DATA_JOBS_ENABLED, DALTON_PROBLEM_REPORTS_ENABLED
-    assert baseline_total == 458, f"Expected 458 baseline env keys across A/B/C/D, got {baseline_total}"
+    baseline_total = sum(len(inv[c]) for c in categories)  # lane 534 dropped legacy transcription switch alias
+    assert baseline_total == 457, f"Expected 457 baseline env keys across A/B/C/D, got {baseline_total}"
 
     # §1.7 incremental ledger: 29 standalone A6 + 180 ops C3 (lane 484 dropped 4 keys from deleted usage_collector_switch.sh / generate_minio_inline_fixture.sh) + 63 src/gateway/plugin additions = 272
     assert len(inv["1_7_2_a6"]) == 29, f"Expected 29 §1.7.2 A6 keys, got {len(inv['1_7_2_a6'])}"
@@ -395,7 +395,7 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     baseline_all = inv["A"] | inv["B"] | inv["C"] | inv["D"]
     overlap_17 = baseline_all & inv["1_7"]
     assert overlap_17 == set(), f"§1.7 overlaps §1.2-§1.5 baseline: {sorted(overlap_17)}"
-    assert len(baseline_all | inv["1_7"]) == 730
+    assert len(baseline_all | inv["1_7"]) == 729
 
     b1_catalog_names = {spec.name for spec in BATCH1_FIELD_SPECS}
     assert len(b1_catalog_names) == 10
@@ -449,7 +449,6 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     b4_aliases = set(BATCH4_ENV_LOCK_ALIASES)
     assert b4_aliases == {
         "GOOGLE_API_KEY",
-        "DALTON_TRANSCRIPTION_ENABLED",
     }
     assert b4_catalog_names & b4_aliases == set()
     b4_group_names = {
@@ -466,9 +465,9 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
         f"Batch 4 aliases missing from batch-4 group lock_keys: "
         f"{sorted(b4_aliases - b4_group_lock_keys)}"
     )
-    assert len(inv["B6"]) == 38
+    assert len(inv["B6"]) == 37
     assert b4_catalog_names | b4_aliases == inv["B6"], (
-        f"Batch 4 catalog + 2 compat aliases differ from §1.3 B6: "
+        f"Batch 4 catalog + 1 compat alias differ from §1.3 B6: "
         f"extra={sorted((b4_catalog_names | b4_aliases) - inv['B6'])}, "
         f"missing={sorted(inv['B6'] - (b4_catalog_names | b4_aliases))}"
     )

@@ -675,7 +675,7 @@ def _enable_transcription_tool(monkeypatch: pytest.MonkeyPatch) -> None:
     """A1 总开关：技能 Markdown 守卫扫描要在签名注册表里认得 `prepare_transcription`。"""
     from src.dalton.services import transcriptions as svc_transcriptions
 
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     monkeypatch.setattr(
         svc_transcriptions,
         "is_transcription_storage_configured",

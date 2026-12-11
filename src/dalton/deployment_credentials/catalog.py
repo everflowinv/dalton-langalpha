@@ -271,7 +271,6 @@ DALTON_EMBEDDING_TASK_TYPE_QUERY_KEY = "DALTON_EMBEDDING_TASK_TYPE_QUERY"
 DALTON_EMBED_MAX_CONCURRENCY_KEY = "DALTON_EMBED_MAX_CONCURRENCY"
 
 DALTON_CAP_TRANSCRIPTION_KEY = "DALTON_CAP_TRANSCRIPTION"
-DALTON_TRANSCRIPTION_ENABLED_KEY = "DALTON_TRANSCRIPTION_ENABLED"  # compat env-lock alias
 # A-class .env-only endpoint override (not a web-editable or probe draft key).
 DALTON_WHISPER_API_BASE_URL_KEY = "DALTON_WHISPER_API_BASE_URL"
 DALTON_WHISPER_API_KEY = "DALTON_WHISPER_API_KEY"
@@ -281,7 +280,6 @@ DALTON_WHISPER_ALLOW_NO_AUTH_KEY = "DALTON_WHISPER_ALLOW_NO_AUTH"
 
 BATCH4_ENV_LOCK_ALIASES: tuple[str, ...] = (
     GOOGLE_API_KEY,
-    DALTON_TRANSCRIPTION_ENABLED_KEY,
 )
 
 BATCH4_LLM_SECRET_ENV_NAMES: tuple[str, ...] = STATIC_CATALOG_LLM_SECRET_ENV_NAMES
@@ -459,10 +457,6 @@ CREDENTIAL_GROUP_SPECS: dict[str, CredentialGroupSpec] = {
         keys=(DALTON_CAP_TRANSCRIPTION_KEY,),
         pair_required=False,
         vault_fallback=False,
-        env_lock_keys=(
-            DALTON_CAP_TRANSCRIPTION_KEY,
-            DALTON_TRANSCRIPTION_ENABLED_KEY,
-        ),
     ),
     "whisper_asr": CredentialGroupSpec(
         group="whisper_asr",
@@ -2664,7 +2658,7 @@ def extra_snapshot_env_names() -> tuple[str, ...]:
 
     Always captures all registered Dalton fields (across all batches, including all
     catalog LLM providers regardless of active status) and env-lock aliases (SEC aliases,
-    ``APNS_PRIVATE_KEY_PATH``, ``GOOGLE_API_KEY``, ``DALTON_TRANSCRIPTION_ENABLED``)
+    ``APNS_PRIVATE_KEY_PATH``, ``GOOGLE_API_KEY``)
     so ``.env`` locks and sandbox redaction stay complete (§2.1).
     """
     with catalog_eval_scope():

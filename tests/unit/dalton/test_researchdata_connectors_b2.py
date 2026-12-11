@@ -846,7 +846,7 @@ def test_transcription_capability_independent_of_researchdata_bridge_but_require
     monkeypatch.delenv("DALTON_CAP_RESEARCHDATA_BRIDGE", raising=False)
     monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
     monkeypatch.delenv("DALTON_BRIDGE_URL", raising=False)
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
 
     assert caps_mod.CAPABILITY_SPECS[CapabilityId.TRANSCRIPTION].depends_on == ()
 
@@ -967,7 +967,7 @@ def test_backend_settings_resolve_connector_env_defaults_and_secret_redaction(
     monkeypatch.setenv("APP_ENV", "core")
     monkeypatch.setenv("DALTON_PROFILE", "core")
     monkeypatch.setenv("DALTON_ENABLED", "true")
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     monkeypatch.delenv("DALTON_TRANSCRIPTION_SERVICE_URL", raising=False)
     monkeypatch.setattr(
         svc_transcriptions,
@@ -991,8 +991,7 @@ async def test_backend_transcription_client_profile_and_explicit_url_matrix(
 ) -> None:
     """Verify URL and token selection across both profiles (EVERFLOW / CORE) x explicit URL set/unset."""
     monkeypatch.setenv("DALTON_ENABLED", "true")
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
-    monkeypatch.delenv("DALTON_CAP_TRANSCRIPTION", raising=False)
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     monkeypatch.delenv("DALTON_BRIDGE_PORT", raising=False)
     monkeypatch.delenv("DALTON_TRANSCRIPTION_PORT", raising=False)
     monkeypatch.setattr(dalton_settings, "HOST_IP", "")
@@ -1147,7 +1146,7 @@ async def test_backend_client_calls_standalone_service_with_independent_token(
     monkeypatch.setenv("APP_ENV", "core")
     monkeypatch.setenv("DALTON_PROFILE", "core")
     monkeypatch.setenv("DALTON_ENABLED", "true")
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     monkeypatch.delenv("DALTON_BRIDGE_ADMIN_TOKEN", raising=False)
     monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
     monkeypatch.delenv("DALTON_BRIDGE_URL", raising=False)
@@ -1942,8 +1941,7 @@ async def test_everflow_pre_cutover_transcription_url_respects_installer_custom_
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_ENABLED", "true")
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
-    monkeypatch.delenv("DALTON_CAP_TRANSCRIPTION", raising=False)
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     monkeypatch.delenv("DALTON_TRANSCRIPTION_SERVICE_URL", raising=False)
     monkeypatch.delenv("DALTON_TRANSCRIPTION_TOKEN", raising=False)
     monkeypatch.delenv("DALTON_BRIDGE_URL", raising=False)

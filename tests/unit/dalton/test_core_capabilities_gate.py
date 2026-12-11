@@ -161,7 +161,6 @@ _CLEAR_CAP_ENV_VARS: tuple[str, ...] = (
     "CHANNEL_GATEWAY_URL",
     "GATEWAY_PORT",
     "INTERNAL_SERVICE_TOKEN",
-    "DALTON_TRANSCRIPTION_ENABLED",
     "DALTON_TRANSCRIPTION_RECONCILE_ENABLED",
     "DALTON_ASR_STORAGE_ENDPOINT_URL",
     "DALTON_ASR_STORAGE_BUCKET_NAME",
@@ -1320,7 +1319,7 @@ class TestSetupBackgroundLoopsGate:
         assert filter_reconnectable_builtin_mcp({"researchdata", "firecrawl"}) == {"firecrawl"}
 
         # Batch 2: enabling transcription + storage in Core activates reconciliation without bridge
-        monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+        monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
         assert svc_transcriptions.is_transcription_reconciliation_enabled() is True
         monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "false")
         assert svc_transcriptions.is_transcription_reconciliation_enabled() is False
@@ -1674,7 +1673,7 @@ class TestSetupBackgroundLoopsGate:
         assert "drive_trash_sweep" not in names_core
 
         # 6) Core profile with explicit transcription enabled + storage -> only transcription reconcile launches (§6.3)
-        monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+        monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
         names_core_asr = await _run_lifespan()
         assert "dalton-transcription-reconcile" in names_core_asr
         assert "dalton-data-task-scheduler" not in names_core_asr

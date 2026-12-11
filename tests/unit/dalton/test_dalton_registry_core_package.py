@@ -281,35 +281,31 @@ def test_profile_override_replaces_required_capabilities(
 
 @pytest.mark.parametrize("profile", ["core", "everflow"])
 @pytest.mark.parametrize(
-    ("env_var", "storage_configured", "hidden"),
+    ("storage_configured", "hidden"),
     [
-        ("DALTON_CAP_TRANSCRIPTION", True, False),
-        ("DALTON_TRANSCRIPTION_ENABLED", True, False),
-        ("DALTON_CAP_TRANSCRIPTION", False, True),
-        ("DALTON_TRANSCRIPTION_ENABLED", False, True),
+        (True, False),
+        (False, True),
     ],
 )
 def test_transcript_polish_visibility_uses_transcription_capability_in_all_profiles(
     monkeypatch: pytest.MonkeyPatch,
     profile: str,
-    env_var: str,
     storage_configured: bool,
     hidden: bool,
 ):
     """Both profiles follow SKILL.md's ``visible_with_capabilities: [transcription]``;
-    both ``DALTON_CAP_TRANSCRIPTION`` and the legacy alias show the skill when storage is ready."""
+    ``DALTON_CAP_TRANSCRIPTION`` shows the skill when storage is ready."""
     from src.dalton import settings as dalton_settings
 
     for key in (
         "DALTON_CAP_TRANSCRIPTION",
-        "DALTON_TRANSCRIPTION_ENABLED",
         "DALTON_ASR_STORAGE_ENDPOINT_URL",
         "DALTON_ASR_STORAGE_BUCKET_NAME",
         "DALTON_ASR_STORAGE_ACCESS_KEY_ID",
         "DALTON_ASR_STORAGE_SECRET_ACCESS_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv(env_var, "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "1")
     if storage_configured:
         monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://127.0.0.1:9000")
         monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "asr-bucket")

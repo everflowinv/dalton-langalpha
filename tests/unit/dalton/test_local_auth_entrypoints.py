@@ -123,7 +123,6 @@ def _clean_auth_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DALTON_EDGE_TLS_BIND", raising=False)
     monkeypatch.delenv("JWT_SIGNING_SECRET", raising=False)
     monkeypatch.delenv("DALTON_CAP_TRANSCRIPTION", raising=False)
-    monkeypatch.delenv("DALTON_TRANSCRIPTION_ENABLED", raising=False)
     monkeypatch.delenv("DALTON_TRANSCRIPTION_TICKET_SECRET", raising=False)
     monkeypatch.delenv("INTERNAL_SERVICE_TOKEN", raising=False)
     monkeypatch.delenv("DALTON_BRIDGE_ADMIN_TOKEN", raising=False)
@@ -338,7 +337,7 @@ class TestAuthModeStartupValidationAndTranscriptionSecret:
         assert get_dalton_transcription_ticket_hmac_key() is None
 
         # 3. Local mode with transcription enabled fails startup without dedicated secret
-        monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "true")
+        monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
         with pytest.raises(
             DaltonStartupConfigError, match="DALTON_TRANSCRIPTION_TICKET_SECRET"
         ):
@@ -358,7 +357,6 @@ class TestAuthModeStartupValidationAndTranscriptionSecret:
     ) -> None:
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.setenv("JWT_SIGNING_SECRET", TEST_JWT_SECRET)
-        monkeypatch.delenv("DALTON_TRANSCRIPTION_ENABLED", raising=False)
         monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "1")
 
         with pytest.raises(
@@ -366,13 +364,11 @@ class TestAuthModeStartupValidationAndTranscriptionSecret:
         ):
             validate_dalton_auth_config()
 
-        # Explicit DALTON_CAP_TRANSCRIPTION=false overrides legacy alias
-        monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "true")
+        # Explicit DALTON_CAP_TRANSCRIPTION=false skips ticket-secret requirement
         monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "false")
         assert validate_dalton_auth_config() == "local"
 
         # With DALTON_CAP_TRANSCRIPTION=1 and dedicated >=32-byte secret, startup passes
-        monkeypatch.delenv("DALTON_TRANSCRIPTION_ENABLED", raising=False)
         monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "1")
         monkeypatch.setenv("DALTON_TRANSCRIPTION_TICKET_SECRET", TEST_TICKET_SECRET)
         assert validate_dalton_auth_config() == "local"

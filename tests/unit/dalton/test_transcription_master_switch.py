@@ -1,4 +1,4 @@
-"""Unit tests for the A1 transcription master switch (`DALTON_TRANSCRIPTION_ENABLED`).
+"""Unit tests for the A1 transcription capability switch (`DALTON_CAP_TRANSCRIPTION`).
 
 Default-off contract: with the switch off the `prepare_transcription` tool is
 not registered for either role, the `dalton-transcript-polish` skill is hidden,
@@ -34,7 +34,6 @@ def _clean_transcription_switch_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
     for key in (
         "DALTON_CAP_TRANSCRIPTION",
-        "DALTON_TRANSCRIPTION_ENABLED",
         "DALTON_TRANSCRIPTION_RECONCILE_ENABLED",
         "DALTON_ASR_STORAGE_ENDPOINT_URL",
         "DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL",
@@ -64,7 +63,6 @@ def _set_storage(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
 
 def _switch_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DALTON_CAP_TRANSCRIPTION", raising=False)
-    monkeypatch.delenv("DALTON_TRANSCRIPTION_ENABLED", raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -76,7 +74,7 @@ def _switch_off(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_switch_truthy_values_enable_transcription_when_storage_on(
     monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", value)
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", value)
     _set_storage(monkeypatch, True)
     assert svc_transcriptions.is_transcription_enabled() is True
 
@@ -85,7 +83,7 @@ def test_switch_truthy_values_enable_transcription_when_storage_on(
 def test_switch_non_truthy_values_keep_transcription_disabled(
     monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", value)
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", value)
     _set_storage(monkeypatch, True)
     assert svc_transcriptions.is_transcription_enabled() is False
 
@@ -101,7 +99,7 @@ def test_unset_switch_disables_transcription_even_with_storage_on(
 def test_switch_on_without_storage_disables_transcription(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     _set_storage(monkeypatch, False)
     assert svc_transcriptions.is_transcription_enabled() is False
 
@@ -111,7 +109,7 @@ def test_switch_on_with_transcription_storage_configured_but_global_storage_off(
 ) -> None:
     """The gate is the transcription store alone: `DALTON_ASR_STORAGE_*` set and
     every global `STORAGE_*` var absent still enables transcription."""
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     for var in (
         "STORAGE_BUCKET_NAME",
         "STORAGE_ENDPOINT_URL",
@@ -133,7 +131,7 @@ def test_switch_on_with_transcription_storage_unconfigured_disables(
 ) -> None:
     """No stand-in here: with the `DALTON_ASR_STORAGE_*` vars absent the real
     `is_transcription_storage_configured()` must keep the switch off."""
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     for var in (
         "DALTON_ASR_STORAGE_ENDPOINT_URL",
         "DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL",
@@ -162,7 +160,7 @@ def test_switch_off_tool_not_registered(role: str, monkeypatch: pytest.MonkeyPat
 def test_switch_on_storage_off_tool_not_registered(
     role: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     _set_storage(monkeypatch, False)
     names = {t.name for t in build_dalton_tools(role)}
     assert "prepare_transcription" not in names
@@ -172,7 +170,7 @@ def test_switch_on_storage_off_tool_not_registered(
 def test_switch_on_storage_on_tool_registered(
     role: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     _set_storage(monkeypatch, True)
     names = {t.name for t in build_dalton_tools(role)}
     assert "prepare_transcription" in names
@@ -192,26 +190,21 @@ def test_switch_off_transcript_polish_skill_hidden(monkeypatch: pytest.MonkeyPat
     assert hidden_names == _HIDDEN_DALTON_SKILLS | {"dalton-transcript-polish"}
 
 
-@pytest.mark.parametrize("env_var", ["DALTON_CAP_TRANSCRIPTION", "DALTON_TRANSCRIPTION_ENABLED"])
 def test_switch_on_storage_off_keeps_transcript_polish_skill_hidden(
     monkeypatch: pytest.MonkeyPatch,
-    env_var: str,
 ) -> None:
     """Skill visibility follows the ``transcription`` capability (switch + storage)."""
-    monkeypatch.setenv(env_var, "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     _set_storage(monkeypatch, False)
     defs = build_dalton_skill_definitions()
     assert defs["dalton-transcript-polish"].hidden is True
 
 
-@pytest.mark.parametrize("env_var", ["DALTON_CAP_TRANSCRIPTION", "DALTON_TRANSCRIPTION_ENABLED"])
 def test_switch_on_storage_on_shows_transcript_polish_skill(
     monkeypatch: pytest.MonkeyPatch,
-    env_var: str,
 ) -> None:
-    """Both ``DALTON_CAP_TRANSCRIPTION=1`` (without legacy var) and the legacy alias
-    make the skill visible once transcription storage is configured."""
-    monkeypatch.setenv(env_var, "1")
+    """``DALTON_CAP_TRANSCRIPTION=true`` makes the skill visible once transcription storage is configured."""
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     _set_storage(monkeypatch, True)
     defs = build_dalton_skill_definitions()
     assert defs["dalton-transcript-polish"].hidden is False
@@ -232,7 +225,7 @@ def test_switch_off_reconciliation_disabled_even_with_reconcile_env_on(
 
 
 def test_storage_off_reconciliation_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     _set_storage(monkeypatch, False)
     assert svc_transcriptions.is_transcription_reconciliation_enabled() is False
 
@@ -240,7 +233,7 @@ def test_storage_off_reconciliation_disabled(monkeypatch: pytest.MonkeyPatch) ->
 def test_switch_on_reconciliation_enabled_and_independently_killable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     _set_storage(monkeypatch, True)
     assert svc_transcriptions.is_transcription_reconciliation_enabled() is True
 
@@ -313,7 +306,7 @@ async def test_switch_on_api_passes_the_gate(
     body with no job fields), proving the 404 gate is the switch's alone."""
     from src.server.utils.api import get_current_user_id
 
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     _set_storage(monkeypatch, True)
     monkeypatch.setattr(
         svc_transcriptions,
