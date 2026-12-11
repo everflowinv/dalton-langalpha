@@ -349,3 +349,5 @@ src/server/ops/
 # Lane 498: yfinance options fallback shared by host MarketIntelSource and sandbox options MCP (DALTON-HOOK(options-yfinance-fallback)).
 src/data_client/options_fallback.py
 src/data_client/yfinance_options.py
+# Token-sent turns keep their origin across steer promotion (DALTON-HOOK(account-defaults)).
+tests/unit/server/test_steer_turn_sender_token.py

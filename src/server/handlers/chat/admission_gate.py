@@ -225,6 +225,7 @@ async def wait_or_steer(
     shared: bool = False,
     written_by: MemberSender | None = None,
     checked_computer_id: str | None = None,
+    turn_sender_token: str | None = None,  # DALTON-HOOK(account-defaults)
     # DALTON-HOOK(chat-large-upload): carry ordered object-backed attachment descriptors on steers
     chat_uploads: list[dict] | None = None,
     additional_context: list[Any] | None = None,
@@ -392,6 +393,7 @@ async def wait_or_steer(
                 member=user_id if shared else None,
                 written_by=written_by,
                 checked_computer_id=checked_computer_id,
+                turn_sender_token=turn_sender_token,  # DALTON-HOOK(account-defaults)
                 chat_uploads=resolved_chat_uploads,
                 attachments=steer_attachments,
                 llm_model=on_model,

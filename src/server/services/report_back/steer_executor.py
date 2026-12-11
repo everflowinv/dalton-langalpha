@@ -206,6 +206,10 @@ async def execute_steer(job: dict) -> None:
     if payload.get("checked_computer_id"):
         # Its send was checked to run there; the START holds it to that.
         body["checked_computer_id"] = payload["checked_computer_id"]
+    # DALTON-HOOK(account-defaults): carry token sender onto promoted turn body
+    from src.dalton.turn_origin import carry_turn_sender_token
+
+    carry_turn_sender_token(body, payload)
 
     async def fence() -> bool:
         return await outbox_db.extend_job_lease(
