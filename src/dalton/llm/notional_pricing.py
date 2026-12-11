@@ -26,6 +26,7 @@ _FALLBACK_OAUTH_CARDS: dict[str, dict[str, float]] = {
     "gpt-6-astra-oauth": {"input": 10.0, "output": 50.0, "cached_input": 1.0},
     "gpt-6.1-sol-oauth": {"input": 2.0, "output": 10.0, "cached_input": 0.1},
     "gpt-6.2-astra-oauth": {"input": 8.0, "output": 40.0, "cached_input": 0.4},
+    "gpt-6.3-astra-oauth": {"input": 8.0, "output": 40.0, "cached_input": 0.4},
     "gpt-6.2-sol-oauth": {"input": 2.0, "output": 10.0, "cached_input": 0.1},
     "gemini-4-neon-low-oauth": {"input": 3.0, "output": 15.0, "cached_input": 0.15},
     "gemini-4-neon-medium-oauth": {"input": 3.0, "output": 15.0, "cached_input": 0.15},

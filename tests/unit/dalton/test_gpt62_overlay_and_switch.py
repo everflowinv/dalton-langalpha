@@ -64,7 +64,8 @@ def test_gpt62_models_from_upstream_manifest_keep_notional_and_retire_61() -> No
         assert entry["reasoning"]["efforts"] == ["low", "medium", "high", "xhigh", "max"]
         assert entry["reasoning"]["default"] == "medium"
 
-    assert "openai" not in overlay_provider_models
+    overlay_openai_ids = {card["id"] for card in overlay_provider_models.get("openai") or []}
+    assert not overlay_openai_ids & {"gpt-6.2-astra", "gpt-6.2-sol"}
 
     # Upstream retired 6.0 Astra and 6.1 Sol keys are absent from catalog and dalton_meta.
     for old_key in ("gpt-6-astra", "gpt-6.1-sol", "gpt-6-astra-oauth", "gpt-6.1-sol-oauth"):

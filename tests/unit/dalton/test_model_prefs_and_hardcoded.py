@@ -207,6 +207,7 @@ HARDCODED_LITERAL_ALLOWLIST: dict[tuple[str, str], str] = {
     ("llm/notional_pricing.py", "gpt-6-astra-oauth"): "Fallback nominal rate in _notional_price_index when models.json price card is unavailable",
     ("llm/notional_pricing.py", "gpt-6.1-sol-oauth"): "Fallback nominal rate in _notional_price_index when models.json price card is unavailable",
     ("llm/notional_pricing.py", "gpt-6.2-astra-oauth"): "Fallback nominal rate in _notional_price_index when models.json price card is unavailable",
+    ("llm/notional_pricing.py", "gpt-6.3-astra-oauth"): "Fallback nominal rate in _notional_price_index when models.json price card is unavailable",
     ("llm/notional_pricing.py", "gpt-6.2-sol-oauth"): "Fallback nominal rate in _notional_price_index when models.json price card is unavailable",
     # Default model field on ChatAntigravity LangChain wrapper
     ("llm/providers/antigravity/client.py", "gemini-4-neon-medium"): "Default model attribute on ChatAntigravity LangChain wrapper",

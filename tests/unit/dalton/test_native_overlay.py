@@ -45,8 +45,9 @@ def test_native_overlay_does_not_collide_with_upstream():
     # DALTON-HOOK(llm-overlay): claude-fable-5-2{,-oauth} and gpt-6.2-{astra,sol}{,-oauth} graduated into
     # upstream; gemini-4-neon-{low,medium,high,xhigh}-oauth added; gemini-3.8-flash-{low,medium,high}-oauth,
     # gemini-3-flash-oauth, grok-4.3-oauth, gemini-4-argon-{low,medium,high}-oauth, and
-    # gpt-oss-120b-medium-oauth removed; glm-5.4-plan and glm-5.4 added (31).
-    assert len(native_models) == 31
+    # gpt-oss-120b-medium-oauth removed; glm-5.4-plan and glm-5.4 added (31);
+    # gpt-6.3-astra{,-oauth} added (31 + 2 = 33).
+    assert len(native_models) == 33
     overlap = set(native_models) & set(upstream_models)
     # The Grok subscription keys are Dalton's pinned routes: upstream grew
     # same-named entries on its own grok-oauth (api.x.ai) line, and the
@@ -2217,6 +2218,9 @@ def test_five_onboarding_series_ratings_and_metadata_plain_language(monkeypatch)
         # GPT-6.2 Astra: intelligence=5, speed=2, plain_language=3
         "gpt-6.2-astra": (5, 2, 3),
         "gpt-6.2-astra-oauth": (5, 2, 3),
+        # GPT-6.3 Astra: same ratings as 6.2 Astra
+        "gpt-6.3-astra": (5, 2, 3),
+        "gpt-6.3-astra-oauth": (5, 2, 3),
         # GPT-6.2 Sol: intelligence=4, speed=3, plain_language=3
         "gpt-6.2-sol": (4, 3, 3),
         "gpt-6.2-sol-oauth": (4, 3, 3),
@@ -2227,6 +2231,7 @@ def test_five_onboarding_series_ratings_and_metadata_plain_language(monkeypatch)
         "gemini-4-carbon",
         "claude-opus-5-5",
         "gpt-6.2-astra",
+        "gpt-6.3-astra",
         "gpt-6.2-sol",
     )
     discovered = {
@@ -2254,7 +2259,7 @@ def test_five_onboarding_series_ratings_and_metadata_plain_language(monkeypatch)
         "gemini-4-carbon-medium-oauth",
         "claude-opus-5-5-oauth",
         "claude-opus-5-5-medium-oauth",
-        "gpt-6.2-astra-oauth",
+        "gpt-6.3-astra-oauth",
         "gpt-6.2-sol-oauth",
     ):
         assert candidate in metadata, candidate

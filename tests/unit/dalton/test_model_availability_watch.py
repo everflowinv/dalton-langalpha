@@ -235,7 +235,7 @@ async def test_codex_higher_version_probe_unlocks_configured_model_and_hints_upg
                 "status": "ok",
                 "fetched_at": "2026-11-18T01:15:00Z",
                 "ready": ["gpt-6.1-sol-oauth"],
-                "missing": ["gpt-6.2-astra-oauth", "gpt-6.2-sol-oauth"],
+                "missing": ["gpt-6.3-astra-oauth", "gpt-6.2-sol-oauth"],
                 "context_windows": {},
                 "others": [],
                 "total": 1,
@@ -270,7 +270,7 @@ async def test_codex_higher_version_probe_unlocks_configured_model_and_hints_upg
             "models": [
                 {"slug": "gpt-6.1-sol", "visibility": "list", "supported_in_api": True},
                 {"slug": "gpt-6.2-sol", "visibility": "list", "supported_in_api": True},
-                {"slug": "gpt-6.2-astra", "visibility": "list", "supported_in_api": True},
+                {"slug": "gpt-6.3-astra", "visibility": "list", "supported_in_api": True},
             ]
         }
 
@@ -301,7 +301,7 @@ async def test_codex_higher_version_probe_unlocks_configured_model_and_hints_upg
     assert probe["status"] == "ok"
     assert probe["current_version"] == "0.164.0"
     assert probe["npm_latest_version"] == "0.175.0"
-    assert probe["unlocked_models"] == ["gpt-6.2-astra-oauth", "gpt-6.2-sol-oauth"]
+    assert probe["unlocked_models"] == ["gpt-6.2-sol-oauth", "gpt-6.3-astra-oauth"]
     assert probe["upgrade_hint"] == "需要提高 DALTON_CODEX_CLIENT_VERSION 到 0.175.0"
 
     sent_details: list[str] = []

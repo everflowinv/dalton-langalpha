@@ -308,6 +308,31 @@
   },
   {
    "provider": "openai",
+   "model": "gpt-6.3-astra",
+   "effective_from": "2026-12-11",
+   "input": 8.0,
+   "cacheWrite": 10.0,
+   "cacheRead": 0.4,
+   "output": 40.0,
+   "tiers": [
+    {
+     "input": 8.0,
+     "cacheWrite": 10.0,
+     "cacheRead": 0.4,
+     "output": 40.0,
+     "from": 0
+    },
+    {
+     "input": 16.0,
+     "cacheWrite": 20.0,
+     "cacheRead": 0.8,
+     "output": 60.0,
+     "from": 272001
+    }
+   ]
+  },
+  {
+   "provider": "openai",
    "model": "gpt-6.2-sol",
    "effective_from": "2026-11-17",
    "input": 2.0,

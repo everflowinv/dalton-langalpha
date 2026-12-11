@@ -44,7 +44,7 @@ describe('daltonSetup candidate list & background defaults', () => {
       'gpt-6.2-sol-oauth',
       'gemini-4-hydrogen-low-oauth',
       'claude-opus-5-5-medium-oauth',
-      'gpt-6.2-astra-oauth',
+      'gpt-6.3-astra-oauth',
       'claude-opus-5-5-oauth',
       'gemini-4-carbon-medium-oauth',
       'gemini-4-neon-high-oauth',
@@ -54,7 +54,7 @@ describe('daltonSetup candidate list & background defaults', () => {
       'gemini-4-neon-high-oauth',
       'gemini-4-carbon-medium-oauth',
       'claude-opus-5-5-oauth',
-      'gpt-6.2-astra-oauth',
+      'gpt-6.3-astra-oauth',
       'gpt-6.2-sol-oauth',
     ]);
   });
@@ -64,14 +64,14 @@ describe('daltonSetup candidate list & background defaults', () => {
       'gemini-4-neon-high-oauth',
       'gemini-4-carbon-medium-oauth',
       'claude-opus-5-5-medium-oauth',
-      'gpt-6.2-astra-oauth',
+      'gpt-6.3-astra-oauth',
       'gpt-6.2-sol-oauth',
     ];
     expect(resolveDaltonSetupCandidates(available)).toEqual([
       'gemini-4-neon-high-oauth',
       'gemini-4-carbon-medium-oauth',
       'claude-opus-5-5-medium-oauth',
-      'gpt-6.2-astra-oauth',
+      'gpt-6.3-astra-oauth',
       'gpt-6.2-sol-oauth',
     ]);
   });
@@ -118,7 +118,7 @@ describe('daltonSetup candidate list & background defaults', () => {
   it('narrows Customize provider groups to curated 5 in fixed order', () => {
     const curated = filterDaltonCuratedModels(
       {
-        'codex-oauth': { display_name: 'Codex', models: ['gpt-6.2-sol-oauth', 'gpt-6.2-astra-oauth', 'gpt-5'] },
+        'codex-oauth': { display_name: 'Codex', models: ['gpt-6.2-sol-oauth', 'gpt-6.3-astra-oauth', 'gpt-5'] },
         'claude-oauth': { display_name: 'Claude', models: ['claude-opus-5-5-oauth', 'claude-sonnet-5-5-oauth'] },
         'antigravity-oauth': {
           display_name: 'Antigravity',
@@ -132,7 +132,7 @@ describe('daltonSetup candidate list & background defaults', () => {
       'gemini-4-neon-high-oauth',
       'gemini-4-carbon-medium-oauth',
       'claude-opus-5-5-oauth',
-      'gpt-6.2-astra-oauth',
+      'gpt-6.3-astra-oauth',
       'gpt-6.2-sol-oauth',
     ]);
   });
@@ -146,13 +146,13 @@ describe('daltonSetup candidate list & background defaults', () => {
       'gemini-4-carbon-medium-oauth',
       'claude-opus-5-5-oauth',
       'claude-opus-5-5-medium-oauth',
-      'gpt-6.2-astra-oauth',
+      'gpt-6.3-astra-oauth',
       'gpt-6.2-sol-oauth',
     ];
     const result = defaultChoices({
       models: 'langalpha_models',
       offered: {
-        'codex-oauth': { models: ['gpt-6.2-sol-oauth', 'gpt-6.2-astra-oauth'] },
+        'codex-oauth': { models: ['gpt-6.2-sol-oauth', 'gpt-6.3-astra-oauth'] },
         'claude-oauth': { models: ['claude-opus-5-5-oauth'] },
         'antigravity-oauth': {
           models: [
@@ -171,7 +171,7 @@ describe('daltonSetup candidate list & background defaults', () => {
         'gemini-4-carbon-medium-oauth': 'subscription:antigravity-oauth',
         'gemini-4-hydrogen-low-oauth': 'subscription:antigravity-oauth',
         'claude-opus-5-5-oauth': 'subscription:claude-oauth',
-        'gpt-6.2-astra-oauth': 'subscription:codex-oauth',
+        'gpt-6.3-astra-oauth': 'subscription:codex-oauth',
         'gpt-6.2-sol-oauth': 'subscription:codex-oauth',
       },
       ownProviders: [],
@@ -180,7 +180,7 @@ describe('daltonSetup candidate list & background defaults', () => {
         'gemini-4-carbon-medium-oauth': { intelligence: 5, speed: 3 },
         'gemini-4-hydrogen-low-oauth': { intelligence: 4, speed: 5 },
         'claude-opus-5-5-oauth': { intelligence: 5, speed: 3 },
-        'gpt-6.2-astra-oauth': { intelligence: 5, speed: 2 },
+        'gpt-6.3-astra-oauth': { intelligence: 5, speed: 2 },
         'gpt-6.2-sol-oauth': { intelligence: 4, speed: 3 },
       },
       customModels: [],
@@ -195,7 +195,7 @@ describe('daltonSetup candidate list & background defaults', () => {
       'gemini-4-neon-high-oauth',
       'gemini-4-carbon-medium-oauth',
       'claude-opus-5-5-oauth',
-      'gpt-6.2-astra-oauth',
+      'gpt-6.3-astra-oauth',
       'gpt-6.2-sol-oauth',
     ]);
     expect(result.initial).toBe('gemini-4-neon-high-oauth');
