@@ -721,10 +721,10 @@ describe('Dalton real-router & real-progress SetupWizard first-run flows', () =>
     const user = userEvent.setup();
     server.state.teamModelsConfigured = false;
     server.state.modelsExtra = {
-      openai: { display_name: 'OpenAI', models: ['gpt-6.2-astra-oauth', 'gpt-6.2-sol-oauth'] },
+      openai: { display_name: 'OpenAI', models: ['gpt-6.3-astra-oauth', 'gpt-6.2-sol-oauth'] },
     };
     server.state.metadataExtra = {
-      'gpt-6.2-astra-oauth': { display_name: 'GPT-6.2 Astra', provider: 'openai', access_type: 'api_key', intelligence: 5, speed: 3 },
+      'gpt-6.3-astra-oauth': { display_name: 'GPT-6.3 Astra', provider: 'openai', access_type: 'api_key', intelligence: 5, speed: 3 },
       'gpt-6.2-sol-oauth': { display_name: 'GPT-6.2 Sol', provider: 'openai', access_type: 'api_key', intelligence: 5, speed: 3 },
     };
     server.state.userApiKeys = [
@@ -732,7 +732,7 @@ describe('Dalton real-router & real-progress SetupWizard first-run flows', () =>
     ];
     // Provider explicitly refuses the key (401 -> fallback with reason='unauthorized')
     server.state.availableModelsByProvider = {
-      openai: { status: 'fallback', reason: 'unauthorized', ready: ['gpt-6.2-astra-oauth', 'gpt-6.2-sol-oauth'] },
+      openai: { status: 'fallback', reason: 'unauthorized', ready: ['gpt-6.3-astra-oauth', 'gpt-6.2-sol-oauth'] },
     };
 
     renderRealWizardApp('/setup/use');
@@ -750,12 +750,12 @@ describe('Dalton real-router & real-progress SetupWizard first-run flows', () =>
 
     // Admin replaces the key so available-models succeeds -> Retry recovers and moves to /setup/default
     server.state.availableModelsByProvider = {
-      openai: { status: 'ok', ready: ['gpt-6.2-astra-oauth', 'gpt-6.2-sol-oauth'] },
+      openai: { status: 'ok', ready: ['gpt-6.3-astra-oauth', 'gpt-6.2-sol-oauth'] },
     };
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/setup/default'), { timeout: 5000 });
     await waitFor(
-      () => expect(screen.getByRole('radio', { name: /GPT-6\.2 Astra/i })).toBeChecked(),
+      () => expect(screen.getByRole('radio', { name: /GPT-6\.3 Astra/i })).toBeChecked(),
       { timeout: 5000 },
     );
     expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
@@ -771,7 +771,7 @@ describe('Dalton real-router & real-progress SetupWizard first-run flows', () =>
     // Transient network blip (unreachable fallback) must NOT mark team models unavailable
     cleanup();
     server.state.availableModelsByProvider = {
-      openai: { status: 'fallback', reason: 'unreachable', ready: ['gpt-6.2-astra-oauth', 'gpt-6.2-sol-oauth'] },
+      openai: { status: 'fallback', reason: 'unreachable', ready: ['gpt-6.3-astra-oauth', 'gpt-6.2-sol-oauth'] },
     };
     renderRealWizardApp('/setup/use');
     await waitFor(() => expect(screen.getByTestId('setup-use-team-models')).toBeInTheDocument(), { timeout: 5000 });
@@ -784,17 +784,17 @@ describe('Dalton real-router & real-progress SetupWizard first-run flows', () =>
     // which yields providerConnected=false in useSetupFacts while team.available=true.
     server.state.teamModelsConfigured = false;
     server.state.modelsExtra = {
-      openai: { display_name: 'OpenAI', models: ['gpt-6.2-astra-oauth', 'gpt-6.2-sol-oauth'] },
+      openai: { display_name: 'OpenAI', models: ['gpt-6.3-astra-oauth', 'gpt-6.2-sol-oauth'] },
     };
     server.state.metadataExtra = {
-      'gpt-6.2-astra-oauth': { display_name: 'GPT-6.2 Astra', provider: 'openai', access_type: 'api_key', intelligence: 5, speed: 3 },
+      'gpt-6.3-astra-oauth': { display_name: 'GPT-6.3 Astra', provider: 'openai', access_type: 'api_key', intelligence: 5, speed: 3 },
       'gpt-6.2-sol-oauth': { display_name: 'GPT-6.2 Sol', provider: 'openai', access_type: 'api_key', intelligence: 5, speed: 3 },
     };
     server.state.userApiKeys = [
       { provider: 'openai', display_name: 'OpenAI', has_key: true, access_type: 'api_key', masked_key: '(server)' },
     ];
     server.state.availableModelsByProvider = {
-      openai: { status: 'ok', ready: ['gpt-6.2-astra-oauth', 'gpt-6.2-sol-oauth'] },
+      openai: { status: 'ok', ready: ['gpt-6.3-astra-oauth', 'gpt-6.2-sol-oauth'] },
     };
     server.state.progress.models = 'subscription_or_key';
     server.state.progress.runs_on = 'cloud';
@@ -843,7 +843,7 @@ describe('Dalton real-router & real-progress SetupWizard first-run flows', () =>
     expect(screen.getByTestId('setup-answers')).toHaveTextContent('Team models');
     expect(screen.getByTestId('setup-answers')).not.toHaveTextContent(/Subscription or API key/i);
 
-    const astraRadio = await screen.findByRole('radio', { name: /GPT-6\.2 Astra/i }, { timeout: 5000 });
+    const astraRadio = await screen.findByRole('radio', { name: /GPT-6\.3 Astra/i }, { timeout: 5000 });
     expect(astraRadio).toBeChecked();
 
     await user.click(screen.getByRole('button', { name: 'Continue' }));
@@ -866,17 +866,17 @@ describe('Dalton real-router & real-progress SetupWizard first-run flows', () =>
     server.state.teamModelsConfigured = false;
     server.state.credentialsStatusFailCount = 1;
     server.state.modelsExtra = {
-      openai: { display_name: 'OpenAI', models: ['gpt-6.2-astra-oauth', 'gpt-6.2-sol-oauth'] },
+      openai: { display_name: 'OpenAI', models: ['gpt-6.3-astra-oauth', 'gpt-6.2-sol-oauth'] },
     };
     server.state.metadataExtra = {
-      'gpt-6.2-astra-oauth': { display_name: 'GPT-6.2 Astra', provider: 'openai', access_type: 'api_key', intelligence: 5, speed: 3 },
+      'gpt-6.3-astra-oauth': { display_name: 'GPT-6.3 Astra', provider: 'openai', access_type: 'api_key', intelligence: 5, speed: 3 },
       'gpt-6.2-sol-oauth': { display_name: 'GPT-6.2 Sol', provider: 'openai', access_type: 'api_key', intelligence: 5, speed: 3 },
     };
     server.state.userApiKeys = [
       { provider: 'openai', display_name: 'OpenAI', has_key: true, access_type: 'api_key', masked_key: '(server)' },
     ];
     server.state.availableModelsByProvider = {
-      openai: { status: 'ok', ready: ['gpt-6.2-astra-oauth', 'gpt-6.2-sol-oauth'] },
+      openai: { status: 'ok', ready: ['gpt-6.3-astra-oauth', 'gpt-6.2-sol-oauth'] },
     };
     server.state.progress.models = 'subscription_or_key';
     server.state.progress.runs_on = 'cloud';
@@ -887,7 +887,7 @@ describe('Dalton real-router & real-progress SetupWizard first-run flows', () =>
     // First credentials/status fails -> lands on /setup/model -> retry/re-read succeeds ->
     // shared query updates routing and wizard together to /setup/default without bouncing back.
     await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/setup/default'), { timeout: 5000 });
-    const astraRadio = await screen.findByRole('radio', { name: /GPT-6\.2 Astra/i }, { timeout: 5000 });
+    const astraRadio = await screen.findByRole('radio', { name: /GPT-6\.3 Astra/i }, { timeout: 5000 });
     expect(astraRadio).toBeChecked();
     expect(screen.getByTestId('location')).toHaveTextContent('/setup/default');
 
@@ -899,17 +899,17 @@ describe('Dalton real-router & real-progress SetupWizard first-run flows', () =>
     const user = userEvent.setup();
     server.state.teamModelsConfigured = false;
     server.state.modelsExtra = {
-      openai: { display_name: 'OpenAI', models: ['gpt-6.2-astra-oauth', 'gpt-6.2-sol-oauth'] },
+      openai: { display_name: 'OpenAI', models: ['gpt-6.3-astra-oauth', 'gpt-6.2-sol-oauth'] },
     };
     server.state.metadataExtra = {
-      'gpt-6.2-astra-oauth': { display_name: 'GPT-6.2 Astra', provider: 'openai', access_type: 'api_key', intelligence: 5, speed: 3 },
+      'gpt-6.3-astra-oauth': { display_name: 'GPT-6.3 Astra', provider: 'openai', access_type: 'api_key', intelligence: 5, speed: 3 },
       'gpt-6.2-sol-oauth': { display_name: 'GPT-6.2 Sol', provider: 'openai', access_type: 'api_key', intelligence: 5, speed: 3 },
     };
     server.state.userApiKeys = [
       { provider: 'openai', display_name: 'OpenAI', has_key: true, access_type: 'api_key', masked_key: '(server)' },
     ];
     server.state.availableModelsByProvider = {
-      openai: { status: 'fallback', reason: 'unauthorized', ready: ['gpt-6.2-astra-oauth', 'gpt-6.2-sol-oauth'] },
+      openai: { status: 'fallback', reason: 'unauthorized', ready: ['gpt-6.3-astra-oauth', 'gpt-6.2-sol-oauth'] },
     };
     server.state.progress.models = 'subscription_or_key';
     server.state.progress.runs_on = 'cloud';
@@ -923,12 +923,12 @@ describe('Dalton real-router & real-progress SetupWizard first-run flows', () =>
     // Admin fixes the server key without changing providers list shape; Try again must
     // invalidate underlying queries and transition cleanly to /setup/default with no loop.
     server.state.availableModelsByProvider = {
-      openai: { status: 'ok', ready: ['gpt-6.2-astra-oauth', 'gpt-6.2-sol-oauth'] },
+      openai: { status: 'ok', ready: ['gpt-6.3-astra-oauth', 'gpt-6.2-sol-oauth'] },
     };
     await user.click(screen.getByRole('button', { name: 'Try again' }));
 
     await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/setup/default'), { timeout: 5000 });
-    const astraRadio = await screen.findByRole('radio', { name: /GPT-6\.2 Astra/i }, { timeout: 5000 });
+    const astraRadio = await screen.findByRole('radio', { name: /GPT-6\.3 Astra/i }, { timeout: 5000 });
     expect(astraRadio).toBeChecked();
     expect(screen.getByTestId('location')).toHaveTextContent('/setup/default');
   }, 15_000);

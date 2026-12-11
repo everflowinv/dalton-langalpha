@@ -176,7 +176,7 @@ vi.mock('@/hooks/useAllModels', () => ({
           },
           'codex-oauth': {
             display_name: 'Codex',
-            models: ['gpt-6.2-sol-oauth', 'gpt-6.2-astra-oauth'],
+            models: ['gpt-6.2-sol-oauth', 'gpt-6.3-astra-oauth'],
           },
         }
       : {};
@@ -200,7 +200,7 @@ vi.mock('@/hooks/useAllModels', () => ({
           },
           'codex-oauth': {
             display_name: 'Codex',
-            models: ['gpt-6.2-sol-oauth', 'gpt-6.2-astra-oauth'],
+            models: ['gpt-6.2-sol-oauth', 'gpt-6.3-astra-oauth'],
           },
         }
       : {};
@@ -212,7 +212,7 @@ vi.mock('@/hooks/useAllModels', () => ({
       'claude-sonnet-5-5-high-oauth': { provider: 'antigravity-oauth', intelligence: 5, speed: 2 },
       'claude-opus-5-5-oauth': { display_name: 'Claude Opus 5.5', provider: 'claude-oauth', intelligence: 5, speed: 3 },
       'claude-opus-5-5-medium-oauth': { provider: 'antigravity-oauth', intelligence: 5, speed: 3 },
-      'gpt-6.2-astra-oauth': { display_name: 'GPT-6.2 Astra', provider: 'codex-oauth', intelligence: 5, speed: 3 },
+      'gpt-6.3-astra-oauth': { display_name: 'GPT-6.3 Astra', provider: 'codex-oauth', intelligence: 5, speed: 3 },
       'gpt-6.2-sol-oauth': { display_name: 'GPT-6.2 Sol', provider: 'codex-oauth', intelligence: 5, speed: 3 },
       'credits-only-model': { display_name: 'Credits Only Model', provider: 'platform', intelligence: 5, speed: 5 },
       'claude-code-sonnet': { display_name: 'Claude Code Sonnet', sdk: 'claude-code', provider: 'claude-code', intelligence: 5, speed: 4 },
@@ -293,7 +293,7 @@ vi.mock('@/hooks/useAllModels', () => ({
         'claude-sonnet-5-5-high-oauth': 'subscription:antigravity-oauth',
         'claude-opus-5-5-oauth': 'subscription:claude-oauth',
         'claude-opus-5-5-medium-oauth': 'subscription:antigravity-oauth',
-        'gpt-6.2-astra-oauth': 'subscription:codex-oauth',
+        'gpt-6.3-astra-oauth': 'subscription:codex-oauth',
         'gpt-6.2-sol-oauth': 'subscription:codex-oauth',
         'credits-only-model': 'credits',
         'claude-code-sonnet': 'subscription:claude-code',
@@ -587,14 +587,14 @@ describe('Dalton SetupWizard external & internal member flows', () => {
           ],
         },
         'claude-oauth': { models: ['claude-opus-5-5-oauth'] },
-        'codex-oauth': { models: ['gpt-6.2-sol-oauth', 'gpt-6.2-astra-oauth'] },
+        'codex-oauth': { models: ['gpt-6.2-sol-oauth', 'gpt-6.3-astra-oauth'] },
       },
       slotModels: [
         'gemini-4-neon-high-oauth',
         'gemini-4-carbon-medium-oauth',
         'gemini-4-hydrogen-low-oauth',
         'claude-opus-5-5-oauth',
-        'gpt-6.2-astra-oauth',
+        'gpt-6.3-astra-oauth',
         'gpt-6.2-sol-oauth',
         'credits-only-model',
       ],
@@ -603,7 +603,7 @@ describe('Dalton SetupWizard external & internal member flows', () => {
         'gemini-4-carbon-medium-oauth': 'subscription:antigravity-oauth',
         'gemini-4-hydrogen-low-oauth': 'subscription:antigravity-oauth',
         'claude-opus-5-5-oauth': 'subscription:claude-oauth',
-        'gpt-6.2-astra-oauth': 'subscription:codex-oauth',
+        'gpt-6.3-astra-oauth': 'subscription:codex-oauth',
         'gpt-6.2-sol-oauth': 'subscription:codex-oauth',
         'credits-only-model': 'credits',
         'claude-code-sonnet': 'subscription:claude-code',
@@ -614,7 +614,7 @@ describe('Dalton SetupWizard external & internal member flows', () => {
         'gemini-4-carbon-medium-oauth': { intelligence: 5, speed: 3 },
         'gemini-4-hydrogen-low-oauth': { intelligence: 4, speed: 5 },
         'claude-opus-5-5-oauth': { intelligence: 5, speed: 3 },
-        'gpt-6.2-astra-oauth': { intelligence: 5, speed: 3 },
+        'gpt-6.3-astra-oauth': { intelligence: 5, speed: 3 },
         'gpt-6.2-sol-oauth': { intelligence: 5, speed: 3 },
         'credits-only-model': { intelligence: 5, speed: 5 },
         'claude-code-sonnet': { sdk: 'claude-code', provider: 'claude-code', intelligence: 5, speed: 4 },
@@ -631,7 +631,7 @@ describe('Dalton SetupWizard external & internal member flows', () => {
       'gemini-4-neon-high-oauth',
       'gemini-4-carbon-medium-oauth',
       'claude-opus-5-5-oauth',
-      'gpt-6.2-astra-oauth',
+      'gpt-6.3-astra-oauth',
       'gpt-6.2-sol-oauth',
     ]);
     expect(result.recommended).toEqual({
@@ -651,7 +651,7 @@ describe('Dalton SetupWizard external & internal member flows', () => {
       'gemini-4-neon-high-oauth',
       'gemini-4-carbon-medium-oauth',
       'claude-opus-5-5-oauth',
-      'gpt-6.2-astra-oauth',
+      'gpt-6.3-astra-oauth',
       'gpt-6.2-sol-oauth',
     ]);
     expect(radios[0]).toBeChecked();
@@ -673,7 +673,7 @@ describe('Dalton SetupWizard external & internal member flows', () => {
       'gemini-4-neon-high-oauth',
       'gemini-4-carbon-medium-oauth',
       'claude-opus-5-5-oauth',
-      'gpt-6.2-astra-oauth',
+      'gpt-6.3-astra-oauth',
       'gpt-6.2-sol-oauth',
     ]);
 
@@ -786,14 +786,14 @@ describe('Dalton SetupWizard external & internal member flows', () => {
       'gemini-4-neon-high-oauth',
       'gemini-4-carbon-medium-oauth',
       'claude-opus-5-5-oauth',
-      'gpt-6.2-astra-oauth',
+      'gpt-6.3-astra-oauth',
       'gpt-6.2-sol-oauth',
     ]);
 
     // Edit only fetch_model and add one curated fallback; leave compaction_model untouched
     await user.selectOptions(fetchSelect, 'gpt-6.2-sol-oauth');
     await user.click(screen.getByRole('button', { name: /\+ Add/i }));
-    await user.click(screen.getByRole('button', { name: /GPT-6\.2 Astra/i }));
+    await user.click(screen.getByRole('button', { name: /GPT-6\.3 Astra/i }));
     await user.click(screen.getByRole('button', { name: 'Continue' }));
     await waitFor(() => {
       expect(h.updatePreferences).toHaveBeenCalledWith({
@@ -804,7 +804,7 @@ describe('Dalton SetupWizard external & internal member flows', () => {
           fallback_models: [
             'claude-sonnet-5-5-high-oauth',
             'gemini-4-hydrogen-low-oauth',
-            'gpt-6.2-astra-oauth',
+            'gpt-6.3-astra-oauth',
           ],
         },
       });
@@ -823,7 +823,7 @@ describe('Dalton SetupWizard external & internal member flows', () => {
           fallback_models: [
             'claude-sonnet-5-5-high-oauth',
             'gemini-4-hydrogen-low-oauth',
-            'gpt-6.2-astra-oauth',
+            'gpt-6.3-astra-oauth',
           ],
         },
       });
