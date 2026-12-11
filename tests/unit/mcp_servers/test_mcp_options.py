@@ -51,6 +51,15 @@ def _ensure(mod, value: bool):
     return patch.object(mod._langalpha_data, "ensure", new=AsyncMock(return_value=value))
 
 
+# DALTON-HOOK(options-yfinance-fallback): disable secondary options fallback when asserting client_unavailable.
+def _no_options_fallback():
+    return patch(
+        "data_client.options_fallback.is_options_fallback_available",
+        autospec=True,
+        return_value=False,
+    )
+
+
 # ---------------------------------------------------------------------------
 # get_options_chain
 # ---------------------------------------------------------------------------
@@ -60,7 +69,7 @@ class TestGetOptionsChain:
     async def test_no_langalpha_data_client(self):
         import plugins.langalpha_market_data.options_mcp_server as mod
 
-        with _ensure(mod, False):
+        with _ensure(mod, False), _no_options_fallback():  # DALTON-HOOK(options-yfinance-fallback)
             result = await mod.get_options_chain("AAPL")
 
         assert_error(result, "client_unavailable", symbol="AAPL")
@@ -130,7 +139,7 @@ class TestGetOptionsPrices:
     async def test_no_langalpha_data_client(self):
         import plugins.langalpha_market_data.options_mcp_server as mod
 
-        with _ensure(mod, False):
+        with _ensure(mod, False), _no_options_fallback():  # DALTON-HOOK(options-yfinance-fallback)
             result = await mod.get_options_prices(_OPT, "2025-01-01", "2025-01-31")
 
         assert_error(result, "client_unavailable")
@@ -220,7 +229,7 @@ class TestGetOptionsSnapshot:
     async def test_no_langalpha_data_client(self):
         import plugins.langalpha_market_data.options_mcp_server as mod
 
-        with _ensure(mod, False):
+        with _ensure(mod, False), _no_options_fallback():  # DALTON-HOOK(options-yfinance-fallback)
             result = await mod.get_options_snapshot(_OPT)
 
         assert_error(result, "client_unavailable")

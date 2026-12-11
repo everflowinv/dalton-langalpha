@@ -41,6 +41,7 @@ from data_client.langalpha_data import (
     close_langalpha_data_mcp_client,
     get_langalpha_data_mcp_client,
 )
+from data_client.options_fallback import make_options_mcp_fallback  # DALTON-HOOK(options-yfinance-fallback)
 from market_protocol import market_of, to_canonical, to_display
 
 try:
@@ -78,6 +79,7 @@ from mcp_servers._schemas import (
 # ---------------------------------------------------------------------------
 
 _langalpha_data = get_langalpha_data_mcp_client()
+_options_fallback = make_options_mcp_fallback(make_response, make_error, error_from_exception)  # DALTON-HOOK(options-yfinance-fallback)
 
 # The LangAlpha Data option aggregates endpoint serves the full canonical vocab.
 _OPTION_INTERVALS = {
@@ -200,6 +202,9 @@ async def get_options_chain(
         )
 
     if not await _langalpha_data.ensure():
+        # DALTON-HOOK(options-yfinance-fallback)
+        if (fb := await _options_fallback.chain(underlying_ticker, display, currency, timezone, contract_type=contract_type, expiration_date_gte=expiration_date_gte, expiration_date_lte=expiration_date_lte, strike_price_gte=strike_price_gte, strike_price_lte=strike_price_lte, limit=limit)) is not None:
+            return fb
         return make_error(
             "client_unavailable",
             "Options data needs LangAlpha Data, which is not configured on this deployment.",
@@ -288,6 +293,9 @@ async def get_options_prices(
         )
 
     if not await _langalpha_data.ensure():
+        # DALTON-HOOK(options-yfinance-fallback)
+        if (fb := await _options_fallback.prices(opt, from_date, to_date, canonical, currency, timezone)) is not None:
+            return fb
         return make_error(
             "client_unavailable",
             "Options data needs LangAlpha Data, which is not configured on this deployment.",
@@ -345,6 +353,9 @@ async def get_options_snapshot(
         return make_error("invalid_argument", "No options tickers provided.")
 
     if not await _langalpha_data.ensure():
+        # DALTON-HOOK(options-yfinance-fallback)
+        if (fb := await _options_fallback.snapshot(tickers, options_tickers)) is not None:
+            return fb
         return make_error(
             "client_unavailable",
             "Options data needs LangAlpha Data, which is not configured on this deployment.",

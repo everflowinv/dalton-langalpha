@@ -8,13 +8,15 @@ import math
 import re
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import create_autospec
 
 import numpy as np
 import pandas as pd
 import pytest
 import yaml
+
+from src.data_client import options_fallback as opt_fb
+from src.data_client.yfinance_options import YFinanceOptionsMarketIntelSource
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SKILL_NAME = "dalton-option-put-skew"
@@ -44,18 +46,6 @@ def _yf_download_sig(
     auto_adjust: bool = False,
 ) -> pd.DataFrame:
     return pd.DataFrame()
-
-
-def _yf_ticker_sig(ticker: str) -> object:
-    return None
-
-
-def _ticker_history_sig(period: str = "5d") -> pd.DataFrame:
-    return pd.DataFrame()
-
-
-def _ticker_option_chain_sig(date: str | None = None) -> object:
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -97,9 +87,12 @@ def test_registry_frontmatter_references_and_skill_refs() -> None:
         assert rel_md in skill_md
         assert (SKILL_DIR / rel_md).is_file()
 
-    # OpenClaw-only tools/skills removed; Dalton feishu_create_doc & out-of-scope note present
+    # OpenClaw-only tools/skills removed; Dalton feishu_create_doc & out-of-scope note present;
+    # options pricing routes through shared options tools (no direct yf.Ticker option_chain).
     assert "feishu_create_doc" in skill_md
     assert "不在本 skill 范围内" in skill_md
+    assert "get_options_chain" in skill_md
+    assert "get_options_snapshot" in skill_md
     for md_file in SKILL_DIR.rglob("*.md"):
         txt = md_file.read_text(encoding="utf-8")
         assert "feishu-doc-delivery" not in txt
@@ -107,6 +100,8 @@ def test_registry_frontmatter_references_and_skill_refs() -> None:
         assert "hedging-analysis" not in txt
         assert "researchdata__" not in txt
         assert "Discord" not in txt
+        assert "yf.Ticker" not in txt
+        assert "option_chain(" not in txt
 
 
 # ---------------------------------------------------------------------------
@@ -172,43 +167,44 @@ def test_chain_skew_outputs_expected_strikes_and_spreads(
     put_vols = {90.0: 0.28, 95.0: 0.24, 100.0: 0.20}
     call_vols = {100.0: 0.20, 105.0: 0.18, 110.0: 0.17}
 
-    puts_df = pd.DataFrame(
-        [
-            {
-                "strike": k,
-                "bid": mod.bs_price(S, k, T, vol, r, "p") - 0.02,
-                "ask": mod.bs_price(S, k, T, vol, r, "p") + 0.02,
-                "lastPrice": mod.bs_price(S, k, T, vol, r, "p"),
-            }
-            for k, vol in put_vols.items()
-        ]
-    )
-    calls_df = pd.DataFrame(
-        [
-            {
-                "strike": k,
-                "bid": mod.bs_price(S, k, T, vol, r, "c") - 0.02,
-                "ask": mod.bs_price(S, k, T, vol, r, "c") + 0.02,
-                "lastPrice": mod.bs_price(S, k, T, vol, r, "c"),
-            }
-            for k, vol in call_vols.items()
-        ]
-    )
+    rows = [
+        {
+            "ticker": f"O:SPY260619P{int(k * 1000):08d}",
+            "contract_type": "put",
+            "expiration_date": expiry,
+            "strike_price": k,
+            "bid": mod.bs_price(S, k, T, vol, r, "p") - 0.02,
+            "ask": mod.bs_price(S, k, T, vol, r, "p") + 0.02,
+            "last_price": mod.bs_price(S, k, T, vol, r, "p"),
+        }
+        for k, vol in put_vols.items()
+    ] + [
+        {
+            "ticker": f"O:SPY260619C{int(k * 1000):08d}",
+            "contract_type": "call",
+            "expiration_date": expiry,
+            "strike_price": k,
+            "bid": mod.bs_price(S, k, T, vol, r, "c") - 0.02,
+            "ask": mod.bs_price(S, k, T, vol, r, "c") + 0.02,
+            "last_price": mod.bs_price(S, k, T, vol, r, "c"),
+        }
+        for k, vol in call_vols.items()
+    ]
 
-    hist_fn = create_autospec(_ticker_history_sig, spec_set=True)
-    hist_fn.return_value = pd.DataFrame({"Close": [99.0, 100.0]})
-
-    chain_fn = create_autospec(_ticker_option_chain_sig, spec_set=True)
-    chain_fn.return_value = SimpleNamespace(puts=puts_df, calls=calls_df)
-
-    ticker_obj = SimpleNamespace(
-        history=hist_fn,
-        options=("2026-05-22", expiry, "2026-08-21"),
-        option_chain=chain_fn,
+    source = create_autospec(YFinanceOptionsMarketIntelSource, instance=True)
+    source.get_options_expirations.return_value = ["2026-06-12", expiry]
+    source.get_options_chain.return_value = {
+        "results": rows,
+        "source_note": "延迟报价，约 15 分钟，成交以券商为准",
+    }
+    source.get_options_snapshot.return_value = [
+        {"ticker": rows[0]["ticker"], "underlying_asset": {"ticker": "SPY", "price": S}}
+    ]
+    resolver = create_autospec(opt_fb.resolve_options_source, return_value=source)
+    loader = create_autospec(
+        mod._load_options_helpers, return_value=(resolver, opt_fb.select_latest_expiration)
     )
-    ticker_cls = create_autospec(_yf_ticker_sig, spec_set=True)
-    ticker_cls.return_value = ticker_obj
-    monkeypatch.setattr(mod.yf, "Ticker", ticker_cls)
+    monkeypatch.setattr(mod, "_load_options_helpers", loader)
 
     mod.chain_skew("SPY", today, 25, 50, r)
     out = capsys.readouterr().out
@@ -217,6 +213,20 @@ def test_chain_skew_outputs_expected_strikes_and_spreads(
         assert key in out
     assert "90P-ATM 8.0" in out
     assert "90P-110C 11.0" in out
+    assert "延迟报价" in out
+    # Target expiry picked BEFORE fetching contracts; only that single expiry is fetched.
+    source.get_options_expirations.assert_awaited_once_with(
+        "SPY",
+        expiration_date_gte="2026-06-09",
+        expiration_date_lte="2026-07-04",
+    )
+    source.get_options_chain.assert_awaited_once_with(
+        "SPY",
+        expiration_date_gte=expiry,
+        expiration_date_lte=expiry,
+        limit=1000,
+    )
+    source.close.assert_awaited_once()
 
 
 def test_chain_skew_handles_missing_expiry_in_window(
@@ -224,16 +234,40 @@ def test_chain_skew_handles_missing_expiry_in_window(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     mod = _load_option_skew_module()
-    hist_fn = create_autospec(_ticker_history_sig, spec_set=True)
-    hist_fn.return_value = pd.DataFrame({"Close": [100.0]})
-    chain_fn = create_autospec(_ticker_option_chain_sig, spec_set=True)
-
-    ticker_obj = SimpleNamespace(history=hist_fn, options=("2026-09-18",), option_chain=chain_fn)
-    ticker_cls = create_autospec(_yf_ticker_sig, spec_set=True)
-    ticker_cls.return_value = ticker_obj
-    monkeypatch.setattr(mod.yf, "Ticker", ticker_cls)
+    source = create_autospec(YFinanceOptionsMarketIntelSource, instance=True)
+    source.get_options_expirations.return_value = []
+    resolver = create_autospec(opt_fb.resolve_options_source, return_value=source)
+    loader = create_autospec(
+        mod._load_options_helpers, return_value=(resolver, opt_fb.select_latest_expiration)
+    )
+    monkeypatch.setattr(mod, "_load_options_helpers", loader)
 
     mod.chain_skew("SMH", dt.date(2026, 5, 15), 25, 50, 0.04)
     out = capsys.readouterr().out
     assert "SMH no expiry in window" in out
-    assert chain_fn.call_count == 0
+    source.get_options_chain.assert_not_awaited()
+    source.get_options_snapshot.assert_not_awaited()
+    source.close.assert_awaited_once()
+
+
+def test_run_tickers_reuses_one_source_and_closes_once(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import asyncio
+
+    mod = _load_option_skew_module()
+    source = create_autospec(YFinanceOptionsMarketIntelSource, instance=True)
+    source.get_options_expirations.return_value = []
+    resolver = create_autospec(opt_fb.resolve_options_source, return_value=source)
+    loader = create_autospec(
+        mod._load_options_helpers, return_value=(resolver, opt_fb.select_latest_expiration)
+    )
+    monkeypatch.setattr(mod, "_load_options_helpers", loader)
+
+    asyncio.run(mod._run_tickers_async(["SPY", "QQQ"], dt.date(2026, 5, 15), 25, 50, 0.04))
+    out = capsys.readouterr().out
+    assert "SPY no expiry in window" in out
+    assert "QQQ no expiry in window" in out
+    resolver.assert_awaited_once()
+    source.close.assert_awaited_once()

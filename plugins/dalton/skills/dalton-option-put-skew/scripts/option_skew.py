@@ -6,12 +6,13 @@
    by SKEW quintile.
 2. Per ticker: Black-Scholes IV from bid-ask mid for 90%/95%/100% puts and
    100%/105%/110% calls at the latest expiry inside the DTE window, plus
-   90P-ATM and 90P-110C skew in vol points.
+   90P-ATM and 90P-110C skew in vol points (via shared options source selection).
 
 Usage:
   python3 option_skew.py --tickers SPY,QQQ,SMH,NVDA --rate 0.039 [--dte-min 25 --dte-max 50] [--expiry YYYY-MM-DD]
 """
 import argparse
+import asyncio
 import datetime as dt
 import math
 
@@ -20,6 +21,21 @@ import pandas as pd
 import yfinance as yf
 from scipy.optimize import brentq
 from scipy.stats import norm
+
+
+def _load_options_helpers():
+    """Load the shared options source resolver and expiry picker."""
+    try:
+        from data_client.options_fallback import (
+            resolve_options_source,
+            select_latest_expiration,
+        )
+    except ModuleNotFoundError:
+        from src.data_client.options_fallback import (
+            resolve_options_source,
+            select_latest_expiration,
+        )
+    return resolve_options_source, select_latest_expiration
 
 
 def bs_price(S, K, T, v, r, kind):
@@ -57,28 +73,122 @@ def skew_index():
     ).round(3))
 
 
-def chain_skew(tk, today, dmin, dmax, r, expiry=None):
-    t = yf.Ticker(tk)
-    S = t.history(period="5d")["Close"].iloc[-1]
+def _row_mid(row, snap=None):
+    quote = (snap or {}).get("last_quote") or {}
+    session = (snap or {}).get("session") or {}
+    bid = row.get("bid") if row.get("bid") is not None else quote.get("bid")
+    ask = row.get("ask") if row.get("ask") is not None else quote.get("ask")
+    if bid is not None and ask is not None and bid > 0 and ask > 0:
+        return (bid + ask) / 2.0
+    return row.get("last_price") if row.get("last_price") is not None else session.get("close")
+
+
+async def _chain_skew_async(tk, today, dmin, dmax, r, expiry=None, *, source=None, select_latest_expiration=None):
+    if source is None or select_latest_expiration is None:
+        resolve_options_source, select_latest_expiration = _load_options_helpers()
+        if source is None:
+            source = await resolve_options_source()
+    if source is None:
+        print(tk, "no options source available")
+        return
+
     if expiry:
         e = expiry
     else:
-        exps = [x for x in t.options if dmin <= (dt.date.fromisoformat(x) - today).days <= dmax]
-        if not exps:
+        e = await select_latest_expiration(
+            source,
+            tk,
+            expiration_date_gte=(today + dt.timedelta(days=dmin)).isoformat(),
+            expiration_date_lte=(today + dt.timedelta(days=dmax)).isoformat(),
+        )
+        if not e:
             print(tk, "no expiry in window")
             return
-        e = exps[-1]
+
+    chain = await source.get_options_chain(
+        tk, expiration_date_gte=e, expiration_date_lte=e, limit=1000
+    )
+    rows = [row for row in (chain.get("results") or []) if row.get("expiration_date") == e]
+    if not rows:
+        print(tk, "no expiry in window")
+        return
+
+    puts = [row for row in rows if row.get("contract_type") == "put" and row.get("strike_price") is not None]
+    calls = [row for row in rows if row.get("contract_type") == "call" and row.get("strike_price") is not None]
+
+    sample_ticker = next((row.get("ticker") for row in rows if row.get("ticker")), None)
+    snaps = await source.get_options_snapshot([sample_ticker]) if sample_ticker else []
+    snap_by_ticker = {s["ticker"]: s for s in snaps if s.get("ticker")}
+    S = next(
+        (
+            (snap.get("underlying_asset") or {}).get("price")
+            for snap in snaps
+            if (snap.get("underlying_asset") or {}).get("price") is not None
+        ),
+        None,
+    )
+    if S is None or S <= 0:
+        print(tk, e, "no underlying price")
+        return
+
+    targets = [(0.90, "p"), (0.95, "p"), (1.0, "p"), (1.0, "c"), (1.05, "c"), (1.10, "c")]
+    selected = {}
+    need_snapshot = []
+    for m, kind in targets:
+        side_rows = puts if kind == "p" else calls
+        if not side_rows:
+            continue
+        row = min(side_rows, key=lambda item: abs(item["strike_price"] - S * m))
+        selected[(m, kind)] = row
+        ticker = row.get("ticker")
+        if ticker and _row_mid(row, snap_by_ticker.get(ticker)) is None and ticker not in need_snapshot:
+            need_snapshot.append(ticker)
+
+    if need_snapshot:
+        for snap in await source.get_options_snapshot(need_snapshot):
+            if snap.get("ticker"):
+                snap_by_ticker[snap["ticker"]] = snap
+
     T = (dt.date.fromisoformat(e) - today).days / 365
-    ch = t.option_chain(e)
     out = {}
-    for m, kind in [(0.90, "p"), (0.95, "p"), (1.0, "p"), (1.0, "c"), (1.05, "c"), (1.10, "c")]:
-        d = ch.puts if kind == "p" else ch.calls
-        row = d.iloc[(d.strike - S * m).abs().argsort()[:1]].iloc[0]
-        mid = (row.bid + row.ask) / 2 if row.bid > 0 and row.ask > 0 else row.lastPrice
-        out[f"{kind}{int(m * 100)}"] = round(implied_vol(mid, S, row.strike, T, r, kind) * 100, 1)
+    for m, kind in targets:
+        row = selected.get((m, kind))
+        if row is None:
+            out[f"{kind}{int(m * 100)}"] = np.nan
+            continue
+        mid = _row_mid(row, snap_by_ticker.get(row.get("ticker")))
+        iv = implied_vol(mid, S, row["strike_price"], T, r, kind) if mid is not None else np.nan
+        out[f"{kind}{int(m * 100)}"] = round(iv * 100, 1)
     print(tk, e, round(S, 2), out,
           "90P-ATM", round(out["p90"] - out["p100"], 1),
           "90P-110C", round(out["p90"] - out["c110"], 1))
+    if note := chain.get("source_note"):
+        print("Note:", note)
+
+
+async def _run_tickers_async(tickers, today, dmin, dmax, r, expiry=None):
+    resolve_options_source, select_latest_expiration = _load_options_helpers()
+    source = await resolve_options_source()
+    try:
+        for tk in tickers:
+            await _chain_skew_async(
+                tk,
+                today,
+                dmin,
+                dmax,
+                r,
+                expiry=expiry,
+                source=source,
+                select_latest_expiration=select_latest_expiration,
+            )
+    finally:
+        close_fn = getattr(source, "close", None)
+        if callable(close_fn):
+            await close_fn()
+
+
+def chain_skew(tk, today, dmin, dmax, r, expiry=None):
+    asyncio.run(_run_tickers_async([tk], today, dmin, dmax, r, expiry=expiry))
 
 
 def main():
@@ -92,8 +202,9 @@ def main():
     a = ap.parse_args()
     today = dt.date.fromisoformat(a.today) if a.today else dt.date.today()
     skew_index()
-    for tk in [x.strip() for x in a.tickers.split(",") if x.strip()]:
-        chain_skew(tk, today, a.dte_min, a.dte_max, a.rate, a.expiry)
+    tickers = [x.strip() for x in a.tickers.split(",") if x.strip()]
+    if tickers:
+        asyncio.run(_run_tickers_async(tickers, today, a.dte_min, a.dte_max, a.rate, a.expiry))
 
 
 if __name__ == "__main__":

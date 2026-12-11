@@ -493,6 +493,9 @@ async def get_financial_data_provider() -> FinancialDataProvider:
             logger.debug(
                 "financial_data.source.registered | name=langalpha-data (MarketIntelSource)"
             )
+        else:  # DALTON-HOOK(options-yfinance-fallback)
+            from .options_fallback import build_options_fallback_intel
+            intel = build_options_fallback_intel()
 
         if _langalpha_data_available():
             # CN fundamentals come from LangAlpha Data (vendor: Tushare).

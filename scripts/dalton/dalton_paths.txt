@@ -346,3 +346,6 @@ web/src/pages/Settings/panels/__tests__/AppearancePanel.pageTabs.test.tsx
 # Backend drain mode (d066): shared Postgres drain state layer and ops CLI.
 src/server/database/backend_drain.py
 src/server/ops/
+# Lane 498: yfinance options fallback shared by host MarketIntelSource and sandbox options MCP (DALTON-HOOK(options-yfinance-fallback)).
+src/data_client/options_fallback.py
+src/data_client/yfinance_options.py
