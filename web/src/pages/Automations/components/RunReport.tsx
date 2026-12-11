@@ -15,6 +15,8 @@ import {
 } from '@/lib/dalton/executionDelivery';
 // DALTON-HOOK(watchlist): one-click Radar quick-add strip for vertical industry weekly run excerpts
 import { IndustryRadarQuickAdd } from '@/components/dalton/IndustryRadarQuickAdd';
+// DALTON-HOOK(execution-data-gaps): inline data-gap list in run detail
+import { ExecutionDataGapsList } from '@/components/dalton/ExecutionDataGaps';
 import type { RunView } from '../utils/status';
 import { StatusGlyph } from './StatusMark';
 import './RunReport.css';
@@ -161,6 +163,8 @@ export function RunReport({
         </ul>
       )}
       {/* DALTON-HOOK(execution-delivery-status): end of per-target delivery details */}
+      {/* DALTON-HOOK(execution-data-gaps): render inline missing data list directly in detail report */}
+      {layout === 'report' && <ExecutionDataGapsList run={run} className="mt-2" />}
       {view.noteKey && <p className="automation-run-note">{t(view.noteKey)}</p>}
       {(view.waiting || onRetry || onResume || links.length > 0 || hasThread) && (
         <div className="automation-run-actions">
