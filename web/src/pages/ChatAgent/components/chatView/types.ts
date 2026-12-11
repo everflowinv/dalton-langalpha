@@ -90,6 +90,8 @@ export interface LocationState {
    * the auto-fire send so hidden skills stay active in the thread it starts.
    */
   skills?: string[];
+  // DALTON-HOOK(composer-drafts): token for cross-page send callbacks parked in crossPageSend.ts
+  inFlightSendToken?: string;
   [key: string]: unknown;
 }
 

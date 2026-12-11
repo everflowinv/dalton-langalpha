@@ -19,6 +19,7 @@ import { usePreferences } from '@/hooks/usePreferences';
 // DALTON-HOOK(antigravity-series): gate Dalton-only turn-pick & effort rollback behavior to Dalton builds
 import { isDaltonBuild } from '@/config/brand';
 import { attachComposerModelPickSeq } from '@/lib/dalton/threadModelDalton';
+import { takeCrossPageSendRunner } from '@/lib/dalton/crossPageSend'; // DALTON-HOOK(composer-drafts)
 // DALTON-HOOK(antigravity-series): clear local thread effort on Antigravity switch without extra PATCH
 import { useAllModels } from '@/hooks/useAllModels';
 import { inspectSavedAntigravityModel } from '@/lib/antigravitySeries';
@@ -1754,11 +1755,13 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
         sharedWithWorkspace: landingShared,
       } = location.state;
       const mergedContext = mergeSkills(additionalContext, skills);
+      // DALTON-HOOK(composer-drafts): take parked cross-page send callbacks and settle on outcome
+      const runSend = takeCrossPageSendRunner(location.state.inFlightSendToken);
       // Clear navigation state to prevent re-sending on re-renders
       setKickoffSending(true);
       navigate(location.pathname, { replace: true, state: {} });
       const send = () => {
-        void Promise.resolve(handleSendMessage(initialMessage ?? '', mergedContext, attachmentMeta || null, {
+        void runSend((crossPageSend) => handleSendMessage(initialMessage ?? '', mergedContext, attachmentMeta || null, { // DALTON-HOOK(composer-drafts)
           model,
           reasoningEffort,
           fastMode,
@@ -1769,6 +1772,7 @@ function ChatView({ workspaceId, threadId, initialTaskId, onBack, workspaceName:
           sharedWithWorkspace: landingShared,
           hiddenOpener,
           threadTitle,
+          ...crossPageSend, // DALTON-HOOK(composer-drafts)
         })).finally(() => setKickoffSending(false));
       };
       // The welcome flow's hand-off is sent at once: the view is mounted by

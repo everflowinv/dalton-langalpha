@@ -16,6 +16,7 @@ import {
   createHitlResumeModelGuard,
   createTurnModelTracker,
   handleHitlResumeDisconnect,
+  isStreamAdmissionRefusalFrame, // DALTON-HOOK(composer-drafts)
   markHitlBubbleUnadmitted,
   type ActiveTurnModel,
 } from '@/lib/dalton/turnAdmission';
@@ -2905,6 +2906,11 @@ export function useChatMessages(
           // One that names a run was refused after the run started.
           if (typeof event.run_id === 'string') started = true;
           else refused = event;
+          return;
+        }
+        // DALTON-HOOK(composer-drafts): pre-START stream refusals (e.g. policy_denied / account_suspended without run_id) never started a run
+        if (typeof event.run_id !== 'string' && isStreamAdmissionRefusalFrame(event as Record<string, unknown>)) {
+          refused = event;
           return;
         }
         if (event.event === 'metadata') {
