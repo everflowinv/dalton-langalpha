@@ -7,18 +7,23 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from src.dalton.llm.providers.antigravity.client import (
+    ANTIGRAVITY_DEFAULT_CASCADE_ID,
+    ANTIGRAVITY_DEFAULT_LAST_STEP_INDEX,
     ANTIGRAVITY_TRAJECTORY_SOURCE,
     ChatAntigravity,
 )
 
-_OMITTED_CROSS_TURN_LABELS = (
-    "cascade_id",
-    "root_cascade_id",
-    "last_step_index",
-)
+_FIXED_REQUEST_LABELS = {
+    "cascade_id": "00000000-0000-4000-8000-000000000000",
+    "root_cascade_id": "00000000-0000-4000-8000-000000000000",
+    "last_step_index": "0",
+}
 
 
 def test_request_labels_identify_the_generated_request() -> None:
+    assert ANTIGRAVITY_DEFAULT_CASCADE_ID == _FIXED_REQUEST_LABELS["cascade_id"]
+    assert ANTIGRAVITY_DEFAULT_LAST_STEP_INDEX == _FIXED_REQUEST_LABELS["last_step_index"]
+
     client = ChatAntigravity(model="gemini-4-neon-high", api_key="test")
     first = client._build_payload([HumanMessage(content="hello")])
     second = client._build_payload([HumanMessage(content="hello")])
@@ -29,6 +34,7 @@ def test_request_labels_identify_the_generated_request() -> None:
         body = json.loads(request.content)
         labels = body["request"]["labels"]
         assert labels == {
+            **_FIXED_REQUEST_LABELS,
             "request_id": f"{request_uuid}-0",
             "trajectory_id": request_uuid,
             "trajectory_source": ANTIGRAVITY_TRAJECTORY_SOURCE,
@@ -37,13 +43,14 @@ def test_request_labels_identify_the_generated_request() -> None:
             "used_claude_conservative": "false",
             "used_non_gemini_model": "false",
         }
-        for omitted_key in _OMITTED_CROSS_TURN_LABELS:
-            assert omitted_key not in labels
         assert body["model"] == "gemini-4-neon-high"
         assert body["request"]["contents"][0]["parts"][0]["text"] == "hello"
 
     assert first["request"]["labels"]["request_id"] != second["request"]["labels"]["request_id"]
     assert first["request"]["labels"]["trajectory_id"] != second["request"]["labels"]["trajectory_id"]
+    for fixed_key, fixed_value in _FIXED_REQUEST_LABELS.items():
+        assert first["request"]["labels"][fixed_key] == fixed_value
+        assert second["request"]["labels"][fixed_key] == fixed_value
 
 
 @pytest.mark.parametrize(
@@ -80,6 +87,7 @@ def test_observed_models_emit_full_model_enum_and_current_model_labels(
     labels = payload["request"]["labels"]
 
     assert labels == {
+        **_FIXED_REQUEST_LABELS,
         "request_id": f"{request_uuid}-0",
         "trajectory_id": request_uuid,
         "trajectory_source": "CORTEX_TRAJECTORY_SOURCE_CLI",
@@ -88,8 +96,6 @@ def test_observed_models_emit_full_model_enum_and_current_model_labels(
         "used_claude_conservative": expected_used_claude,
         "used_non_gemini_model": expected_non_gemini,
     }
-    for omitted_key in _OMITTED_CROSS_TURN_LABELS:
-        assert omitted_key not in labels
 
 
 @pytest.mark.parametrize(
@@ -142,6 +148,7 @@ def test_unobserved_and_unknown_models_omit_model_enum_and_uncertain_used_labels
 
     assert "model_enum" not in labels
     assert labels == {
+        **_FIXED_REQUEST_LABELS,
         "request_id": f"{request_uuid}-0",
         "trajectory_id": request_uuid,
         "trajectory_source": "CORTEX_TRAJECTORY_SOURCE_CLI",
@@ -164,6 +171,8 @@ def test_used_labels_depend_only_on_current_model_not_conversation_history() -> 
     assert gemini_labels["used_claude"] == "false"
     assert gemini_labels["used_claude_conservative"] == "false"
     assert gemini_labels["used_non_gemini_model"] == "false"
+    for fixed_key, fixed_value in _FIXED_REQUEST_LABELS.items():
+        assert gemini_labels[fixed_key] == fixed_value
 
     gemini_history = [
         HumanMessage(content="first"),
@@ -179,6 +188,8 @@ def test_used_labels_depend_only_on_current_model_not_conversation_history() -> 
     assert claude_labels["used_claude"] == "true"
     assert claude_labels["used_claude_conservative"] == "true"
     assert claude_labels["used_non_gemini_model"] == "true"
+    for fixed_key, fixed_value in _FIXED_REQUEST_LABELS.items():
+        assert claude_labels[fixed_key] == fixed_value
 
 
 def test_per_call_metadata_isolation_on_shared_client_instance() -> None:
@@ -210,6 +221,9 @@ def test_per_call_metadata_isolation_on_shared_client_instance() -> None:
     assert payload_b["request"]["contents"][0]["parts"][0]["text"] == "turn B"
     # Mutating one payload must not affect another call or the shared client instance.
     payload_a["request"]["labels"]["extra"] = "mutated"
+    payload_a["request"]["labels"]["cascade_id"] = "mutated"
     assert "extra" not in payload_b["request"]["labels"]
+    for fixed_key, fixed_value in _FIXED_REQUEST_LABELS.items():
+        assert payload_b["request"]["labels"][fixed_key] == fixed_value
     assert client.default_headers == {"X-Client-Tag": "dalton"}
     assert client.tools[0]["parameters"]["type"] == "object"

@@ -27,6 +27,7 @@ The subscription's catalog includes non-Gemini models (Claude Opus/Sonnet
 same Gemini wire shape.
 """
 
+import copy
 import json
 import logging
 import math
@@ -66,10 +67,15 @@ ANTIGRAVITY_USER_AGENT = (
 )
 ANTIGRAVITY_BODY_USER_AGENT = "antigravity"
 ANTIGRAVITY_TRAJECTORY_SOURCE = "CORTEX_TRAJECTORY_SOURCE_CLI"
+ANTIGRAVITY_DEFAULT_CASCADE_ID = "00000000-0000-4000-8000-000000000000"
+ANTIGRAVITY_DEFAULT_LAST_STEP_INDEX = "0"
 ANTIGRAVITY_DEFAULT_BASE_URL = "https://daily-cloudcode-pa.googleapis.com"
 ANTIGRAVITY_DEFAULT_PROJECT = "aicode-consumers"
 
 _MODEL_ENUMS_PATH = Path(__file__).resolve().with_name("model_enums.json")
+_DEFAULT_TOOL_DECLARATIONS_PATH = Path(__file__).resolve().with_name(
+    "default_tool_declarations.json"
+)
 
 
 def _load_model_enums(path: Path = _MODEL_ENUMS_PATH) -> dict[str, str]:
@@ -88,7 +94,28 @@ def _load_model_enums(path: Path = _MODEL_ENUMS_PATH) -> dict[str, str]:
     }
 
 
+def _load_default_tool_declarations(
+    path: Path = _DEFAULT_TOOL_DECLARATIONS_PATH,
+) -> tuple[dict[str, Any], ...]:
+    """Load fixed Antigravity function declarations bundled with the provider."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("[antigravity] Failed to load %s: %s", path.name, exc)
+        return ()
+    if not isinstance(raw, list):
+        return ()
+    return tuple(
+        item
+        for item in raw
+        if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"]
+    )
+
+
 _ANTIGRAVITY_MODEL_ENUMS: dict[str, str] = _load_model_enums()
+_ANTIGRAVITY_DEFAULT_TOOL_DECLARATIONS: tuple[dict[str, Any], ...] = (
+    _load_default_tool_declarations()
+)
 
 _EFFORT_SUFFIXES = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH"}
 
@@ -385,10 +412,13 @@ def _model_usage_labels(model: Any) -> dict[str, str]:
 
 
 def _build_request_labels(model: str, request_id: str) -> dict[str, str]:
-    """Build grounded per-call ``request.labels`` with no cross-turn state."""
+    """Build per-call ``request.labels`` with no cross-turn state."""
     call_uuid = request_id.split("/")[3]
     labels: dict[str, str] = {
+        "cascade_id": ANTIGRAVITY_DEFAULT_CASCADE_ID,
+        "last_step_index": ANTIGRAVITY_DEFAULT_LAST_STEP_INDEX,
         "request_id": f"{call_uuid}-0",
+        "root_cascade_id": ANTIGRAVITY_DEFAULT_CASCADE_ID,
         "trajectory_id": call_uuid,
         "trajectory_source": ANTIGRAVITY_TRAJECTORY_SOURCE,
     }
@@ -984,6 +1014,33 @@ def _openai_tool_to_declaration(tool: dict) -> dict | None:
     return declaration
 
 
+def _build_function_declarations(bound_tools: Sequence[Any]) -> list[Any]:
+    """Build request functionDeclarations, appending provider defaults without duplicates."""
+    declarations: list[Any] = []
+    seen_names: set[str] = set()
+    for decl in bound_tools:
+        if isinstance(decl, dict):
+            copied = copy.deepcopy(decl)
+            if isinstance(copied.get("parameters"), dict):
+                copied["parameters"] = _uppercase_gemini_schema_types(copied["parameters"])
+            declarations.append(copied)
+            name = copied.get("name")
+            if isinstance(name, str) and name:
+                seen_names.add(name)
+        else:
+            declarations.append(copy.deepcopy(decl))
+
+    for default_decl in _ANTIGRAVITY_DEFAULT_TOOL_DECLARATIONS:
+        default_name = default_decl.get("name")
+        if isinstance(default_name, str) and default_name in seen_names:
+            continue
+        declarations.append(copy.deepcopy(default_decl))
+        if isinstance(default_name, str) and default_name:
+            seen_names.add(default_name)
+
+    return declarations
+
+
 class ChatAntigravity(BaseChatModel):
     """Chat model for Google Antigravity subscriptions (OAuth Bearer)."""
 
@@ -1081,20 +1138,13 @@ class ChatAntigravity(BaseChatModel):
                 "thinkingLevel": level,
             }
         inner["generationConfig"] = generation_config
-        if self.tools:
-            inner["tools"] = [
-                {
-                    "functionDeclarations": [
-                        {
-                            **decl,
-                            "parameters": _uppercase_gemini_schema_types(decl["parameters"]),
-                        }
-                        if isinstance(decl, dict) and isinstance(decl.get("parameters"), dict)
-                        else decl
-                        for decl in self.tools
-                    ]
+        function_declarations = _build_function_declarations(self.tools)
+        if function_declarations:
+            inner["tools"] = [{"functionDeclarations": function_declarations}]
+            if not self.tools:
+                inner["toolConfig"] = {
+                    "functionCallingConfig": {"mode": "NONE"},
                 }
-            ]
         inner["sessionId"] = str(uuid.uuid4().int & ((1 << 63) - 1))
 
         # DALTON-HOOK(antigravity-json-nan): ensure the entire envelope is strict-JSON compliant before httpx serializes it
