@@ -47,3 +47,7 @@
     - 高频跟踪数据已反映最新经营变化，一致预期仍停留在旧口径或调整前的预期；
   - 暂时无法完全验证 → 写明最可能的分歧来源，以及哪个假设变化多少能够解释该差距。
 - 「差异说明」列登记的理由由 `model_consensus.py diff` 写进 `consensus-diff.json`；其他技能通过 `model_status.py` 读到同一句理由，日常报告直接引用。
+
+## 4. 跨模型对账
+
+跨模型对账的做法和命令见 `.agents/skills/dalton-model/SKILL.md`「对账模型」小节。
