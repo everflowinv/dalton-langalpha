@@ -31,7 +31,7 @@ EXPECTED_SOURCES = ("sec", "research_all", "x", "web_news", "price")
 SOURCE_ZH = {
     "sec": "美股公告（dalton_sec）",
     "research_all": "内部研报与纪要（dalton_research_all）",
-    "x": "X 动态（x_api / x_search）",
+    "x": "X 动态（x-timeline / x_search）",
     "web_news": "公开新闻（WebSearch）",
     "price": "行情异动与财报日历",
 }
@@ -260,7 +260,16 @@ def cmd_plan(args: argparse.Namespace) -> dict[str, Any]:
         "queries": {
             "sec": {"plugin": "dalton_sec", "tool": "dalton_sec.list_filings", "forms": "8-K,6-K,10-Q,10-K,20-F", "limit": 10, "start_date": start_date, "end_date": report_date, "tickers": sec_tickers},
             "research_all": {"plugin": "dalton_research_all", "tool": "dalton_research_all.search", "read_tool": "dalton_research_all.read", "start": start_date, "end": report_date, "limit": 20, "queries": ["AI supply chain CoWoS HBM4 packaging capacity", "hyperscaler AI capex data center buildout GPU allocation", "AI optical transceiver 1.6T CPO switch networking", "AI server PCB substrate ABF power cooling", "semicap WFE EUV lithography foundry expansion"]},
-            "x": {"primary": {"plugin": "alternative_data", "tool": "x_api.search_posts", "start_time": start_utc, "end_time": end_utc}, "fallback": {"tool": "x_search", "from_date": start_date, "to_date": report_date}, "queries": ["(CoWoS OR HBM3e OR HBM4 OR GB200 OR GB300 OR Rubin) (capacity OR yield OR delay OR order)", f"({' OR '.join(us_p0[:10])}) (capex OR supply OR guidance OR shipment)", f"({' OR '.join(hsc_tickers)}) AI capex data center MW"]},
+            "x": {
+                "primary": {
+                    "since": start_date,
+                    # X search `until:` is exclusive of that UTC calendar day; `ingest` filters exact `window` bounds when `published_at` is present.
+                    "until": (report_day + timedelta(days=1)).isoformat(),
+                    "count": 50,
+                },
+                "supplement": {"tool": "x_search", "from_date": start_date, "to_date": report_date},
+                "queries": ["(CoWoS OR HBM3e OR HBM4 OR GB200 OR GB300 OR Rubin) (capacity OR yield OR delay OR order)", f"({' OR '.join(us_p0[:10])}) (capex OR supply OR guidance OR shipment)", f"({' OR '.join(hsc_tickers)}) AI capex data center MW"],
+            },
             "web_news": {"tool": "WebSearch", "search_type": "news", "start_date": start_date, "end_date": report_date, "queries": ["AI supply chain semiconductor CoWoS HBM capacity expansion OR cut", "hyperscaler AI data center capex power cooling announcement", f"{' '.join(us_p0[:6])} AI chip supply guidance", "AI optical transceiver 1.6T PCB substrate server ODM order"]},
             "price": {"tool": "yf_price.get_multiple_stocks_history", "history_period": PRICE_ANOMALY_GATE["history_period"], "history_start_date": (report_day - timedelta(days=150)).isoformat(), "end_date": report_date, "tickers": price_tickers, "earnings_calendar": {"tool": "yf_market.get_earnings_calendar", "start": report_date, "end": (report_day + timedelta(days=7)).isoformat()}, "anomaly_gate": dict(PRICE_ANOMALY_GATE)},
         },

@@ -106,11 +106,14 @@ def test_plan_derives_queries_from_universe_and_uses_serper_and_x_bounds(tmp_pat
         assert ticker in q["price"]["tickers"]
         assert ticker in q["x"]["queries"][2]
 
-    # X primary uses ISO start_time/end_time; fallback uses from_date/to_date.
-    assert q["x"]["primary"]["tool"] == "x_api.search_posts"
-    assert q["x"]["primary"]["start_time"] == "2026-12-09T13:50:00Z"
-    assert q["x"]["primary"]["end_time"] == "2026-12-10T13:50:00Z"
-    assert q["x"]["fallback"] == {"tool": "x_search", "from_date": "2026-12-09", "to_date": "2026-12-10"}
+    # X primary carries only search parameters (no hardcoded connector tool or duplicate UTC bounds).
+    assert q["x"]["primary"] == {
+        "since": "2026-12-09",
+        "until": "2026-12-11",
+        "count": 50,
+    }
+    assert "fallback" not in q["x"]
+    assert q["x"]["supplement"] == {"tool": "x_search", "from_date": "2026-12-09", "to_date": "2026-12-10"}
 
     # WebSearch uses Serper search_type="news" and omits ignored `topic`.
     assert q["web_news"]["search_type"] == "news"
@@ -216,7 +219,7 @@ def test_ingest_rejects_company_name_placeholder_link_and_succeeds_after_fix(tmp
 
 def test_ingest_rejects_placeholder_link_in_source_gap_reason(tmp_path: Path) -> None:
     inp = tmp_path / "gap_link.json"
-    status = {"x": {"status": "partial", "scanned": 3, "failed_subsources": [{"name": "x_api", "reason": "限流 [详情](https://example.com/bad)"}]}}
+    status = {"x": {"status": "partial", "scanned": 3, "failed_subsources": [{"name": "x-timeline", "reason": "限流 [详情](https://example.com/bad)"}]}}
     inp.write_text(json.dumps({"report_date": "2026-12-10", "events": [], "source_status": status}, ensure_ascii=False), encoding="utf-8")
     code, res = _run_cli(["ingest", "--workspace-dir", str(tmp_path), "--json", "--date", "2026-12-10", "--input", "gap_link.json"])
     assert code == 1 and res["code"] == "validation_failed"
@@ -383,7 +386,7 @@ def test_ingest_partial_scanned_and_missed_trading_day_streak(tmp_path: Path) ->
                             "scanned": 12,
                             "failed_subsources": [{"source": "alphaengine", "reason": "超时"}],
                         },
-                        "x": {"ok": False, "status": "disabled", "scanned": 0, "reason": "未配置令牌"},
+                        "x": {"ok": False, "status": "disabled", "scanned": 0, "reason": "社区数据源未开启"},
                     },
                     "events": [],
                 }
@@ -474,6 +477,8 @@ def test_render_and_check_material_day_with_partial_gaps_and_earnings(tmp_path: 
     assert "## 即将公布财报" in md_text and "2026-12-11：博通（AVGO）（AMC）" in md_text
     assert "🟡 **alphaengine**：请求超时" in md_text
     assert "扫描 14 条" in md_text
+    assert "X 动态（x-timeline / x_search）" in md_text
+    assert "x_api" not in md_text
 
     # Literal "（平静日）" in summary must NOT fool check into treating this as a quiet day.
     code_c, res_c = _run_cli(["check", "--workspace-dir", str(tmp_path), "--json", "--date", "2026-12-10"])
@@ -581,6 +586,19 @@ def test_skill_files_universe_cron_spec_and_no_recipients() -> None:
     assert "report_profile" not in auto
     assert "report_run_id" not in auto
     assert any("report_profiles" in note and "report_run_id" in note for note in cron["notes"])
+
+    skill_text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+    assert "x_api" not in skill_text
+    assert "X_BEARER_TOKEN" not in skill_text
+    assert 'operation="search"' in skill_text
+    assert 'operation="tweet"' in skill_text
+    assert "count=COUNT" in skill_text
+    assert "count=50" not in skill_text
+    assert "has_more" in skill_text and "truncated" in skill_text and "oldest_returned_at" in skill_text
+    assert "X 时间线检索可能未取全" in skill_text
+    assert "summary_excerpt" in skill_text and "唯一来源" in skill_text
+    assert "DALTON_CAP:community_sources" in skill_text
+    assert "DALTON_CAP:batch4_connectors" in skill_text
 
     for path in SKILL_ROOT.rglob("*"):
         if path.is_file() and path.suffix in {".md", ".yaml", ".yml", ".json"}:
