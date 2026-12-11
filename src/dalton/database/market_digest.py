@@ -8,6 +8,9 @@ check delivery preferences and does not write.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from decimal import Decimal
+import math
 import re
 from typing import Any
 
@@ -49,6 +52,25 @@ def _deny(code: str) -> dict[str, Any]:
     }
 
 
+def _within_completed_grace_window(
+    row: Mapping[str, Any] | None,
+    *,
+    grace_seconds: float,
+) -> bool:
+    """Allow a bounded post-completion grace window using DB-computed ``completed_age_seconds``."""
+    if row is None or grace_seconds <= 0:
+        return False
+    if str(row.get("status") or "").strip().lower() != "completed":
+        return False
+    age_raw = row.get("completed_age_seconds")
+    if isinstance(age_raw, bool) or not isinstance(age_raw, (int, float, Decimal)):
+        return False
+    age = float(age_raw)
+    if not math.isfinite(age):
+        return False
+    return age <= float(grace_seconds)
+
+
 async def authorize_market_digest_execution(
     *,
     user_id: str,
@@ -58,9 +80,10 @@ async def authorize_market_digest_execution(
     automation_id: str,
     execution_id: str,
     period: str,
+    completed_grace_seconds: float = 0.0,
     conn: Any = None,
 ) -> dict[str, Any]:
-    """Return ``ok`` only for this running market-digest execution.
+    """Return ``ok`` only for this running market-digest execution (or within ``completed_grace_seconds`` when opted in).
 
     Malformed ids are refused before any UUID cast. The transaction ends
     before this function returns.
@@ -90,6 +113,15 @@ async def authorize_market_digest_execution(
                     for_update=False,
                 )
                 code = check_execution_identity(row, identity)
+                if (
+                    code == "execution_not_running"
+                    and completed_grace_seconds > 0
+                    and _within_completed_grace_window(
+                        row,
+                        grace_seconds=completed_grace_seconds,
+                    )
+                ):
+                    code = None
                 if code:
                     return _deny(code)
                 assert row is not None

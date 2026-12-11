@@ -1846,3 +1846,424 @@ async def test_shadow_failure_during_prepare_never_breaks_formal_gmail_response(
     assert res["preparation_status"] == "ready"
     assert posted_paths == ["/internal/market-digest/prepare", "/internal/market-digest/shadow-compare"]
 
+
+# ---------------------------------------------------------------------------
+# Lane 532: host shadow timeout ceiling + shadow-only post-completion grace
+# ---------------------------------------------------------------------------
+
+
+def test_host_shadow_subprocess_timeout_stays_below_backend_http_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host shadow scan timeout is capped below backend _SHADOW_HTTP_TIMEOUT_S (600s)
+    so prepare cannot time out and detach a host shadow subprocess past completion."""
+    from src.dalton.tools import market_digest_tools as md_tools
+
+    mdi = _load_module("test_mdi_l532_timeout", SCRIPTS_DIR / "market_digest_inputs.py")
+    monkeypatch.setenv("MARKET_DIGEST_SHADOW_SCAN_TIMEOUT_SECONDS", "900")
+    scan_s = mdi._resolve_shadow_scan_timeout_seconds(None)
+    subproc_s = mdi._shadow_subprocess_timeout_seconds(None)
+    assert scan_s == mdi.MAX_SHADOW_SCAN_TIMEOUT_SECONDS == 540.0
+    assert subproc_s == 555.0
+    assert subproc_s < md_tools._SHADOW_HTTP_TIMEOUT_S
+
+    monkeypatch.delenv("MARKET_DIGEST_SHADOW_SCAN_TIMEOUT_SECONDS", raising=False)
+    skill_dir = tmp_path / "skill"
+    (skill_dir / "scripts").mkdir(parents=True)
+    (skill_dir / "scripts" / "market_digest_cli.py").write_text("# stub\n", encoding="utf-8")
+    (skill_dir / "config.json").write_text(
+        json.dumps({"feishu_mail": {"shadow_scan_timeout_seconds": 1200}}),
+        encoding="utf-8",
+    )
+    tmtb_script = tmp_path / "tmtb.py"
+    tmtb_script.write_text("# stub\n", encoding="utf-8")
+    cfg = mdi.PrepareConfig(
+        state_root=tmp_path / "state",
+        skill_dir=skill_dir,
+        tmtb_script=tmtb_script,
+        python_executable=Path(sys.executable),
+        repo_root=REPO_ROOT,
+    )
+    assert mdi._resolve_shadow_scan_timeout_seconds(cfg) == 540.0
+    assert mdi._shadow_subprocess_timeout_seconds(cfg, scan_timeout_seconds=1200.0) == 555.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shadow_backend", ["shadow_compare_user_only", "shadow_compare"])
+async def test_shadow_mail_token_exchange_before_and_within_post_completion_grace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shadow_backend: str,
+) -> None:
+    """Shadow-only personal-mailbox read-only mail-token exchange succeeds while running AND
+    within 10 minutes of DB-clock execution completion (e.g. +41s), then fails closed past
+    10 minutes or when the execution did not complete."""
+    import asyncio
+    import time
+    import uuid
+    from collections.abc import Mapping
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import httpx
+    from fastapi import FastAPI
+
+    from src.dalton.app import market_digest_mail_router as md_mail_router
+    from src.dalton.database import automation_reports as reports_db
+    from src.dalton.database import market_digest as md_db
+    from src.dalton.integrations import market_digest_mail as md_mail
+
+    # DB clock drives the grace window in SQL (no worker time.time() comparison)
+    assert "NOW() - completed_at" in reports_db._LOCK_EXECUTION_FOR_SHARE_SQL
+    assert "NOW() - completed_at" in reports_db._LOCK_EXECUTION_FOR_UPDATE_SQL
+
+    monkeypatch.delenv("DALTON_RESEARCH_ADMIN_TOKEN", raising=False)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "adm-532-secret")
+    monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", shadow_backend)
+    monkeypatch.setenv("DALTON_FEISHU_PUBLIC_MAILBOX_ID", "pub@everflow.test")
+    owner_id = str(uuid.uuid4())
+    exec_id = str(uuid.uuid4())
+    monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
+
+    now_ts = int(time.time())
+    ident = _lane513_identity(owner_id, exec_id)
+    bundle = _lane513_signed_bundle(
+        md_mail, identity=ident, backend=shadow_backend, period="PM", now_ts=now_ts
+    )
+    exec_row = _lane513_execution_row(ident, period="PM", status="running")
+    exec_row["completed_age_seconds"] = None
+
+    async def _load_exec_row(cur: Any, execution_id: str, *, for_update: bool) -> dict[str, Any] | None:
+        _ = (cur, for_update)
+        if execution_id != exec_id:
+            return None
+        return dict(exec_row)
+
+    async def _verify_epoch(**_kwargs: Any) -> Any:
+        return SimpleNamespace(auth_epoch=1, provider_account_id="ou_owner_513", token_generation=1)
+
+    fresh_token = SimpleNamespace(
+        access_token="user-tok-refreshed-532",
+        expires_at=datetime.fromtimestamp(now_ts + 7200, tz=UTC),
+        auth_epoch=1,
+        token_generation=2,
+        provider_account_id="ou_owner_513",
+    )
+
+    app = FastAPI()
+    app.include_router(md_mail_router.router)
+    transport = httpx.ASGITransport(app=app)
+    loop = asyncio.get_running_loop()
+
+    async def _call_mail_token_route(
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: Mapping[str, Any] | None,
+    ) -> tuple[int, dict[str, Any]]:
+        async with httpx.AsyncClient(transport=transport, base_url="http://backend.local") as client:
+            resp = await client.request(
+                method,
+                url,
+                headers=dict(headers),
+                json=dict(body) if body is not None else None,
+            )
+            return resp.status_code, resp.json()
+
+    def _proxy_http_json(
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        body: Mapping[str, Any] | None = None,
+        timeout: float = 25.0,
+    ) -> tuple[int, dict[str, Any]]:
+        _ = timeout
+        fut = asyncio.run_coroutine_threadsafe(
+            _call_mail_token_route(method, url, headers, body),
+            loop,
+        )
+        return fut.result(timeout=5.0)
+
+    proxy_mod = _load_module(f"test_uds_proxy_l532_{shadow_backend}", SCRIPTS_DIR / "feishu_mail_uds_proxy.py")
+    fmi = _load_module(f"test_fmi_l532_{shadow_backend}", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _setup_cli(tmp_path, monkeypatch, f"test_cli_l532_{shadow_backend}")
+    http_json = create_autospec(proxy_mod._default_http_json, side_effect=_proxy_http_json)
+    proxy_srv = proxy_mod.FeishuMailReadOnlyUdsProxy(
+        bundle,
+        execution_id=exec_id,
+        backend_base_url="http://backend.local",
+        admin_token="adm-532-secret",
+        http_json_fn=http_json,
+        clock_fn=create_autospec(time.time, return_value=float(now_ts)),
+    )
+
+    with (
+        patch("src.dalton.capabilities.has_capability", autospec=True, return_value=True),
+        patch.object(
+            md_db,
+            "get_db_connection",
+            create_autospec(md_db.get_db_connection, side_effect=_lane513_fake_db_connection()),
+        ),
+        patch.object(
+            md_db,
+            "lock_report_execution",
+            create_autospec(md_db.lock_report_execution, side_effect=_load_exec_row),
+        ),
+        patch.object(
+            md_mail,
+            "verify_bound_feishu_mail_epoch",
+            create_autospec(md_mail.verify_bound_feishu_mail_epoch, side_effect=_verify_epoch),
+        ),
+        patch.object(
+            md_mail,
+            "ensure_fresh_access_token",
+            create_autospec(md_mail.ensure_fresh_access_token, return_value=fresh_token),
+        ),
+        patch.object(
+            md_mail.integrations_db,
+            "is_integration_epoch_revoked",
+            create_autospec(md_mail.integrations_db.is_integration_epoch_revoked, return_value=False),
+        ),
+    ):
+        # 1. Before execution finishes (running) -> succeeds
+        running_resp = await md_mail.exchange_market_digest_mail_token(
+            mail_exchange_handle=bundle["mail_exchange_handle"],
+            check_only=True,
+            seen_auth_epoch=1,
+            now_ts=float(now_ts),
+        )
+        assert running_resp["ok"] is True
+        assert running_resp["epoch_valid"] is True
+
+        # 2. 41s after execution completed (DB clock) -> personal read-only check_epoch + refresh succeed
+        exec_row["status"] = "completed"
+        exec_row["completed_age_seconds"] = 41.0
+        grace_check = await md_mail.exchange_market_digest_mail_token(
+            mail_exchange_handle=bundle["mail_exchange_handle"],
+            check_only=True,
+            seen_auth_epoch=1,
+            now_ts=float(now_ts),
+        )
+        assert grace_check["ok"] is True
+        assert grace_check["epoch_valid"] is True
+
+        grace_refresh = await md_mail.exchange_market_digest_mail_token(
+            mail_exchange_handle=bundle["mail_exchange_handle"],
+            refresh_user=True,
+            seen_auth_epoch=1,
+            seen_token_generation=1,
+            now_ts=float(now_ts),
+        )
+        assert grace_refresh["ok"] is True
+        assert grace_refresh["user_mailbox"]["access_token"] == "user-tok-refreshed-532"
+
+        # Proxy check_epoch through FastAPI route also succeeds +41s after completion
+        proxy_resp = await asyncio.to_thread(
+            proxy_srv.handle_request,
+            {"session_secret": proxy_srv.session_secret, "action": "check_epoch"},
+        )
+        assert proxy_resp == {"ok": True, "status": 200, "epoch_valid": True}
+
+        # Formal authorize_market_digest_execution (default grace=0) STILL rejects completed!
+        formal_auth = await md_db.authorize_market_digest_execution(
+            user_id=ident["user_id"],
+            workspace_id=ident["workspace_id"],
+            thread_id=ident["thread_id"],
+            run_id=ident["run_id"],
+            automation_id=ident["turn_origin_automation_id"],
+            execution_id=exec_id,
+            period="PM",
+        )
+        assert formal_auth["ok"] is False
+        assert formal_auth["code"] == "execution_not_running"
+
+        # 3. Past 10-minute grace window (+601s) -> shadow exchange rejects with 403 execution_not_running
+        exec_row["completed_age_seconds"] = 601.0
+        with pytest.raises(md_mail.MailExchangeError) as exc_expired:
+            await md_mail.exchange_market_digest_mail_token(
+                mail_exchange_handle=bundle["mail_exchange_handle"],
+                check_only=True,
+                seen_auth_epoch=1,
+                now_ts=float(now_ts),
+            )
+        assert exc_expired.value.code == "execution_not_running"
+        assert exc_expired.value.status_code == 403
+
+        # 4. Failed execution within 10 minutes -> STILL rejects with 403 execution_not_running
+        exec_row["status"] = "failed"
+        exec_row["completed_age_seconds"] = 41.0
+        with pytest.raises(md_mail.MailExchangeError) as exc_failed:
+            await md_mail.exchange_market_digest_mail_token(
+                mail_exchange_handle=bundle["mail_exchange_handle"],
+                check_only=True,
+                seen_auth_epoch=1,
+                now_ts=float(now_ts),
+            )
+        assert exc_failed.value.code == "execution_not_running"
+        assert exc_failed.value.status_code == 403
+
+    # End-to-end shadow finalize sees all_green=True when proxy check_epoch succeeds within grace
+    msg_ts = int((datetime.fromtimestamp(now_ts, tz=UTC) - timedelta(minutes=2)).timestamp() * 1000)
+    cli_proxy = _scan_proxy(fmi, msg_ts)
+    cli_proxy.check_epoch.return_value = proxy_resp
+    summary = cli._finalize_shadow_compare_after_gmail(
+        fmi=fmi,
+        proxy=cli_proxy,
+        shadow_source="user_only",
+        ingest_backend="shadow_compare_user_only",
+        shadow_failure_reason=None,
+        config=_CFG,
+        date_str="2026-12-11",
+        period="PM",
+        prod_compare_items=_prod_items(fmi, msg_ts),
+        prod_coverage=_good_cov(),
+        execution_id=exec_id,
+    )
+    assert summary["all_green"] is True
+    assert summary.get("shadow_error") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh_user", [False, True])
+async def test_shadow_grace_rejects_app_level_tenant_token_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    refresh_user: bool,
+) -> None:
+    """Post-completion grace is strictly limited to personal-mailbox read-only tokens:
+    any request asking for app-level tenant_access_token (refresh_tenant=True) still requires
+    the execution to be running and is rejected with 403 execution_not_running after completion."""
+    import time
+    import uuid
+    from unittest.mock import patch
+
+    from src.dalton.database import market_digest as md_db
+    from src.dalton.integrations import feishu_mail as feishu_mail_mod
+    from src.dalton.integrations import market_digest_mail as md_mail
+
+    monkeypatch.delenv("DALTON_RESEARCH_ADMIN_TOKEN", raising=False)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "adm-532-secret")
+    monkeypatch.setenv("DALTON_FEISHU_PUBLIC_MAILBOX_ID", "pub@everflow.test")
+    owner_id = str(uuid.uuid4())
+    exec_id = str(uuid.uuid4())
+    monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
+
+    now_ts = int(time.time())
+    ident = _lane513_identity(owner_id, exec_id)
+    bundle = _lane513_signed_bundle(
+        md_mail, identity=ident, backend="shadow_compare", period="PM", now_ts=now_ts
+    )
+    exec_row = _lane513_execution_row(ident, period="PM", status="completed")
+    exec_row["completed_age_seconds"] = 41.0
+
+    async def _load_exec_row(cur: Any, execution_id: str, *, for_update: bool) -> dict[str, Any] | None:
+        _ = (cur, for_update)
+        return dict(exec_row) if execution_id == exec_id else None
+
+    pub_client = create_autospec(feishu_mail_mod.FeishuPublicMailboxClientProtocol, instance=True)
+    pub_client.mailbox_id = "pub@everflow.test"
+
+    with (
+        patch.object(
+            md_db,
+            "get_db_connection",
+            create_autospec(md_db.get_db_connection, side_effect=_lane513_fake_db_connection()),
+        ),
+        patch.object(
+            md_db,
+            "lock_report_execution",
+            create_autospec(md_db.lock_report_execution, side_effect=_load_exec_row),
+        ),
+    ):
+        with pytest.raises(md_mail.MailExchangeError) as exc_info:
+            await md_mail.exchange_market_digest_mail_token(
+                mail_exchange_handle=bundle["mail_exchange_handle"],
+                refresh_user=refresh_user,
+                refresh_tenant=True,
+                seen_auth_epoch=1,
+                seen_token_generation=1,
+                public_client=pub_client,
+                now_ts=float(now_ts),
+            )
+    assert exc_info.value.code == "execution_not_running"
+    assert exc_info.value.status_code == 403
+    assert pub_client.get_tenant_access_token.await_count == 0
+
+
+def test_shadow_only_backend_predicate_has_single_source_of_truth() -> None:
+    """Both market_digest_tools and market_digest_mail share is_shadow_only_ingest_backend
+    derived from MAIL_INGEST_BACKEND_SPECS (no duplicate hardcoded backend set)."""
+    from src.dalton.integrations import market_digest_mail as md_mail
+    from src.dalton.tools import market_digest_tools as md_tools
+
+    assert not hasattr(md_tools, "_GMAIL_PROD_SHADOW_BACKENDS")
+    assert md_tools.is_shadow_only_ingest_backend is md_mail.is_shadow_only_ingest_backend
+    assert md_mail.is_shadow_only_ingest_backend("shadow_compare") is True
+    assert md_mail.is_shadow_only_ingest_backend("shadow_compare_user_only") is True
+    assert md_mail.is_shadow_only_ingest_backend("feishu_user_prod_plus_public_shadow") is False
+    assert md_mail.is_shadow_only_ingest_backend("feishu_user_only") is False
+    assert md_mail.is_shadow_only_ingest_backend("feishu_mail") is False
+    assert md_mail.is_shadow_only_ingest_backend("legacy_gws") is False
+    assert md_mail.is_shadow_only_ingest_backend("legacy_gws_plus_feishu_public") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "formal_backend",
+    ["feishu_user_only", "feishu_mail", "feishu_user_prod_plus_public_shadow"],
+)
+async def test_formal_mail_token_exchange_still_requires_running_even_within_grace(
+    monkeypatch: pytest.MonkeyPatch,
+    formal_backend: str,
+) -> None:
+    """Formal Feishu production modes (including hybrid feishu_user_prod_plus_public_shadow)
+    never receive the shadow-only post-completion grace window and reject completed executions."""
+    import time
+    import uuid
+    from unittest.mock import patch
+
+    from src.dalton.database import market_digest as md_db
+    from src.dalton.integrations import market_digest_mail as md_mail
+
+    monkeypatch.delenv("DALTON_RESEARCH_ADMIN_TOKEN", raising=False)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "adm-532-secret")
+    monkeypatch.setenv("DALTON_FEISHU_PUBLIC_MAILBOX_ID", "pub@everflow.test")
+    owner_id = str(uuid.uuid4())
+    exec_id = str(uuid.uuid4())
+    monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
+
+    now_ts = int(time.time())
+    ident = _lane513_identity(owner_id, exec_id)
+    bundle = _lane513_signed_bundle(
+        md_mail, identity=ident, backend=formal_backend, period="PM", now_ts=now_ts
+    )
+    exec_row = _lane513_execution_row(ident, period="PM", status="completed")
+    exec_row["completed_age_seconds"] = 10.0
+
+    async def _load_exec_row(cur: Any, execution_id: str, *, for_update: bool) -> dict[str, Any] | None:
+        _ = (cur, for_update)
+        return dict(exec_row) if execution_id == exec_id else None
+
+    with (
+        patch.object(
+            md_db,
+            "get_db_connection",
+            create_autospec(md_db.get_db_connection, side_effect=_lane513_fake_db_connection()),
+        ),
+        patch.object(
+            md_db,
+            "lock_report_execution",
+            create_autospec(md_db.lock_report_execution, side_effect=_load_exec_row),
+        ),
+    ):
+        with pytest.raises(md_mail.MailExchangeError) as exc_info:
+            await md_mail.exchange_market_digest_mail_token(
+                mail_exchange_handle=bundle["mail_exchange_handle"],
+                check_only=True,
+                seen_auth_epoch=1,
+                now_ts=float(now_ts),
+            )
+    assert exc_info.value.code == "execution_not_running"
+    assert exc_info.value.status_code == 403
+
+

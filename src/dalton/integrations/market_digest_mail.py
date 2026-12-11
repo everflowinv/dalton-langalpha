@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 _HKDF_INFO = b"dalton-md-mail-exchange-v1"
 _HANDLE_TTL_SECONDS = 7500
 _MIN_TOKEN_REMAINING_SECONDS = 1800
+_SHADOW_POST_COMPLETION_GRACE_SECONDS = 600.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +109,16 @@ MAIL_INGEST_BACKEND_SPECS: Mapping[str, MailIngestModeSpec] = {
         shadow_source=None,
     ),
 }
+
+
+def is_shadow_only_ingest_backend(ingest_backend: str | None) -> bool:
+    """Return True iff ``ingest_backend`` uses Gmail for production and Feishu strictly for shadow."""
+    spec = MAIL_INGEST_BACKEND_SPECS.get(str(ingest_backend or "").strip())
+    return (
+        spec is not None
+        and spec.run_mode == "shadow"
+        and spec.production_source == "legacy_gws"
+    )
 
 
 class MailExchangeError(RuntimeError):
@@ -505,6 +516,14 @@ async def exchange_market_digest_mail_token(
     bound_epoch = int(claims["bound_auth_epoch"])
 
     # Step 2: real-time check that the 6-tuple execution is still running
+    # (shadow-only personal-mailbox read-only reconciliation handles get a 10-minute
+    # post-completion grace window; app-level tenant tokens and all formal Feishu
+    # production handles remain strictly running-only).
+    allow_shadow_grace = (
+        str(claims.get("run_mode") or "").strip() == "shadow"
+        and is_shadow_only_ingest_backend(claims.get("ingest_backend"))
+        and not refresh_tenant
+    )
     authorized = await authorize_market_digest_execution(
         user_id=user_id,
         workspace_id=str(claims["workspace_id"]),
@@ -513,6 +532,9 @@ async def exchange_market_digest_mail_token(
         automation_id=str(claims["automation_id"]),
         execution_id=str(claims["execution_id"]),
         period=str(claims["period"]),
+        completed_grace_seconds=(
+            _SHADOW_POST_COMPLETION_GRACE_SECONDS if allow_shadow_grace else 0.0
+        ),
     )
     if not isinstance(authorized, Mapping) or authorized.get("ok") is not True:
         code = (

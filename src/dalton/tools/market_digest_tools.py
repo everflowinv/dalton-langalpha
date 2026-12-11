@@ -24,6 +24,7 @@ from src.dalton.integrations.market_digest_mail import (
     MailExchangeError,
     build_market_digest_mail_bundle,
     get_dalton_mail_ingest_backend,
+    is_shadow_only_ingest_backend,
 )
 from src.dalton.settings import (
     get_market_digest_owner_user_id,
@@ -55,7 +56,6 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 _TOKEN = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _READY = frozenset({"ready", "ready_degraded"})
-_GMAIL_PROD_SHADOW_BACKENDS = frozenset({"shadow_compare", "shadow_compare_user_only"})
 _DOCUMENT_KEYS = ("text", "emails", "tmtb_docs", "pending_snippets", "body", "content")
 _HASH_KEYS = (
     "emails_sha256",
@@ -219,7 +219,7 @@ def create_market_digest_tools() -> list[BaseTool]:
             # Feishu token exchange, mailbox scan, epoch check, and verdict write all finish while
             # the automation execution is still running (never racing with execution completion),
             # while any shadow failure or timeout stays isolated from formal_response.
-            if ingest_backend in _GMAIL_PROD_SHADOW_BACKENDS:
+            if is_shadow_only_ingest_backend(ingest_backend):
                 try:
                     status, payload = await _post_market_digest_prepare(
                         parsed,

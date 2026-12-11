@@ -1811,6 +1811,9 @@ def _child_env(config: PrepareConfig, env_builder: NonarchiveEnvBuilder) -> dict
 
 DEFAULT_SHADOW_SCAN_TIMEOUT_SECONDS = 120.0
 SHADOW_SUBPROCESS_TIMEOUT_GRACE_SECONDS = 15.0
+# Keep host shadow subprocess ceiling (540 + 15 = 555s) strictly below backend
+# _SHADOW_HTTP_TIMEOUT_S (600s) so prepare never returns early and detaches shadow.
+MAX_SHADOW_SCAN_TIMEOUT_SECONDS = 540.0
 DEFAULT_SHADOW_SUBPROCESS_TIMEOUT_SECONDS = (
     DEFAULT_SHADOW_SCAN_TIMEOUT_SECONDS + SHADOW_SUBPROCESS_TIMEOUT_GRACE_SECONDS
 )
@@ -1850,7 +1853,7 @@ def _read_config_shadow_scan_timeout_seconds(config: PrepareConfig | None) -> fl
 
 
 def _resolve_shadow_scan_timeout_seconds(config: PrepareConfig | None = None) -> float:
-    max_scan = MAX_TIMEOUT_SECONDS - SHADOW_SUBPROCESS_TIMEOUT_GRACE_SECONDS
+    max_scan = MAX_SHADOW_SCAN_TIMEOUT_SECONDS
     raw = str(os.environ.get("MARKET_DIGEST_SHADOW_SCAN_TIMEOUT_SECONDS") or "").strip()
     if raw:
         try:
@@ -1871,11 +1874,12 @@ def _shadow_subprocess_timeout_seconds(
     scan_timeout_seconds: float | None = None,
 ) -> float:
     scan_s = (
-        float(scan_timeout_seconds)
+        min(MAX_SHADOW_SCAN_TIMEOUT_SECONDS, max(1.0, float(scan_timeout_seconds)))
         if scan_timeout_seconds is not None
         else _resolve_shadow_scan_timeout_seconds(config)
     )
-    return min(MAX_TIMEOUT_SECONDS, max(5.0, scan_s + SHADOW_SUBPROCESS_TIMEOUT_GRACE_SECONDS))
+    max_subprocess = MAX_SHADOW_SCAN_TIMEOUT_SECONDS + SHADOW_SUBPROCESS_TIMEOUT_GRACE_SECONDS
+    return min(max_subprocess, max(5.0, scan_s + SHADOW_SUBPROCESS_TIMEOUT_GRACE_SECONDS))
 
 
 def _digest_argv(
