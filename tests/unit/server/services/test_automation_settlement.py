@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, call, create_autospec, patch
 import pytest
 
 # DALTON-HOOK(company-automations): settlement tests stub the soft-delete read
+from src.dalton.database import watch as watch_db  # DALTON-HOOK(execution-data-gaps)
 from src.dalton.database.automation_recycle import automation_is_soft_deleted
 from src.server.database.automation import (
     get_automation,
@@ -47,7 +48,7 @@ from src.server.services.webhook_client import WebhookClient
 
 _MOD = "src.server.services.automation_settlement"
 _AID = "auto-1"
-_EID = "exec-1"
+_EID = "11111111-1111-4111-8111-111111111111"  # DALTON-HOOK(execution-data-gaps)
 _THREAD = "thread-1"
 _RUN = "run-1"
 
@@ -196,6 +197,11 @@ def _settlement(row):
         patch(
             "src.dalton.database.automation_recycle.automation_is_soft_deleted",
             new=create_autospec(automation_is_soft_deleted, return_value=False),
+        ),
+        # DALTON-HOOK(execution-data-gaps): exercise real preflight degraded_sources hook on COMPLETED
+        patch(
+            "src.dalton.database.watch._get_latest_preflight_wake_row",
+            new=create_autospec(watch_db._get_latest_preflight_wake_row, return_value=None),
         ),
         patch(f"{_MOD}.WebhookClient", return_value=MagicMock(fire_event=fx.fire)),
         patch(f"{_MOD}.automation_delivery.finish_run", new=fx.finish),

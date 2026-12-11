@@ -308,6 +308,9 @@ async def settle(
             from src.dalton.notify.failure_receipts import clear_pending_settlement_in_tx
 
             await clear_pending_settlement_in_tx(conn, execution_id)
+        # DALTON-HOOK(execution-data-gaps): merge preflight degraded_sources into completed execution data_gaps
+        from src.dalton.automations.execution_data_gaps import merge_preflight_degraded_sources_in_tx
+        await merge_preflight_degraded_sources_in_tx(conn, execution_id=execution_id, outcome_status=policy.status)
 
     extra_settle_kwargs: Dict[str, Any] = {}
     if expected_run_id is not exec_db.UNSET_RUN_ID:

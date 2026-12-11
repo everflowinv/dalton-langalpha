@@ -784,3 +784,1005 @@ def test_script_task_read_models_preserve_data_gaps() -> None:
     assert isinstance(run_resp, ScriptRunResponse)
     assert run_resp.data_gaps is not None
     assert [g.model_dump() for g in run_resp.data_gaps] == gaps
+
+
+# ---------------------------------------------------------------------------
+# Step 3: Auto-merge preflight degraded_sources at settlement & data-job gaps
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _AutospecSettlePreflightDB:
+    """In-memory DB backed by ``create_autospec`` psycopg doubles for settlement + preflight."""
+
+    execution_id: str = _EXECUTION
+    preflight_signals: Any = None
+    data_gaps: Any = None
+    preflight_queries: int = 0
+    gap_updates: int = 0
+
+    def make_connection(self) -> Any:
+        conn = create_autospec(psycopg.AsyncConnection, instance=True)
+        cur = create_autospec(psycopg.AsyncCursor, instance=True)
+        tx = create_autospec(psycopg.AsyncTransaction, instance=True)
+        cur.__aenter__.return_value = cur
+        cur.__aexit__.return_value = None
+        tx.__aenter__.return_value = tx
+        tx.__aexit__.return_value = None
+        conn.cursor.return_value = cur
+        conn.transaction.return_value = tx
+
+        last_row: list[dict[str, Any] | None] = [None]
+
+        async def _execute(sql: str, params: Any = ()) -> None:
+            normalized = " ".join(sql.split()).upper()
+            if "FROM DALTON_PREFLIGHT_LOG" in normalized:
+                self.preflight_queries += 1
+                last_row[0] = (
+                    {"signals": self.preflight_signals}
+                    if self.preflight_signals is not None
+                    else None
+                )
+            elif "SELECT DATA_GAPS FROM AUTOMATION_EXECUTIONS" in normalized:
+                last_row[0] = {"data_gaps": self.data_gaps}
+            elif "UPDATE AUTOMATION_EXECUTIONS SET DATA_GAPS" in normalized:
+                self.data_gaps = json.loads(params[0])
+                self.gap_updates += 1
+                last_row[0] = None
+            else:
+                raise AssertionError(f"Unexpected SQL: {sql}")
+
+        async def _fetchone() -> dict[str, Any] | None:
+            return last_row[0]
+
+        cur.execute.side_effect = _execute
+        cur.fetchone.side_effect = _fetchone
+        return conn
+
+
+@pytest.mark.asyncio
+async def test_settlement_merges_preflight_degraded_sources_into_completed_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton.database import automation_recycle
+    from src.dalton.notify import dispatch as notify_dispatch
+    from src.server.services import automation_settlement as settle_mod
+    from src.server.services.automation_outcomes import Outcome
+
+    db_state = _AutospecSettlePreflightDB(
+        preflight_signals=[
+            {"probe": "sec", "signal_key": "10-Q"},
+            {"degraded_sources": ["fmp", "news", "fmp"]},
+        ],
+        data_gaps=[{"item": "韩国信用余额", "reason": "接口超时"}],
+    )
+    conn = db_state.make_connection()
+
+    settled_row = {
+        "conversation_thread_id": _THREAD,
+        "conversation_response_id": _RUN,
+        "settled_from": "running",
+        "previous_failure_reason": None,
+        "previous_delivery_result": None,
+        "delivery": None,
+    }
+
+    async def _fake_settle_execution(
+        execution_id: str, *, in_transaction: Any = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        assert execution_id == _EXECUTION
+        if in_transaction is not None:
+            await in_transaction(conn, settled_row)
+        return settled_row
+
+    settle_exec_stub = create_autospec(
+        settle_mod.exec_db.settle_execution, side_effect=_fake_settle_execution
+    )
+    monkeypatch.setattr(settle_mod.exec_db, "settle_execution", settle_exec_stub)
+    monkeypatch.setattr(
+        automation_recycle,
+        "automation_is_soft_deleted",
+        create_autospec(automation_recycle.automation_is_soft_deleted, return_value=False),
+    )
+    monkeypatch.setattr(
+        notify_dispatch,
+        "on_automation_settled",
+        create_autospec(notify_dispatch.on_automation_settled, return_value=False),
+    )
+    monkeypatch.setattr(
+        settle_mod.WebhookClient,
+        "fire_event",
+        create_autospec(settle_mod.WebhookClient.fire_event, return_value=None),
+    )
+
+    automation = {
+        "automation_id": _AUTOMATION,
+        "user_id": _USER,
+        "workspace_id": _WORKSPACE,
+        "name": "dalton-company-watch",
+        "trigger_type": "cron",
+    }
+
+    ok = await settle_mod.settle(
+        automation,
+        _EXECUTION,
+        Outcome.COMPLETED,
+        thread_id=_THREAD,
+        run_id=_RUN,
+        workspace_id=_WORKSPACE,
+    )
+    assert ok is True
+    assert db_state.preflight_queries == 1
+    assert db_state.gap_updates == 1
+    assert db_state.data_gaps == [
+        {"item": "韩国信用余额", "reason": "接口超时"},
+        {"item": "fmp", "reason": "数据源降级", "source": "preflight"},
+        {"item": "news", "reason": "数据源降级", "source": "preflight"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_settlement_leaves_data_gaps_empty_without_degraded_sources_or_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton.database import automation_recycle
+    from src.dalton.notify import dispatch as notify_dispatch
+    from src.server.services import automation_settlement as settle_mod
+    from src.server.services.automation_outcomes import Outcome
+
+    monkeypatch.setattr(
+        automation_recycle,
+        "automation_is_soft_deleted",
+        create_autospec(automation_recycle.automation_is_soft_deleted, return_value=False),
+    )
+    monkeypatch.setattr(
+        notify_dispatch,
+        "on_automation_settled",
+        create_autospec(notify_dispatch.on_automation_settled, return_value=False),
+    )
+    monkeypatch.setattr(
+        settle_mod.WebhookClient,
+        "fire_event",
+        create_autospec(settle_mod.WebhookClient.fire_event, return_value=None),
+    )
+
+    automation = {
+        "automation_id": _AUTOMATION,
+        "user_id": _USER,
+        "workspace_id": _WORKSPACE,
+        "name": "dalton-company-watch",
+        "trigger_type": "cron",
+    }
+    settled_row = {
+        "conversation_thread_id": _THREAD,
+        "conversation_response_id": _RUN,
+        "settled_from": "running",
+        "previous_failure_reason": None,
+        "previous_delivery_result": None,
+        "delivery": None,
+    }
+
+    orig_settle_execution = settle_mod.exec_db.settle_execution
+
+    # 1. Completed run whose wake log has no degraded_sources keeps data_gaps NULL.
+    clean_state = _AutospecSettlePreflightDB(
+        preflight_signals=[{"probe": "sec", "signal_key": "10-Q"}],
+        data_gaps=None,
+    )
+    clean_conn = clean_state.make_connection()
+
+    async def _settle_clean(
+        execution_id: str, *, in_transaction: Any = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        if in_transaction is not None:
+            await in_transaction(clean_conn, settled_row)
+        return settled_row
+
+    monkeypatch.setattr(
+        settle_mod.exec_db,
+        "settle_execution",
+        create_autospec(orig_settle_execution, side_effect=_settle_clean),
+    )
+    assert await settle_mod.settle(
+        automation,
+        _EXECUTION,
+        Outcome.COMPLETED,
+        thread_id=_THREAD,
+        run_id=_RUN,
+        workspace_id=_WORKSPACE,
+    )
+    assert clean_state.preflight_queries == 1
+    assert clean_state.gap_updates == 0
+    assert clean_state.data_gaps is None
+
+    # 2. Failed run does not write preflight degraded_sources into data_gaps.
+    failed_state = _AutospecSettlePreflightDB(
+        preflight_signals=[{"degraded_sources": ["fmp"]}],
+        data_gaps=None,
+    )
+    failed_conn = failed_state.make_connection()
+
+    async def _settle_failed(
+        execution_id: str, *, in_transaction: Any = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        if in_transaction is not None:
+            await in_transaction(failed_conn, settled_row)
+        return settled_row
+
+    monkeypatch.setattr(
+        settle_mod.exec_db,
+        "settle_execution",
+        create_autospec(orig_settle_execution, side_effect=_settle_failed),
+    )
+    assert await settle_mod.settle(
+        automation,
+        _EXECUTION,
+        Outcome.FAILED,
+        thread_id=_THREAD,
+        run_id=_RUN,
+        workspace_id=_WORKSPACE,
+        error="boom",
+    )
+    assert failed_state.preflight_queries == 0
+    assert failed_state.gap_updates == 0
+    assert failed_state.data_gaps is None
+
+
+def _make_data_job_db_doubles(
+    responses: list[dict[str, Any]],
+) -> tuple[Any, list[tuple[str, Any]]]:
+    conn = create_autospec(psycopg.AsyncConnection, instance=True)
+    cur = create_autospec(psycopg.AsyncCursor, instance=True)
+    tx = create_autospec(psycopg.AsyncTransaction, instance=True)
+    cur.__aenter__.return_value = cur
+    cur.__aexit__.return_value = None
+    tx.__aenter__.return_value = tx
+    tx.__aexit__.return_value = None
+    conn.cursor.return_value = cur
+    conn.transaction.return_value = tx
+    conn.closed = False
+
+    executed: list[tuple[str, Any]] = []
+    idx = [0]
+    current: list[dict[str, Any]] = [{}]
+
+    async def _execute(sql: str, params: Any = None) -> None:
+        executed.append((sql, params))
+        resp = responses[idx[0]] if idx[0] < len(responses) else {}
+        idx[0] += 1
+        current[0] = resp
+        cur.rowcount = resp.get("rowcount", 1)
+
+    async def _fetchone() -> Any:
+        return current[0].get("fetchone")
+
+    cur.execute.side_effect = _execute
+    cur.fetchone.side_effect = _fetchone
+    return conn, executed
+
+
+def _claimed_data_task(run_id: str = "run-gaps-1") -> Any:
+    from datetime import timedelta
+
+    from src.dalton.data_jobs.scheduler import ClaimedTaskRun
+
+    return ClaimedTaskRun(
+        run_id=run_id,
+        job_key="kr-leverage",
+        generation=1,
+        runner="container",
+        command_argv=["python", "run.py"],
+        workdir="/workspace",
+        timeout_seconds=300,
+        no_output_timeout_seconds=120,
+        required_secrets=[],
+        notify_enabled=False,
+        scheduled_slot_utc=_NOW,
+        deadline_utc=_NOW + timedelta(minutes=5),
+    )
+
+
+@pytest.mark.asyncio
+async def test_data_job_finalize_reads_data_gaps_json_and_merges_evaluator_warnings(
+    tmp_path: Any,
+) -> None:
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        build_path_map,
+    )
+    from src.dalton.data_jobs.evaluators import TaskEvaluationResult
+    from src.dalton.data_jobs.scheduler import finalize_task_run
+
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    claimed = _claimed_data_task("run-gaps-ok")
+    art_dir = path_map.backend_run_artifacts_dir(claimed.run_id)
+    art_dir.mkdir(parents=True, exist_ok=True)
+    (art_dir / "data_gaps.json").write_text(
+        json.dumps(
+            [{"item": "韩国信用余额", "reason": "接口超时", "source": "kr-leverage"}],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    lock_conn, _ = _make_data_job_db_doubles([{"fetchone": (1,)}, {"fetchone": (1,)}])
+    conn, executed = _make_data_job_db_doubles(
+        [
+            {"rowcount": 1},  # UPDATE dalton_data_task_runs
+            {"rowcount": 1, "fetchone": {"consecutive_failures": 0}},  # UPDATE defs
+            {"rowcount": 1},  # UPDATE dalton_data_task_slot -> idle
+        ]
+    )
+
+    committed, cf = await finalize_task_run(
+        conn,
+        lock_conn=lock_conn,
+        docker_client=None,
+        claimed=claimed,
+        container_id=None,
+        outcome=ContainerInspectionOutcome(
+            container_id="cid-gaps",
+            exit_code=0,
+            oom_killed=False,
+            running=False,
+            log_tail="ok",
+        ),
+        evaluation=TaskEvaluationResult(
+            ok=True,
+            status="succeeded",
+            warnings=["aux.northbound:timeout", "自定义告警"],
+        ),
+        path_map=path_map,
+    )
+
+    assert committed is True
+    assert cf == 0
+    update_sql, update_params = executed[0]
+    assert "data_gaps" in update_sql
+    assert update_params["terminal_status"] == "succeeded"
+    assert json.loads(update_params["data_gaps"]) == [
+        {"item": "韩国信用余额", "reason": "接口超时", "source": "kr-leverage"},
+        {"item": "aux.northbound", "reason": "timeout", "source": "evaluator"},
+        {"item": "自定义告警", "reason": "评估器告警", "source": "evaluator"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_content", [None, "", "   \n", "[]"])
+async def test_data_job_finalize_leaves_data_gaps_empty_when_missing_or_empty(
+    tmp_path: Any,
+    caplog: pytest.LogCaptureFixture,
+    raw_content: str | None,
+) -> None:
+    import logging
+
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        build_path_map,
+    )
+    from src.dalton.data_jobs.evaluators import TaskEvaluationResult
+    from src.dalton.data_jobs.scheduler import finalize_task_run
+
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    claimed = _claimed_data_task("run-gaps-empty")
+    if raw_content is not None:
+        art_dir = path_map.backend_run_artifacts_dir(claimed.run_id)
+        art_dir.mkdir(parents=True, exist_ok=True)
+        (art_dir / "data_gaps.json").write_text(raw_content, encoding="utf-8")
+
+    lock_conn, _ = _make_data_job_db_doubles([{"fetchone": (1,)}, {"fetchone": (1,)}])
+    conn, executed = _make_data_job_db_doubles(
+        [
+            {"rowcount": 1},
+            {"rowcount": 1, "fetchone": {"consecutive_failures": 0}},
+            {"rowcount": 1},
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="src.dalton.data_jobs.scheduler"):
+        committed, cf = await finalize_task_run(
+            conn,
+            lock_conn=lock_conn,
+            docker_client=None,
+            claimed=claimed,
+            container_id=None,
+            outcome=ContainerInspectionOutcome(
+                container_id="cid-empty",
+                exit_code=0,
+                oom_killed=False,
+                running=False,
+                log_tail="ok",
+            ),
+            evaluation=TaskEvaluationResult(ok=True, status="succeeded"),
+            path_map=path_map,
+        )
+
+    assert committed is True
+    assert cf == 0
+    assert executed[0][1]["data_gaps"] is None
+    assert not [r for r in caplog.records if "data_gaps.json" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_content",
+    [
+        "{not-valid-json",
+        '{"item": "韩国信用余额", "reason": "接口超时"}',
+        '[{"item": "缺少原因"}]',
+    ],
+)
+async def test_data_job_finalize_warns_and_succeeds_on_malformed_data_gaps_json(
+    tmp_path: Any,
+    caplog: pytest.LogCaptureFixture,
+    bad_content: str,
+) -> None:
+    import logging
+
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        build_path_map,
+    )
+    from src.dalton.data_jobs.evaluators import TaskEvaluationResult
+    from src.dalton.data_jobs.scheduler import finalize_task_run
+
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    claimed = _claimed_data_task("run-gaps-bad")
+    art_dir = path_map.backend_run_artifacts_dir(claimed.run_id)
+    art_dir.mkdir(parents=True, exist_ok=True)
+    (art_dir / "data_gaps.json").write_text(bad_content, encoding="utf-8")
+
+    lock_conn, _ = _make_data_job_db_doubles([{"fetchone": (1,)}, {"fetchone": (1,)}])
+    conn, executed = _make_data_job_db_doubles(
+        [
+            {"rowcount": 1},
+            {"rowcount": 1, "fetchone": {"consecutive_failures": 0}},
+            {"rowcount": 1},
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="src.dalton.data_jobs.scheduler"):
+        committed, cf = await finalize_task_run(
+            conn,
+            lock_conn=lock_conn,
+            docker_client=None,
+            claimed=claimed,
+            container_id=None,
+            outcome=ContainerInspectionOutcome(
+                container_id="cid-bad",
+                exit_code=0,
+                oom_killed=False,
+                running=False,
+                log_tail="ok",
+            ),
+            evaluation=TaskEvaluationResult(ok=True, status="succeeded"),
+            path_map=path_map,
+        )
+
+    assert committed is True
+    assert cf == 0
+    assert executed[0][1]["terminal_status"] == "succeeded"
+    assert executed[0][1]["data_gaps"] is None
+    assert any(
+        r.levelno == logging.WARNING and "data_gaps.json" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_data_job_finalize_does_not_write_data_gaps_on_failed_run(
+    tmp_path: Any,
+) -> None:
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        build_path_map,
+    )
+    from src.dalton.data_jobs.evaluators import TaskEvaluationResult
+    from src.dalton.data_jobs.scheduler import finalize_task_run
+
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    claimed = _claimed_data_task("run-gaps-fail")
+    art_dir = path_map.backend_run_artifacts_dir(claimed.run_id)
+    art_dir.mkdir(parents=True, exist_ok=True)
+    (art_dir / "data_gaps.json").write_text(
+        json.dumps([{"item": "韩国信用余额", "reason": "接口超时"}], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    lock_conn, _ = _make_data_job_db_doubles([{"fetchone": (1,)}, {"fetchone": (1,)}])
+    conn, executed = _make_data_job_db_doubles(
+        [
+            {"rowcount": 1},  # UPDATE dalton_data_task_runs -> failed
+            {"rowcount": 1, "fetchone": {"consecutive_failures": 1}},  # UPDATE defs
+            {"rowcount": 1},  # UPDATE slot -> idle
+        ]
+    )
+
+    committed, cf = await finalize_task_run(
+        conn,
+        lock_conn=lock_conn,
+        docker_client=None,
+        claimed=claimed,
+        container_id=None,
+        outcome=ContainerInspectionOutcome(
+            container_id="cid-fail",
+            exit_code=1,
+            oom_killed=False,
+            running=False,
+            log_tail="boom",
+        ),
+        evaluation=TaskEvaluationResult(
+            ok=False,
+            status="failed",
+            failure_reason="exit_code_1",
+            warnings=["aux.northbound:timeout"],
+        ),
+        path_map=path_map,
+    )
+
+    assert committed is True
+    assert cf == 1
+    assert executed[0][1]["terminal_status"] == "failed"
+    assert executed[0][1]["data_gaps"] is None
+
+
+@pytest.mark.asyncio
+async def test_settlement_merges_preflight_degraded_sources_regardless_of_automation_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Settlement looks up preflight degraded_sources by execution_id even if the task was renamed."""
+    from src.dalton.database import automation_recycle
+    from src.dalton.notify import dispatch as notify_dispatch
+    from src.server.services import automation_settlement as settle_mod
+    from src.server.services.automation_outcomes import Outcome
+
+    db_state = _AutospecSettlePreflightDB(
+        preflight_signals=[{"degraded_sources": ["  sec ", "sec", "fmp"]}],
+        data_gaps=None,
+    )
+    conn = db_state.make_connection()
+    settled_row = {
+        "conversation_thread_id": _THREAD,
+        "conversation_response_id": _RUN,
+        "settled_from": "running",
+        "previous_failure_reason": None,
+        "previous_delivery_result": None,
+        "delivery": None,
+    }
+
+    async def _fake_settle_execution(
+        execution_id: str, *, in_transaction: Any = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        if in_transaction is not None:
+            await in_transaction(conn, settled_row)
+        return settled_row
+
+    monkeypatch.setattr(
+        settle_mod.exec_db,
+        "settle_execution",
+        create_autospec(settle_mod.exec_db.settle_execution, side_effect=_fake_settle_execution),
+    )
+    monkeypatch.setattr(
+        automation_recycle,
+        "automation_is_soft_deleted",
+        create_autospec(automation_recycle.automation_is_soft_deleted, return_value=False),
+    )
+    monkeypatch.setattr(
+        notify_dispatch,
+        "on_automation_settled",
+        create_autospec(notify_dispatch.on_automation_settled, return_value=False),
+    )
+    monkeypatch.setattr(
+        settle_mod.WebhookClient,
+        "fire_event",
+        create_autospec(settle_mod.WebhookClient.fire_event, return_value=None),
+    )
+
+    renamed_automation = {
+        "automation_id": _AUTOMATION,
+        "user_id": _USER,
+        "workspace_id": _WORKSPACE,
+        "name": "每周研究跟踪",
+        "trigger_type": "cron",
+    }
+
+    ok = await settle_mod.settle(
+        renamed_automation,
+        _EXECUTION,
+        Outcome.COMPLETED,
+        thread_id=_THREAD,
+        run_id=_RUN,
+        workspace_id=_WORKSPACE,
+    )
+    assert ok is True
+    assert db_state.preflight_queries == 1
+    assert db_state.gap_updates == 1
+    assert db_state.data_gaps == [
+        {"item": "sec", "reason": "数据源降级", "source": "preflight"},
+        {"item": "fmp", "reason": "数据源降级", "source": "preflight"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_content",
+    [
+        "{not-valid-json",
+        f'[{{"item": "韩国信用余额", "reason": "接口超时", "n": {"9" * 5000}}}]',
+    ],
+)
+async def test_data_job_finalize_keeps_evaluator_warnings_on_bad_json_or_oversized_int(
+    tmp_path: Any,
+    caplog: pytest.LogCaptureFixture,
+    bad_content: str,
+) -> None:
+    import logging
+
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        build_path_map,
+    )
+    from src.dalton.data_jobs.evaluators import TaskEvaluationResult
+    from src.dalton.data_jobs.scheduler import finalize_task_run
+
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    claimed = _claimed_data_task("run-gaps-bad-with-warnings")
+    art_dir = path_map.backend_run_artifacts_dir(claimed.run_id)
+    art_dir.mkdir(parents=True, exist_ok=True)
+    (art_dir / "data_gaps.json").write_text(bad_content, encoding="utf-8")
+
+    lock_conn, _ = _make_data_job_db_doubles([{"fetchone": (1,)}, {"fetchone": (1,)}])
+    conn, executed = _make_data_job_db_doubles(
+        [
+            {"rowcount": 1},
+            {"rowcount": 1, "fetchone": {"consecutive_failures": 0}},
+            {"rowcount": 1},
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="src.dalton.data_jobs.scheduler"):
+        committed, cf = await finalize_task_run(
+            conn,
+            lock_conn=lock_conn,
+            docker_client=None,
+            claimed=claimed,
+            container_id=None,
+            outcome=ContainerInspectionOutcome(
+                container_id="cid-bad-warn",
+                exit_code=0,
+                oom_killed=False,
+                running=False,
+                log_tail="ok",
+            ),
+            evaluation=TaskEvaluationResult(
+                ok=True,
+                status="succeeded",
+                warnings=["aux.northbound:timeout"],
+            ),
+            path_map=path_map,
+        )
+
+    assert committed is True
+    assert cf == 0
+    assert executed[0][1]["terminal_status"] == "succeeded"
+    assert json.loads(executed[0][1]["data_gaps"]) == [
+        {"item": "aux.northbound", "reason": "timeout", "source": "evaluator"},
+    ]
+    assert any(
+        r.levelno == logging.WARNING and "data_gaps.json" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_str_json",
+    [
+        '[{"item": "韩国信用余额", "reason": "接口\\u0000超时"}]',
+        '[{"item": "韩国信用余额", "reason": "孤立代理\\ud800字符"}]',
+    ],
+)
+async def test_data_job_finalize_rejects_nul_and_lone_surrogate_and_succeeds(
+    tmp_path: Any,
+    caplog: pytest.LogCaptureFixture,
+    invalid_str_json: str,
+) -> None:
+    import logging
+
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        build_path_map,
+    )
+    from src.dalton.data_jobs.evaluators import TaskEvaluationResult
+    from src.dalton.data_jobs.scheduler import finalize_task_run
+
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    claimed = _claimed_data_task("run-gaps-nul")
+    art_dir = path_map.backend_run_artifacts_dir(claimed.run_id)
+    art_dir.mkdir(parents=True, exist_ok=True)
+    (art_dir / "data_gaps.json").write_text(invalid_str_json, encoding="utf-8")
+
+    lock_conn, _ = _make_data_job_db_doubles([{"fetchone": (1,)}, {"fetchone": (1,)}])
+    conn, executed = _make_data_job_db_doubles(
+        [
+            {"rowcount": 1},
+            {"rowcount": 1, "fetchone": {"consecutive_failures": 0}},
+            {"rowcount": 1},
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="src.dalton.data_jobs.scheduler"):
+        committed, cf = await finalize_task_run(
+            conn,
+            lock_conn=lock_conn,
+            docker_client=None,
+            claimed=claimed,
+            container_id=None,
+            outcome=ContainerInspectionOutcome(
+                container_id="cid-nul",
+                exit_code=0,
+                oom_killed=False,
+                running=False,
+                log_tail="ok",
+            ),
+            evaluation=TaskEvaluationResult(
+                ok=True,
+                status="succeeded",
+                warnings=["aux.northbound:timeout"],
+            ),
+            path_map=path_map,
+        )
+
+    assert committed is True
+    assert cf == 0
+    assert executed[0][1]["terminal_status"] == "succeeded"
+    assert json.loads(executed[0][1]["data_gaps"]) == [
+        {"item": "aux.northbound", "reason": "timeout", "source": "evaluator"},
+    ]
+    assert any(
+        r.levelno == logging.WARNING and "data_gaps.json" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_data_job_finalize_redacts_secrets_in_data_gaps_json(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        build_path_map,
+        write_run_secrets_dir,
+    )
+    from src.dalton.data_jobs.evaluators import TaskEvaluationResult
+    from src.dalton.data_jobs.scheduler import finalize_task_run
+
+    vault_secret = "fmp-live-secret-987654"
+    dir_secret = "bbg-dir-secret-246810"
+    managed_token = "dalton-managed-tok-xyz987"
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", managed_token)
+
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    claimed = _claimed_data_task("run-gaps-redact")
+    claimed.resolved_secrets = {"FMP_API_KEY": vault_secret}
+    write_run_secrets_dir(claimed.run_id, {"BBG_SECRET": dir_secret}, path_map=path_map)
+
+    art_dir = path_map.backend_run_artifacts_dir(claimed.run_id)
+    art_dir.mkdir(parents=True, exist_ok=True)
+    (art_dir / "data_gaps.json").write_text(
+        json.dumps(
+            [
+                {
+                    "item": f"行情接口 {dir_secret}",
+                    "reason": f"401 apikey={vault_secret} token={managed_token}",
+                    "source": f"src-{vault_secret}",
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    lock_conn, _ = _make_data_job_db_doubles([{"fetchone": (1,)}, {"fetchone": (1,)}])
+    conn, executed = _make_data_job_db_doubles(
+        [
+            {"rowcount": 1},
+            {"rowcount": 1, "fetchone": {"consecutive_failures": 0}},
+            {"rowcount": 1},
+        ]
+    )
+
+    committed, cf = await finalize_task_run(
+        conn,
+        lock_conn=lock_conn,
+        docker_client=None,
+        claimed=claimed,
+        container_id=None,
+        outcome=ContainerInspectionOutcome(
+            container_id="cid-redact",
+            exit_code=0,
+            oom_killed=False,
+            running=False,
+            log_tail="ok",
+        ),
+        evaluation=TaskEvaluationResult(ok=True, status="succeeded"),
+        path_map=path_map,
+    )
+
+    assert committed is True
+    assert cf == 0
+    persisted_raw = executed[0][1]["data_gaps"]
+    assert vault_secret not in persisted_raw
+    assert dir_secret not in persisted_raw
+    assert managed_token not in persisted_raw
+    assert json.loads(persisted_raw) == [
+        {
+            "item": "行情接口 [REDACTED]",
+            "reason": "401 apikey=[REDACTED] token=[REDACTED]",
+            "source": "src-[REDACTED]",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_data_job_finalize_redacts_secret_crossing_truncation_boundary(
+    tmp_path: Any,
+) -> None:
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        build_path_map,
+    )
+    from src.dalton.data_jobs.evaluators import TaskEvaluationResult
+    from src.dalton.data_jobs.scheduler import finalize_task_run
+
+    secret = "fmp-boundary-secret-123456"
+    prefix = "x" * (MAX_DATA_GAP_FIELD_CHARS - 10)
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    claimed = _claimed_data_task("run-gaps-boundary-redact")
+    art_dir = path_map.backend_run_artifacts_dir(claimed.run_id)
+    art_dir.mkdir(parents=True, exist_ok=True)
+    (art_dir / "data_gaps.json").write_text(
+        json.dumps(
+            [{"item": "韩国信用余额", "reason": f"{prefix}{secret} trailing"}],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    lock_conn, _ = _make_data_job_db_doubles([{"fetchone": (1,)}, {"fetchone": (1,)}])
+    conn, executed = _make_data_job_db_doubles(
+        [
+            {"rowcount": 1},
+            {"rowcount": 1, "fetchone": {"consecutive_failures": 0}},
+            {"rowcount": 1},
+        ]
+    )
+
+    committed, cf = await finalize_task_run(
+        conn,
+        lock_conn=lock_conn,
+        docker_client=None,
+        claimed=claimed,
+        container_id=None,
+        outcome=ContainerInspectionOutcome(
+            container_id="cid-boundary",
+            exit_code=0,
+            oom_killed=False,
+            running=False,
+            log_tail="ok",
+        ),
+        evaluation=TaskEvaluationResult(ok=True, status="succeeded"),
+        path_map=path_map,
+        secret_values=(secret,),
+    )
+
+    assert committed is True
+    assert cf == 0
+    persisted_raw = executed[0][1]["data_gaps"]
+    assert secret not in persisted_raw
+    assert secret[:10] not in persisted_raw
+    entries = json.loads(persisted_raw)
+    assert entries == [{"item": "韩国信用余额", "reason": f"{prefix}[REDACTED]"}]
+
+
+@pytest.mark.asyncio
+async def test_data_job_finalize_handles_deeply_nested_json_without_recursion_error(
+    tmp_path: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from src.dalton.data_jobs.container_runner import (
+        ContainerInspectionOutcome,
+        build_path_map,
+    )
+    from src.dalton.data_jobs.evaluators import TaskEvaluationResult
+    from src.dalton.data_jobs.scheduler import (
+        _has_invalid_utf8_or_nul,
+        finalize_task_run,
+    )
+
+    # Direct iterative traversal check on a 2000-level nested list (clean & with NUL).
+    clean_deep: Any = "ok"
+    nul_deep: Any = "bad\x00leaf"
+    for _ in range(2000):
+        clean_deep = [clean_deep]
+        nul_deep = [nul_deep]
+    assert _has_invalid_utf8_or_nul(clean_deep) is False
+    assert _has_invalid_utf8_or_nul(nul_deep) is True
+
+    path_map = build_path_map(
+        host_var_dir=tmp_path / "host_var",
+        backend_var_dir=tmp_path / "backend_var",
+    )
+    claimed = _claimed_data_task("run-gaps-deep")
+    art_dir = path_map.backend_run_artifacts_dir(claimed.run_id)
+    art_dir.mkdir(parents=True, exist_ok=True)
+    (art_dir / "data_gaps.json").write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+
+    lock_conn, _ = _make_data_job_db_doubles([{"fetchone": (1,)}, {"fetchone": (1,)}])
+    conn, executed = _make_data_job_db_doubles(
+        [
+            {"rowcount": 1},
+            {"rowcount": 1, "fetchone": {"consecutive_failures": 0}},
+            {"rowcount": 1},
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="src.dalton.data_jobs.scheduler"):
+        committed, cf = await finalize_task_run(
+            conn,
+            lock_conn=lock_conn,
+            docker_client=None,
+            claimed=claimed,
+            container_id=None,
+            outcome=ContainerInspectionOutcome(
+                container_id="cid-deep",
+                exit_code=0,
+                oom_killed=False,
+                running=False,
+                log_tail="ok",
+            ),
+            evaluation=TaskEvaluationResult(
+                ok=True,
+                status="succeeded",
+                warnings=["aux.northbound:timeout"],
+            ),
+            path_map=path_map,
+        )
+
+    assert committed is True
+    assert cf == 0
+    assert executed[0][1]["terminal_status"] == "succeeded"
+    assert json.loads(executed[0][1]["data_gaps"]) == [
+        {"item": "aux.northbound", "reason": "timeout", "source": "evaluator"},
+    ]
+    assert any(
+        r.levelno == logging.WARNING and "data_gaps.json" in r.getMessage()
+        for r in caplog.records
+    )

@@ -4495,27 +4495,30 @@ def test_dalton_migration_graph_has_a_single_head() -> None:
 @pytest.mark.asyncio
 async def test_get_preflight_wake_context_tells_woke_without_context_from_never_woke(monkeypatch) -> None:
     from contextlib import asynccontextmanager
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import create_autospec
+
+    import psycopg
 
     from src.dalton.database import watch as watch_db_mod
 
     rows: list = []
-    cur = MagicMock()
-    cur.execute = AsyncMock()
-    cur.fetchone = AsyncMock(side_effect=lambda: rows.pop(0) if rows else None)
+    cur = create_autospec(psycopg.AsyncCursor, instance=True)
+    cur.__aenter__.return_value = cur
+    cur.__aexit__.return_value = None
+    cur.fetchone.side_effect = lambda: rows.pop(0) if rows else None
+
+    conn = create_autospec(psycopg.AsyncConnection, instance=True)
+    conn.cursor.return_value = cur
 
     @asynccontextmanager
-    async def _cursor(**_kw):
-        yield cur
-
-    conn = MagicMock()
-    conn.cursor = _cursor
-
-    @asynccontextmanager
-    async def _conn():
+    async def _conn(conn_arg=None):
         yield conn
 
-    monkeypatch.setattr(watch_db_mod, "get_db_connection", _conn)
+    monkeypatch.setattr(
+        watch_db_mod,
+        "get_db_connection",
+        create_autospec(watch_db_mod.get_db_connection, side_effect=_conn),
+    )
     exec_id = "11111111-1111-1111-1111-111111111111"
     assert await watch_db_mod.get_preflight_wake_context(exec_id) is None
     rows.append({"wake_context": None})

@@ -301,6 +301,24 @@ def truncate_log_tail(log_text: str, max_bytes: int = LOG_TAIL_MAX_BYTES) -> str
     return sliced.decode("utf-8", errors="ignore")
 
 
+def resolve_run_metadata_target(
+    run_id: str | UUID,
+    filename: str,
+    *,
+    path_map: DataTaskPathMap | None = None,
+) -> tuple[DataTaskPathMap, Path, str]:
+    """Validate ``run_id`` and ``filename`` as single relative segments and return ``(paths, art_dir, leaf)``."""
+    run_parts = normalize_strict_relative_parts(str(run_id))
+    file_parts = normalize_strict_relative_parts(filename)
+    if len(run_parts) != 1 or len(file_parts) != 1:
+        raise SafeFsError(
+            "Run identifier and metadata filename must each be a single relative segment",
+            code="path_traversal",
+        )
+    paths = path_map or build_path_map()
+    return paths, paths.backend_run_artifacts_dir(run_parts[0]), file_parts[0]
+
+
 def read_validated_run_json_metadata(
     run_id: str | UUID,
     filename: str,
@@ -314,18 +332,12 @@ def read_validated_run_json_metadata(
     with `O_NOFOLLOW | O_NONBLOCK`, returning `None` when absent and raising `SafeFsError` on
     symlinks, FIFOs/non-regular files, oversized files, or invalid JSON objects.
     """
-    run_parts = normalize_strict_relative_parts(str(run_id))
-    file_parts = normalize_strict_relative_parts(filename)
-    if len(run_parts) != 1 or len(file_parts) != 1:
-        raise SafeFsError(
-            "Run identifier and metadata filename must each be a single relative segment",
-            code="path_traversal",
-        )
-    paths = path_map or build_path_map()
-    art_dir = paths.backend_run_artifacts_dir(run_parts[0])
+    paths, art_dir, leaf = resolve_run_metadata_target(
+        run_id, filename, path_map=path_map
+    )
     return safe_read_json_object(
         art_dir,
-        file_parts[0],
+        leaf,
         anchor_dir=paths.backend_data_root,
         reject_base_symlink=True,
         allow_missing=True,

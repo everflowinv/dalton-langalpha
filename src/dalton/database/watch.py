@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime
 from typing import Any, Optional
@@ -841,28 +842,23 @@ async def insert_preflight_log(
             return dict(row) if row else {}
 
 
-# DALTON-HOOK(preflight): restore persisted wake directive for handed-off/refired executions
-async def get_preflight_wake_context(
+async def _get_latest_preflight_wake_row(
     automation_execution_id: Optional[str],
-) -> Optional[str]:
-    """Return the latest ``wake_context`` logged for a waking execution.
-
-    ``None`` means no wake was logged for this execution (preflight never ran
-    to a wake); ``""`` means it woke without context. A resumed execution uses
-    the difference to decide whether preflight still has to run, since running
-    it twice would claim one-shot signals a second time.
-    """
+    *,
+    conn: Any = None,
+) -> Optional[dict[str, Any]]:
+    """Return the latest ``decision = 'wake'`` row for ``automation_execution_id``."""
     if not automation_execution_id:
         return None
     try:
         exec_uuid = uuid.UUID(str(automation_execution_id))
     except (ValueError, TypeError):
         return None
-    async with get_db_connection() as conn:
-        async with conn.cursor(row_factory=dict_row) as cur:
+    async with get_db_connection(conn) as owned:
+        async with owned.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
-                SELECT wake_context
+                SELECT wake_context, signals
                 FROM dalton_preflight_log
                 WHERE automation_execution_id = %s
                   AND decision = 'wake'
@@ -872,10 +868,59 @@ async def get_preflight_wake_context(
                 (exec_uuid,),
             )
             row = await cur.fetchone()
-            if not row:
-                return None
-            val = row.get("wake_context")
-            return str(val) if val is not None else ""
+            return dict(row) if row else None
+
+
+# DALTON-HOOK(preflight): restore persisted wake directive for handed-off/refired executions
+async def get_preflight_wake_context(
+    automation_execution_id: Optional[str],
+    *,
+    conn: Any = None,
+) -> Optional[str]:
+    """Return the latest ``wake_context`` logged for a waking execution.
+
+    ``None`` means no wake was logged for this execution (preflight never ran
+    to a wake); ``""`` means it woke without context. A resumed execution uses
+    the difference to decide whether preflight still has to run, since running
+    it twice would claim one-shot signals a second time.
+    """
+    row = await _get_latest_preflight_wake_row(automation_execution_id, conn=conn)
+    if not row:
+        return None
+    val = row.get("wake_context")
+    return str(val) if val is not None else ""
+
+
+def _extract_degraded_sources_from_signals(raw_signals: Any) -> list[str]:
+    """Extract raw ``degraded_sources`` strings from a preflight log ``signals`` JSONB value."""
+    if isinstance(raw_signals, str):
+        try:
+            raw_signals = json.loads(raw_signals)
+        except ValueError:
+            return []
+    if not isinstance(raw_signals, list):
+        return []
+    sources: list[str] = []
+    for entry in raw_signals:
+        if not isinstance(entry, dict):
+            continue
+        raw_list = entry.get("degraded_sources")
+        if not isinstance(raw_list, (list, tuple)):
+            continue
+        sources.extend(item for item in raw_list if isinstance(item, str))
+    return sources
+
+
+async def get_preflight_wake_degraded_sources(
+    automation_execution_id: Optional[str],
+    *,
+    conn: Any = None,
+) -> list[str]:
+    """Return ``degraded_sources`` logged on the latest wake for ``automation_execution_id``."""
+    row = await _get_latest_preflight_wake_row(automation_execution_id, conn=conn)
+    if not row:
+        return []
+    return _extract_degraded_sources_from_signals(row.get("signals"))
 
 
 async def list_preflight_logs(
