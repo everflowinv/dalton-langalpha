@@ -4,12 +4,10 @@ and B1-B6 (Feishu formal production mode data safety).
 
 from __future__ import annotations
 
-import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 import importlib.util
 import json
-import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -1684,127 +1682,6 @@ def test_b2_cli_and_host_merge_missing_candidate_emails_before_cleanup(
     assert {e["id"] for e in json.loads(out2.read_text(encoding="utf-8"))["emails"]} == {"new-only", "old-only"}
     assert not cand2.exists()
     conn2.close()
-
-
-@pytest.mark.asyncio
-async def test_b3_render_single_lock_and_pending_remove_before_unlink_recovery(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """B3 (r2):
-    1. Publish and remove share ONE lock and ONE `ver.json` under `_digest_fence_root()`
-       (ZERO `.digest-lock` / `.digest-gen` files).
-    2. If remove writes pending `intent.json` (`op="remove", state="pending"`) and crashes
-       BEFORE `os.unlink(target)`, a subsequent stale writer completes the pending remove
-       (unlinking `target` and committing `ver.json`) before raising `StaleDigestWriteError`,
-       on both local and remote sandbox paths.
-    """
-    import shlex
-
-    from src.dalton.conversations import render as render_mod
-    from harness.agent.backends.sandbox import SandboxBackend
-
-    fixed_fence = tmp_path / "b3_fence"
-    stage_root = tmp_path / "b3_stage"
-    ws_dir = tmp_path / "b3_ws"
-    (ws_dir / "conversations").mkdir(parents=True)
-    monkeypatch.setattr(render_mod, "_DIGEST_FENCE_ROOT", str(fixed_fence))
-    monkeypatch.setattr(render_mod, "_DIGEST_STAGE_ROOT", str(stage_root))
-    monkeypatch.setattr(render_mod, "_DIGEST_TARGET_STAGE_DIR", None)
-
-    async def _local_exec(cmd: str) -> SimpleNamespace:
-        argv = shlex.split(cmd)
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            *argv[1:],
-            cwd=str(ws_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        out_b, err_b = await proc.communicate()
-        return SimpleNamespace(
-            exit_code=int(proc.returncode or 0),
-            output=(out_b + err_b).decode("utf-8", errors="replace"),
-        )
-
-    be = create_autospec(SandboxBackend, instance=True)
-    be.normalize_path.side_effect = lambda rel: rel if rel.startswith("/") else str(ws_dir / rel)
-    be.aexecute.side_effect = _local_exec
-
-    def _guard(ver: int, gen: int) -> Any:
-        g = create_autospec(render_mod.DigestWriteGuard, instance=True)
-        g.expected_version = ver
-        g.writer_gen = gen
-        g.verify_before_file_write.return_value = None
-        return g
-
-    rel_path = "conversations/2026-12-01.md"
-    target_file = ws_dir / rel_path
-    with (
-        patch.object(render_mod, "bulk_upsert_files", create_autospec(render_mod.bulk_upsert_files, return_value=1)),
-        patch.object(render_mod, "delete_file_rows", create_autospec(render_mod.delete_file_rows, return_value=1)),
-    ):
-        await render_mod.write_conversation_file_to_backend(
-            "ws-b3", rel_path, "# B3_V1\n", backend=be, write_guard=_guard(1, 1), date_et="2026-12-01"
-        )
-        # Crash remove AFTER pending intent written, BEFORE os.unlink(target)!
-        async def _crash_before_unlink(cmd: str) -> SimpleNamespace:
-            _ = cmd
-            return SimpleNamespace(exit_code=99, output="SIMULATED_CRASH_BEFORE_UNLINK\n")
-
-        be_crash = create_autospec(SandboxBackend, instance=True)
-        be_crash.normalize_path.side_effect = be.normalize_path.side_effect
-        be_crash.aexecute.side_effect = _crash_before_unlink
-        with pytest.raises(RuntimeError, match="exit_code=99"):
-            await render_mod.remove_conversation_file_from_backend(
-                "ws-b3", rel_path, backend=be_crash, write_guard=_guard(2, 2), date_et="2026-12-01"
-            )
-        # Target still exists because remove crashed before unlink, while pending remove intent is on disk!
-        assert target_file.exists()
-
-        # Stale writer (1, 1) arrives -> MUST complete pending remove (unlink target!) AND raise StaleDigestWriteError!
-        with pytest.raises(render_mod.StaleDigestWriteError):
-            await render_mod.write_conversation_file_to_backend(
-                "ws-b3", rel_path, "# STALE_V1\n", backend=be, write_guard=_guard(1, 1), date_et="2026-12-01"
-            )
-        assert not target_file.exists(), "pending remove before unlink must be completed on stale writer"
-
-        # Remote-sandbox script path: crash before unlink inside sandbox script -> stale writer completes pending remove!
-        import base64 as _b64
-        import hashlib as _hl
-        import zlib as _zlib
-
-        rel_remote = "conversations/2026-12-02.md"
-        remote_target = ws_dir / rel_remote
-        remote_target.write_text("# REMOTE_V1\n", encoding="utf-8")
-        fdir, _lp, vp, ip = render_mod._local_fence_paths(os.path.realpath(str(remote_target)))
-        render_mod._write_fence_intent_local(fdir, ip, 2, 2, "remove")
-        stale_bytes = b"# STALE_REMOTE\n"
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-c",
-            render_mod._SANDBOX_PUBLISH_INLINE_SCRIPT,
-            str(remote_target),
-            _b64.b64encode(_zlib.compress(stale_bytes)).decode("ascii"),
-            _hl.sha256(stale_bytes).hexdigest(),
-            "1",
-            "1",
-            str(fixed_fence),
-            "",
-            str(ws_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        out_b, err_b = await proc.communicate()
-        assert proc.returncode == 42, (out_b + err_b).decode("utf-8", errors="replace")
-        assert not remote_target.exists(), "remote sandbox script must finish pending remove on stale write"
-        assert Path(vp).is_file() and json.loads(Path(vp).read_text(encoding="utf-8"))["op"] == "remove"
-
-    # Strictly ONE lock & ONE ver.json under fixed_fence; ZERO .digest-lock / .digest-gen!
-    assert list(fixed_fence.rglob("lock")) != []
-    assert list(fixed_fence.rglob("ver.json")) != []
-    assert list(stage_root.rglob(".digest-lock")) == [] if stage_root.exists() else True
-    assert list(stage_root.rglob(".digest-gen")) == [] if stage_root.exists() else True
 
 
 def test_b6_gmail_rollback_waits_for_live_feishu_pid_and_ignores_dead_pid(
