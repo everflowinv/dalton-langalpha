@@ -373,6 +373,8 @@ class TestGetFinancialDataProviderFactory:
 
         with (
             patch("src.data_client.registry._fmp_available", return_value=True),
+            # DALTON-HOOK(options-yfinance-fallback): without yfinance neither FinancialDataSource fallback nor options intel activates.
+            patch("src.data_client.registry._yfinance_available", autospec=True, return_value=False),
             patch("src.data_client.registry._langalpha_data_available", return_value=False),
             patch("src.data_client.fmp.get_fmp_client", return_value=mock_fmp_client),
             patch("src.data_client.fmp.financial_source.FMPFinancialSource") as MockFMP,

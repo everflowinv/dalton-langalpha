@@ -90,7 +90,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 1. **Bull / Base / Bear 三情景表**：以“真实预期门槛（bar）”为基准（而非去年同期），列出三情景下的：`收入｜EPS/核心利润｜关键驱动｜管理层会怎么说（Management tell）｜证伪点｜可能的股价反应`，并指出哪类弱业绩可买（weak print buyable）、哪类强业绩易冲高回落（strong print fadeable）。
 2. **历史财报反应**：列出过去 4–8 次财报相对于门槛的结果、次日（T+1）涨跌幅、**后续（T+5 与 T+20 交易日）延续还是反转**及驱动原因（当前股价定价锚统一写在报告开头的核心门槛句，不重复展开）。
 3. **期权隐含波动与交易面**：
-   - 调用 `get_options_chain`（筛选跨过财报日的最近到期日与平值附近行权价，分别取 `call` 和 `put`）与 `get_options_snapshot`；取价时优先采用最新买卖报价的中价，若报价带盘口过期标记则不当作最新成交；
+   - 调用 `get_options_chain`（筛选跨过财报日的最近到期日与平值附近行权价，分别取 `call` 和 `put`）与 `get_options_snapshot`；取价时优先采用最新买卖报价的中价，若报价带盘口过期标记则不当作最新成交；报告里注明工具返回的报价时效说明；
    - 计算平值跨式组合中价除以现价（`straddle mid / spot`），必须写明**到期日与剩余期限**；
    - 若最近期权到期日远晚于财报日，不放入标题数字，重标为“到期期限波动率背景（expiry-tenor volatility context）”，说明其包含非财报时间价值；结合 Step 1 冻结的流通股与空头数据（空头占流通股比例、回补天数）给出财报前交易面拥挤度。
 

@@ -92,6 +92,10 @@ async def fetch_options_chain(
                 underlying, user_id=user_id, **p,
             )
 
+        # DALTON-HOOK(options-yfinance-fallback): capture source_note & prepare Bid/Ask table helper.
+        from src.data_client.options_fallback import format_options_table, track_source_note
+        _fetch_page, _get_source_note = track_source_note(_fetch_page)
+
         results, truncated = await follow_cursor(_fetch_page, filters, limit=limit)
 
         # Batch-fetch snapshots for pricing data
@@ -134,13 +138,15 @@ async def fetch_options_chain(
         lines.append(f"**Retrieved:** {timestamp}")
         if contract_type:
             lines.append(f"**Type:** {contract_type.upper()}")
+        if source_note := _get_source_note():  # DALTON-HOOK(options-yfinance-fallback)
+            lines.append(f"**Price note:** {source_note}")
         if truncated:
             lines.append(
                 f"**More contracts match than the {len(results)} shown.** "
                 "Raise limit or narrow the expiry or strike filters to see the rest."
             )
         timeframes = [(s.get("session") or {}).get("timeframe") for s in snapshot_map.values()]
-        if any(timeframes):
+        if any(timeframes) and not source_note:  # DALTON-HOOK(options-yfinance-fallback): delay stated once via source_note
             minutes = int(max(map(feed_lag, timeframes)).total_seconds() // 60)
             delay = f"{minutes} minutes delayed" if minutes else "real-time"
             after = f", about {minutes} minutes after the trade" if minutes else ""
@@ -161,16 +167,20 @@ async def fetch_options_chain(
         if not contracts and not truncated:
             lines.append("No contracts found matching the given criteria.")
         elif contracts:
-            lines.append(
-                "| Ticker | Type | Strike | Expiry | Close | Chg% | Volume | Updated"
-                " | IV | Delta | OI |"
-            )
-            lines.append(
-                "|--------|------|--------|--------|-------|------|--------|---------"
-                "|----|-------|----|"
-            )
-            for c in contracts:
-                lines.append(_chain_row(c, snapshot_map.get(c.get("ticker"), {}), cur))
+            # DALTON-HOOK(options-yfinance-fallback): insert Bid/Ask columns when contracts carry quotes.
+            if (table_lines := format_options_table(contracts, snapshot_map, cur, fmt_price, _chain_row)) is not None:
+                lines.extend(table_lines)
+            else:
+                lines.append(
+                    "| Ticker | Type | Strike | Expiry | Close | Chg% | Volume | Updated"
+                    " | IV | Delta | OI |"
+                )
+                lines.append(
+                    "|--------|------|--------|--------|-------|------|--------|---------"
+                    "|----|-------|----|"
+                )
+                for c in contracts:
+                    lines.append(_chain_row(c, snapshot_map.get(c.get("ticker"), {}), cur))
 
         content = "\n".join(lines)
         artifact = {
