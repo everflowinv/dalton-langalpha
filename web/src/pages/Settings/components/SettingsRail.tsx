@@ -7,7 +7,6 @@ import { isNotFoundError } from '@/api/errors'; // DALTON-HOOK(external-share-gu
 import { useCallerIdentity, type UseCallerIdentityOptions } from '@/hooks/useCallerIdentity'; // DALTON-HOOK(settings-section)
 import { useCapabilities } from '@/hooks/useCapabilities'; // DALTON-HOOK(standalone-core)
 import { useHasPersonalIntegrations } from '@/lib/dalton/personalIntegrationsApi'; // DALTON-HOOK(personal-integrations)
-import { useDaltonCoverageUnits } from '@/lib/dalton/coverage'; // DALTON-HOOK(settings-reorg)
 import { useWeixinExternalVisibility } from '../panels/dalton/useWeixinVisibility'; // DALTON-HOOK(weixin-multi-account)
 import { settableWakeups } from '../panels/dalton/wakeupsVisibility'; // DALTON-HOOK(wakeups)
 import { isDesktopShell } from '@/lib/desktop';
@@ -126,9 +125,6 @@ export function useDaltonSettingsVisibility(
     identity.isInternal && hasCapability('colleague_sharing'),
   );
   const cosSharingNotFound = isNotFoundError(cosSharingError);
-  // DALTON-HOOK(watchlist): decouple team coverage units gating via useCapabilities('colleague_sharing')
-  const hasColleagueSharing = hasCapability('colleague_sharing');
-  const { data: coverageData, isLoading: coverageLoading } = useDaltonCoverageUnits(hasColleagueSharing);
   // DALTON-HOOK(weixin-multi-account): delegate external WeChat entry visibility to Dalton hook
   const weixinAllowExternal = useWeixinExternalVisibility(identity.isExternal, hasCapability);
   // DALTON-HOOK(personal-integrations): keep Integrations section visible when historical personal connections exist
@@ -144,8 +140,6 @@ export function useDaltonSettingsVisibility(
     callerTierError: identity.status === 'error',
     colleagueDispatchEnabled: cosSharingNotFound ? false : data?.colleague_dispatch_enabled,
     cosSharingLoaded: data !== undefined || cosSharingNotFound,
-    coverageUnitsEnabled: hasColleagueSharing && coverageData?.enabled === true,
-    coverageUnitsPending: hasColleagueSharing && coverageLoading,
     discordChannelsAdmin: identity.isAdmin,
     weixinAllowExternal,
     hasPersonalIntegrations,

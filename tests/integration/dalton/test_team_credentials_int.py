@@ -37,7 +37,7 @@ async def test_member_reads_holder_oauth_token_and_role_policy_marks_available(
     holder_id = f"holder-{uuid.uuid4().hex[:8]}"
     member_id = f"member-{uuid.uuid4().hex[:8]}"
 
-    # Pin environment and sharing="off" before any DB writes so setup is deterministic and self-contained
+    # Pin environment before any DB writes so setup is deterministic and self-contained
     if not os.getenv("BYOK_ENCRYPTION_KEY"):
         monkeypatch.setenv("BYOK_ENCRYPTION_KEY", f"test-byok-key-{uuid.uuid4().hex}")
     monkeypatch.setenv("HOST_MODE", "oss")
@@ -47,15 +47,7 @@ async def test_member_reads_holder_oauth_token_and_role_policy_marks_available(
         "get_db_connection_string",
         create_autospec(pool_mod.get_db_connection_string, return_value=test_db_uri),
     )
-    base_off = settings_mod.DaltonConfig(
-        enabled=True,
-        credentials=settings_mod.DaltonCredentialsConfig(sharing="off"),
-    )
-    monkeypatch.setattr(
-        settings_mod,
-        "_load_base_dalton_config",
-        create_autospec(_ORIG_LOAD_BASE_CONFIG, return_value=base_off),
-    )
+    monkeypatch.setattr(settings_mod, "_load_base_dalton_config", _ORIG_LOAD_BASE_CONFIG)
     settings_mod.get_dalton_config.cache_clear()
     access_tiers_mod.reset_access_tier_caches_for_test()
     credentials_mod.reset_credential_caches_for_test()
@@ -71,12 +63,14 @@ async def test_member_reads_holder_oauth_token_and_role_policy_marks_available(
         name="Team Member",
     )
     await set_user_role(holder_id, "admin", granted_by="test")
-    await set_credential_holder_id(holder_id, updated_by="test")
+    async with pool_mod.get_db_connection() as conn:
+        await conn.execute("DELETE FROM dalton_credential_holder")
+    credentials_mod.reset_credential_caches_for_test()
 
     expires_at = datetime.now(timezone.utc) + timedelta(hours=2)
 
     try:
-        # 1. Seed OAuth token under holder_id while sharing="off": member has no OAuth token and `role_policy` marks codex-oauth models unavailable
+        # 1. Seed OAuth token under holder_id before setting a credential holder: member has no OAuth token and `role_policy` marks codex-oauth models unavailable
         await upsert_oauth_tokens(
             user_id=holder_id,
             provider="codex-oauth",
@@ -102,9 +96,9 @@ async def test_member_reads_holder_oauth_token_and_role_policy_marks_available(
             assert off_report[mkey]["available"] is False
             assert "oauth_not_connected" in off_report[mkey]["reasons"]
 
-        # 2. Enable sharing="team" via real env var + base config: member reads holder's token and `role_policy` marks codex-oauth models available
-        monkeypatch.setattr(settings_mod, "_load_base_dalton_config", _ORIG_LOAD_BASE_CONFIG)
-        settings_mod.get_dalton_config.cache_clear()
+        # 2. Configure credential holder in DB: member reads holder's token and `role_policy` marks codex-oauth models available
+        await set_credential_holder_id(holder_id, updated_by="test")
+        credentials_mod.reset_credential_caches_for_test()
 
         member_tok = await get_oauth_tokens(member_id, "codex-oauth")
         assert member_tok is not None

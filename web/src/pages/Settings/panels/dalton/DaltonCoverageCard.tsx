@@ -8,6 +8,8 @@ import { Disclosure } from '@/components/ui/Disclosure';
 import { Input } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
 import TimezonePicker from '@/components/TimezonePicker';
+import { useCallerIdentity } from '@/hooks/useCallerIdentity';
+import { useCapabilities } from '@/hooks/useCapabilities';
 import { useUser } from '@/hooks/useUser';
 import {
   archiveDaltonCoverageUnit,
@@ -639,7 +641,10 @@ export function DaltonCoverageCard() {
   const queryClient = useQueryClient();
   const location = useLocation();
   const { user } = useUser();
-  const coverageQuery = useDaltonCoverageUnits(true);
+  const { hasCapability } = useCapabilities();
+  const { isInternal } = useCallerIdentity();
+  const canManageCoverage = hasCapability('colleague_sharing') && isInternal;
+  const coverageQuery = useDaltonCoverageUnits(canManageCoverage);
 
   const [activeTab, setActiveTab] = useState<CoverageTab>(
     location.hash === '#dalton-coverage-unclassified' ? 'unclassified' : 'sectors',
@@ -754,13 +759,13 @@ export function DaltonCoverageCard() {
     },
   });
 
-  if (coverageQuery.isLoading || !coverageQuery.data || coverageQuery.data.enabled === false) {
+  if (!canManageCoverage || coverageQuery.isLoading) {
     return null;
   }
 
-  const units = coverageQuery.data.units;
-  const unclassified = coverageQuery.data.unclassified;
-  const bindableWorkspaces = coverageQuery.data.bindable_workspaces ?? unclassified;
+  const units = coverageQuery.data?.units ?? [];
+  const unclassified = coverageQuery.data?.unclassified ?? [];
+  const bindableWorkspaces = coverageQuery.data?.bindable_workspaces ?? unclassified;
   const { sectors, standaloneCompanies } = splitCoverageUnits(units);
 
   const bindingUnitId = bindMutation.isPending ? (bindMutation.variables?.unitId ?? null) : null;
@@ -958,6 +963,11 @@ export function DaltonCoverageCard() {
         </div>
       </div>
 
+      {coverageQuery.isError && !notice && (
+        <DaltonInlineNotice tone="error" testId="dalton-coverage-notice">
+          {t('dalton.coverage.errors.fallback')}
+        </DaltonInlineNotice>
+      )}
       {notice && (
         <DaltonInlineNotice tone={notice.tone} testId="dalton-coverage-notice">
           {notice.message}

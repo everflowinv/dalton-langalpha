@@ -48,7 +48,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ## 1b. 行业工作区（sector profile，P1）
 
-工作区绑定了 **active 的 sector 覆盖单元**（`coverage_units.enabled` 开启且已登记）时，知识层切换为**行业 profile**；开关关闭或未登记一律按公司处理（§1 的公司文件地图）。判定特征：`knowledge_read(doc="sector")` 可读，写 `management`/`company` 会被工具拒绝并说明"行业覆盖单元（sector profile）"。
+启用 `colleague_sharing` 的部署向内部成员和管理员开放覆盖单元；工作区绑定了 **active 的 sector 覆盖单元**时，知识层切换为**行业 profile**，否则一律按公司处理（§1 的公司文件地图）。判定特征：`knowledge_read(doc="sector")` 可读，写 `management`/`company` 会被工具拒绝并说明"行业覆盖单元（sector profile）"。
 
 | 路径 | 角色 | 与公司的差异 |
 |---|---|---|

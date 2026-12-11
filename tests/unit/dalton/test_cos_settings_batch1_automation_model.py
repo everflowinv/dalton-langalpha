@@ -2265,10 +2265,9 @@ async def test_handoff_and_manual_compaction_only_apply_system_only_to_old_model
     assert resolve_log == [("owner-custom-only", False)]
 
 
-def test_user_profile_prompt_llm_model_guidance_and_autonomy_gate() -> None:
+def test_user_profile_prompt_llm_model_guidance() -> None:
     """Decision 7: user_profile.md.j2 documents llm_model for all managed automations (omit=keep,
-    empty/default/clear=clear & inherit owner default, cross-user=system catalog only) and hides
-    dalton_schedule_automation when autonomy_enabled=False."""
+    empty/default/clear=clear & inherit owner default, cross-user=system catalog only)."""
     from harness.agent.prompts.loader import PromptLoader
 
     loader = PromptLoader()
@@ -2282,7 +2281,6 @@ def test_user_profile_prompt_llm_model_guidance_and_autonomy_gate() -> None:
         channels_enabled=False,
         wakeups_enabled=False,
         role="chief_of_staff",
-        autonomy_enabled=True,
         data_jobs_enabled=True,
     )
     assert "财报任务的新建、改期和剩余窗口补建用 `dalton_schedule_automation`" in rendered_on
@@ -2291,23 +2289,6 @@ def test_user_profile_prompt_llm_model_guidance_and_autonomy_gate() -> None:
     assert "省略会保留当前设置" in rendered_on
     assert '传入 `""`、`"default"` 或 `"clear"` 会清除覆盖并继承任务所有者的默认模型' in rendered_on
     assert "跨人修改时，仅填写系统目录模型" in rendered_on
-
-    rendered_off = loader.render(
-        "components/user_profile.md.j2",
-        user_profile={"name": "Analyst", "timezone": "Asia/Shanghai", "locale": "zh-CN"},
-        preferences=SimpleNamespace(empty=True),
-        investment_lines=[],
-        user_data_counts=None,
-        main_agent_steering=True,
-        channels_enabled=False,
-        wakeups_enabled=False,
-        role="chief_of_staff",
-        autonomy_enabled=False,
-        data_jobs_enabled=True,
-    )
-    assert "dalton_schedule_automation" not in rendered_off
-    assert "dalton_system_jobs" not in rendered_off
-    assert "llm_model" not in rendered_off
 
 
 # ---------------------------------------------------------------------------

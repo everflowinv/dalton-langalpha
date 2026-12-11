@@ -342,8 +342,8 @@ flowchart TD
 | 工具 / 动作 | `DeploymentProfile.EVERFLOW` 默认表现 | `DeploymentProfile.CORE` 默认表现 | 实际启用判定规则（后端能力与设置） |
 |---|---|---|---|
 | `manage_workspaces(action="archive")` 与网页整机归档 | 工具默认挂载；仅在 **Daytona** 电脑（`src/ptc_agent/core/sandbox/providers/daytona_runtime.py:346`，`archives = True`）上可执行冷归档；E2B（`src/ptc_agent/core/sandbox/providers/e2b_runtime.py:448`）与自有 SSH 电脑在弹卡前明确告知冷归档不可用。 | 工具默认挂载；Core 默认沙箱提供商为 **Docker**（`agent_config.core.yaml:16`，`archives = False`），在弹卡前明确告知当前电脑冷归档不可用（停止即可释放资源），网页端归档按钮同步按 `archivable` 隐藏；若运维显式配置 Daytona 则自动启用。 | 研究总监角色固定挂载 `CHIEF_OF_STAFF_TOOLS`（`src/ptc_agent/agent/agent.py:1679-1682`）；实际能否发起冷归档由目标电脑提供商运行时 `archives` 布尔属性决定。 |
-| `manage_workspaces(action="create", computer=...)` | 默认提供 | 默认提供 | 两种形态均开放多电脑管理与指定电脑新建工作区；覆盖单元自动登记由 `settings.coverage_units.enabled` 控制（`src/dalton/dalton.yaml:36` 与 `src/dalton/dalton.core.yaml:25` 默认均为 `true`）。 |
-| `dalton_schedule_automation(llm_model=...)` | 默认提供（`autonomy.enabled` 默认开启） | 默认提供（`autonomy.enabled` 默认开启） | 登记为 `capability=CORE_CAPABILITY` 且受 **`setting_gate="autonomy"`** 控制（`src/dalton/tools/__init__.py:239,242,351,354,436-437`）：当 `settings.autonomy.enabled == True` 时向研究总监与分析师挂载，显式关闭 `autonomy.enabled` 时整体卸载。 |
+| `manage_workspaces(action="create", computer=...)` | 默认提供 | 默认提供 | 两种形态均开放多电脑管理与指定电脑新建工作区；覆盖单元自动登记随 `CapabilityId.COLLEAGUE_SHARING` 能力开启。 |
+| `dalton_schedule_automation(llm_model=...)` | 默认提供 | 默认提供 | 登记为 `capability=CORE_CAPABILITY`（`src/dalton/tools/__init__.py`），两种形态均默认向研究总监与分析师挂载。 |
 
 ### 4.2 涉及的周边能力开关与编排差异
 

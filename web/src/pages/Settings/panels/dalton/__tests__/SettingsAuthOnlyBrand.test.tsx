@@ -137,7 +137,7 @@ vi.mock('@/hooks/useTeamCredentials', () => ({
 }));
 
 vi.mock('@/lib/dalton/coverage', () => ({
-  useDaltonCoverageUnits: () => ({ data: { enabled: false }, isLoading: false, isError: false, refetch: vi.fn() }),
+  useDaltonCoverageUnits: () => ({ data: { units: [], unclassified: [] }, isLoading: false, isError: false, refetch: vi.fn() }),
   useDaltonCoverageUnitDetail: () => ({ data: undefined, isLoading: false, isError: false }),
   splitCoverageUnits: () => ({ sectors: [], standaloneCompanies: [] }),
   coverageUnitErrorCode: () => null,

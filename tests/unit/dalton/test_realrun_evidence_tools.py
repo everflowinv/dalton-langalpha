@@ -2141,11 +2141,11 @@ def test_r2_round2_cleanup_autospec_d5_d6_d7(monkeypatch: pytest.MonkeyPatch) ->
     ],
 )
 def test_g1_gate_would_refuse_mirrors_admission_gate(today: dict, refused: bool) -> None:
-    from src.dalton.settings import get_dalton_settings
+    from src.dalton.budget_constants import BUDGET_ADMISSION_FLOOR_USD
 
     g1_mod = importlib.import_module("scripts.dalton.realrun.g1_budget")
     floor = g1_mod._admission_floor_usd()
-    assert floor == Decimal(str(get_dalton_settings().budget.admission_floor_usd or 0.25))
+    assert floor == Decimal(str(BUDGET_ADMISSION_FLOOR_USD))
     assert g1_mod._gate_would_refuse(today, floor) is refused
 
 

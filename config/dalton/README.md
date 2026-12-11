@@ -2,7 +2,7 @@
 
 `config/dalton/coverage.yaml` 是 Dalton 团队的规范覆盖基线清单（Core 27 + Watch 78 = 105 家公司），直接随 Git 仓库维护；公司名单、代码、层级（tier）或分组变更统一通过 PR 审阅直接编辑本文件。
 
-服务端已引入覆盖单元表 `dalton_coverage_units`（迁移 `d023`，受 `src/dalton/dalton.yaml` 的 `coverage_units.enabled` 控制）与团队覆盖数据库表 `dalton_coverage`，系统全貌见 [ARCHITECTURE.md](../../docs/dalton/ARCHITECTURE.md) 与 [OpenClaw 退役现状](../../docs/dalton/features/openclaw-retirement.md)。
+服务端已引入覆盖单元表 `dalton_coverage_units`（迁移 `d023`；启用 `colleague_sharing` 的部署向内部成员和管理员开放覆盖单元）与团队覆盖数据库表 `dalton_coverage`，系统全貌见 [ARCHITECTURE.md](../../docs/dalton/ARCHITECTURE.md) 与 [OpenClaw 退役现状](../../docs/dalton/features/openclaw-retirement.md)。
 
 ## Schema Reference (`schema_version: 1`)
 

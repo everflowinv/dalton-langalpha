@@ -427,8 +427,6 @@ def effective_capabilities(
     profile: DeploymentProfile | None = None,
     environ: Mapping[str, str] | None = None,
     yaml_capabilities: Mapping[str, bool] | None = None,
-    conversations_enabled: bool | None = None,
-    data_jobs_enabled: bool | None = None,
     dalton_enabled: bool | None = None,
     transcription_storage_configured: bool | None = None,
     host_platform: str | None = None,
@@ -439,8 +437,7 @@ def effective_capabilities(
     Precedence (highest to lowest):
     1. Explicit ``DALTON_CAP_<CAPABILITY_ID>=true|false``
     2. Legacy dedicated env vars (``DALTON_TRANSCRIPTION_ENABLED``,
-       ``DALTON_DATA_JOBS_ENABLED``, ``DALTON_RESEARCHDATA_URL`` /
-       ``DALTON_BRIDGE_URL``, ``CHANNEL_GATEWAY_URL``)
+       ``DALTON_RESEARCHDATA_URL`` / ``DALTON_BRIDGE_URL``, ``CHANNEL_GATEWAY_URL``)
     3. Profile-merged YAML config (``dalton.yaml`` / ``dalton.core.yaml``)
     4. Profile defaults (Everflow: on except ``transcription``; Core: all off)
 
@@ -449,8 +446,6 @@ def effective_capabilities(
     for ``transcription``) is unsatisfied is forced off.
     """
     from src.dalton.settings import (
-        get_dalton_config,
-        get_profile_dalton_config,
         get_yaml_capabilities,
         is_dalton_enabled,
     )
@@ -483,16 +478,6 @@ def effective_capabilities(
         else yaml_capabilities
     )
 
-    cfg = None
-    if conversations_enabled is None or data_jobs_enabled is None:
-        cfg = (
-            get_profile_dalton_config(active_profile)
-            if profile is not None
-            else get_dalton_config()
-        )
-    conv_yaml = bool(cfg.conversations.enabled) if conversations_enabled is None else bool(conversations_enabled)
-    dj_yaml = bool(cfg.data_jobs.enabled) if data_jobs_enabled is None else bool(data_jobs_enabled)
-
     raw_state: dict[CapabilityId, bool] = {}
     for cap, spec in CAPABILITY_SPECS.items():
         # Priority 1: explicit DALTON_CAP_<NAME>
@@ -510,12 +495,6 @@ def effective_capabilities(
         # Priority 3: profile-merged YAML config
         if cap.value in yaml_caps_map:
             raw_state[cap] = bool(yaml_caps_map[cap.value])
-            continue
-        if cap is CapabilityId.CONVERSATION_ARCHIVE:
-            raw_state[cap] = conv_yaml
-            continue
-        if cap is CapabilityId.DATA_JOBS:
-            raw_state[cap] = dj_yaml
             continue
 
         # Priority 4: profile default

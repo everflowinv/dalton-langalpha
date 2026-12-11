@@ -9,7 +9,7 @@ from typing import Any
 
 from psycopg.rows import dict_row
 
-from src.dalton.settings import get_dalton_settings
+from src.dalton.budget_constants import BUDGET_ADMISSION_FLOOR_USD
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
@@ -17,13 +17,7 @@ logger = logging.getLogger(__name__)
 
 def _conservative_pricing_floor_usd() -> Decimal:
     """Return the conservative USD floor retained when a cash call's pricing cannot be resolved."""
-    try:
-        floor = get_dalton_settings().budget.admission_floor_usd
-        if floor is not None and Decimal(str(floor)) > Decimal("0"):
-            return Decimal(str(floor)).quantize(Decimal("0.000001"))
-    except Exception:
-        pass
-    return Decimal("0.250000")
+    return Decimal(str(BUDGET_ADMISSION_FLOOR_USD)).quantize(Decimal("0.000001"))
 
 
 async def acquire_budget_advisory_lock(conn: Any, user_id: str, budget_day: date) -> None:

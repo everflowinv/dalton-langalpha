@@ -124,9 +124,7 @@ def create_conversation_tools(*, role: str | None = None) -> list[BaseTool]:
 
         # Re-check capability and Team Memory toggle at execution time so
         # mid-turn flips and paths that bypass ToolSurfaceMiddleware (e.g.
-        # Claude Code) cannot query the archive while it is off, while an
-        # explicit DALTON_CAP_CONVERSATION_ARCHIVE=true override works even
-        # when the profile YAML default has conversations.enabled=false.
+        # Claude Code) cannot query the archive while it is off.
         from src.dalton.capabilities import CapabilityId, has_capability
 
         eff_role = role or _infer_role(user_id, workspace_id, config)

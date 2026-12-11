@@ -79,23 +79,11 @@ def _configure_team_sharing(
     wire_db_roster_doubles(
         monkeypatch,
         roles_by_id={uid: "admin" for uid in parsed_pms},
-        holder_user_id=parsed_pms[0] if parsed_pms else None,
+        holder_user_id=(parsed_pms[0] if parsed_pms else None) if sharing == "team" else None,
         patch_members_db=False,
     )
-
-    if sharing != "team":
-        base_cfg = settings_mod.DaltonConfig(
-            enabled=True,
-            credentials=settings_mod.DaltonCredentialsConfig(sharing=sharing),  # type: ignore[arg-type]
-        )
-        monkeypatch.setattr(
-            settings_mod,
-            "_load_base_dalton_config",
-            create_autospec(_ORIG_LOAD_BASE_CONFIG, return_value=base_cfg),
-        )
-    else:
-        monkeypatch.setattr(settings_mod, "_load_base_dalton_config", _ORIG_LOAD_BASE_CONFIG)
-        settings_mod.get_dalton_config.cache_clear()
+    monkeypatch.setattr(settings_mod, "_load_base_dalton_config", _ORIG_LOAD_BASE_CONFIG)
+    settings_mod.get_dalton_config.cache_clear()
 
 
 def _install_network_tripwire(monkeypatch: pytest.MonkeyPatch) -> list[str]:

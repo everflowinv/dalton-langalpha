@@ -30,7 +30,6 @@ from src.dalton.coverage.units import (
     unbind_coverage_unit_workspace,
 )
 from src.dalton.database.coverage_units import _friendly_unique_error
-from src.dalton.settings import DaltonConfig
 
 _ORIG_GET_DB_CONN = cu_db.get_db_connection
 _ORIG_IS_INVITE_PM = _invites_mod.is_invite_pm
@@ -56,32 +55,21 @@ MIGRATION_PATH = (
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(autouse=True)
-def _enable_coverage_units_for_module(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Explicitly enable coverage_units for this module over the suite-wide default-off fixture."""
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
-
-
-def test_coverage_units_flag_defaults_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    from src.dalton.settings import get_dalton_config, is_coverage_units_enabled
-
-    assert DaltonConfig().coverage_units.enabled is False
-    # dalton.yaml 的提交默认已在 d041 同步改为 true（读 YAML 默认，不受环境变量影响）。
-    get_dalton_config.cache_clear()
-    assert get_dalton_config().coverage_units.enabled is True
-    monkeypatch.delenv("DALTON_COVERAGE_UNITS_ENABLED", raising=False)
-    assert is_coverage_units_enabled() is True
-
-
-def test_coverage_units_flag_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.usefixtures("coverage_units_enabled")
+def test_coverage_units_flag_follows_colleague_sharing_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from src.dalton.settings import is_coverage_units_enabled
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.delenv("DALTON_CAP_COLLEAGUE_SHARING", raising=False)
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
     assert is_coverage_units_enabled() is True
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "0")
+
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     assert is_coverage_units_enabled() is False
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "false")
-    assert is_coverage_units_enabled() is False
+
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
+    assert is_coverage_units_enabled() is True
 
 
 # ---------------------------------------------------------------------------
@@ -1892,6 +1880,7 @@ async def test_cross_user_bind_rebind_transfer_and_pm_permissions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("coverage_units_enabled")
 async def test_db_delete_workspace_rejects_active_coverage_unit_under_for_update(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1934,7 +1923,7 @@ async def test_db_delete_workspace_rejects_active_coverage_unit_under_for_update
     monkeypatch.setattr(ws_db, "workspace_is_moving", create_autospec(ws_db.workspace_is_moving, return_value=False))
     monkeypatch.setattr(pub_db, "has_published_reports", create_autospec(pub_db.has_published_reports, return_value=False))
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     with pytest.raises(ws_db.WorkspaceBoundToCoverageUnitError, match=ws_db.ACTIVE_COVERAGE_UNIT_DELETE_REFUSAL):
         await ws_db.delete_workspace(_BIND_WS)
     assert any("FROM dalton_coverage_units" in s for s in executed)
@@ -2132,7 +2121,7 @@ async def test_units_single_tx_rollback_and_reactivate_409(
     conn2.cursor.return_value = cur
     conn2.transaction.side_effect = _enter_tx2
     monkeypatch.setattr(cu_db, "get_db_connection", create_autospec(_ORIG_GET_DB_CONN, side_effect=_get_tx_conn2))
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(invites_mod, "is_invite_pm", create_autospec(_ORIG_IS_INVITE_PM, return_value=False))
     monkeypatch.setattr(settings_mod, "is_dalton_supabase_auth_enabled", create_autospec(_ORIG_SUPABASE_AUTH_ENABLED, return_value=True))
     monkeypatch.setattr(sharing_mod, "require_workspace_access", create_autospec(orig_req_ws_access))
@@ -2295,6 +2284,7 @@ async def test_units_uses_in_lock_state_and_sorted_advisory_locks(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("coverage_units_enabled")
 async def test_two_tx_concurrent_register_bind_and_soft_delete_mutual_exclusion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2308,7 +2298,7 @@ async def test_two_tx_concurrent_register_bind_and_soft_delete_mutual_exclusion(
     from src.server.database import egress_grants as egress_db
     from src.server.database import workspace as ws_db
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(invites_mod, "is_invite_pm", create_autospec(_ORIG_IS_INVITE_PM, return_value=False))
     monkeypatch.setattr(tiers_mod, "classify_owner_tier", create_autospec(_ORIG_CLASSIFY_OWNER_TIER, return_value="internal"))
     sb_true = create_autospec(_ORIG_SUPABASE_AUTH_ENABLED, return_value=True)
@@ -2724,7 +2714,7 @@ async def test_db_delete_workspace_skips_coverage_unit_guard_when_flag_off(
     conn.cursor.return_value = cur
     conn.transaction.return_value = _ConnCtx(conn)
     ctx = _ConnCtx(conn)
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "false")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     monkeypatch.setattr(ws_db, "get_db_connection", create_autospec(orig_ws_get_db_conn, side_effect=lambda conn=None: ctx))
     monkeypatch.setattr(egress_db, "lock_user_egress_state", create_autospec(egress_db.lock_user_egress_state))
     monkeypatch.setattr(egress_db, "retire_workspace_grants", create_autospec(egress_db.retire_workspace_grants))

@@ -273,7 +273,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         capability=CORE_CAPABILITY,
         description="核心：公司与行业投研知识层读写",
         kwarg_mode="role_and_fs",
-        setting_gate="knowledge",
     ),
     DaltonToolRegistration(
         id="director_tools_cos",
@@ -297,7 +296,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         capability=CORE_CAPABILITY,
         description="核心：研究总监看板、覆盖单元、追踪与系统任务工具",
         kwarg_mode="role_and_fs",
-        setting_gate="autonomy",
         swallow_errors=False,
     ),
     DaltonToolRegistration(
@@ -310,7 +308,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         capability=CORE_CAPABILITY,
         description="核心：用户覆盖标的名单管理",
         kwarg_mode="role",
-        setting_gate="autonomy",
         swallow_errors=False,
     ),
     DaltonToolRegistration(
@@ -334,7 +331,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         min_tier="non_external",
         capability=CORE_CAPABILITY,
         description="核心：公司公共 Agent 定时任务查看与管理员确认后管理",
-        setting_gate="autonomy",
     ),
     DaltonToolRegistration(
         id="conversation_tools_cos",
@@ -357,7 +353,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         capability=CORE_CAPABILITY,
         description="核心：研究文稿语言审校",
         kwarg_mode="filesystem",
-        setting_gate="publish",
     ),
     DaltonToolRegistration(
         id="check_done_tools_cos",
@@ -369,7 +364,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         capability=CORE_CAPABILITY,
         description="核心：研究总监工作流闭环检查",
         kwarg_mode="fs_and_cos_role",
-        setting_gate="knowledge_or_autonomy",
     ),
     DaltonToolRegistration(
         id="watchlist_settings_tools",
@@ -419,7 +413,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         capability=CORE_CAPABILITY,
         description="核心：公司与行业投研知识层读写",
         kwarg_mode="role_and_fs",
-        setting_gate="knowledge",
     ),
     DaltonToolRegistration(
         id="check_done_tools_analyst",
@@ -431,7 +424,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         capability=CORE_CAPABILITY,
         description="核心：分析师工作流闭环检查",
         kwarg_mode="filesystem",
-        setting_gate="knowledge",
     ),
     DaltonToolRegistration(
         id="publish_tools_analyst",
@@ -443,7 +435,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         capability=CORE_CAPABILITY,
         description="核心：研报数字核验、语言审校与正式发布",
         kwarg_mode="filesystem",
-        setting_gate="publish",
     ),
     DaltonToolRegistration(
         id="model_audit_tools_analyst",
@@ -471,7 +462,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         capability=CORE_CAPABILITY,
         description="核心：分析师自动化调度、覆盖追踪与系统任务工具",
         kwarg_mode="role_and_fs",
-        setting_gate="autonomy",
         swallow_errors=False,
     ),
     DaltonToolRegistration(
@@ -566,16 +556,6 @@ def _passes_setting_gate(
         return bool(settings.enabled)
     if gate == "artifact_publishing":
         return bool(settings.enabled and artifact_publishing_on)
-    if gate == "knowledge":
-        return bool(settings.knowledge.enabled)
-    if gate == "autonomy":
-        return bool(settings.autonomy.enabled)
-    if gate == "conversations":
-        return bool(settings.conversations.enabled)
-    if gate == "publish":
-        return bool(settings.publish.enabled)
-    if gate == "knowledge_or_autonomy":
-        return bool(settings.knowledge.enabled or settings.autonomy.enabled)
     if gate == "transcription":
         return bool(transcription_on)
     raise ValueError(f"Unknown Dalton tool setting_gate: {gate!r}")
@@ -645,7 +625,6 @@ def build_dalton_tools(
     role: str,
     filesystem_backend: Any = None,
     *,
-    enabled: bool | None = None,
     user_tier: str | None = None,
     team_memory_enabled: bool = False,
     allow_personal_watchlist: bool = True,
@@ -668,22 +647,9 @@ def build_dalton_tools(
     from src.dalton.settings import is_artifact_publishing_enabled
 
     settings = get_dalton_settings()
-    is_enabled = enabled if enabled is not None else (
-        settings.enabled
-        or settings.knowledge.enabled
-        or settings.publish.enabled
-        or settings.autonomy.enabled
-        or settings.conversations.enabled
-    )
-    if not is_enabled:
-        return []
 
     active_role = "chief_of_staff" if role == "chief_of_staff" else "analyst"
-    active_caps = effective_capabilities(
-        dalton_enabled=True,
-        conversations_enabled=bool(settings.conversations.enabled),
-        data_jobs_enabled=bool(settings.data_jobs.enabled),
-    )
+    active_caps = effective_capabilities(dalton_enabled=True)
 
     # DALTON-HOOK(team-memory-toggle): mount conversation_search from deployment/tier availability only (not personal toggle)
     tier_mounts_internal_tools = user_tier is None or user_tier != "external"

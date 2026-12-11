@@ -20,9 +20,19 @@ vi.mock('@/api/client', () => ({
   },
 }));
 
-function seed(data: ReturnType<typeof buildUnitsResponse> | { enabled: false }) {
+function seed(
+  data?: ReturnType<typeof buildUnitsResponse>,
+  options: { colleagueSharing?: boolean } = {},
+) {
+  const { colleagueSharing = true } = options;
   const queryClient = createTestQueryClient();
-  queryClient.setQueryData(queryKeys.dalton.coverageUnits(), data);
+  queryClient.setQueryData(queryKeys.dalton.capabilities(), {
+    profile: colleagueSharing ? 'everflow' : 'core',
+    capabilities: colleagueSharing ? ['colleague_sharing'] : [],
+  });
+  if (data !== undefined) {
+    queryClient.setQueryData(queryKeys.dalton.coverageUnits(), data);
+  }
   return queryClient;
 }
 
@@ -71,10 +81,9 @@ describe('CoverageAffiliationBar', () => {
 
   it('keeps a sector chip plain when its workspace is not readable', () => {
     const base = buildUnitsResponse();
-    const enabled = base as Extract<typeof base, { enabled: true }>;
     // 同事的行业单元：可见但 web 只读为 false（delegatable-only）
-    enabled.units[0] = {
-      ...enabled.units[0],
+    base.units[0] = {
+      ...base.units[0],
       readable: false,
       delegatable: true,
     };
@@ -101,7 +110,7 @@ describe('CoverageAffiliationBar', () => {
     ).toContain('Standalone company');
   });
 
-  it('renders nothing for an unclassified workspace and when the flag is off', () => {
+  it('renders nothing for an unclassified workspace and when colleague_sharing capability is off', () => {
     const queryClient = seed(buildUnitsResponse());
     renderWithRouterProbe(
       <CoverageAffiliationBar workspaceId={UNCLASSIFIED_WS} />,
@@ -109,7 +118,7 @@ describe('CoverageAffiliationBar', () => {
     );
     expect(screen.queryByTestId('coverage-affiliation-bar')).toBeNull();
 
-    const offClient = seed({ enabled: false });
+    const offClient = seed(undefined, { colleagueSharing: false });
     renderWithRouterProbe(
       <CoverageAffiliationBar workspaceId={SECTOR_WS} />,
       offClient,

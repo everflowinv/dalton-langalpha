@@ -3,7 +3,7 @@
 
 Suggests a coverage identity for every workspace under the COMPATIBLE rules
 only (company knowledge doc → implicit company; Home → no unit; anything else
-→ unclassified), regardless of the `coverage_units.enabled` flag, and reports
+→ unclassified), regardless of whether `colleague_sharing` (coverage units) is enabled, and reports
 what the registry actually holds beside it. Never writes: the session is put in
 `default_transaction_read_only`, and the script issues SELECTs exclusively.
 
@@ -318,7 +318,7 @@ def _format_text(
     lines.append("DALTON COVERAGE INVENTORY (read-only)")
     lines.append(
         f"generated: {datetime.now(timezone.utc).isoformat(timespec='seconds')}  "
-        f"user filter: {user_filter or 'none'}  coverage_units.enabled: {flag_enabled}"
+        f"user filter: {user_filter or 'none'}  colleague_sharing (coverage units): {flag_enabled}"
     )
     lines.append("")
     lines.append(f"Workspaces ({len(rows)}):")

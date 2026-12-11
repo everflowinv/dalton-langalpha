@@ -961,7 +961,7 @@ async def test_flag_off_keeps_legacy_ticker_key_and_historical_duplicates(
 ) -> None:
     """Round 6 Item 6: with coverage_units disabled, _ticker_key does not fold BRK-B/BRK.B
     and historical duplicate workspaces remain included like baseline 49a56df4b."""
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "false")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     assert cr_mod._ticker_key("BRK-B") == "BRK-B"
     assert cr_mod._ticker_key("BRK.B") == "BRK.B"
     assert cr_mod._ticker_key("BRK-B") != cr_mod._ticker_key("BRK.B")
@@ -1002,7 +1002,7 @@ async def test_flag_off_extract_ticker_does_not_classify_brk_b_from_workspace_na
     pre-PR behavior and does NOT classify 'BRK-B' from workspace name alone without docs."""
     from src.dalton.coverage import identity as id_mod
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "false")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     assert id_mod._extract_ticker_from_text("BRK-B") is None
     assert id_mod._extract_ticker_from_text("AAPL") == "AAPL"
 
@@ -1034,7 +1034,7 @@ async def test_historical_duplicate_cannot_launch_company_workflow_and_hints_onl
     from src.dalton.database import coverage_units as cu_db
     from src.server.database import workspace as ws_db
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(cr_mod, "is_coverage_units_enabled", lambda: True)
 
     dup_ws = "d0d0d0d0-d0d0-4d0d-8d0d-d0d0d0d0d099"

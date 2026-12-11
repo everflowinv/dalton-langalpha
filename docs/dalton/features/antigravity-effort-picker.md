@@ -61,7 +61,7 @@
   - 其他提供商或用户自定义同名模型：`dalton:quota_exhausted:{cred_user}:{provider}:model:{model_id}`（存在 `cred_id` 时追加 `:{cred_id}`）
 - **行为与团队共享语义**：
   - 任一内置模型触发 Antigravity 配额耗尽（HTTP 429）后，同一账号下同厂商其余模型直接命中冷却并返回带重置时间的“订阅额度耗尽”提示，不再发出必然失败的请求（手动对话不自动换模型，自动任务按 [automations.md](./automations.md) 订阅回退规则处理）。
-  - 启用 `credentials.sharing: team` 时，全体成员共享数据库 `dalton_credential_holder` 所指凭据持有人对应的账号冷却；个人凭据或不同 Google 账号间相互隔离。
+  - 启用团队共用凭据时，全体成员共享数据库 `dalton_credential_holder` 所指凭据持有人对应的账号冷却；个人凭据或不同 Google 账号间相互隔离。
 
 ## 5. 每周用量周报按系列合并
 

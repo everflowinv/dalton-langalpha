@@ -28,9 +28,19 @@ vi.mock('@/api/client', () => ({
   },
 }));
 
-function seed(data: ReturnType<typeof buildUnitsResponse> | { enabled: false }) {
+function seed(
+  data?: ReturnType<typeof buildUnitsResponse>,
+  options: { colleagueSharing?: boolean } = {},
+) {
+  const { colleagueSharing = true } = options;
   const queryClient = createTestQueryClient();
-  queryClient.setQueryData(queryKeys.dalton.coverageUnits(), data);
+  queryClient.setQueryData(queryKeys.dalton.capabilities(), {
+    profile: colleagueSharing ? 'everflow' : 'core',
+    capabilities: colleagueSharing ? ['colleague_sharing'] : [],
+  });
+  if (data !== undefined) {
+    queryClient.setQueryData(queryKeys.dalton.coverageUnits(), data);
+  }
   return queryClient;
 }
 
@@ -42,13 +52,14 @@ beforeEach(() => {
 });
 
 describe('CoverageTreeSection', () => {
-  it('renders nothing when the sector layer flag is off', () => {
-    const queryClient = seed({ enabled: false });
+  it('renders nothing and skips fetching when colleague_sharing capability is off', () => {
+    const queryClient = seed(undefined, { colleagueSharing: false });
     renderWithRouterProbe(
       <CoverageTreeSection currentWorkspaceId={null} />,
       queryClient,
     );
     expect(screen.queryByTestId('coverage-tree-section')).toBeNull();
+    expect(vi.mocked(api.get)).not.toHaveBeenCalledWith('/api/v1/dalton/coverage/units');
   });
 
   it('renders nothing when the listing has no units', () => {

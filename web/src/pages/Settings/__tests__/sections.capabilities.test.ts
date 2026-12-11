@@ -38,7 +38,6 @@ describe('Settings sections & search capability gating', () => {
     isPm: true,
     colleagueDispatchEnabled: true,
     cosSharingLoaded: true,
-    coverageUnitsEnabled: true,
     discordChannelsAdmin: true,
     capabilities: CORE_DEFAULT_CAPABILITY_SET,
   };
@@ -76,7 +75,7 @@ describe('Settings sections & search capability gating', () => {
     expect(coreAnchors.has('dalton-budget')).toBe(true);
     expect(coreAnchors.has('page-tabs')).toBe(true);
     // DALTON-HOOK(watchlist): Personal tier monitoring policies are always visible in Coverage, while team coverage units require colleague_sharing
-    expect(sectionShown('coverage', { ...coreAdminCtx, coverageUnitsEnabled: false })).toBe(true);
+    expect(sectionShown('coverage', coreAdminCtx)).toBe(true);
     expect(coreAnchors.has('dalton-tier-policies')).toBe(true);
     expect(coreAnchors.has('dalton-coverage')).toBe(false);
   });

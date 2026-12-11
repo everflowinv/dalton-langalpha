@@ -2,7 +2,8 @@
 
 Three directions, all triggered from the single knowledge write pipeline
 (``knowledge.service.apply_update``) after a thesis or models version
-commits, all gated on ``coverage_units.enabled``:
+commits, gated on the ``colleague_sharing`` capability (open to internal
+members and admins):
 
 - **Sector pillar changed -> company re-review**: when a sector thesis
   version changes a pillar, every company thesis that ``assumes`` that pillar

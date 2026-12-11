@@ -77,6 +77,9 @@ class DaltonInternalLLMConfig(BaseModel):
     allowed_models: list[str] = Field(default_factory=list)
 
 
+TEAM_CREDENTIAL_SHARING: Literal["team"] = "team"
+
+
 class DaltonBudgetDefaults(BaseModel):
     """Default parameters for LocalBudgetPort (P0.8)."""
 
@@ -84,15 +87,11 @@ class DaltonBudgetDefaults(BaseModel):
     default_task_cap_usd: float | None = None
     unattended_cash_daily_cap_usd: float = Field(default=2.00, ge=0)
     company_unattended_cash_daily_cap_usd: float = Field(default=10.00, ge=0)
-    reserve_chunk_usd: float = Field(default=1.00, gt=0)
-    admission_floor_usd: float = Field(default=0.25, ge=0)
-    lease_ttl_seconds: int = Field(default=300, ge=30)
 
 
 class DaltonKnowledgeConfig(BaseModel):
     """Company knowledge layer settings (PK.1-PK.7)."""
 
-    enabled: bool = True
     max_doc_bytes: int = Field(default=1_048_576, gt=0)
 
 
@@ -152,7 +151,6 @@ class DaltonMandateSettings(BaseModel):
 class DaltonPublishConfig(BaseModel):
     """Publication governance settings (PK.8-PK.13, P0N.5)."""
 
-    enabled: bool = True
     reviewer_models: list[str] = Field(default_factory=list)
     # Number audit (check_draft / publish): labelling and judging figures. Its own
     # models, not the shared assist slot. Named in dalton.yaml only; empty here so a
@@ -176,7 +174,6 @@ class DaltonPublishConfig(BaseModel):
 class DaltonAutonomyConfig(BaseModel):
     """Autonomous research agenda and preflight settings (PK.14-PK.20)."""
 
-    enabled: bool = True
     # Probe-phase budget. A finished run then triages historical filings with a
     # fresh wait of this same length, so one preflight can take about twice
     # preflight_timeout_s.
@@ -195,33 +192,11 @@ class DaltonAutonomyConfig(BaseModel):
 class DaltonConversationsConfig(BaseModel):
     """Read-only conversation archive retrieval settings."""
 
-    enabled: bool = True
     embedding_model: str = ""
     embedding_model_preferred: str = ""
     embedding_dimensions: int = Field(default=3072, gt=0)
     recency_half_life_days: float = Field(default=180.0, gt=0)
     recency_floor: float = Field(default=0.7, ge=0.0, le=1.0)
-
-
-class DaltonCredentialsConfig(BaseModel):
-    """Team credential sharing configuration (`credentials.sharing: team | "off"`)."""
-
-    sharing: Literal["team", "off"] = "team"
-
-    @field_validator("sharing", mode="before")
-    @classmethod
-    def _normalize_sharing(cls, v: Any) -> Any:
-        if v is False:
-            return "off"
-        if v is True:
-            return "team"
-        if isinstance(v, str):
-            lowered = v.strip().lower()
-            if lowered in ("off", "false"):
-                return "off"
-            if lowered in ("team", "true", "on"):
-                return "team"
-        return v
 
 
 class DaltonColleagueDispatchConfig(BaseModel):
@@ -261,16 +236,6 @@ class DaltonArtifactPublishingConfig(BaseModel):
     enabled: bool = False
 
 
-class DaltonProblemReportsConfig(BaseModel):
-    """Master flag for problem report submission & thumb-down forwarding.
-
-    Off (the default): ``/api/v1/reports/config`` answers ``enabled=false``,
-    ``POST /api/v1/reports`` answers 404, and thumb-down feedback stays local.
-    """
-
-    enabled: bool = False
-
-
 class DaltonWidgetRenderConfig(BaseModel):
     """Master flag for #893's ShowWidget server-side headless Chromium render check.
 
@@ -282,25 +247,9 @@ class DaltonWidgetRenderConfig(BaseModel):
     enabled: bool = False
 
 
-class DaltonCoverageUnitsConfig(BaseModel):
-    """Coverage-unit identity registry switch (`dalton_coverage_units`, d023, sector layer P0).
-
-    Off (the default): workspace coverage identity uses the compatible rules only
-    (company knowledge doc → implicit company; Home; everything else unclassified)
-    and the registry table is never read. On: a registered active unit bound to
-    the workspace wins over the compatible rules.
-    """
-
-    enabled: bool = False
-
-
 class DaltonDataJobsConfig(BaseModel):
-    """Master switch and memory admission threshold for OC-1 deterministic data tasks (`d029`).
+    """Memory admission threshold for OC-1 deterministic data tasks (`d029`)."""
 
-    Off (the default): the scheduler loop does not start and no task containers are created.
-    """
-
-    enabled: bool = False
     min_free_mem_mb: int = Field(default=1280, ge=0)
 
 
@@ -440,7 +389,6 @@ class DaltonConfig(BaseModel):
     enabled: bool = True
     pm_user_ids: list[str] = Field(default_factory=lambda: [LOCAL_DEV_USER_ID])
     timezone: str = "Asia/Shanghai"
-    credentials: DaltonCredentialsConfig = Field(default_factory=DaltonCredentialsConfig)
     colleague_dispatch: DaltonColleagueDispatchConfig = Field(
         default_factory=DaltonColleagueDispatchConfig
     )
@@ -450,14 +398,8 @@ class DaltonConfig(BaseModel):
     artifact_publishing: DaltonArtifactPublishingConfig = Field(
         default_factory=DaltonArtifactPublishingConfig
     )
-    problem_reports: DaltonProblemReportsConfig = Field(
-        default_factory=DaltonProblemReportsConfig
-    )
     widget_render: DaltonWidgetRenderConfig = Field(
         default_factory=DaltonWidgetRenderConfig
-    )
-    coverage_units: DaltonCoverageUnitsConfig = Field(
-        default_factory=DaltonCoverageUnitsConfig
     )
     data_jobs: DaltonDataJobsConfig = Field(
         default_factory=DaltonDataJobsConfig
@@ -757,14 +699,6 @@ def is_artifact_publishing_enabled() -> bool:
     return resolve_runtime_boolean_setting("DALTON_ARTIFACT_PUBLISHING_ENABLED")
 
 
-def is_problem_reports_enabled() -> bool:
-    """Whether problem report submission and thumb-down forwarding are enabled (default False)."""
-    env_flag = os.getenv("DALTON_PROBLEM_REPORTS_ENABLED")
-    if env_flag is not None:
-        return parse_env_bool(env_flag)
-    return get_dalton_config().problem_reports.enabled
-
-
 def is_widget_ssr_enabled() -> bool:
     """Whether #893's ShowWidget server-side Chromium render check is enabled (default False)."""
     env_flag = os.getenv("DALTON_WIDGET_SSR_ENABLED")
@@ -777,31 +711,14 @@ def is_coverage_units_enabled() -> bool:
     """Whether the coverage-unit registry (`dalton_coverage_units`, d023) takes part in identity resolution."""
     from src.dalton.capabilities import CapabilityId, has_capability
 
-    if not has_capability(CapabilityId.COLLEAGUE_SHARING):
-        return False
-    env_flag = os.getenv("DALTON_COVERAGE_UNITS_ENABLED")
-    if env_flag is not None:
-        return parse_env_bool(env_flag)
-    return get_dalton_config().coverage_units.enabled
+    return has_capability(CapabilityId.COLLEAGUE_SHARING)
 
 
 def is_data_jobs_enabled() -> bool:
-    """Whether the OC-1 deterministic data tasks scheduler loop is enabled.
-
-    ``DALTON_CAP_DATA_JOBS`` / profile config controls whether the data-jobs
-    feature exists; ``DALTON_DATA_JOBS_ENABLED`` keeps its original meaning of
-    pausing/resuming only the background scheduler loop.
-    """
-    if not is_dalton_enabled():
-        return False
+    """Whether the OC-1 deterministic data tasks scheduler loop is enabled."""
     from src.dalton.capabilities import CapabilityId, has_capability
 
-    if not has_capability(CapabilityId.DATA_JOBS):
-        return False
-    env_flag = os.getenv("DALTON_DATA_JOBS_ENABLED")
-    if env_flag is not None:
-        return parse_env_bool(env_flag)
-    return True
+    return has_capability(CapabilityId.DATA_JOBS)
 
 
 

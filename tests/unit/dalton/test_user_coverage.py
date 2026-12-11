@@ -860,8 +860,8 @@ async def test_cos_coverage_tool_binding_actions_and_quarterly_preflight(
     _wire_coverage_store(monkeypatch, store)
 
     # Role binding check
-    cos_tool_names = {t.name for t in build_dalton_tools("chief_of_staff", enabled=True)}
-    analyst_tool_names = {t.name for t in build_dalton_tools("analyst", enabled=True)}
+    cos_tool_names = {t.name for t in build_dalton_tools("chief_of_staff")}
+    analyst_tool_names = {t.name for t in build_dalton_tools("analyst")}
     assert "dalton_coverage" in cos_tool_names
     assert "dalton_coverage" not in analyst_tool_names
 
@@ -1557,38 +1557,6 @@ async def test_multi_group_membership_include_validation_and_preflight_autonomy_
 
     # ensure_user_earnings_calendar_automation was called on every mutation while roster is non-empty
     assert len(ensure_calls) >= 3
-
-    # Preflight syncs Home/dalton/coverage.yaml even when autonomy.enabled is False
-    home_sync_calls.clear()
-    disabled_cfg = preflight_mod.get_dalton_settings().model_copy(deep=True)
-    disabled_cfg.autonomy.enabled = False
-    monkeypatch.setattr(
-        preflight_mod,
-        "get_dalton_settings",
-        create_autospec(preflight_mod.get_dalton_settings, return_value=disabled_cfg),
-    )
-    monkeypatch.setattr(
-        preflight_mod,
-        "verify_workspace_access",
-        create_autospec(
-            preflight_mod.verify_workspace_access,
-            return_value={"workspace_id": "ws-home-alice", "user_id": USER_ALICE},
-        ),
-    )
-    pf_disabled = await preflight_mod.preflight_check(
-        {
-            "automation_id": "auto-cal-1",
-            "user_id": USER_ALICE,
-            "workspace_id": "ws-home-alice",
-            "name": "dalton-earnings-calendar",
-            "trigger_type": "cron",
-        },
-        "exec-disabled-1",
-        persist=True,
-    )
-    assert pf_disabled.should_wake is True
-    assert pf_disabled.reason == "autonomy_disabled"
-    assert USER_ALICE in home_sync_calls
 
 
 @pytest.mark.asyncio
@@ -2435,7 +2403,7 @@ async def test_sync_lead_analyst_personal_coverage_and_canonical_overlay(
 
     store = _InMemoryCoverageStore()
     _wire_coverage_store(monkeypatch, store)
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(settings_mod, "is_coverage_units_enabled", lambda: True)
 
     canon_ws = "11111111-1111-1111-1111-111111111111"
@@ -2582,7 +2550,7 @@ async def test_personal_sync_preserves_manual_ws_and_infers_cnhk_bse_markets(
 
     store = _InMemoryCoverageStore()
     _wire_coverage_store(monkeypatch, store)
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(settings_mod, "is_coverage_units_enabled", lambda: True)
 
     canon_ws = "66666666-6666-6666-6666-666666666666"
@@ -2708,7 +2676,7 @@ async def test_personal_sync_preserves_manual_ws_and_infers_cnhk_bse_markets(
     # 3) New personal rows created for naked HK ("700") & BSE ("920001.BJ") infer accurate markets
     monkeypatch.undo()
     _wire_coverage_store(monkeypatch, store)
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(settings_mod, "is_coverage_units_enabled", lambda: True)
     hk_row = await coverage_svc.sync_lead_analyst_personal_coverage(
         {
@@ -2756,7 +2724,7 @@ async def test_add_tickers_redacts_unreadable_ws_and_preserves_manual_vs_synced_
 
     store = _InMemoryCoverageStore()
     _wire_coverage_store(monkeypatch, store)
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(settings_mod, "is_coverage_units_enabled", lambda: True)
 
     canon_ws = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -2958,7 +2926,7 @@ async def test_personal_roster_endpoints_degrade_when_coverage_units_registry_fa
 
     store = _InMemoryCoverageStore()
     _wire_coverage_store(monkeypatch, store)
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(settings_mod, "is_coverage_units_enabled", lambda: True)
     synced_ws = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
     manual_ws = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
@@ -3118,7 +3086,7 @@ async def test_coverage_units_flag_off_and_permission_db_error_preserve_persiste
     )
 
     # Flag OFF -> infer_market("700") is "US", zero permission/unit queries, persisted_ws stays intact
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "false")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     monkeypatch.setattr(settings_mod, "is_coverage_units_enabled", lambda: False)
     assert models_mod.infer_market("700") == "US"
     assert models_mod.infer_market("0700.HK") == "HK"
@@ -3136,7 +3104,7 @@ async def test_coverage_units_flag_off_and_permission_db_error_preserve_persiste
     assert doc_off["companies"][0]["workspace"]["workspace_id"] == persisted_ws
 
     # Flag ON -> infer_market("700") == "HK"; transient DB error in read check preserves persisted_ws + flags units_unavailable
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(settings_mod, "is_coverage_units_enabled", lambda: True)
     assert models_mod.infer_market("700") == "HK"
     monkeypatch.setattr(
@@ -3227,7 +3195,7 @@ async def test_group_write_isolates_registry_failure_in_savepoint_and_commits(
         yield existing if existing is not None else conn
 
     monkeypatch.setattr(coverage_db, "get_db_connection", _conn_ctx)
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(settings_mod, "is_coverage_units_enabled", lambda: True)
     monkeypatch.setattr(coverage_svc, "sync_user_coverage_to_home", create_autospec(coverage_svc.sync_user_coverage_to_home, return_value=True))
     monkeypatch.setattr(
@@ -3315,7 +3283,7 @@ async def test_phase1_c4_non_lead_synced_or_unmarked_canonical_ws_is_cleared(
 
     store = _InMemoryCoverageStore()
     _wire_coverage_store(monkeypatch, store)
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(settings_mod, "is_coverage_units_enabled", lambda: True)
 
     canon_ws = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -3393,7 +3361,7 @@ async def test_c4_hides_canonical_workspace_for_non_lead_even_when_manual_row_is
 
     store = _InMemoryCoverageStore()
     _wire_coverage_store(monkeypatch, store)
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(settings_mod, "is_coverage_units_enabled", lambda: True)
 
     canon_ws = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"

@@ -665,8 +665,6 @@ class TestMcpGatewayCapabilityAndMigration:
                 profile=profile,
                 environ={},
                 yaml_capabilities={},
-                conversations_enabled=False,
-                data_jobs_enabled=False,
                 dalton_enabled=True,
                 transcription_storage_configured=False,
             )

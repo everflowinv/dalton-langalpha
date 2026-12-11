@@ -46,17 +46,22 @@ vi.mock('../../utils/api', async () => {
   };
 });
 
-// DALTON-HOOK(workspace-dedup): mock toast and useDaltonCoverageUnits gate for coverage registration UX
+// DALTON-HOOK(workspace-dedup): mock toast, useCapabilities, and useCallerIdentity gate for coverage registration UX
 vi.mock('@/components/ui/use-toast', () => ({
   toast: vi.fn(),
 }));
-vi.mock('@/lib/dalton/coverage', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/lib/dalton/coverage')>()),
-  useDaltonCoverageUnits: vi.fn(),
+vi.mock('@/hooks/useCapabilities', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/hooks/useCapabilities')>()),
+  useCapabilities: vi.fn(),
+}));
+vi.mock('@/hooks/useCallerIdentity', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/hooks/useCallerIdentity')>()),
+  useCallerIdentity: vi.fn(),
 }));
 
 import { toast } from '@/components/ui/use-toast';
-import { useDaltonCoverageUnits } from '@/lib/dalton/coverage';
+import { useCallerIdentity } from '@/hooks/useCallerIdentity';
+import { useCapabilities } from '@/hooks/useCapabilities';
 import { getComputerProviders, getComputers, startWorkspace, uploadWorkspaceFile } from '../../utils/api';
 import {
   closeComputersPanel,
@@ -117,11 +122,13 @@ beforeEach(() => {
   vi.mocked(startWorkspace).mockResolvedValue({ workspace_id: LIVE_CREATED.workspace_id, status: 'running' });
   mockGetComputers.mockResolvedValue({ computers: [PRIMARY], total: 1 });
   mockProviders.mockResolvedValue({ providers: [{ kind: 'daytona', is_default: true, allowed: null }] });
-  // DALTON-HOOK(workspace-dedup): default to coverage units enabled for internal team member
-  vi.mocked(useDaltonCoverageUnits).mockReturnValue({
-    data: { enabled: true, units: [], unclassified: [] },
-    isError: false,
-  } as unknown as ReturnType<typeof useDaltonCoverageUnits>);
+  // DALTON-HOOK(workspace-dedup): default to colleague_sharing capability enabled for an internal member
+  vi.mocked(useCapabilities).mockReturnValue({
+    hasCapability: (cap: unknown) => cap === 'colleague_sharing',
+  } as unknown as ReturnType<typeof useCapabilities>);
+  vi.mocked(useCallerIdentity).mockReturnValue({
+    isInternal: true,
+  } as unknown as ReturnType<typeof useCallerIdentity>);
 });
 
 /** The route the page is on, for a way out that leaves it. */
@@ -1094,15 +1101,14 @@ describe('CreateWorkspaceModal, duplicate company workspace', () => {
     }
   });
 
-  // DALTON-HOOK(workspace-dedup): hides coverage fields when coverage_units disabled, loading, or caller is external / company tier (isError)
-  it('hides coverage unit fields when coverage units are disabled, loading, or caller is external / company tier (isError)', async () => {
+  // DALTON-HOOK(workspace-dedup): hides coverage fields when colleague_sharing capability is off
+  it('hides coverage unit fields when colleague_sharing capability is off', async () => {
     const user = userEvent.setup();
-    vi.mocked(useDaltonCoverageUnits).mockReturnValue({
-      data: { enabled: false },
-      isError: false,
-    } as unknown as ReturnType<typeof useDaltonCoverageUnits>);
+    vi.mocked(useCapabilities).mockReturnValue({
+      hasCapability: () => false,
+    } as unknown as ReturnType<typeof useCapabilities>);
     const onCreateDisabled = vi.fn().mockResolvedValue(LIVE_CREATED);
-    const first = renderWithProviders(
+    renderWithProviders(
       <CreateWorkspaceModal isOpen onClose={vi.fn()} onCreate={onCreateDisabled} />,
     );
 
@@ -1118,48 +1124,42 @@ describe('CreateWorkspaceModal, duplicate company workspace', () => {
         description: '',
       }),
     );
-    first.unmount();
+  });
 
-    // 403 error (external member or company tier) or 404 (Dalton disabled)
-    vi.mocked(useDaltonCoverageUnits).mockReturnValue({
-      data: undefined,
-      isError: true,
-    } as unknown as ReturnType<typeof useDaltonCoverageUnits>);
-    const onCreateForbidden = vi.fn().mockResolvedValue(LIVE_CREATED);
-    const second = renderWithProviders(
-      <CreateWorkspaceModal isOpen onClose={vi.fn()} onCreate={onCreateForbidden} />,
+  // DALTON-HOOK(coverage-units): hides coverage fields for external members even when colleague_sharing is enabled
+  it('hides coverage unit fields for external members even when colleague_sharing is enabled', async () => {
+    const user = userEvent.setup();
+    vi.mocked(useCapabilities).mockReturnValue({
+      hasCapability: (cap: unknown) => cap === 'colleague_sharing',
+    } as unknown as ReturnType<typeof useCapabilities>);
+    vi.mocked(useCallerIdentity).mockReturnValue({
+      isInternal: false,
+    } as unknown as ReturnType<typeof useCallerIdentity>);
+    const onCreateExternal = vi.fn().mockResolvedValue(LIVE_CREATED);
+    renderWithProviders(
+      <CreateWorkspaceModal isOpen onClose={vi.fn()} onCreate={onCreateExternal} />,
     );
+
     expect(screen.queryByRole('button', { name: 'Company' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Sector' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Other' })).not.toBeInTheDocument();
-    await user.type(screen.getByPlaceholderText(/enter workspace name/i), 'External Ws');
+    expect(screen.queryByLabelText(/ticker/i)).not.toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText(/enter workspace name/i), 'External Research');
     await user.click(screen.getByRole('button', { name: /^create$/i }));
     await waitFor(() =>
-      expect(onCreateForbidden).toHaveBeenCalledWith({
-        name: 'External Ws',
+      expect(onCreateExternal).toHaveBeenCalledWith({
+        name: 'External Research',
         description: '',
       }),
     );
-    second.unmount();
-
-    // Loading state before GET /coverage/units resolves also keeps fields hidden
-    vi.mocked(useDaltonCoverageUnits).mockReturnValue({
-      data: undefined,
-      isError: false,
-    } as unknown as ReturnType<typeof useDaltonCoverageUnits>);
-    renderWithProviders(
-      <CreateWorkspaceModal isOpen onClose={vi.fn()} onCreate={vi.fn()} />,
-    );
-    expect(screen.queryByRole('button', { name: 'Company' })).not.toBeInTheDocument();
   });
 
-  // DALTON-HOOK(workspace-dedup): 409 coverage_suggestion when eligibility query failed (shows create without registering, never generic error)
-  it('shows coverage suggestion with Create without registering when eligibility query fails', async () => {
+  // DALTON-HOOK(workspace-dedup): 409 coverage_suggestion when capability is not yet active (shows create without registering, never generic error)
+  it('shows coverage suggestion with Create without registering when colleague_sharing is not active', async () => {
     const user = userEvent.setup();
-    vi.mocked(useDaltonCoverageUnits).mockReturnValue({
-      data: undefined,
-      isError: true,
-    } as unknown as ReturnType<typeof useDaltonCoverageUnits>);
+    vi.mocked(useCapabilities).mockReturnValue({
+      hasCapability: () => false,
+    } as unknown as ReturnType<typeof useCapabilities>);
 
     const suggestionErr = Object.assign(new Error('Request failed with status code 409'), {
       response: {
@@ -1203,8 +1203,8 @@ describe('CreateWorkspaceModal, duplicate company workspace', () => {
     await waitFor(() => expect(onComplete).toHaveBeenCalledWith(LIVE_CREATED));
   });
 
-  // DALTON-HOOK(workspace-dedup): eligibility query completing after submit starts or after 409 arrives still shows notice and prefills
-  it('handles coverage_suggestion when eligibility query finishes after submit starts or after 409 arrives', async () => {
+  // DALTON-HOOK(workspace-dedup): capabilities query completing after submit starts or after 409 arrives still shows notice and prefills
+  it('handles coverage_suggestion when capabilities query finishes after submit starts or after 409 arrives', async () => {
     const user = userEvent.setup();
     const suggestionErr = Object.assign(new Error('Request failed with status code 409'), {
       response: {
@@ -1223,12 +1223,11 @@ describe('CreateWorkspaceModal, duplicate company workspace', () => {
       },
     });
 
-    // Order A: query is still loading when submit starts, resolves { enabled: true } while onCreate is in-flight
-    let queryState: ReturnType<typeof useDaltonCoverageUnits> = {
-      data: undefined,
-      isError: false,
-    } as unknown as ReturnType<typeof useDaltonCoverageUnits>;
-    vi.mocked(useDaltonCoverageUnits).mockImplementation(() => queryState);
+    // Order A: capabilities still loading when submit starts, resolves colleague_sharing=true while onCreate is in-flight
+    let capsState = {
+      hasCapability: () => false,
+    } as unknown as ReturnType<typeof useCapabilities>;
+    vi.mocked(useCapabilities).mockImplementation(() => capsState);
 
     let rejectFirst!: (err: unknown) => void;
     const pendingCreate = new Promise<typeof LIVE_CREATED>((_resolve, reject) => {
@@ -1246,11 +1245,10 @@ describe('CreateWorkspaceModal, duplicate company workspace', () => {
     await user.type(screen.getByPlaceholderText(/enter workspace name/i), 'Nvidia');
     await user.click(screen.getByRole('button', { name: /^create$/i }));
 
-    // Query resolves while submit is still in flight
-    queryState = {
-      data: { enabled: true, units: [], unclassified: [] },
-      isError: false,
-    } as unknown as ReturnType<typeof useDaltonCoverageUnits>;
+    // DALTON-HOOK(coverage-units): capabilities resolve while submit is still in flight
+    capsState = {
+      hasCapability: (cap: unknown) => cap === 'colleague_sharing',
+    } as unknown as ReturnType<typeof useCapabilities>;
     viewA.rerender(
       <CreateWorkspaceModal isOpen onClose={vi.fn()} onCreate={onCreateOrderA} onComplete={onCompleteA} />,
     );
@@ -1278,11 +1276,10 @@ describe('CreateWorkspaceModal, duplicate company workspace', () => {
     await waitFor(() => expect(onCompleteA).toHaveBeenCalledWith(LIVE_CREATED));
     viewA.unmount();
 
-    // Order B: 409 coverage_suggestion arrives BEFORE query finishes; query then resolves { enabled: true }
-    queryState = {
-      data: undefined,
-      isError: false,
-    } as unknown as ReturnType<typeof useDaltonCoverageUnits>;
+    // DALTON-HOOK(coverage-units): Order B — 409 coverage_suggestion arrives BEFORE capabilities finish; capabilities then resolve colleague_sharing=true
+    capsState = {
+      hasCapability: () => false,
+    } as unknown as ReturnType<typeof useCapabilities>;
     const onCreateOrderB = vi
       .fn()
       .mockRejectedValueOnce(suggestionErr)
@@ -1300,11 +1297,10 @@ describe('CreateWorkspaceModal, duplicate company workspace', () => {
     expect(within(cardBInitial).getByRole('button', { name: 'Create without registering' })).toBeInTheDocument();
     expect(within(cardBInitial).queryByRole('button', { name: 'Register & Create' })).not.toBeInTheDocument();
 
-    // Now eligibility query resolves after the 409 response
-    queryState = {
-      data: { enabled: true, units: [], unclassified: [] },
-      isError: false,
-    } as unknown as ReturnType<typeof useDaltonCoverageUnits>;
+    // DALTON-HOOK(coverage-units): capabilities resolve after the 409 response
+    capsState = {
+      hasCapability: (cap: unknown) => cap === 'colleague_sharing',
+    } as unknown as ReturnType<typeof useCapabilities>;
     viewB.rerender(
       <CreateWorkspaceModal isOpen onClose={vi.fn()} onCreate={onCreateOrderB} onComplete={onCompleteB} />,
     );

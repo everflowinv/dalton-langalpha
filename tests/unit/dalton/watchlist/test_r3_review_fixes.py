@@ -265,6 +265,9 @@ async def test_enable_tracking_radar_pauses_active_and_cos_respects_user_pause(
         skipped_calls.append(list(ids))
         return len(ids)
 
+    from src.dalton.database import coverage_units as cu_db
+
+    monkeypatch.setattr(cu_db, "get_active_unit_by_workspace", create_autospec(cu_db.get_active_unit_by_workspace, return_value=None))
     monkeypatch.setattr(tracking_mod, "_resolve_workspace_ticker", create_autospec(tracking_mod._resolve_workspace_ticker, return_value="NET"))
     monkeypatch.setattr(tracking_mod, "resolve_default_tier", create_autospec(tracking_mod.resolve_default_tier, return_value="radar"))
     monkeypatch.setattr(tracking_mod, "user_automations_lock", create_autospec(tracking_mod.user_automations_lock, side_effect=_lock))
@@ -500,7 +503,7 @@ def test_non_own_data_and_foreign_turns_strip_watchlist_context_and_withhold_too
     assert len(req_colleague.additional_context) == 2
 
     # Tool gating: allow_personal_watchlist=False withholds dalton_coverage
-    tools_allowed = build_dalton_tools("chief_of_staff", enabled=True, allow_personal_watchlist=True)
-    tools_blocked = build_dalton_tools("chief_of_staff", enabled=True, allow_personal_watchlist=False)
+    tools_allowed = build_dalton_tools("chief_of_staff", allow_personal_watchlist=True)
+    tools_blocked = build_dalton_tools("chief_of_staff", allow_personal_watchlist=False)
     assert any(t.name == "dalton_coverage" for t in tools_allowed)
     assert not any(t.name == "dalton_coverage" for t in tools_blocked)

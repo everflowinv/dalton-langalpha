@@ -144,7 +144,7 @@ async def get_team_credential_holder_id_async(
 ) -> str | None:
     """Async lookup for the team credential holder with LKG fallback; raises 503 on cold-start DB error."""
     cfg = get_dalton_config()
-    if not cfg.enabled or cfg.credentials.sharing != "team":
+    if not cfg.enabled:
         return None
     if not is_dalton_auth_enabled():
         return None
@@ -214,7 +214,7 @@ async def resolve_credential_write_holder(
         return holder_id
 
     cfg = get_dalton_config()
-    if not cfg.enabled or cfg.credentials.sharing != "team":
+    if not cfg.enabled:
         return actor_user_id
 
     uid = str(actor_user_id).strip()
@@ -276,7 +276,7 @@ def get_team_credential_holder_id(*, use_lkg: bool = True) -> str | None:
     on cold-start DB failure (or ``use_lkg=False``), raises HTTP 503.
     """
     cfg = get_dalton_config()
-    if not cfg.enabled or cfg.credentials.sharing != "team":
+    if not cfg.enabled:
         return None
     if not is_dalton_auth_enabled():
         return None

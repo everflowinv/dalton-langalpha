@@ -121,7 +121,7 @@ async def sync_members_projection(
     except pg_errors.UndefinedTable as exc:
         raise RuntimeError(
             "dalton_sector_members is missing — run the d025 migration before "
-            "writing sector documents with coverage_units.enabled on"
+            "writing sector documents with colleague_sharing (COLLEAGUE_SHARING) enabled"
         ) from exc
     for row in rows:
         await cur.execute(

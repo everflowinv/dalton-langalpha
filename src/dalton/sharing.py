@@ -30,7 +30,6 @@ from src.dalton.invites import (
     is_team_member,
 )
 from src.dalton.settings import (
-    get_dalton_settings,
     is_colleague_dispatch_enabled,
     is_dalton_local_auth_enabled,
     is_dalton_multiuser_auth_enabled,
@@ -848,19 +847,16 @@ async def resolve_turn_team_memory_enabled(
     """Resolve whether Team Memory (``conversation_search``) is enabled for this turn.
 
     Reads directly from PostgreSQL once at turn start with no process-local cache:
-    - Master switch ``settings.conversations.enabled`` must be True.
+    - Deployment capability ``CapabilityId.CONVERSATION_ARCHIVE`` must be enabled.
     - External members (``user_tier == 'external'``) always get False.
     - ``chief_of_staff`` (Home) turns read ``dalton_user_settings.home_team_memory_enabled`` for ``user_id``.
     - Workspace turns (including colleague-dispatch turns) read
       ``dalton_workspace_settings.team_memory_enabled`` for ``workspace_id``.
     - Missing row or DB unavailability fails closed to False.
     """
-    from src.dalton.capabilities import CapabilityId, effective_capabilities
+    from src.dalton.capabilities import CapabilityId, has_capability
 
-    settings = get_dalton_settings()
-    if CapabilityId.CONVERSATION_ARCHIVE not in effective_capabilities(
-        conversations_enabled=settings.conversations.enabled,
-    ):
+    if not has_capability(CapabilityId.CONVERSATION_ARCHIVE):
         return False
     if user_tier is not None and not is_internal_tier(user_tier):
         return False

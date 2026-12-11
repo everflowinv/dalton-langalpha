@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { Building2, ChevronRight, ChevronsDown, Folder, Layers } from 'lucide-react';
 import { useAllWorkspaces } from '@/hooks/useAllWorkspaces';
+import { useCapabilities } from '@/hooks/useCapabilities';
 import { useLocale } from '@/hooks/useLocale';
 import {
   coverageNoEntryReason,
@@ -267,7 +268,9 @@ export function CoverageTreeSection({
   const { t } = useTranslation();
   const locale = useLocale();
   const navigate = useNavigate();
-  const { data, isError } = useDaltonCoverageUnits();
+  const { hasCapability } = useCapabilities();
+  const hasColleagueSharing = hasCapability('colleague_sharing');
+  const { data, isError } = useDaltonCoverageUnits(hasColleagueSharing);
   const { coverageLimit, coverageOrderBy, standaloneLimit, standaloneOrderBy } = useNavPrefs();
   const [sectionExpanded, setSectionExpanded] = useState(() => !readSectionCollapsed());
   const [expandedSectors, setExpandedSectors] = useState<Set<string>>(() => new Set());
@@ -276,10 +279,10 @@ export function CoverageTreeSection({
 
   // 只列本人可读的单元；成员公司判定也基于过滤后的行业集合。
   const split = useMemo(
-    () => (data?.enabled && !isError
+    () => (hasColleagueSharing && data && !isError
       ? splitCoverageUnits(data.units.filter((u) => u.readable))
       : null),
-    [data, isError],
+    [hasColleagueSharing, data, isError],
   );
 
   const needsActivity =
@@ -378,8 +381,8 @@ export function CoverageTreeSection({
     });
   }, [split, currentWorkspaceId]);
 
-  // 刷新失败（isError）不显示旧数据：与 enabled:false 同样整个隐藏。
-  if (isError || !data?.enabled) return null;
+  // 能力关闭或刷新失败（isError）不显示旧数据。
+  if (!hasColleagueSharing || isError || !data) return null;
   if (!data.units.some((u) => u.readable)) return null;
   if (!split || (split.sectors.length === 0 && split.standaloneCompanies.length === 0)) return null;
 

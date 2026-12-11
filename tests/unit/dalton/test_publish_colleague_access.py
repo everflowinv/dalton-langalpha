@@ -24,6 +24,10 @@ from src.server.database import workspace as ws_db
 from src.server.database.pool import get_db_connection as _REAL_GET_DB_CONN
 from src.server.database.user import get_user as _REAL_GET_USER
 from src.server.database.workspace import get_workspace as _REAL_GET_WORKSPACE
+from src.dalton.database.coverage_units import (
+    get_active_unit_by_workspace as _REAL_GET_ACTIVE_UNIT,
+    list_coverage_units as _REAL_LIST_COVERAGE_UNITS,
+)
 from src.dalton.database.knowledge import (
     list_all_latest_for_workspace as _REAL_LIST_LATEST,
 )
@@ -139,6 +143,18 @@ def _install_real_access_chain(
         dalton_sharing,
         "get_workspace_sharing",
         create_autospec(_REAL_GET_SHARING, side_effect=_sharing),
+    )
+    from src.dalton.database import coverage_units as cu_db
+
+    monkeypatch.setattr(
+        cu_db,
+        "get_active_unit_by_workspace",
+        create_autospec(_REAL_GET_ACTIVE_UNIT, return_value=None),
+    )
+    monkeypatch.setattr(
+        cu_db,
+        "list_coverage_units",
+        create_autospec(_REAL_LIST_COVERAGE_UNITS, return_value=[]),
     )
     return holder
 
@@ -1025,6 +1041,7 @@ async def test_auto_tracking_refusal_names_owner_only_rule(
     )
 
     holder = _install_real_access_chain(monkeypatch, cos_access="rw")
+    holder["web_access"] = "ro"
     assert holder  # rw colleague is still not enough: tracking is owner-only
 
     cos_tool = {
@@ -1099,6 +1116,7 @@ async def test_tracking_status_open_to_read_colleague_reported_for_owner(
     from src.dalton.tools.director_tools import build_director_tools
 
     holder = _install_real_access_chain(monkeypatch, cos_access="ro")
+    holder["web_access"] = "ro"
     assert holder
 
     analyst_tool = {
@@ -1147,6 +1165,7 @@ async def test_tracking_by_ticker_refuses_colleague_with_owner_reason(
     )
 
     holder = _install_real_access_chain(monkeypatch, cos_access="ro")
+    holder["web_access"] = "ro"
     assert holder
 
     # The caller-scoped resolver sees nothing (PM's workspace); the any-owner
@@ -1216,6 +1235,7 @@ async def test_system_jobs_owner_only_wording_and_toggle_conversion(
     )
 
     holder = _install_real_access_chain(monkeypatch, cos_access="rw")
+    holder["web_access"] = "ro"
     assert holder
 
     tools = {t.name: t for t in build_director_tools(role="analyst")}
@@ -1725,6 +1745,7 @@ async def test_any_owner_ticker_resolution_requires_readable_workspace(
     # ro colleague: the candidate IS readable, so it resolves — and the
     # owner-only wording is then the (correct) refusal for enable.
     holder["cos_access"] = "ro"
+    holder["web_access"] = "ro"
     _fake_ticker_candidate_conn(monkeypatch)
     with pytest.raises(HTTPException) as exc_ro:
         await _invoke_ticker_enable(COLLEAGUE_USER_ID)
@@ -1955,6 +1976,7 @@ def _two_same_ticker_workspaces(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("coverage_units_enabled")
 async def test_system_jobs_status_reported_for_owner_across_branches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1997,7 +2019,7 @@ async def test_system_jobs_status_reported_for_owner_across_branches(
     assert seen[-1] == (PM_USER_ID, WS_ID)
 
     # Analyst sector branch (coverage units on; the workspace is a sector unit).
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(
         tracking_mod,
         "_resolve_workspace_sector",
@@ -2128,7 +2150,7 @@ async def test_system_jobs_owner_ws_resolution_never_leaks_unreadable(
     }
 
     # A sector unit bound to the hidden workspace: same not-found shape.
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(
         dt_mod,
         "get_registered_units",
@@ -2158,6 +2180,7 @@ async def test_system_jobs_owner_ws_resolution_never_leaks_unreadable(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("coverage_units_enabled")
 async def test_sector_resolution_skips_unreadable_candidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2169,7 +2192,7 @@ async def test_sector_resolution_skips_unreadable_candidates(
 
     _install_real_access_chain(monkeypatch, cos_access="ro")
     _two_same_ticker_workspaces(monkeypatch)
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(
         dt_mod,
         "get_registered_units",
@@ -2332,60 +2355,3 @@ async def test_blank_request_id_is_treated_as_absent(monkeypatch: pytest.MonkeyP
         request_id=" req-1 ", backend=None,
     )
     assert machine.await_args.kwargs["request_id"] == "req-1"
-
-
-@pytest.mark.asyncio
-async def test_flag_off_company_director_status_allows_cos_ro_when_web_hidden(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Round 7 Item 7a: with coverage_units disabled, CoS colleague with cos_access='ro'
-    and web_access='hidden' can still inspect company tracking status and company system job."""
-    import src.dalton.autonomy.system_jobs as system_jobs_mod
-    import src.dalton.tools.director_tools as dt_mod
-    from src.dalton.tools.director_tools import build_director_tools
-
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "false")
-    holder = _install_real_access_chain(monkeypatch, cos_access="ro")
-    assert holder["web_access"] == "hidden"
-    monkeypatch.setattr(
-        dt_mod,
-        "resolve_workspace_id_by_ticker",
-        create_autospec(dt_mod.resolve_workspace_id_by_ticker, return_value=None),
-    )
-    monkeypatch.setattr(
-        dt_mod,
-        "resolve_workspace_id_by_ticker_any_owner",
-        create_autospec(dt_mod.resolve_workspace_id_by_ticker_any_owner, return_value=WS_ID),
-    )
-    monkeypatch.setattr(
-        dt_mod,
-        "get_tracking_status",
-        create_autospec(
-            dt_mod.get_tracking_status,
-            return_value={"ok": True, "status": "enabled", "workspace_id": WS_ID},
-        ),
-    )
-    monkeypatch.setattr(
-        system_jobs_mod,
-        "get_system_job_status",
-        create_autospec(
-            system_jobs_mod.get_system_job_status,
-            return_value={"ok": True, "job": {"key": "company:META", "status": "active", "tasks": []}},
-        ),
-    )
-
-    tools = {t.name: t for t in build_director_tools(role="chief_of_staff")}
-    track_res = await tools["dalton_coverage_tracking"].ainvoke(
-        {"action": "status", "ticker": "META"},
-        config={"configurable": {"user_id": COLLEAGUE_USER_ID, "workspace_id": "home"}},
-    )
-    assert "enabled" in track_res
-
-    job_res = json.loads(
-        await tools["dalton_system_jobs"].ainvoke(
-            {"action": "status", "key": "company:META"},
-            config={"configurable": {"user_id": COLLEAGUE_USER_ID, "workspace_id": "home"}},
-        )
-    )
-    assert job_res["ok"] is True
-    assert job_res["job"]["key"] == "company:META"

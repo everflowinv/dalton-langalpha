@@ -249,7 +249,7 @@ async def test_default_off_omits_tool_prompt_and_data_map_card_line(
 ) -> None:
     """When no row exists in dalton_workspace_settings, personal toggle defaults to False,
     while static prompt and top-level tools follow deployment availability (not personal toggle);
-    when deployment conversations.enabled=False, tool/prompt/data map omit it."""
+    when deployment capability conversation_archive is disabled, tool/prompt/data map omit it."""
     fake_conn = create_autospec(psycopg.AsyncConnection, instance=True)
     fake_cur = create_autospec(psycopg.AsyncCursor, instance=True)
     fake_cur.fetchone.return_value = None
@@ -316,18 +316,8 @@ async def test_default_off_omits_tool_prompt_and_data_map_card_line(
         assert "conversation_search" in prompt
         assert "团队记忆可用时（以本轮运行时说明为准）" in prompt
 
-    # 4) Deployment-level conversations.enabled=False omits tool, prompt line, and data map card row
-    from src.dalton import settings as dalton_settings_mod
-    from src.dalton import tools as dalton_tools_mod
-
-    off_cfg = dalton_settings_mod.get_dalton_settings().model_copy(
-        update={
-            "conversations": dalton_settings_mod.get_dalton_settings().conversations.model_copy(
-                update={"enabled": False}
-            )
-        }
-    )
-    monkeypatch.setattr(dalton_tools_mod, "get_dalton_settings", lambda: off_cfg)
+    # 4) Deployment-level conversation_archive capability off omits tool, prompt line, and data map card row
+    monkeypatch.setenv("DALTON_CAP_CONVERSATION_ARCHIVE", "false")
     assert "conversation_search" not in {
         t.name for t in build_dalton_tools("analyst", user_tier="internal")
     }

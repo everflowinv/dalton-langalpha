@@ -2265,6 +2265,7 @@ class TestDeleteWorkspace:
         wm._teardown_machine.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("coverage_units_enabled")  # DALTON-HOOK(coverage-units)
     @cm_patch("db_get_workspace", new_callable=AsyncMock)
     async def test_a_workspace_bound_to_active_coverage_unit_is_refused_before_commands_end(
         self, mock_db_get, _no_active_coverage_unit, monkeypatch
@@ -2280,7 +2281,7 @@ class TestDeleteWorkspace:
             db_delete_workspace as real_db_delete_workspace,
         )
 
-        monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+        monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
         ws_id = str(uuid.uuid4())
         mock_db_get.return_value = _make_workspace(
             workspace_id=ws_id, status="running", dir_name="test-ab12"
@@ -2321,7 +2322,7 @@ class TestDeleteWorkspace:
             db_delete_workspace as real_db_delete_workspace,
         )
 
-        monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "false")
+        monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
         ws_id = str(uuid.uuid4())
         mock_db_get.return_value = _make_workspace(
             workspace_id=ws_id, status="running", dir_name="test-ab12"
@@ -2897,6 +2898,7 @@ class TestRemoveComputerWithWorkspaces:
         self.wm.remove_computer.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("coverage_units_enabled")  # DALTON-HOOK(coverage-units)
     async def test_a_workspace_bound_to_coverage_unit_refuses_the_whole_removal(
         self, monkeypatch: pytest.MonkeyPatch
     ):
@@ -2906,7 +2908,7 @@ class TestRemoveComputerWithWorkspaces:
         from src.dalton.database import coverage_units as cu_db
         from src.server.contracts.computer_errors import ComputerRemovalRefused
 
-        monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+        monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
         with (
             patch(
                 f"{_WORKSPACE_MANAGER}._has_active_coverage_unit",
@@ -2925,6 +2927,7 @@ class TestRemoveComputerWithWorkspaces:
         self.wm.remove_computer.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("coverage_units_enabled")  # DALTON-HOOK(coverage-units)
     async def test_a_concurrent_coverage_unit_bind_mid_batch_stops_the_rest(
         self, monkeypatch: pytest.MonkeyPatch
     ):
@@ -2935,7 +2938,7 @@ class TestRemoveComputerWithWorkspaces:
         from src.server.database.workspace import WorkspaceBoundToCoverageUnitError
         from src.server.contracts.computer_errors import ComputerRemovalRefused
 
-        monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+        monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
         precheck = create_autospec(cu_db.has_active_coverage_unit, return_value=False)
 
         async def _delete(workspace_id: str, **_: object) -> bool:

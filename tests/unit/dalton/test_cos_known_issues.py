@@ -246,11 +246,6 @@ def _patch_sharing_env(
             "get_dalton_settings",
             create_autospec(orig_get_settings, return_value=fake_settings),
         )
-        monkeypatch.setattr(
-            sharing_mod,
-            "get_dalton_settings",
-            create_autospec(sharing_mod.get_dalton_settings, return_value=fake_settings),
-        )
 
 
 def _make_ooxml_zip(

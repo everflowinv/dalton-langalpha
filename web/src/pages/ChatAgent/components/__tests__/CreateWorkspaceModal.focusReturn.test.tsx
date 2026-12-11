@@ -78,7 +78,7 @@ vi.mock('@/pages/Settings/panels/usePreferenceWrite', () => ({ useSaveFailureToa
 vi.mock('@/components/ui/use-toast', () => ({ toast: vi.fn() }));
 vi.mock('@/lib/dalton/coverage', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/dalton/coverage')>()),
-  useDaltonCoverageUnits: () => ({ data: { enabled: false }, isError: false }),
+  useDaltonCoverageUnits: () => ({ data: undefined, isError: false }),
 }));
 
 // The gallery's own reads, as WorkspaceGallery.computer.test.tsx stubs them.

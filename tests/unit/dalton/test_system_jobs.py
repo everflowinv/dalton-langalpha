@@ -193,8 +193,15 @@ class _InMemoryAutomationsStore:
 
 
 def _wire_store(monkeypatch: pytest.MonkeyPatch, store: _InMemoryAutomationsStore) -> None:
+    from src.dalton.database import coverage_units as cu_db
+
     monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
     monkeypatch.setenv("DALTON_PM_USER_IDS", USER_ID)
+    monkeypatch.setattr(
+        cu_db,
+        "get_active_unit_by_workspace",
+        create_autospec(cu_db.get_active_unit_by_workspace, return_value=None),
+    )
 
     @asynccontextmanager
     async def _fake_get_db_conn():
@@ -729,7 +736,7 @@ async def test_data_health_ignores_autonomy_disabled_and_timeout_reason(
     cfg = settings_mod.get_dalton_settings().model_copy(
         update={
             "autonomy": settings_mod.get_dalton_settings().autonomy.model_copy(
-                update={"enabled": False, "data_health_timeout_s": 0.05}
+                update={"data_health_timeout_s": 0.05}
             )
         }
     )
@@ -2290,6 +2297,16 @@ async def test_data_jobs_visibility_permissions_http_and_service_and_cos_tool(
     assert "internal-colleague" not in data_store.user_model_prefs
 
     # 5) Chief of Staff tool vs Workspace Analyst tool
+    from src.dalton import sharing as dalton_sharing
+
+    monkeypatch.setattr(
+        dalton_sharing,
+        "get_workspace_sharing",
+        create_autospec(
+            dalton_sharing.get_workspace_sharing,
+            return_value={"workspace_id": WS_NVDA, "web_access": "ro", "cos_access": "ro"},
+        ),
+    )
     analyst_sys_tool = {t.name: t for t in build_director_tools(role="analyst")}["dalton_system_jobs"]
     cos_sys_tool = {t.name: t for t in build_director_tools(role="chief_of_staff")}["dalton_system_jobs"]
 

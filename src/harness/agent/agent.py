@@ -1167,13 +1167,12 @@ class AgentBuilder:
                     from src.dalton.tools.publish_tools import create_publish_tools
 
                     _d_settings = get_dalton_settings()
-                    if _d_settings.publish.enabled:
-                        check_language = next(
-                            tool
-                            for tool in create_publish_tools(filesystem_backend)
-                            if getattr(tool, "name", "") == "check_language"
-                        )
-                        _extra_gp_tools.append(check_language)
+                    check_language = next(
+                        tool
+                        for tool in create_publish_tools(filesystem_backend)
+                        if getattr(tool, "name", "") == "check_language"
+                    )
+                    _extra_gp_tools.append(check_language)
                     if _d_settings.enabled:
                         from src.dalton.tools.model_audit_tools import (
                             create_model_audit_tools,

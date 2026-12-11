@@ -18,6 +18,7 @@ from src.dalton.budget.port import (
 from src.dalton.budget.service import reconcile_and_summarize_day
 from src.dalton.llm import role_policy
 from src.dalton.llm.role_policy import DaltonStartupConfigError
+from src.dalton.budget_constants import BUDGET_ADMISSION_FLOOR_USD
 from src.dalton.settings import (
     get_dalton_settings,
     is_dalton_budget_gate_enabled,
@@ -98,8 +99,7 @@ async def enforce_local_admission(user_id: str, byok: bool = False) -> None:
     if not user_id:
         return
 
-    settings = get_dalton_settings().budget
-    floor_usd = Decimal(str(settings.admission_floor_usd or 0.25))
+    floor_usd = Decimal(str(BUDGET_ADMISSION_FLOOR_USD))
     rate = Decimal(str(USD_TO_CREDITS_RATE))
 
     try:

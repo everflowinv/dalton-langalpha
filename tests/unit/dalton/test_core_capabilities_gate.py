@@ -167,10 +167,7 @@ _CLEAR_CAP_ENV_VARS: tuple[str, ...] = (
     "DALTON_ASR_STORAGE_BUCKET_NAME",
     "DALTON_ASR_STORAGE_ACCESS_KEY_ID",
     "DALTON_ASR_STORAGE_SECRET_ACCESS_KEY",
-    "DALTON_DATA_JOBS_ENABLED",
     "DALTON_ARTIFACT_PUBLISHING_ENABLED",
-    "DALTON_COVERAGE_UNITS_ENABLED",
-    "DALTON_PROBLEM_REPORTS_ENABLED",
     "BRAND_NAME",
     "TAVILY_API_KEY",
     "SERPER_API_KEY",
@@ -314,8 +311,6 @@ class TestCapabilityRegistry:
             profile=DeploymentProfile.CORE,
             environ={},
             yaml_capabilities={"data_jobs": True},
-            conversations_enabled=False,
-            data_jobs_enabled=False,
             dalton_enabled=True,
             transcription_storage_configured=False,
         )
@@ -326,8 +321,6 @@ class TestCapabilityRegistry:
             profile=DeploymentProfile.CORE,
             environ={"DALTON_CAP_DATA_JOBS": "false"},
             yaml_capabilities={"data_jobs": True},
-            conversations_enabled=False,
-            data_jobs_enabled=True,
             dalton_enabled=True,
             transcription_storage_configured=False,
         )
@@ -338,8 +331,6 @@ class TestCapabilityRegistry:
             profile=DeploymentProfile.CORE,
             environ={"DALTON_CAP_DATA_JOBS": "true"},
             yaml_capabilities={"data_jobs": False},
-            conversations_enabled=False,
-            data_jobs_enabled=False,
             dalton_enabled=True,
             transcription_storage_configured=False,
         )
@@ -613,6 +604,7 @@ def _scan_tool_decorators_ast() -> list[str]:
     return missing_factories
 
 
+@pytest.mark.usefixtures("coverage_units_enabled")
 class TestDaltonToolsRegistrationGate:
     def test_every_constructed_tool_in_src_dalton_tools_is_explicitly_registered(
         self,
@@ -1931,28 +1923,24 @@ class TestBackendCapabilityPruning:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Item 8 (codex medium 1): distinguish DALTON_DATA_JOBS_ENABLED=0/'' vs DALTON_CAP_DATA_JOBS=false and keep internal usage open."""
+        """Data jobs scheduler & data routes follow DALTON_CAP_DATA_JOBS while internal usage stays open."""
         client = TestClient(_make_dalton_test_app())
 
-        # Mode A: Everflow + DALTON_DATA_JOBS_ENABLED=0 or "" -> scheduler off, feature & routes stay on
-        for raw_val in ("0", ""):
-            _clean_cap_env(monkeypatch, app_env="dalton")
-            monkeypatch.setenv("DALTON_DATA_JOBS_ENABLED", raw_val)
-            assert is_data_jobs_scheduler_enabled() is False
-            assert has_capability(CapabilityId.DATA_JOBS) is True
-
-            # Internal data-task routes are NOT 404 (they proceed to auth -> 401 without service token)
-            resp_llm = client.post("/api/v1/dalton/internal/llm/complete", json={"model": "x", "user_prompt": "hi"})
-            assert resp_llm.status_code != 404
-            resp_plan = client.post(
+        # Everflow default -> scheduler on, feature & routes open
+        _clean_cap_env(monkeypatch, app_env="dalton")
+        assert is_data_jobs_scheduler_enabled() is True
+        assert has_capability(CapabilityId.DATA_JOBS) is True
+        assert client.post("/api/v1/dalton/internal/llm/complete", json={"model": "x", "user_prompt": "hi"}).status_code != 404
+        assert (
+            client.post(
                 "/api/v1/dalton/channels/internal/data-task-notifications/plan",
                 json={"run_id": "r1", "target": "feishu:user:ou_1"},
-            )
-            assert resp_plan.status_code != 404
-            resp_usage = client.get("/api/v1/dalton/internal/usage/by-model")
-            assert resp_usage.status_code != 404
+            ).status_code
+            != 404
+        )
+        assert client.get("/api/v1/dalton/internal/usage/by-model").status_code != 404
 
-        # Mode B: DALTON_CAP_DATA_JOBS=false -> scheduler off, feature off, data routes 404, usage route STILL unaffected
+        # DALTON_CAP_DATA_JOBS=false -> scheduler off, feature off, data routes 404, usage route STILL unaffected
         _clean_cap_env(monkeypatch, app_env="dalton")
         monkeypatch.setenv("DALTON_CAP_DATA_JOBS", "false")
         assert is_data_jobs_scheduler_enabled() is False
@@ -2323,10 +2311,10 @@ class TestBackendCapabilityPruning:
             search_mock,
         )
 
-        # Core + explicit DALTON_CAP_CONVERSATION_ARCHIVE=true (dalton.core.yaml has conversations.enabled=false)
+        # Core + explicit DALTON_CAP_CONVERSATION_ARCHIVE=true enables archive search
         _clean_cap_env(monkeypatch, app_env="core")
         monkeypatch.setenv("DALTON_CAP_CONVERSATION_ARCHIVE", "true")
-        assert get_dalton_config().conversations.enabled is False
+        assert has_capability(CapabilityId.CONVERSATION_ARCHIVE) is True
 
         tools = build_dalton_tools("analyst", user_tier="internal")
         conv_tool = next(t for t in tools if t.name == "conversation_search")

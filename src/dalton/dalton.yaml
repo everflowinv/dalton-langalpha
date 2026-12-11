@@ -10,9 +10,6 @@ brand:
   # Name of the chat bot (Feishu / Discord) in UI copy; empty follows the brand name.
   bot_name: "Dalton"
 
-credentials:
-  sharing: team
-
 colleague_dispatch:
   enabled: false
 
@@ -34,26 +31,13 @@ computer_cli_tokens:
 artifact_publishing:
   enabled: false
 
-# 问题上报与踩后自动上报开关（默认 false）：关闭时 /api/v1/reports/config 返回
-# enabled=false，POST /api/v1/reports 返回 404，前端隐藏上报入口且踩后不自动上报。
-problem_reports:
-  enabled: false
-
 # 小组件服务端渲染校验（上游 #893）。默认关闭（Everflow 与核心安装均默认 false）：
 # 关闭时 ShowWidget 跳过后端无头 Chromium 渲染校验，前端渲染与线程通信不受影响。
 widget_render:
   enabled: false
 
-# 覆盖单元登记表（d023/d041）：关闭时工作区覆盖身份仅走兼容规则；
-# 默认开启，注册到工作区的 active 单元优先于兼容规则，并通过 d041 保持团队唯一。
-coverage_units:
-  enabled: true
-
-# OC-1 确定性数据任务层（d029）。默认关闭：关闭时不启动调度循环、不建任何容器。
+# OC-1 确定性数据任务层（d029）内存准入门槛；是否启用由 CapabilityId.DATA_JOBS 控制。
 data_jobs:
-  # OC-1 cutover (11-08): the scheduler loop runs; each task still has its
-  # own switch (dalton_data_task_defs.enabled) and starts disabled.
-  enabled: true
   min_free_mem_mb: 1280
 
 network:
@@ -105,9 +89,6 @@ budget:
   default_task_cap_usd: null
   unattended_cash_daily_cap_usd: 2.00
   company_unattended_cash_daily_cap_usd: 10.00
-  reserve_chunk_usd: 1.00
-  admission_floor_usd: 0.25
-  lease_ttl_seconds: 300
 
 knowledge:
   max_doc_bytes: 1048576
@@ -145,7 +126,6 @@ publish:
   max_file_bytes: 20971520
 
 autonomy:
-  enabled: true
   preflight_timeout_s: 45
   data_health_timeout_s: 600
   unattended_cash_fallback_enabled: false
@@ -153,10 +133,8 @@ autonomy:
 
 conversations:
   # OpenClaw 已于 2026-11-19 退役，会话导出与自动抽卡已永久停用：这里的卡片归档（42842 张，
-  # 截至 2026-11-18）只读，不再新增。`enabled` 仍控制 `conversation_search`（团队记忆）
-  # 能否检索这份归档，关掉它等于关掉团队记忆，不要为"停止提取"而改成 false。
+  # 截至 2026-11-18）只读，不再新增；是否启用由 CapabilityId.CONVERSATION_ARCHIVE 控制。
   # 下面的嵌入与 `recency_*` 参数用于现有归档的只读检索与排序。
-  enabled: true
   embedding_model: "gemini-embedding-2-preview"
   embedding_model_preferred: "gemini-embedding-2-preview"
   embedding_dimensions: 3072

@@ -207,7 +207,6 @@ function Settings() {
   // DALTON-HOOK(deployment-credentials): allow single-user OSS mode to open static guidance page without redirect
   const allowOssDeploymentCredentials = requestedSection === 'deploymentCredentials' && daltonVisibility.isSingleUserOss === true;
   const awaitingTier = Boolean(view.kind === 'section' && requestedMeta?.minTier && !allowOssDeploymentCredentials && daltonVisibility.callerTierPending);
-  const awaitingCoverage = Boolean(view.kind === 'section' && requestedMeta?.coverageUnitsOnly && daltonVisibility.coverageUnitsPending);
   const awaitingCapabilities = Boolean(view.kind === 'section' && daltonVisibility.capabilitiesLoading);
   const unauthorizedDaltonAuth = Boolean(view.kind === 'section' && requestedMeta?.daltonAuthOnly && !isDaltonAuth);
   const unauthorizedTier = Boolean(
@@ -217,16 +216,10 @@ function Settings() {
     !daltonVisibility.callerTierPending &&
     !tierSatisfies(daltonVisibility.callerTier, requestedMeta.minTier),
   );
-  const disabledCoverage = Boolean(
-    view.kind === 'section' &&
-    requestedMeta?.coverageUnitsOnly &&
-    !daltonVisibility.coverageUnitsPending &&
-    daltonVisibility.coverageUnitsEnabled !== true,
-  );
   const accessDenied = unauthorizedTier || unauthorizedDaltonAuth;
 
   const displaySection =
-    section !== null && (awaitingTier || awaitingCoverage) && requestedSection
+    section !== null && awaitingTier && requestedSection
       ? requestedSection
       : section;
   // A section the portal's own pages have replaced (a bookmarked `?tab=plan`)
@@ -245,11 +238,11 @@ function Settings() {
     closeComputerSpec();
   }, [view.kind]);
   const isLoading =
-    isUserLoading || isPrefsLoading || awaitingTier || awaitingCoverage || awaitingCapabilities;
+    isUserLoading || isPrefsLoading || awaitingTier || awaitingCapabilities;
 
   // DALTON-HOOK(settings-reorg): replace unauthorized deep link onto account tab with OSS-specific or tier-specific notice
   useEffect(() => {
-    if (!accessDenied && !disabledCoverage) return;
+    if (!accessDenied) return;
     const message = unauthorizedDaltonAuth
       ? t('settings:daltonAuthOnly', { brand: BRAND_NAME }) // DALTON-HOOK(brand-name)
       : unauthorizedTier
@@ -265,7 +258,6 @@ function Settings() {
     });
   }, [
     accessDenied,
-    disabledCoverage,
     unauthorizedDaltonAuth,
     unauthorizedTier,
     requestedMeta?.minTier,
@@ -353,8 +345,8 @@ function Settings() {
             {/* DALTON-HOOK(standalone-core): capabilities unread: say why gated sections are missing and offer a retry */}
             <CapabilitiesUnread ns="settings" className="mb-4" />
             <SwapCell as="div" swapKey={isLoading ? 'loading' : 'ready'}>
-              {/* DALTON-HOOK(settings-reorg): guard unauthorized or disabled section body before mount */}
-              {isLoading || accessDenied || disabledCoverage ? (
+              {/* DALTON-HOOK(settings-reorg): guard unauthorized section body before mount */}
+              {isLoading || accessDenied ? (
                 <SettingsSkeleton />
               ) : (
                 <div key={displaySection} className="settings-content">

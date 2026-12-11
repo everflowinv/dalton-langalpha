@@ -81,23 +81,11 @@ def _enable_team_sharing(
     wire_db_roster_doubles(
         monkeypatch,
         roles_by_id={uid: "admin" for uid in parsed_pms},
-        holder_user_id=parsed_pms[0] if parsed_pms else None,
+        holder_user_id=(parsed_pms[0] if parsed_pms else None) if sharing == "team" else None,
         patch_members_db=False,
     )
-
-    if sharing != "team":
-        base_cfg = settings_mod.DaltonConfig(
-            enabled=True,
-            credentials=settings_mod.DaltonCredentialsConfig(sharing=sharing),  # type: ignore[arg-type]
-        )
-        monkeypatch.setattr(
-            settings_mod,
-            "_load_base_dalton_config",
-            create_autospec(_ORIG_LOAD_BASE_CONFIG, return_value=base_cfg),
-        )
-    else:
-        monkeypatch.setattr(settings_mod, "_load_base_dalton_config", _ORIG_LOAD_BASE_CONFIG)
-        settings_mod.get_dalton_config.cache_clear()
+    monkeypatch.setattr(settings_mod, "_load_base_dalton_config", _ORIG_LOAD_BASE_CONFIG)
+    settings_mod.get_dalton_config.cache_clear()
 
 
 def _make_autospec_db(
@@ -175,48 +163,9 @@ def _make_autospec_db(
 
 def test_credential_user_id_three_cases(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Any,
 ) -> None:
-    """`credential_user_id` covers (1) off (YAML unquoted `sharing: off`, `sharing: "off"`, auth=oss, DALTON_PM_USER_IDS unset or empty), (2) holder self, and (3) non-holder team member."""
-    # Case 1a: real YAML file load with unquoted `sharing: off` (YAML 1.1 parses `off` as bool False) and quoted `sharing: "off"`
-    monkeypatch.setenv("HOST_MODE", "oss")
-    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setattr(settings_mod, "_load_base_dalton_config", _ORIG_LOAD_BASE_CONFIG)
-    from tests.unit.dalton.conftest import wire_db_roster_doubles
-
-    wire_db_roster_doubles(
-        monkeypatch,
-        roles_by_id={HOLDER_ID: "admin", SECOND_PM_ID: "admin"},
-        holder_user_id=HOLDER_ID,
-        patch_members_db=False,
-    )
-
-    yaml_unquoted_off = tmp_path / "dalton_unquoted_off.yaml"
-    yaml_unquoted_off.write_text("enabled: true\ncredentials:\n  sharing: off\n", encoding="utf-8")
-    monkeypatch.setattr(settings_mod, "DALTON_YAML_PATH", yaml_unquoted_off)
-    settings_mod.get_dalton_config.cache_clear()
-    cfg_unquoted = settings_mod.get_dalton_config()
-    assert cfg_unquoted.credentials.sharing == "off"
-    assert cred_mod.is_team_credential_sharing_enabled() is False
-    assert cred_mod.credential_user_id(MEMBER_ID) == MEMBER_ID
-    assert cred_mod.credential_user_id(HOLDER_ID) == HOLDER_ID
-
-    yaml_quoted_off = tmp_path / "dalton_quoted_off.yaml"
-    yaml_quoted_off.write_text('enabled: true\ncredentials:\n  sharing: "off"\n', encoding="utf-8")
-    monkeypatch.setattr(settings_mod, "DALTON_YAML_PATH", yaml_quoted_off)
-    settings_mod.get_dalton_config.cache_clear()
-    cfg_quoted = settings_mod.get_dalton_config()
-    assert cfg_quoted.credentials.sharing == "off"
-    assert cred_mod.is_team_credential_sharing_enabled() is False
-
-    yaml_bool_true = tmp_path / "dalton_bool_true.yaml"
-    yaml_bool_true.write_text("enabled: true\ncredentials:\n  sharing: true\n", encoding="utf-8")
-    monkeypatch.setattr(settings_mod, "DALTON_YAML_PATH", yaml_bool_true)
-    settings_mod.get_dalton_config.cache_clear()
-    assert settings_mod.get_dalton_config().credentials.sharing == "team"
-    assert cred_mod.is_team_credential_sharing_enabled() is True
-
-    # Case 1b: Dalton Supabase auth disabled (DALTON_AUTH_MODE=oss)
+    """`credential_user_id` covers (1) off (auth=oss, no holder in DB), (2) holder self, and (3) non-holder team member."""
+    # Case 1a: Dalton Supabase auth disabled (DALTON_AUTH_MODE=oss)
     _enable_team_sharing(monkeypatch, sharing="team", auth_mode="oss")
     assert cred_mod.is_team_credential_sharing_enabled() is False
     assert cred_mod.credential_user_id(MEMBER_ID) == MEMBER_ID

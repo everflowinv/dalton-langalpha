@@ -876,10 +876,6 @@ class DaltonReconcileMiddleware(AgentMiddleware):
         try:
             import asyncio
 
-            from src.dalton.settings import get_dalton_settings
-
-            if not get_dalton_settings().knowledge.enabled:
-                return None
             await asyncio.wait_for(
                 apply_pending(
                     self._workspace_id,

@@ -793,18 +793,18 @@ def test_dalton_calendar_capability_mounting_single_and_dual_and_unconnected_gui
     monkeypatch.setenv("DALTON_PROFILE", "core")
     monkeypatch.delenv("DALTON_CAP_GOOGLE_CALENDAR", raising=False)
     monkeypatch.delenv("DALTON_CAP_FEISHU_CALENDAR", raising=False)
-    names_off = {t.name for t in build_dalton_tools("chief_of_staff", None, enabled=True)}
+    names_off = {t.name for t in build_dalton_tools("chief_of_staff", None)}
     assert "dalton_calendar" not in names_off
 
     # Single capability google_calendar -> mounted
     monkeypatch.setenv("DALTON_CAP_GOOGLE_CALENDAR", "true")
-    names_g = {t.name for t in build_dalton_tools("chief_of_staff", None, enabled=True)}
+    names_g = {t.name for t in build_dalton_tools("chief_of_staff", None)}
     assert "dalton_calendar" in names_g
 
     # Single capability feishu_calendar -> mounted
     monkeypatch.setenv("DALTON_CAP_GOOGLE_CALENDAR", "false")
     monkeypatch.setenv("DALTON_CAP_FEISHU_CALENDAR", "true")
-    names_f = {t.name for t in build_dalton_tools("analyst", None, enabled=True)}
+    names_f = {t.name for t in build_dalton_tools("analyst", None)}
     assert "dalton_calendar" in names_f
 
 
