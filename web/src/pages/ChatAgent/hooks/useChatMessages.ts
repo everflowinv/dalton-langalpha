@@ -185,7 +185,7 @@ export interface ChatMessagesOptions {
   onBrowserUse?: ((use: BrowserUse) => void) | null;
   clearSubagentCards?: (() => void) | null;
   onWorkspaceCreated?: ((info: { workspaceId: string; question: string }) => void) | null;
-  // DALTON-HOOK(watchlist): live callback for watchlist_apply_table_state / watchlist_create_custom_column results
+  // DALTON-HOOK(watchlist): live callback for watchlist_apply_table_state / watchlist_manage_columns(create_column) results
   onWatchlistToolResult?: ((event: WatchlistChatToolEvent) => void) | null;
   platform?: string | null;
   readComposerOptions?: (() => ModelOptions | undefined) | null;

@@ -1,12 +1,12 @@
 # ruff: noqa: BLE001
-"""Personal Watchlist chat tools (`watchlist_query_metrics`, `watchlist_create_custom_column`, `watchlist_apply_table_state`).
+"""Personal Watchlist chat tools (`watchlist_query_metrics`, `watchlist_manage_columns`, `watchlist_apply_table_state`).
 
 All three tools are mounted when ``allow_personal_watchlist`` is True and enforce
 caller identity checks (non-empty non-system ``user_id``) so personal watchlist
-data and custom columns stay isolated per user (§3.1, §6.4, §7.3).
-``watchlist_manage_columns`` (Chief of Staff) edits the caller's own custom
-columns and header presets through the same service functions the market page's
-REST routes call.
+data, custom columns, and header presets stay isolated per user (§3.1, §6.4, §7.3).
+``watchlist_manage_columns`` creates, lists, updates, and deletes the caller's own
+custom columns and header presets through the same service functions the market
+page's REST routes call.
 """
 
 from __future__ import annotations
@@ -127,6 +127,32 @@ def _require_watchlist_user(
             }
         )
     return user_id, None
+
+
+#: Stands for an omitted ``description``, so an explicit ``null`` clears it as the web PATCH does.
+_UNSET = "\x00unset"
+
+_COLUMN_FIELDS = ("column_id", "slug", "label", "description", "format_type", "decimals", "formula_spec")
+_PRESET_FIELDS = ("view_id", "name", "is_default", "columns", "view_state")
+
+
+def _pick_column(columns: list[dict[str, Any]], ref: str | None) -> dict[str, Any] | None:
+    """Find an owned custom column by ``column_id``, ``slug`` or ``custom:<slug>``."""
+    key = str(ref or "").strip()
+    key = key.removeprefix(CUSTOM_REF_PREFIX)
+    return next(
+        (c for c in columns if key and key in (str(c.get("column_id")), str(c.get("slug")))),
+        None,
+    )
+
+
+def _pick_preset(presets: list[dict[str, Any]], ref: str | None) -> dict[str, Any] | None:
+    """Find an owned header preset by ``view_id`` or exact name."""
+    key = str(ref or "").strip()
+    return next(
+        (p for p in presets if key and key in (str(p.get("view_id")), str(p.get("name")))),
+        None,
+    )
 
 
 def build_watchlist_tools() -> list[BaseTool]:
@@ -394,201 +420,11 @@ def build_watchlist_tools() -> list[BaseTool]:
             }
         )
 
-    @tool("watchlist_create_custom_column")
-    async def watchlist_create_custom_column(
-        slug: str,
-        label: str,
-        formula_spec: dict[str, Any],
-        description: str | None = None,
-        format_type: str = "number",
-        decimals: int = 2,
-        *,
-        config: RunnableConfig = None,
-    ) -> str:
-        """为当前用户新建一列个人自定义指标列，使用结构化 JSON（通用数据交换格式）表达式树定义计算逻辑。
-
-        支持的计算节点（仅接收以下 4 种结构化对象，禁止填写未知字段或字符串公式）：
-        1. `series_op`（行情序列算子）：`{"kind": "series_op", "op": "<算子>", "window_days": <2..756>, "benchmark": "<代码，仅基准算子填写>"}`
-           - 需要 `benchmark`（外部基准标的）的算子：`rolling_corr`（滚动相关系数）、`rolling_beta`（滚动贝塔系数）、`relative_return`（相对涨跌幅，百分点）、`relative_rsi`（标的与基准比值的相对强弱指数）。
-           - 单标的算子（不传 `benchmark`）：`sma_deviation`（相对简单均线偏离百分比）、`ema_deviation`（相对指数均线偏离百分比）、`drawdown_from_high`（距窗口高点回撤百分比）、`rebound_from_low`（距窗口低点反弹百分比）、`realized_volatility`（年化已实现波动率百分比）、`volume_ratio`（短期均量与窗口均量之比）。
-        2. `col_ref`（引用已有列）：`{"kind": "col_ref", "ref": "<列标识>"}`，支持内置数值列（`price`、`chg_1d`、`chg_1w`、`chg_1m`、`chg_3m`、`chg_ytd`、`chg_1y`、`high_52w`、`low_52w`、`position_52w`、`rsi_14d`、`rsi_30d`、`vol_ratio_5_20`、`market_cap`、`pe_fy1`、`pe_fy2`、`eps_growth_fy2`）或本人已创建的自定义列 `custom:<slug>`。
-        3. `const`（常量）：`{"kind": "const", "value": <有限数字，绝对值不超过 1e12>}`。
-        4. `binary_op`（二元四则运算）：`{"kind": "binary_op", "op": "add" | "sub" | "mul" | "div", "left": <节点>, "right": <节点>}`（除数为 0 时输出空值）。
-
-        规则上限：单列节点总数不超过 15、嵌套深度不超过 4、`window_days` 范围为 2..756、外部基准标的数不超过 3、每人最多保存 25 列，且不允许循环引用或跨用户引用。
-
-        常用示例：
-        - 示例 1（与 TLT 过去 252 个交易日的相关系数）：
-          `slug="corr_tlt_252d"`, `label="TLT 252日相关性"`, `format_type="number"`, `decimals=2`,
-          `formula_spec={"kind": "series_op", "op": "rolling_corr", "window_days": 252, "benchmark": "TLT"}`
-        - 示例 2（距 52 周高点回撤）：
-          `slug="dd_52w_high"`, `label="距52周高点回撤"`, `format_type="percent"`, `decimals=1`,
-          `formula_spec={"kind": "series_op", "op": "drawdown_from_high", "window_days": 252}`
-        - 示例 3（1 个月涨跌幅减去与 SPY 21 日相对收益）：
-          `formula_spec={"kind": "binary_op", "op": "sub", "left": {"kind": "col_ref", "ref": "chg_1m"}, "right": {"kind": "series_op", "op": "relative_return", "window_days": 21, "benchmark": "SPY"}}`
-
-        Args:
-            slug: 列唯一标识（小写字母开头，仅含小写字母、数字和下划线，长度 1..64）。
-            label: 表格表头显示名称（1..64 字符）。
-            formula_spec: 结构化 JSON 表达式树字典。
-            description: 可选中文口径说明（不超过 500 字符）。
-            format_type: 展示格式，可选 `"number"`（数值，默认）、`"percent"`（百分比）、`"ratio"`（比率）、`"multiple"`（倍数）、`"currency"`（金额）。
-            decimals: 小数位数（0..4，默认 2）。
-
-        Returns:
-            创建成功返回列定义与 `column_key`（`custom:<slug>`）；校验失败返回可读中文原因与修改提示，可直接修正后重试。
-        """
-        user_id, err = _require_watchlist_user(config)
-        if err is not None or user_id is None:
-            return err or _json_dump({"ok": False, "code": "missing_user_id", "error": "缺少用户身份。"})
-
-        try:
-            created = await create_custom_column(
-                user_id,
-                slug=slug,
-                label=label,
-                formula_spec=formula_spec,
-                description=description,
-                format_type=format_type,
-                decimals=decimals,
-            )
-        except CustomColumnValidationError as exc:
-            return _json_dump(
-                {
-                    "ok": False,
-                    "code": exc.code,
-                    "error": exc.message,
-                    "hint": _VALIDATION_HINTS.get(
-                        exc.code,
-                        "请根据错误原因修正参数或 formula_spec 后重试。",
-                    ),
-                }
-            )
-        except Exception as exc:
-            logger.warning("[WATCHLIST_TOOLS] create_custom_column failed: %s", exc)
-            return _json_dump(
-                {
-                    "ok": False,
-                    "code": "create_custom_column_error",
-                    "error": f"创建自定义指标列失败：{exc}",
-                }
-            )
-
-        col_key = f"{CUSTOM_REF_PREFIX}{created['slug']}"
-        return _json_dump(
-            {
-                "ok": True,
-                "column": created,
-                "column_key": col_key,
-                "message": f"已创建个人自定义指标列「{created['label']}」（标识 `{col_key}`）。",
-            }
-        )
-
-    @tool("watchlist_apply_table_state")
-    async def watchlist_apply_table_state(
-        sort_by: str | None = None,
-        sort_dir: str | None = None,
-        show_columns: list[str] | None = None,
-        hide_columns: list[str] | None = None,
-        tier_filter: str | None = None,
-        reset: bool = False,
-        *,
-        config: RunnableConfig = None,
-    ) -> str:
-        """生成经后端校验的关注列表表格状态指令，用于按对话要求排序、显示或隐藏列以及切换分档筛选。
-
-        适用场景：
-        - 「按 14D RSI 升序排列，只看跟踪档」-> `sort_by="rsi_14d"`, `sort_dir="asc"`, `tier_filter="watch"`
-        - 「把刚建的 TLT 252日相关性列显示出来并按它降序排」-> `show_columns=["custom:corr_tlt_252d"]`, `sort_by="custom:corr_tlt_252d"`, `sort_dir="desc"`
-        - 「隐藏 3M 涨跌和量比列」-> `hide_columns=["chg_3m", "vol_ratio_5_20"]`
-        - 「恢复默认表格视图」-> `reset=True`
-
-        Args:
-            sort_by: 排序列标识，支持内置表格列（`symbol_name`、`tier`、`price`、`chg_1d`、`chg_1w`、`chg_1m`、`chg_3m`、`chg_ytd`、`chg_1y`、`range_52w`、`rsi_14d`、`rsi_30d`、`vol_ratio_5_20`、`market_cap`、`pe_fy1`、`pe_fy2`、`eps_growth_fy2`、`next_earnings`、`peer_group`）或本人已创建的自定义列 `custom:<slug>`。
-            sort_dir: 排序方向，`"asc"`（升序）或 `"desc"`（降序，提供 `sort_by` 时默认 `"desc"`）。
-            show_columns: 需要显示的列标识列表（内置表格列或本人 `custom:<slug>`）。
-            hide_columns: 需要隐藏的列标识列表（固定首列 `symbol_name` 不可隐藏，且不可与 `show_columns` 重复）。
-            tier_filter: 分档筛选，可选 `"all"`（全部）、`"core"`（核心）、`"watch"`（跟踪）、`"radar"`（雷达）。
-            reset: 是否先恢复默认表格布局再应用其余改动，默认 `False`。
-
-        Returns:
-            包含 `type="watchlist_table_state"` 与 `table_state` 的结构化 JSON 指令；校验失败返回可读中文原因。
-        """
-        user_id, err = _require_watchlist_user(config)
-        if err is not None or user_id is None:
-            return err or _json_dump({"ok": False, "code": "missing_user_id", "error": "缺少用户身份。"})
-
-        try:
-            owned_columns = await list_custom_columns(user_id)
-        except Exception as exc:
-            logger.debug("[WATCHLIST_TOOLS] list_custom_columns fallback empty for table_state: %s", exc)
-            owned_columns = []
-
-        try:
-            directive = build_table_state_command(
-                user_id=user_id,
-                owned_custom_columns=owned_columns,
-                sort_by=sort_by,
-                sort_dir=sort_dir,
-                show_columns=show_columns,
-                hide_columns=hide_columns,
-                tier_filter=tier_filter,
-                reset=reset,
-            )
-        except CustomColumnValidationError as exc:
-            return _json_dump(
-                {
-                    "ok": False,
-                    "code": exc.code,
-                    "error": exc.message,
-                }
-            )
-        return _json_dump(directive)
-
-    watchlist_query_metrics.handle_validation_error = _handle_watchlist_tool_validation_error
-    watchlist_create_custom_column.handle_validation_error = _handle_watchlist_tool_validation_error
-    watchlist_apply_table_state.handle_validation_error = _handle_watchlist_tool_validation_error
-
-    return [
-        watchlist_query_metrics,
-        watchlist_create_custom_column,
-        watchlist_apply_table_state,
-    ]
-
-
-#: Stands for an omitted ``description``, so an explicit ``null`` clears it as the web PATCH does.
-_UNSET = "\x00unset"
-
-_COLUMN_FIELDS = ("column_id", "slug", "label", "description", "format_type", "decimals", "formula_spec")
-_PRESET_FIELDS = ("view_id", "name", "is_default", "columns", "view_state")
-
-
-def _pick_column(columns: list[dict[str, Any]], ref: str | None) -> dict[str, Any] | None:
-    """Find an owned custom column by ``column_id``, ``slug`` or ``custom:<slug>``."""
-    key = str(ref or "").strip()
-    key = key.removeprefix(CUSTOM_REF_PREFIX)
-    return next(
-        (c for c in columns if key and key in (str(c.get("column_id")), str(c.get("slug")))),
-        None,
-    )
-
-
-def _pick_preset(presets: list[dict[str, Any]], ref: str | None) -> dict[str, Any] | None:
-    """Find an owned header preset by ``view_id`` or exact name."""
-    key = str(ref or "").strip()
-    return next(
-        (p for p in presets if key and key in (str(p.get("view_id")), str(p.get("name")))),
-        None,
-    )
-
-
-def build_watchlist_settings_tools() -> list[BaseTool]:
-    """Build the Chief of Staff tool that edits personal custom columns and header presets."""
-
     @tool("watchlist_manage_columns")
     async def watchlist_manage_columns(
         action: str,
         column: str | None = None,
+        slug: str | None = None,
         preset: str | None = None,
         name: str | None = None,
         label: str | None = None,
@@ -602,30 +438,95 @@ def build_watchlist_settings_tools() -> list[BaseTool]:
         *,
         config: RunnableConfig = None,
     ) -> str:
-        """查看或修改当前用户关注列表的自定义指标列与表头预设，与行情中心「关注列表」页面保存的是同一份设置，改动立即生效。新建自定义列用 `watchlist_create_custom_column`。
+        """查看、新建、修改或删除当前用户关注列表的自定义指标列与表头预设，与行情中心「关注列表」页面共用同一份设置，改动立即生效。
+
+        `create_column` / `update_column` 的 `formula_spec` 使用结构化 JSON（通用数据交换格式）表达式树，只接收以下 4 种对象节点，按各节点列出的字段填写：
+        1. `series_op`（行情序列算子）：`{"kind": "series_op", "op": "<算子>", "window_days": <2..756>, "benchmark": "<代码，仅基准算子填写>"}`
+           - 需要 `benchmark`（外部基准标的）的算子：`rolling_corr`（滚动相关系数）、`rolling_beta`（滚动贝塔系数）、`relative_return`（相对涨跌幅，百分点）、`relative_rsi`（标的与基准比值的相对强弱指数）。
+           - 单标的算子（不传 `benchmark`）：`sma_deviation`（相对简单均线偏离百分比）、`ema_deviation`（相对指数均线偏离百分比）、`drawdown_from_high`（距窗口高点回撤百分比）、`rebound_from_low`（距窗口低点反弹百分比）、`realized_volatility`（年化已实现波动率百分比）、`volume_ratio`（短期均量与窗口均量之比）。
+        2. `col_ref`（引用已有列）：`{"kind": "col_ref", "ref": "<列标识>"}`，支持内置数值列（`price`、`chg_1d`、`chg_1w`、`chg_1m`、`chg_3m`、`chg_ytd`、`chg_1y`、`high_52w`、`low_52w`、`position_52w`、`rsi_14d`、`rsi_30d`、`vol_ratio_5_20`、`market_cap`、`pe_fy1`、`pe_fy2`、`eps_growth_fy2`）或本人已创建的自定义列 `custom:<slug>`。
+        3. `const`（常量）：`{"kind": "const", "value": <有限数字，绝对值不超过 1e12>}`。
+        4. `binary_op`（二元四则运算）：`{"kind": "binary_op", "op": "add" | "sub" | "mul" | "div", "left": <节点>, "right": <节点>}`（除数为 0 时输出空值）。
+
+        规则上限：单列节点总数不超过 15、嵌套深度不超过 4、`window_days` 范围为 2..756、外部基准标的数不超过 3、每人最多保存 25 列，且不允许循环引用或跨用户引用。
+
+        `create_column` 常用示例：
+        - 示例 1（与 TLT 过去 252 个交易日的相关系数）：
+          `action="create_column"`, `slug="corr_tlt_252d"`, `label="TLT 252日相关性"`, `format_type="number"`, `decimals=2`,
+          `formula_spec={"kind": "series_op", "op": "rolling_corr", "window_days": 252, "benchmark": "TLT"}`
+        - 示例 2（距 52 周高点回撤）：
+          `action="create_column"`, `slug="dd_52w_high"`, `label="距52周高点回撤"`, `format_type="percent"`, `decimals=1`,
+          `formula_spec={"kind": "series_op", "op": "drawdown_from_high", "window_days": 252}`
+        - 示例 3（1 个月涨跌幅减去与 SPY 21 日相对收益）：
+          `formula_spec={"kind": "binary_op", "op": "sub", "left": {"kind": "col_ref", "ref": "chg_1m"}, "right": {"kind": "series_op", "op": "relative_return", "window_days": 21, "benchmark": "SPY"}}`
 
         Args:
-            action: `"list"` 列出本人的自定义列与表头预设；`"update_column"` 修改一列（只改传入的字段）；`"delete_column"` 删除一列（删除后同步从各表头预设中移除该列；若被其他自定义列引用则无法删除）；`"create_preset"` 新建预设；`"update_preset"` 修改预设（只改传入的字段）；`"delete_preset"` 删除预设。
+            action: `"list"` 列出本人的自定义列与表头预设；`"create_column"` 新建自定义列（必填 `slug`、`label`、`formula_spec`）；`"update_column"` 修改一列（只改传入的字段）；`"delete_column"` 删除一列（删除后同步从各表头预设中移除该列；若被其他自定义列引用则无法删除）；`"create_preset"` 新建预设；`"update_preset"` 修改预设（只改传入的字段）；`"delete_preset"` 删除预设。
             column: `update_column` / `delete_column` 的目标列：`column_id`（列 ID）、`slug`（列标识）或 `custom:<slug>`。
+            slug: `create_column` 的列唯一标识（必填；小写字母开头，仅含小写字母、数字和下划线，长度 1..64）。
             preset: `update_preset` / `delete_preset` 的目标表头预设：`view_id`（预设 ID）或预设名称。
             name: `create_preset` 的预设名称（必填），或 `update_preset` 的新名称。
-            label: `update_column` 的新表头名称。
-            description: `update_column` 的新口径说明；传 `null` 清空。
-            format_type: `update_column` 的展示格式：`number`（数值）、`percent`（百分比）、`ratio`（比率）、`multiple`（倍数）、`currency`（货币）。
-            decimals: `update_column` 的小数位数（0 到 4）。
-            formula_spec: `update_column` 的新公式，写法同 `watchlist_create_custom_column`。
+            label: 表格表头显示名称（1..64 字符）；`create_column` 必填，`update_column` 可选。
+            description: 可选中文口径说明（不超过 500 字符）；`update_column` 传 `null` 清空。
+            format_type: 展示格式，可选 `"number"`（数值，`create_column` 默认）、`"percent"`（百分比）、`"ratio"`（比率）、`"multiple"`（倍数）、`"currency"`（金额）。
+            decimals: 小数位数（0..4，`create_column` 默认 2）。
+            formula_spec: 结构化 JSON 表达式树对象；`create_column` 必填，`update_column` 可选。
             columns: 预设包含的列及其从左到右的顺序（内置列标识或 `custom:<slug>`，最多 45 列）；`create_preset` 必填。调整列顺序时，传入按新顺序排列的完整列表。
             view_state: 预设的表格状态，可含 `tier_filter`（分档筛选：`all` 全部、`core` 核心、`watch` 跟踪、`radar` 雷达）、`sort_field`（排序列）、`sort_dir`（排序方向：`asc` 升序、`desc` 降序）、`grouped_by_tier`（是否按分档分组）、`holdings_only`（是否只看持仓）。
             is_default: 是否设为默认预设（同一时间只有一套默认预设）。
 
         Returns:
-            `list` 返回 `custom_columns` 与 `presets`；其他操作返回改动后的列或预设。在页面上切换到某套预设由用户在「表头预设」菜单操作；要在对话中让当前表格显示或隐藏这些列，用 `watchlist_apply_table_state`。
+            `list` 返回 `custom_columns` 与 `presets`；`create_column` 成功返回列定义与 `column_key`（`custom:<slug>`），校验失败返回可读中文原因与修改提示；其他操作返回改动后的列或预设。在页面上切换到某套预设由用户在「表头预设」菜单操作；要在对话中让当前表格显示或隐藏这些列，用 `watchlist_apply_table_state`。
         """
         user_id, err = _require_watchlist_user(config)
         if err is not None or user_id is None:
             return err or _json_dump({"ok": False, "code": "missing_user_id", "error": "缺少用户身份。"})
 
         act = str(action or "").strip().lower()
+        if act == "create_column":
+            desc_val = None if description == _UNSET else description
+            try:
+                created = await create_custom_column(
+                    user_id,
+                    slug=slug or "",
+                    label=label or "",
+                    formula_spec=formula_spec,
+                    description=desc_val,
+                    format_type="number" if format_type is None else format_type,
+                    decimals=2 if decimals is None else decimals,
+                )
+            except CustomColumnValidationError as exc:
+                return _json_dump(
+                    {
+                        "ok": False,
+                        "code": exc.code,
+                        "error": exc.message,
+                        "hint": _VALIDATION_HINTS.get(
+                            exc.code,
+                            "请根据错误原因修正参数或 formula_spec 后重试。",
+                        ),
+                    }
+                )
+            except Exception as exc:
+                logger.warning("[WATCHLIST_TOOLS] create_custom_column failed: %s", exc)
+                return _json_dump(
+                    {
+                        "ok": False,
+                        "code": "create_custom_column_error",
+                        "error": f"创建自定义指标列失败：{exc}",
+                    }
+                )
+
+            col_key = f"{CUSTOM_REF_PREFIX}{created['slug']}"
+            return _json_dump(
+                {
+                    "ok": True,
+                    "column": created,
+                    "column_key": col_key,
+                    "message": f"已创建个人自定义指标列「{created['label']}」（标识 `{col_key}`）。",
+                }
+            )
+
         try:
             if act == "list":
                 owned_cols = await list_custom_columns(user_id)
@@ -707,17 +608,88 @@ def build_watchlist_settings_tools() -> list[BaseTool]:
             {
                 "ok": False,
                 "code": "invalid_action",
-                "error": f"不支持的 action `{action}`，可选 list、update_column、delete_column、create_preset、update_preset、delete_preset。",
+                "error": (
+                    f"不支持的 action `{action}`，可选 list、create_column、update_column、"
+                    "delete_column、create_preset、update_preset、delete_preset。"
+                ),
             }
         )
 
+    @tool("watchlist_apply_table_state")
+    async def watchlist_apply_table_state(
+        sort_by: str | None = None,
+        sort_dir: str | None = None,
+        show_columns: list[str] | None = None,
+        hide_columns: list[str] | None = None,
+        tier_filter: str | None = None,
+        reset: bool = False,
+        *,
+        config: RunnableConfig = None,
+    ) -> str:
+        """生成经后端校验的关注列表表格状态指令，用于按对话要求排序、显示或隐藏列以及切换分档筛选。
+
+        适用场景：
+        - 「按 14D RSI 升序排列，只看跟踪档」-> `sort_by="rsi_14d"`, `sort_dir="asc"`, `tier_filter="watch"`
+        - 「把刚建的 TLT 252日相关性列显示出来并按它降序排」-> `show_columns=["custom:corr_tlt_252d"]`, `sort_by="custom:corr_tlt_252d"`, `sort_dir="desc"`
+        - 「隐藏 3M 涨跌和量比列」-> `hide_columns=["chg_3m", "vol_ratio_5_20"]`
+        - 「恢复默认表格视图」-> `reset=True`
+
+        Args:
+            sort_by: 排序列标识，支持内置表格列（`symbol_name`、`tier`、`price`、`chg_1d`、`chg_1w`、`chg_1m`、`chg_3m`、`chg_ytd`、`chg_1y`、`range_52w`、`rsi_14d`、`rsi_30d`、`vol_ratio_5_20`、`market_cap`、`pe_fy1`、`pe_fy2`、`eps_growth_fy2`、`next_earnings`、`peer_group`）或本人已创建的自定义列 `custom:<slug>`。
+            sort_dir: 排序方向，`"asc"`（升序）或 `"desc"`（降序，提供 `sort_by` 时默认 `"desc"`）。
+            show_columns: 需要显示的列标识列表（内置表格列或本人 `custom:<slug>`）。
+            hide_columns: 需要隐藏的列标识列表（固定首列 `symbol_name` 不可隐藏，且不可与 `show_columns` 重复）。
+            tier_filter: 分档筛选，可选 `"all"`（全部）、`"core"`（核心）、`"watch"`（跟踪）、`"radar"`（雷达）。
+            reset: 是否先恢复默认表格布局再应用其余改动，默认 `False`。
+
+        Returns:
+            包含 `type="watchlist_table_state"` 与 `table_state` 的结构化 JSON 指令；校验失败返回可读中文原因。
+        """
+        user_id, err = _require_watchlist_user(config)
+        if err is not None or user_id is None:
+            return err or _json_dump({"ok": False, "code": "missing_user_id", "error": "缺少用户身份。"})
+
+        try:
+            owned_columns = await list_custom_columns(user_id)
+        except Exception as exc:
+            logger.debug("[WATCHLIST_TOOLS] list_custom_columns fallback empty for table_state: %s", exc)
+            owned_columns = []
+
+        try:
+            directive = build_table_state_command(
+                user_id=user_id,
+                owned_custom_columns=owned_columns,
+                sort_by=sort_by,
+                sort_dir=sort_dir,
+                show_columns=show_columns,
+                hide_columns=hide_columns,
+                tier_filter=tier_filter,
+                reset=reset,
+            )
+        except CustomColumnValidationError as exc:
+            return _json_dump(
+                {
+                    "ok": False,
+                    "code": exc.code,
+                    "error": exc.message,
+                }
+            )
+        return _json_dump(directive)
+
+    watchlist_query_metrics.handle_validation_error = _handle_watchlist_tool_validation_error
     watchlist_manage_columns.handle_validation_error = _handle_watchlist_tool_validation_error
+    watchlist_apply_table_state.handle_validation_error = _handle_watchlist_tool_validation_error
 
     class _ManageColumnsArgs(watchlist_manage_columns.args_schema):  # type: ignore[name-defined,misc]
         description: str | None = Field(default_factory=lambda: _UNSET)
 
     watchlist_manage_columns.args_schema = _ManageColumnsArgs
-    return [watchlist_manage_columns]
+
+    return [
+        watchlist_query_metrics,
+        watchlist_manage_columns,
+        watchlist_apply_table_state,
+    ]
 
 
-__all__ = ["build_watchlist_settings_tools", "build_watchlist_tools"]
+__all__ = ["build_watchlist_tools"]

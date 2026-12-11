@@ -136,7 +136,7 @@ interface MarketChatPanelProps {
   onJumpToChart?: (symbol: string, timeframe: string) => void;
   /** DALTON-HOOK(watchlist): optional personal watchlist snapshot attached only in private sessions. */
   watchlistContext?: string | null;
-  /** DALTON-HOOK(watchlist): live callback invoked when watchlist_apply_table_state or watchlist_create_custom_column returns. */
+  /** DALTON-HOOK(watchlist): live callback invoked when watchlist_apply_table_state or watchlist_manage_columns(create_column) returns. */
   onWatchlistToolResult?: ((event: WatchlistChatToolEvent) => void) | null;
   /**
    * The chat's comment sends, for the chart beside it, which sends its

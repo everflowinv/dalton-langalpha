@@ -74,7 +74,8 @@ def hitl_confirm(
 #: actions that do (None for every action).
 _CARDS: dict[str, frozenset[str] | None] = {
     # DALTON-HOOK(cos-settings-tools): register archive confirmation card
-    "manage_workspaces": frozenset({"create", "delete", "archive"}),
+    # DALTON-HOOK(workspace-settings-actions): register set_auto_ingest and set_team_memory confirmation cards
+    "manage_workspaces": frozenset({"create", "delete", "archive", "set_auto_ingest", "set_team_memory"}),
     "manage_threads": frozenset({"delete"}),
     # DALTON-HOOK(watchlist): dalton_coverage mutating actions may pause on hitl_confirm
     "dalton_coverage": frozenset(
@@ -107,8 +108,6 @@ _CARDS: dict[str, frozenset[str] | None] = {
             "test",
         }
     ),
-    # DALTON-HOOK(cos-workspace-switches): auto-filing and team memory switches pause on hitl_confirm
-    "dalton_workspace_settings": frozenset({"set_auto_ingest", "set_team_memory"}),
     # DALTON-HOOK(account-defaults): switch_thread_model set_account_default pauses on hitl_confirm
     "switch_thread_model": frozenset({"set_account_default"}),
 }

@@ -107,7 +107,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -279,7 +279,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -401,7 +401,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -583,7 +583,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -755,7 +755,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -877,7 +877,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -1059,7 +1059,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -1231,7 +1231,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -1353,7 +1353,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -1535,7 +1535,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -1707,7 +1707,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -1829,7 +1829,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -2011,7 +2011,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -2178,7 +2178,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -2355,7 +2355,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -2532,7 +2532,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -2709,7 +2709,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -2886,7 +2886,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -3057,7 +3057,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -3228,7 +3228,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -3399,7 +3399,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -3570,7 +3570,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -3742,7 +3742,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -3918,7 +3918,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -4090,7 +4090,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -4266,7 +4266,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -4438,7 +4438,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -4614,7 +4614,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -4786,7 +4786,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -4962,7 +4962,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -5138,7 +5138,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -5311,7 +5311,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -5490,7 +5490,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -5664,7 +5664,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -5828,7 +5828,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -5997,7 +5997,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -6161,7 +6161,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -6330,7 +6330,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -6494,7 +6494,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -6658,7 +6658,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -6827,7 +6827,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -6996,7 +6996,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -7165,7 +7165,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -7334,7 +7334,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },
@@ -7503,7 +7503,7 @@
     "screen_stocks",
     "switch_thread_model",
     "watchlist_apply_table_state",
-    "watchlist_create_custom_column",
+    "watchlist_manage_columns",
     "watchlist_query_metrics"
    ]
   },

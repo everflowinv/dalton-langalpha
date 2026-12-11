@@ -80,6 +80,8 @@ async def chief_of_staff_workspaces(
     ticker: str | None = None,
     display_name: str | None = None,
     skip_coverage_suggestion: bool = False,
+    # DALTON-HOOK(workspace-settings-actions): on/off flag for set_auto_ingest / set_team_memory
+    enabled: bool | None = None,
     tool_call_id: Annotated[str, InjectedToolCallId] = "",
 ) -> Command:
     """List the user's and colleagues' shared workspaces, create/update/pin/delete a workspace, or list/read/copy/write files in a workspace.
@@ -90,33 +92,33 @@ async def chief_of_staff_workspaces(
     Limits: "copy_file" allows Office (.xlsx, .docx, .pptx, .xls, .doc; legacy .ppt is refused —
     ask the owner to save as .pptx), PDF (.pdf), and images (.png, .jpg, .jpeg, .gif, .webp, .bmp,
     .tiff) up to 50 MB, plus strict UTF-8 text (.md, .markdown, .txt, .csv, .tsv, .json, .jsonl,
-    .yaml, .yml, .py, .sql, .html, .xml, .log) up to 5 MB; all other types (archives,
-    pickle/database, audio/video) are refused.
-    Dispatching into a colleague-shared workspace via delegate_to_analyst requires colleague
-    dispatch enabled and "rw" access (follow current access returned by this tool); otherwise
-    create the user's own workspace first.
+    .yaml, .yml, .py, .sql, .html, .xml, .log) up to 5 MB; all other types are refused.
+    delegate_to_analyst into a colleague-shared workspace needs colleague dispatch enabled and
+    current "rw" access; otherwise create the user's own workspace first.
 
     Args:
-        action: "list", "create", "update", "pin", "unpin", "archive", "delete", "list_files", "read_file", "copy_file", or "write_file". "pin" and "unpin" immediately pin or unpin one of the user's own workspaces at the top of the workspace list. Use "archive" only for a stopped Daytona cloud computer (archives the whole computer with all its workspaces after web confirmation; if the computer is running this turn, guide the user to stop and archive it from the web Sandbox Overview panel). Use "delete" only on explicit user request after verifying the name and waiting for confirmation.
+        action: "list", "create", "update", "pin", "unpin", "get_settings", "set_auto_ingest", "set_team_memory", "archive", "delete", "list_files", "read_file", "copy_file", or "write_file". "pin"/"unpin" pin one of the user's own workspaces at the top of the list. "get_settings" reads the auto-ingest and team memory switches; "set_auto_ingest"/"set_team_memory" turn one on or off after confirmation. "archive" is only for a stopped Daytona cloud computer (archives the whole computer after web confirmation; if it is running, guide the user to stop and archive it from the web Sandbox Overview panel). "delete" only on explicit user request, after verifying the name and waiting for confirmation.
         name: Workspace name; required for "create", optional for "update" (omit to keep current; "update" needs name or description). Renaming also changes its folder name on its computer; Home cannot be renamed.
         description: Optional description (up to 1,000 chars) for "create"/"update" (omit on "update" to keep current).
-        workspace_id: Target workspace ID; required for "update", "pin", "unpin", "archive", "delete", and file actions. Home cannot be archived or deleted.
-        computer: Optional target computer for "create": display name from `<activity>` or `manage_workspaces(action="list")`, full UUID, or unique 8+ char prefix. Omit for primary computer (or first-time cloud primary setup when supported). Own machines always show a confirmation card.
+        workspace_id: Target workspace ID; required for "update", "pin", "unpin", "set_auto_ingest", "archive", "delete", and file actions (not Home for archive/delete/auto-ingest). Omit or pass "Home" for "get_settings"/"set_team_memory" to target Home.
+        computer: Optional target computer for "create": display name from `<activity>` or action "list", full UUID, or unique 8+ char prefix. Omit for the primary computer (or first-time cloud primary setup when supported). Own machines always show a confirmation card.
         path: Relative path inside workspace_id's own folder (e.g. sources/x.md, never prefixed with a workspace folder name); optional prefix for "list_files", required for "read_file", "copy_file", and "write_file".
         content: Full UTF-8 text for "write_file" (requires "rw" access).
         dest_path: Destination path for "copy_file", relative to destination folder (default shared/<filename>).
         dest_workspace_id: Optional destination workspace for "copy_file" (default Home); must be one of the user's own workspaces.
-        allow_duplicate_company: For "create" only: set True only after explicit user confirmation following a `company_workspace_exists` refusal (default False).
-        coverage_kind: Optional for "create": "company", "sector", or "none" (default). When "company"/"sector", registers and binds a team coverage unit (internal/admin only).
+        allow_duplicate_company: For "create": True only after the user confirms past a `company_workspace_exists` refusal (default False).
+        coverage_kind: Optional for "create": "company", "sector", or "none" (default). "company"/"sector" also registers and binds a team coverage unit (internal/admin only).
         ticker: Optional stock ticker for "create" with `coverage_kind="company"` (e.g. "NVDA", "0700.HK"; omit for unlisted companies or sectors).
-        display_name: Optional company/sector display name for "create" when `coverage_kind` is "company"/"sector" (defaults to `name`).
-        skip_coverage_suggestion: For "create" only: set True when retrying after `coverage_suggestion` and the user explicitly declines registering a coverage unit (default False).
+        display_name: Optional coverage-unit display name for "create" (defaults to `name`).
+        skip_coverage_suggestion: For "create" retries only: True when the user declined the `coverage_suggestion` coverage unit (default False).
+        enabled: Required for "set_auto_ingest" and "set_team_memory": true to enable, false to disable.
 
     Returns:
-        Workspace rows (id/folder/computer/access) for "list"; new id with `folder_path`/`folder_ready` (verify `folder_path` exists and `folder_ready` is true before copying into it) and `coverage_unit` for "create"; updated metadata for "update"; or file paths/content/size for file actions.
+        Workspace rows (id/folder/computer/access) for "list"; new id, `folder_path`/`folder_ready` (copy into it only when `folder_ready` is true) and `coverage_unit` for "create"; updated metadata for "update"; file paths/content/size for file actions.
     """
     # DALTON-HOOK(workspace-folder-ready): the create result's folder fields are documented above.
     # DALTON-HOOK(cos-workspace-switches): the summary line, `action` and `workspace_id` above document pin / unpin.
+    # DALTON-HOOK(workspace-settings-actions): `action`, `workspace_id`, and `enabled` above document get_settings / set_auto_ingest / set_team_memory.
     # DALTON-HOOK(cos-settings-tools): support manage_workspaces(action="update").
     # DALTON-HOOK(colleague-access): copy_file docstring above covers UTF-8 text files up to 5 MB alongside binary files.
     user_id = config.get("configurable", {}).get("user_id")
@@ -150,6 +152,11 @@ async def chief_of_staff_workspaces(
         return await workspaces_pin(
             user_id, workspace_id, action == "pin", tool_call_id
         )
+    # DALTON-HOOK(workspace-settings-actions): delegate auto-filing and team memory switches to Dalton
+    if action in ("get_settings", "set_auto_ingest", "set_team_memory"):
+        from src.dalton.tools.workspace_switch_tools import workspaces_settings
+
+        return await workspaces_settings(user_id, action, workspace_id, enabled, tool_call_id, config=config)
     if action == "archive":
         return await workspaces_archive(
             user_id,
@@ -181,9 +188,10 @@ async def chief_of_staff_workspaces(
     # --- DALTON-HOOK(workspace-sharing-settings): end ---
     # DALTON-HOOK(cos-settings-tools): list update and archive in unknown-action error
     # DALTON-HOOK(cos-workspace-switches): list pin and unpin in unknown-action error
+    # DALTON-HOOK(workspace-settings-actions): list get_settings, set_auto_ingest, set_team_memory in unknown-action error
     return error_command(
-        f"Unknown action: {action}. Use list, create, update, pin, unpin, archive, delete, list_files, "
-        "read_file, copy_file, or write_file.",
+        f"Unknown action: {action}. Use list, create, update, pin, unpin, get_settings, set_auto_ingest, "
+        "set_team_memory, archive, delete, list_files, read_file, copy_file, or write_file.",
         tool_call_id,
     )
 

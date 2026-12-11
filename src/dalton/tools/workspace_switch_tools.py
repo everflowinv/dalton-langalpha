@@ -12,11 +12,10 @@ statement, so a config write landing meanwhile is kept.
 from __future__ import annotations
 
 import logging
-from typing import Annotated, Any, Literal
+from collections.abc import Mapping
+from typing import Any, Literal
 
 from fastapi import HTTPException
-from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import BaseTool, tool
 from langgraph.types import Command
 
 from src.dalton.capabilities import CapabilityId, has_capability
@@ -25,8 +24,8 @@ from src.dalton.confirm_tokens import (
     extract_decision_confirm_token,
     verify_confirm_token,
 )
+from src.dalton.turn_origin import is_user_started_turn
 from src.tools.secretary._commands import (
-    InjectedToolCallId,
     decline_command,
     error_command,
     hitl_confirm,
@@ -37,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 WORKSPACE_SETTING_ACTION_TYPE = "dalton_workspace_setting"
 
-WorkspaceSettingAction = Literal["get", "set_auto_ingest", "set_team_memory"]
+WorkspaceSettingAction = Literal["get_settings", "set_auto_ingest", "set_team_memory"]
 
 HOME_AUTO_INGEST_ERROR = "自动入库开关仅适用于具体工作区，请提供目标工作区的 workspace_id。"
 
@@ -195,128 +194,130 @@ async def workspaces_pin(
     )
 
 
-def create_workspace_switch_tools() -> list[BaseTool]:
-    """Build ``[dalton_workspace_settings]``."""
+async def workspaces_settings(
+    user_id: str,
+    action: str,
+    workspace_id: str | None,
+    enabled: bool | None,
+    tool_call_id: str,
+    config: Mapping[str, Any] | None = None,
+) -> Command:
+    """``manage_workspaces`` get_settings / set_auto_ingest / set_team_memory handler.
 
-    @tool("dalton_workspace_settings")
-    async def dalton_workspace_settings(
-        action: WorkspaceSettingAction,
-        workspace_id: str | None = None,
-        enabled: bool | None = None,
-        *,
-        config: RunnableConfig = None,
-        tool_call_id: Annotated[str, InjectedToolCallId] = "",
-    ) -> Command:
-        """查看或修改「自动入库」（工作区）和「团队记忆」（工作区或 Home）开关；修改前会弹出确认卡片，用户确认后生效。
+    Checks capabilities and permissions matching the web switches, and pauses
+    on a confirmation card (only on user-started turns) before writing
+    auto-filing or team memory changes.
+    """
+    uid = str(user_id or "").strip()
+    if not uid:
+        return error_command("缺少用户身份。", tool_call_id)
+    can_ingest = any(has_capability(cap) for cap in AUTO_INGEST_CAPABILITIES)
+    can_memory = has_capability(CapabilityId.CONVERSATION_ARCHIVE)
+    ws_id = None if _is_home_ref(workspace_id) else str(workspace_id).strip()
 
-        Args:
-            action: `"get"` 查看开关当前状态与本人能否修改；`"set_auto_ingest"` 开启或关闭工作区的自动入库（开启后，该工作区收到的已确认资料直接归档到销售笔记或知识库，并仅回复一行确认）；`"set_team_memory"` 开启或关闭团队记忆（共享团队历史研究记录）。
-            workspace_id: 目标工作区 ID；`set_auto_ingest` 必填且仅适用于具体工作区。`get` 与 `set_team_memory` 不传或传 `"Home"` 时，对应 Home 的团队记忆（本人设置）。
-            enabled: `set_auto_ingest` / `set_team_memory` 必填，`true` 开启，`false` 关闭。
-        """
-        user_id = str(((config or {}).get("configurable") or {}).get("user_id") or "").strip()
-        if not user_id:
-            return error_command("缺少用户身份。", tool_call_id)
-        can_ingest = any(has_capability(cap) for cap in AUTO_INGEST_CAPABILITIES)
-        can_memory = has_capability(CapabilityId.CONVERSATION_ARCHIVE)
-        ws_id = None if _is_home_ref(workspace_id) else str(workspace_id).strip()
-
-        if action == "get":
-            payload: dict[str, Any] = {"success": True}
-            try:
-                if can_ingest and ws_id:
-                    _, flag, _ = await _read_auto_ingest(user_id, ws_id)
-                    if flag is not None:
-                        payload["auto_ingest"] = flag
-                if can_memory:
-                    payload["team_memory"] = await _read_team_memory(user_id, ws_id)
-            except HTTPException as exc:
-                return error_command(_http_error_text(exc), tool_call_id)
-            return success_command(payload, tool_call_id)
-
-        if action not in ("set_auto_ingest", "set_team_memory"):
-            return error_command(
-                f"不支持的 action `{action}`，可选 get、set_auto_ingest、set_team_memory。",
-                tool_call_id,
-            )
-        if not isinstance(enabled, bool):
-            return error_command(f"{action} 需要提供 enabled（true 开启，false 关闭）。", tool_call_id)
-        if action == "set_auto_ingest" and not can_ingest:
-            return error_command("当前部署未开启自动入库。", tool_call_id)
-        if action == "set_team_memory" and not can_memory:
-            return error_command("当前部署未开启团队记忆。", tool_call_id)
-        if action == "set_auto_ingest" and not ws_id:
-            return error_command(HOME_AUTO_INGEST_ERROR, tool_call_id)
-
-        access: Any = None
+    if action == "get_settings":
+        if not can_ingest and not can_memory:
+            return error_command("当前部署没有可设置的工作区开关。", tool_call_id)
+        payload: dict[str, Any] = {"success": True}
         try:
-            if action == "set_auto_ingest":
-                workspace, current, access = await _read_auto_ingest(
-                    user_id, ws_id or "", manage=True
-                )
-                if current is None:
-                    return error_command(HOME_AUTO_INGEST_ERROR, tool_call_id)
-                scope = f"workspace:{ws_id}"
-                setting_label = "自动入库"
-                where = f"工作区「{workspace.get('name') or ws_id}」"
-            else:
-                state = await _read_team_memory(user_id, ws_id)
-                if not state["can_edit"]:
-                    return error_command("修改此项团队记忆开关需具备对应权限（工作区由所有者本人修改，Home 由内部成员本人修改）。", tool_call_id)
-                current, scope = state["enabled"], state["scope"]
-                setting_label = "团队记忆"
-                where = "Home" if scope == "home" else f"工作区「{state.get('name') or ws_id}」"
+            if can_ingest and ws_id:
+                _, flag, _ = await _read_auto_ingest(uid, ws_id)
+                if flag is not None:
+                    payload["auto_ingest"] = flag
+            if can_memory:
+                payload["team_memory"] = await _read_team_memory(uid, ws_id)
         except HTTPException as exc:
             return error_command(_http_error_text(exc), tool_call_id)
+        if "auto_ingest" not in payload and "team_memory" not in payload:
+            return error_command("自动入库开关按具体工作区设置，请提供目标工作区的 workspace_id 再查看。", tool_call_id)
+        return success_command(payload, tool_call_id)
 
-        state_text = "开启" if enabled else "关闭"
-        if current == enabled:
-            return success_command(
-                {"success": True, "changed": False, "enabled": enabled, "scope": scope},
-                tool_call_id,
+    if action not in ("set_auto_ingest", "set_team_memory"):
+        return error_command(
+            f"不支持的 action `{action}`，可选 get_settings、set_auto_ingest、set_team_memory。",
+            tool_call_id,
+        )
+    if not is_user_started_turn(config):
+        return error_command(
+            "这项设置只能在用户本人发起的对话轮次里修改并确认。",
+            tool_call_id,
+        )
+    if not isinstance(enabled, bool):
+        return error_command(f"{action} 需要提供 enabled（true 开启，false 关闭）。", tool_call_id)
+    if action == "set_auto_ingest" and not can_ingest:
+        return error_command("当前部署未开启自动入库。", tool_call_id)
+    if action == "set_team_memory" and not can_memory:
+        return error_command("当前部署未开启团队记忆。", tool_call_id)
+    if action == "set_auto_ingest" and not ws_id:
+        return error_command(HOME_AUTO_INGEST_ERROR, tool_call_id)
+
+    access: Any = None
+    try:
+        if action == "set_auto_ingest":
+            workspace, current, access = await _read_auto_ingest(
+                uid, ws_id or "", manage=True
             )
+            if current is None:
+                return error_command(HOME_AUTO_INGEST_ERROR, tool_call_id)
+            scope = f"workspace:{ws_id}"
+            setting_label = "自动入库"
+            where = f"工作区「{workspace.get('name') or ws_id}」"
+        else:
+            state = await _read_team_memory(uid, ws_id)
+            if not state["can_edit"]:
+                return error_command("修改此项团队记忆开关需具备对应权限（工作区由所有者本人修改，Home 由内部成员本人修改）。", tool_call_id)
+            current, scope = state["enabled"], state["scope"]
+            setting_label = "团队记忆"
+            where = "Home" if scope == "home" else f"工作区「{state.get('name') or ws_id}」"
+    except HTTPException as exc:
+        return error_command(_http_error_text(exc), tool_call_id)
 
-        summary = f"{state_text}{where}的{setting_label}"
-        token = compute_confirm_token(
-            action,
-            {"user_id": user_id, "scope": scope, "enabled": enabled},
-            scope_key="action",
-            ensure_ascii=True,
-        )
-        approved, response = hitl_confirm(
-            WORKSPACE_SETTING_ACTION_TYPE,
-            {
-                "name": f"修改{setting_label}开关",
-                "args": {"范围": where, setting_label: state_text},
-                "summary": summary,
-                "description": f"确认{summary}",
-                "tool_call_id": tool_call_id,
-                "confirm_token": token,
-            },
-        )
-        if not approved:
-            return decline_command(f"用户取消了{summary}，没有修改。", tool_call_id)
-        returned = extract_decision_confirm_token(response)
-        if not verify_confirm_token(returned, token):
-            return error_command("确认校验未通过，没有修改。如需继续请重新发起。", tool_call_id)
-
-        try:
-            if action == "set_auto_ingest":
-                await _write_auto_ingest(str(workspace["workspace_id"]), enabled, access)
-            else:
-                await _write_team_memory(user_id, scope, enabled)
-        except HTTPException as exc:
-            return error_command(_http_error_text(exc), tool_call_id)
+    state_text = "开启" if enabled else "关闭"
+    if current == enabled:
         return success_command(
-            {"success": True, "changed": True, "enabled": enabled, "scope": scope, "summary": summary},
+            {"success": True, "changed": False, "enabled": enabled, "scope": scope},
             tool_call_id,
         )
 
-    return [dalton_workspace_settings]
+    summary = f"{state_text}{where}的{setting_label}"
+    token = compute_confirm_token(
+        action,
+        {"user_id": uid, "scope": scope, "enabled": enabled},
+        scope_key="action",
+        ensure_ascii=True,
+    )
+    approved, response = hitl_confirm(
+        WORKSPACE_SETTING_ACTION_TYPE,
+        {
+            "name": f"修改{setting_label}开关",
+            "args": {"范围": where, setting_label: state_text},
+            "summary": summary,
+            "description": f"确认{summary}",
+            "tool_call_id": tool_call_id,
+            "confirm_token": token,
+        },
+    )
+    if not approved:
+        return decline_command(f"用户取消了{summary}，没有修改。", tool_call_id)
+    returned = extract_decision_confirm_token(response)
+    if not verify_confirm_token(returned, token):
+        return error_command("确认校验未通过，没有修改。如需继续请重新发起。", tool_call_id)
+
+    try:
+        if action == "set_auto_ingest":
+            await _write_auto_ingest(str(workspace["workspace_id"]), enabled, access)
+        else:
+            await _write_team_memory(uid, scope, enabled)
+    except HTTPException as exc:
+        return error_command(_http_error_text(exc), tool_call_id)
+    return success_command(
+        {"success": True, "changed": True, "enabled": enabled, "scope": scope, "summary": summary},
+        tool_call_id,
+    )
 
 
 __all__ = [
     "WORKSPACE_SETTING_ACTION_TYPE",
-    "create_workspace_switch_tools",
     "workspaces_pin",
+    "workspaces_settings",
 ]

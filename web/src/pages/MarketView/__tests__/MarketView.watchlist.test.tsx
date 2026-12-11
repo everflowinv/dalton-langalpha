@@ -2571,7 +2571,7 @@ describe('MarketView personal watchlist route & deep-link navigation', () => {
     });
   });
 
-  it('r8 item 1: wires live watchlist_create_custom_column and watchlist_apply_table_state results into table state, custom cells (including pending recheck), and column picker', async () => {
+  it('r8 item 1: wires live watchlist_manage_columns(create_column) and watchlist_apply_table_state results into table state, custom cells (including pending recheck), and column picker', async () => {
     const corrCol: WatchlistCustomColumn = {
       column_id: 'col-corr-252',
       slug: 'corr_tlt_252d',
@@ -2622,7 +2622,7 @@ describe('MarketView personal watchlist route & deep-link navigation', () => {
     const pickerDialog = await screen.findByRole('dialog');
     expect(within(pickerDialog).getByText('TLT 252日相关性')).toBeTruthy();
 
-    // Trigger live `watchlist_create_custom_column` event from right-side chat panel
+    // Trigger live `watchlist_manage_columns` (`create_column`) event from right-side chat panel
     const onToolResult = mocks.capturedChatProps.at(-1)?.onWatchlistToolResult;
     expect(typeof onToolResult).toBe('function');
     act(() => {

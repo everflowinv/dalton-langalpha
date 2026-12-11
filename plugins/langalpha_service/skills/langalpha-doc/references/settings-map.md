@@ -9,7 +9,7 @@
 | 姓名、语言、时区、引导完成状态 | 设置 → 个人资料（姓名）；设置 → 通用与外观（语言、时区） | **能。** 编辑 `.agents/user/profile/user.json` |
 | 投资画像、风险偏好、研究深度、输出格式、主动性、长期指示 | 设置 → 投资画像；设置 → 对话与助手 | **能。** 编辑 `.agents/user/profile/preference.json` |
 | 自选股与持仓 | 侧栏「仪表盘」→「自选股」/「投资组合」卡片 | **能。** 编辑 `.agents/user/profile/` 下 `watchlist.json`、`portfolio.json` |
-| 关注列表自定义指标列、表头预设 | 行情中心 → 关注列表 → 列配置 / 表头预设 | **能，直接生效。** 新建自定义列用 `watchlist_create_custom_column`；用 `watchlist_manage_columns` 查看、修改或删除自定义列，以及新建、修改（含调整列顺序、设为默认）或删除表头预设；在页面上切换当前使用的预设由用户在「表头预设」菜单操作 |
+| 关注列表自定义指标列、表头预设 | 行情中心 → 关注列表 → 列配置 / 表头预设 | **能，直接生效。** 用 `watchlist_manage_columns` 查看、新建（`action="create_column"`）、修改或删除自定义列，以及新建、修改（含调整列顺序、设为默认）或删除表头预设；在页面上切换当前使用的预设由用户在「表头预设」菜单操作 |
 | 重置全部偏好（整组清空） | 设置 → 投资画像 → 重置偏好 | **不能整组重置。** 仅能清空资料文件开放的字段，整组重置请用户到上述页面操作 |
 | 账户默认模型、更改默认模型时的适用范围、后台模型 | 设置 → 模型（默认模型、更改默认模型时） | **默认模型与后台模型能（经确认）。** 用 `switch_thread_model(action="set_account_default", model=..., background_model=...)`，用户在确认卡片（列出改前 → 改后）上确认后生效；「更改默认模型时」的适用范围由用户在页面修改 |
 | 收藏的模型（快捷列表）、账户默认值与按模型调参（思考强度、提示词详细程度、快速模式、压缩预设、闲置压缩） | 设置 → 模型（收藏的模型）；开启「高级模型设置」→ 展开「高级：账户默认值与按模型设置」内的「账户默认值」与「按模型设置」 | **账户默认思考强度能（经确认），其余由用户在页面修改。** 用 `switch_thread_model(action="set_account_default", reasoning_effort=...)`，用户在确认卡片上确认后生效 |
@@ -29,8 +29,8 @@
 |---|---|---|
 | 工作区迁移（更换计算机） | 在目标工作区菜单选择「迁移到其他计算机…」，并指定目标计算机 | **否。** 迁移须由所有者在页面操作 |
 | 工作区置顶 / 取消置顶 | 工作区列表中的工作区菜单 | **能，直接生效。** 调用 `manage_workspaces`，`action` 取 `pin` 或 `unpin`（附 `workspace_id`），限用户自己的工作区；`action="list"` 的 `is_pinned` 显示当前状态 |
-<!-- DALTON_CAP:company_wiki|sales_notes -->| 工作区自动入库（`dalton_auto_ingest`） | 在对应工作区的对话列表顶部切换「自动入库：开启 / 关闭」 | **能（经确认）。** 用 `dalton_workspace_settings(action="set_auto_ingest", workspace_id=..., enabled=true/false)`，用户在确认卡片上确认后生效；`action="get"` 查看当前状态；仅适用于具体工作区 |
-<!-- /DALTON_CAP --><!-- DALTON_CAP:channel_discord -->| Discord 自动入库频道与发送者策略 | 对应自动化任务的任务指令（`instruction`）中配置频道 ID 与发送者策略<!-- DALTON_CAP:company_wiki|sales_notes -->；工作区是否启用自动入库在工作区对话列表顶部切换<!-- /DALTON_CAP --> | **部分能。** 个人自动化任务可在 `.agents/user/automations/*.json` 修改任务指令；公司公共任务由有权限的成员在页面修改<!-- DALTON_CAP:company_wiki|sales_notes -->；工作区自动入库开关可用 `dalton_workspace_settings` 经确认修改<!-- /DALTON_CAP --> |
+<!-- DALTON_CAP:company_wiki|sales_notes -->| 工作区自动入库（`dalton_auto_ingest`） | 在对应工作区的对话列表顶部切换「自动入库：开启 / 关闭」 | **能（经确认）。** 用 `manage_workspaces(action="set_auto_ingest", workspace_id=..., enabled=true/false)`，用户在确认卡片上确认后生效；`action="get_settings"` 查看当前状态；仅适用于具体工作区 |
+<!-- /DALTON_CAP --><!-- DALTON_CAP:channel_discord -->| Discord 自动入库频道与发送者策略 | 对应自动化任务的任务指令（`instruction`）中配置频道 ID 与发送者策略<!-- DALTON_CAP:company_wiki|sales_notes -->；工作区是否启用自动入库在工作区对话列表顶部切换<!-- /DALTON_CAP --> | **部分能。** 个人自动化任务可在 `.agents/user/automations/*.json` 修改任务指令；公司公共任务由有权限的成员在页面修改<!-- DALTON_CAP:company_wiki|sales_notes -->；工作区自动入库开关可用 `manage_workspaces(action="set_auto_ingest", ...)` 经确认修改<!-- /DALTON_CAP --> |
 <!-- /DALTON_CAP -->| 账户插件与连接器（MCP，模型上下文协议服务）管理 | 侧栏「插件」页（插件、连接器、技能、密钥、子 Agent） | **否。** 账户级安装与启停在插件页管理 |
 | 单个工作区的技能与 MCP 启停 | 对应工作区设置打开的 `Sandbox Settings` 面板（`MCP` / `Skills` 标签页） | **否。** 在该工作区的 `Sandbox Settings` 面板操作 |
 
@@ -54,7 +54,7 @@
 <!-- /DALTON_CAP --><!-- DALTON_CAP:channel_weixin|channel_discord|feishu_docs -->| 团队微信机器人、Discord 频道、飞书文档访问范围 | 团队微信机器人 / Discord 频道：设置 → 团队管理 → 团队渠道与运维；飞书文档访问范围：设置 → 团队管理 → 成员与权限 | **否（管理员专用）。** 仅管理员可在页面维护；CoS 仅可为有权限的任务选择已授权目标 |
 <!-- /DALTON_CAP --><!-- DALTON_CAP:channel_feishu -->| 飞书团队群绑定 | 设置 → 团队管理 → 团队渠道与运维 → 飞书团队群 | **否（内部成员及以上可见）。** 内部成员及以上可在页面查看群列表与测试发送；CoS 仅可为有权限的任务选择已授权群目标 |
 <!-- /DALTON_CAP -->| 工作区访问级别、账户协同共享开关、组织共享成员与角色 | 工作区访问级别：对应工作区对话列表顶部的「共享设置」弹窗；账户协同共享开关：设置 → 对话与助手 → 工作区协同共享；组织共享成员与角色：工作区的成员弹窗 | **否。** 共享授权由工作区所有者或管理者在页面操作 |
-<!-- DALTON_CAP:conversation_archive -->| 团队记忆（Home 与工作区） | Home 的团队记忆：设置 → 对话与助手 → 共享团队历史研究记录；工作区的团队记忆：对应工作区对话列表顶部的「共享设置」→ 团队记忆 | **能（经确认）。** 用 `dalton_workspace_settings(action="set_team_memory", enabled=true/false)`：传 `workspace_id` 改该工作区的开关（仅工作区所有者本人可改），不传则改 Home 的开关；用户在确认卡片上确认后生效。当前轮次是否可用以本轮运行时状态为准 |
+<!-- DALTON_CAP:conversation_archive -->| 团队记忆（Home 与工作区） | Home 的团队记忆：设置 → 对话与助手 → 共享团队历史研究记录；工作区的团队记忆：对应工作区对话列表顶部的「共享设置」→ 团队记忆 | **能（经确认）。** 用 `manage_workspaces(action="set_team_memory", enabled=true/false)`：传 `workspace_id` 改该工作区的开关（仅工作区所有者本人可改），不传则改 Home 的开关；`action="get_settings"` 查看当前状态；用户在确认卡片上确认后生效。当前轮次是否可用以本轮运行时状态为准 |
 <!-- /DALTON_CAP -->| 共享工作区内的对话私有 / 共享状态 | 尚未共享的对话：对话输入区的隐私切换标签；已共享的对话：聊天顶部的隐私栏（有权改回私有的发起人可操作） | **否。** 由用户在页面切换 |
 | 对话分享链接与工作区文件分享链接（受众、附件浏览与下载权限） | 对话右上角「分享对话」面板（受众「谁可以打开」与「允许浏览文件 / 允许下载文件」）；文件链接在工作区文件菜单管理 | **否。** 分享链接与附件权限由用户在页面管理 |
 
