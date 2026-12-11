@@ -176,7 +176,7 @@ def check_skills_interception() -> dict[str, Any]:
 
     outside = registry.skills_outside_sandbox()
     disabled = dalton_registry.disabled_dalton_skills()
-    assert len(disabled) == 22, f"Expected 22 disabled Dalton skills in Core, got {len(disabled)}"
+    assert len(disabled) == 23, f"Expected 23 disabled Dalton skills in Core, got {len(disabled)}"
     repo_dirs = [str(dalton_registry.DALTON_SKILLS_DIR)]
 
     for name in PROPRIETARY_SKILL_SAMPLES:

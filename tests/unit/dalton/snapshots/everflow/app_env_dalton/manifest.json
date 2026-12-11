@@ -197,6 +197,14 @@
       "in_sandbox": true,
       "requires": []
     },
+    "dalton-ai-chain-daily": {
+      "command": null,
+      "enabled_in_registry": true,
+      "hidden": false,
+      "in_list_skills": true,
+      "in_sandbox": true,
+      "requires": []
+    },
     "dalton-ai-finance-daily": {
       "command": null,
       "enabled_in_registry": true,

@@ -1,0 +1,4252 @@
+{
+  "version": "1.1.0",
+  "source": "tickers_seed.csv + hyperscaler_capex_watch",
+  "total_companies": 407,
+  "priority_levels": {
+    "P0": "核心锚定标的，每日重点跟踪",
+    "P1": "一级核心标的，每日重点覆盖",
+    "P2": "二级跟踪标的，事件触发",
+    "P3": "外围观察标的，事件触发"
+  },
+  "hyperscaler_capex_watch": [
+    "META-US",
+    "MSFT-US",
+    "GOOGL-US",
+    "AMZN-US",
+    "ORCL-US",
+    "AAPL-US"
+  ],
+  "sectors": [
+    {
+      "sector": "AI compute",
+      "label_zh": "AI 算力芯片",
+      "count": 19,
+      "companies": [
+        {
+          "company_id": "INTC-US",
+          "ticker": "INTC",
+          "bloomberg_ticker": "INTC US Equity",
+          "name": "Intel Corp",
+          "cn_name": "英特尔公司",
+          "sub_sector": "CPU/Foundry",
+          "priority": "P0",
+          "country": "US"
+        },
+        {
+          "company_id": "NVDA-US",
+          "ticker": "NVDA",
+          "bloomberg_ticker": "NVDA US Equity",
+          "name": "NVIDIA Corp",
+          "cn_name": "英伟达公司",
+          "sub_sector": "GPU",
+          "priority": "P0",
+          "country": "US"
+        },
+        {
+          "company_id": "2454-TT",
+          "ticker": "2454.TW",
+          "bloomberg_ticker": "2454 TT Equity",
+          "name": "MediaTek Inc",
+          "cn_name": "联发科技",
+          "sub_sector": "Edge/Mobile",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "3443-TT",
+          "ticker": "3443.TW",
+          "bloomberg_ticker": "3443 TT Equity",
+          "name": "Global Unichip Corp",
+          "cn_name": "创意电子",
+          "sub_sector": "ASIC design",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "3661-TT",
+          "ticker": "3661.TW",
+          "bloomberg_ticker": "3661 TT Equity",
+          "name": "Alchip Technologies Ltd",
+          "cn_name": "世芯电子",
+          "sub_sector": "ASIC design",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "6082-HK",
+          "ticker": "6082.HK",
+          "bloomberg_ticker": "6082 HK Equity",
+          "name": "Shanghai Biren Technology",
+          "cn_name": "壁仞科技",
+          "sub_sector": "GPU-China",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "688041-CH",
+          "ticker": "688041.SS",
+          "bloomberg_ticker": "688041 CH Equity",
+          "name": "Hygon Information Technology",
+          "cn_name": "海光信息",
+          "sub_sector": "GPU-China",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "688256-CH",
+          "ticker": "688256.SS",
+          "bloomberg_ticker": "688256 CH Equity",
+          "name": "Cambricon Technologies",
+          "cn_name": "寒武纪",
+          "sub_sector": "GPU-China",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "688795-CH",
+          "ticker": "688795.SS",
+          "bloomberg_ticker": "688795 CH Equity",
+          "name": "Moore Threads Technology",
+          "cn_name": "摩尔线程",
+          "sub_sector": "GPU-China",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "688802-CH",
+          "ticker": "688802.SS",
+          "bloomberg_ticker": "688802 CH Equity",
+          "name": "MetaX Integrated Circuits",
+          "cn_name": "沐曦",
+          "sub_sector": "GPU-China",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "AMD-US",
+          "ticker": "AMD",
+          "bloomberg_ticker": "AMD US Equity",
+          "name": "Advanced Micro Devices Inc",
+          "cn_name": "AMD",
+          "sub_sector": "GPU",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "AVGO-US",
+          "ticker": "AVGO",
+          "bloomberg_ticker": "AVGO US Equity",
+          "name": "Broadcom Inc",
+          "cn_name": "博通",
+          "sub_sector": "ASIC",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "MRVL-US",
+          "ticker": "MRVL",
+          "bloomberg_ticker": "MRVL US Equity",
+          "name": "Marvell Technology Inc",
+          "cn_name": "美满电子",
+          "sub_sector": "ASIC",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "3035-TT",
+          "ticker": "3035.TW",
+          "bloomberg_ticker": "3035 TT Equity",
+          "name": "Faraday Technology Corp",
+          "cn_name": "智原科技",
+          "sub_sector": "ASIC design",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "6526-JT",
+          "ticker": "6526.T",
+          "bloomberg_ticker": "6526 JT Equity",
+          "name": "Socionext Inc",
+          "cn_name": "Socionext",
+          "sub_sector": "ASIC design",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "688047-CH",
+          "ticker": "688047.SS",
+          "bloomberg_ticker": "688047 CH Equity",
+          "name": "Loongson Technology",
+          "cn_name": "龙芯中科",
+          "sub_sector": "CPU-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688521-CH",
+          "ticker": "688521.SS",
+          "bloomberg_ticker": "688521 CH Equity",
+          "name": "Verisilicon Microelectronics",
+          "cn_name": "芯原微电子",
+          "sub_sector": "ASIC-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688691-CH",
+          "ticker": "688691.SS",
+          "bloomberg_ticker": "688691 CH Equity",
+          "name": "Brite Semiconductor",
+          "cn_name": "灿芯半导体",
+          "sub_sector": "ASIC-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "9903-HK",
+          "ticker": "9903.HK",
+          "bloomberg_ticker": "9903 HK Equity",
+          "name": "Shanghai Iluvatar CoreX",
+          "cn_name": "天数智芯",
+          "sub_sector": "GPU-China",
+          "priority": "P2",
+          "country": "CN"
+        }
+      ]
+    },
+    {
+      "sector": "Foundry",
+      "label_zh": "晶圆代工",
+      "count": 15,
+      "companies": [
+        {
+          "company_id": "2330-TT",
+          "ticker": "2330.TW",
+          "bloomberg_ticker": "2330 TT Equity",
+          "name": "TSMC",
+          "cn_name": "台积电",
+          "sub_sector": "Global",
+          "priority": "P0",
+          "country": "TW"
+        },
+        {
+          "company_id": "981-HK",
+          "ticker": "0981.HK",
+          "bloomberg_ticker": "981 HK Equity",
+          "name": "SMIC",
+          "cn_name": "中芯国际",
+          "sub_sector": "China",
+          "priority": "P0",
+          "country": "CN"
+        },
+        {
+          "company_id": "TSM-US",
+          "ticker": "TSM",
+          "bloomberg_ticker": "TSM US Equity",
+          "name": "TSMC ADR",
+          "cn_name": "台积电ADR",
+          "sub_sector": "Global",
+          "priority": "P0",
+          "country": "TW"
+        },
+        {
+          "company_id": "1347-HK",
+          "ticker": "1347.HK",
+          "bloomberg_ticker": "1347 HK Equity",
+          "name": "Hua Hong Semiconductor",
+          "cn_name": "华虹半导体H",
+          "sub_sector": "China",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "2303-TT",
+          "ticker": "2303.TW",
+          "bloomberg_ticker": "2303 TT Equity",
+          "name": "United Microelectronics",
+          "cn_name": "联电",
+          "sub_sector": "Global",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "688347-CH",
+          "ticker": "688347.SS",
+          "bloomberg_ticker": "688347 CH Equity",
+          "name": "Hua Hong Semiconductor A",
+          "cn_name": "华虹半导体A",
+          "sub_sector": "China",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "688981-CH",
+          "ticker": "688981.SS",
+          "bloomberg_ticker": "688981 CH Equity",
+          "name": "SMIC A",
+          "cn_name": "中芯国际A",
+          "sub_sector": "China",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "GFS-US",
+          "ticker": "GFS",
+          "bloomberg_ticker": "GFS US Equity",
+          "name": "GLOBALFOUNDRIES",
+          "cn_name": "格罗方德",
+          "sub_sector": "Global",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "UMC-US",
+          "ticker": "UMC",
+          "bloomberg_ticker": "UMC US Equity",
+          "name": "United Microelectronics ADR",
+          "cn_name": "联电ADR",
+          "sub_sector": "Global",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "000990-KS",
+          "ticker": "000990.KS",
+          "bloomberg_ticker": "000990 KS Equity",
+          "name": "DB HiTek Co Ltd",
+          "cn_name": "DB HiTek",
+          "sub_sector": "Specialty",
+          "priority": "P2",
+          "country": "KR"
+        },
+        {
+          "company_id": "3105-TT",
+          "ticker": "3105.TW",
+          "bloomberg_ticker": "3105 TT Equity",
+          "name": "Win Semiconductors",
+          "cn_name": "稳懋",
+          "sub_sector": "GaAs",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "5347-TT",
+          "ticker": "5347.TW",
+          "bloomberg_ticker": "5347 TT Equity",
+          "name": "Vanguard International Semi",
+          "cn_name": "世界先进",
+          "sub_sector": "Specialty",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "688249-CH",
+          "ticker": "688249.SS",
+          "bloomberg_ticker": "688249 CH Equity",
+          "name": "Nexchip Semiconductor",
+          "cn_name": "晶合集成",
+          "sub_sector": "China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688396-CH",
+          "ticker": "688396.SS",
+          "bloomberg_ticker": "688396 CH Equity",
+          "name": "China Resources Microelec",
+          "cn_name": "华润微",
+          "sub_sector": "China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688172-CH",
+          "ticker": "688172.SS",
+          "bloomberg_ticker": "688172 CH Equity",
+          "name": "Yandong Microelectronics",
+          "cn_name": "燕东微",
+          "sub_sector": "China",
+          "priority": "P3",
+          "country": "CN"
+        }
+      ]
+    },
+    {
+      "sector": "Memory",
+      "label_zh": "存储",
+      "count": 35,
+      "companies": [
+        {
+          "company_id": "000660-KS",
+          "ticker": "000660.KS",
+          "bloomberg_ticker": "000660 KS Equity",
+          "name": "SK hynix Inc",
+          "cn_name": "SK海力士",
+          "sub_sector": "DRAM",
+          "priority": "P0",
+          "country": "KR"
+        },
+        {
+          "company_id": "005930-KS",
+          "ticker": "005930.KS",
+          "bloomberg_ticker": "005930 KS Equity",
+          "name": "Samsung Electronics",
+          "cn_name": "三星电子",
+          "sub_sector": "DRAM",
+          "priority": "P0",
+          "country": "KR"
+        },
+        {
+          "company_id": "285A-JT",
+          "ticker": "285A.T",
+          "bloomberg_ticker": "285A JT Equity",
+          "name": "Kioxia Holdings Corp",
+          "cn_name": "铠侠",
+          "sub_sector": "NAND",
+          "priority": "P0",
+          "country": "JP"
+        },
+        {
+          "company_id": "KXIAY-US",
+          "ticker": "KXIAY",
+          "bloomberg_ticker": "KXIAY US Equity",
+          "name": "Kioxia Holdings Corp",
+          "cn_name": "铠侠控股",
+          "sub_sector": "NAND",
+          "priority": "P0",
+          "country": "JP"
+        },
+        {
+          "company_id": "MU-US",
+          "ticker": "MU",
+          "bloomberg_ticker": "MU US Equity",
+          "name": "Micron Technology",
+          "cn_name": "美光",
+          "sub_sector": "DRAM",
+          "priority": "P0",
+          "country": "US"
+        },
+        {
+          "company_id": "SNDK-US",
+          "ticker": "SNDK",
+          "bloomberg_ticker": "SNDK US Equity",
+          "name": "Sandisk Corp/DE",
+          "cn_name": "闪迪",
+          "sub_sector": "NAND",
+          "priority": "P0",
+          "country": "US"
+        },
+        {
+          "company_id": "STX-US",
+          "ticker": "STX",
+          "bloomberg_ticker": "STX US Equity",
+          "name": "Seagate Technology",
+          "cn_name": "希捷",
+          "sub_sector": "HDD",
+          "priority": "P0",
+          "country": "US"
+        },
+        {
+          "company_id": "WDC-US",
+          "ticker": "WDC",
+          "bloomberg_ticker": "WDC US Equity",
+          "name": "Western Digital",
+          "cn_name": "西部数据",
+          "sub_sector": "HDD",
+          "priority": "P0",
+          "country": "US"
+        },
+        {
+          "company_id": "2344-TT",
+          "ticker": "2344.TW",
+          "bloomberg_ticker": "2344 TT Equity",
+          "name": "Winbond Electronics",
+          "cn_name": "华邦电子",
+          "sub_sector": "Legacy-DRAM",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "2408-TT",
+          "ticker": "2408.TW",
+          "bloomberg_ticker": "2408 TT Equity",
+          "name": "Nanya Technology",
+          "cn_name": "南亚科技",
+          "sub_sector": "Legacy-DRAM",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "688008-CH",
+          "ticker": "688008.SS",
+          "bloomberg_ticker": "688008 CH Equity",
+          "name": "Montage Technology",
+          "cn_name": "澜起科技",
+          "sub_sector": "DRAM-Interface",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "8299-TT",
+          "ticker": "8299.TW",
+          "bloomberg_ticker": "8299 TT Equity",
+          "name": "Phison Electronics",
+          "cn_name": "群联",
+          "sub_sector": "Module",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "SIMO-US",
+          "ticker": "SIMO",
+          "bloomberg_ticker": "SIMO US Equity",
+          "name": "Silicon Motion Technology",
+          "cn_name": "Silicon Motion",
+          "sub_sector": "NAND-Controller",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "2337-TT",
+          "ticker": "2337.TW",
+          "bloomberg_ticker": "2337 TT Equity",
+          "name": "Macronix International",
+          "cn_name": "旺宏",
+          "sub_sector": "NOR",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "300223-CH",
+          "ticker": "300223.SZ",
+          "bloomberg_ticker": "300223 CH Equity",
+          "name": "Ingenic Semiconductor",
+          "cn_name": "北京君正",
+          "sub_sector": "Legacy-DRAM",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "300475-CH",
+          "ticker": "300475.SZ",
+          "bloomberg_ticker": "300475 CH Equity",
+          "name": "Shannon Semiconductor",
+          "cn_name": "香农芯创",
+          "sub_sector": "Module",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "301308-CH",
+          "ticker": "301308.SZ",
+          "bloomberg_ticker": "301308 CH Equity",
+          "name": "Longsys Electronics",
+          "cn_name": "江波龙",
+          "sub_sector": "Module",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "402340-KS",
+          "ticker": "402340.KS",
+          "bloomberg_ticker": "402340 KS Equity",
+          "name": "SK Square Co Ltd",
+          "cn_name": "SK Square",
+          "sub_sector": "DRAM-Holding",
+          "priority": "P2",
+          "country": "KR"
+        },
+        {
+          "company_id": "603986-CH",
+          "ticker": "603986.SS",
+          "bloomberg_ticker": "603986 CH Equity",
+          "name": "GigaDevice Semiconductor",
+          "cn_name": "兆易创新",
+          "sub_sector": "Legacy-DRAM",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "6770-TT",
+          "ticker": "6770.TW",
+          "bloomberg_ticker": "6770 TT Equity",
+          "name": "Powerchip Semiconductor",
+          "cn_name": "力晶积成",
+          "sub_sector": "DRAM-Foundry",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "688449-CH",
+          "ticker": "688449.SS",
+          "bloomberg_ticker": "688449 CH Equity",
+          "name": "Maxio Technology",
+          "cn_name": "联芸科技",
+          "sub_sector": "NAND-Controller",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688525-CH",
+          "ticker": "688525.SS",
+          "bloomberg_ticker": "688525 CH Equity",
+          "name": "Biwin Storage",
+          "cn_name": "佰维存储",
+          "sub_sector": "Module",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "NTAP-US",
+          "ticker": "NTAP",
+          "bloomberg_ticker": "NTAP US Equity",
+          "name": "NetApp Inc",
+          "cn_name": "NetApp",
+          "sub_sector": "Storage-Service",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "NTNX-US",
+          "ticker": "NTNX",
+          "bloomberg_ticker": "NTNX US Equity",
+          "name": "Nutanix Inc",
+          "cn_name": "Nutanix",
+          "sub_sector": "Storage-Service",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "PSTG-US",
+          "ticker": "PSTG",
+          "bloomberg_ticker": "PSTG US Equity",
+          "name": "Pure Storage",
+          "cn_name": "Pure Storage",
+          "sub_sector": "Storage-Service",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "RMBS-US",
+          "ticker": "RMBS",
+          "bloomberg_ticker": "RMBS US Equity",
+          "name": "Rambus Inc",
+          "cn_name": "Rambus",
+          "sub_sector": "DRAM-Interface",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "000021-CH",
+          "ticker": "000021.SZ",
+          "bloomberg_ticker": "000021 CH Equity",
+          "name": "Shenzhen Kaifa Technology",
+          "cn_name": "长城开发",
+          "sub_sector": "DRAM-OSAT",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "001309-CH",
+          "ticker": "001309.SZ",
+          "bloomberg_ticker": "001309 CH Equity",
+          "name": "Techwinsemi Technology",
+          "cn_name": "德明利",
+          "sub_sector": "Module",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "300042-CH",
+          "ticker": "300042.SZ",
+          "bloomberg_ticker": "300042 CH Equity",
+          "name": "Netac Technology",
+          "cn_name": "朗科科技",
+          "sub_sector": "Module",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "300857-CH",
+          "ticker": "300857.SZ",
+          "bloomberg_ticker": "300857 CH Equity",
+          "name": "Sharetronic Data",
+          "cn_name": "协创数据",
+          "sub_sector": "Module",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "3260-TT",
+          "ticker": "3260.TW",
+          "bloomberg_ticker": "3260 TT Equity",
+          "name": "ADATA Technology",
+          "cn_name": "威刚",
+          "sub_sector": "Module",
+          "priority": "P3",
+          "country": "TW"
+        },
+        {
+          "company_id": "688110-CH",
+          "ticker": "688110.SS",
+          "bloomberg_ticker": "688110 CH Equity",
+          "name": "Dosilicon Co Ltd",
+          "cn_name": "东芯半导体",
+          "sub_sector": "NOR",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688123-CH",
+          "ticker": "688123.SS",
+          "bloomberg_ticker": "688123 CH Equity",
+          "name": "Giantec Semiconductor",
+          "cn_name": "聚辰半导体",
+          "sub_sector": "NOR/EEPROM",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688416-CH",
+          "ticker": "688416.SS",
+          "bloomberg_ticker": "688416 CH Equity",
+          "name": "Zbit Semiconductor",
+          "cn_name": "恒烁",
+          "sub_sector": "NOR/EEPROM",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688766-CH",
+          "ticker": "688766.SS",
+          "bloomberg_ticker": "688766 CH Equity",
+          "name": "Puya Semiconductor",
+          "cn_name": "普冉半导体",
+          "sub_sector": "NOR/EEPROM",
+          "priority": "P3",
+          "country": "CN"
+        }
+      ]
+    },
+    {
+      "sector": "Semicap",
+      "label_zh": "半导体设备",
+      "count": 56,
+      "companies": [
+        {
+          "company_id": "688409-CH",
+          "ticker": "688409.SS",
+          "bloomberg_ticker": "688409 CH Equity",
+          "name": "Shenyang Fortune Precision",
+          "cn_name": "沈阳富创",
+          "sub_sector": "WFE-China",
+          "priority": "P0",
+          "country": "CN"
+        },
+        {
+          "company_id": "ASML-NA",
+          "ticker": "ASML.AS",
+          "bloomberg_ticker": "ASML NA Equity",
+          "name": "ASML Holding",
+          "cn_name": "阿斯麦",
+          "sub_sector": "WFE",
+          "priority": "P0",
+          "country": "NL"
+        },
+        {
+          "company_id": "002371-CH",
+          "ticker": "002371.SZ",
+          "bloomberg_ticker": "002371 CH Equity",
+          "name": "NAURA Technology",
+          "cn_name": "北方华创",
+          "sub_sector": "WFE-China",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "042700-KS",
+          "ticker": "042700.KS",
+          "bloomberg_ticker": "042700 KS Equity",
+          "name": "Hanmi Semiconductor",
+          "cn_name": "韩美半导体",
+          "sub_sector": "Bonding",
+          "priority": "P1",
+          "country": "KR"
+        },
+        {
+          "company_id": "522-HK",
+          "ticker": "0522.HK",
+          "bloomberg_ticker": "522 HK Equity",
+          "name": "ASMPT Ltd",
+          "cn_name": "ASMPT",
+          "sub_sector": "Bonding",
+          "priority": "P1",
+          "country": "HK"
+        },
+        {
+          "company_id": "6146-JT",
+          "ticker": "6146.T",
+          "bloomberg_ticker": "6146 JT Equity",
+          "name": "Disco Corp",
+          "cn_name": "Disco",
+          "sub_sector": "WFE",
+          "priority": "P1",
+          "country": "JP"
+        },
+        {
+          "company_id": "6857-JT",
+          "ticker": "6857.T",
+          "bloomberg_ticker": "6857 JT Equity",
+          "name": "Advantest Corp",
+          "cn_name": "爱德万",
+          "sub_sector": "Testing",
+          "priority": "P1",
+          "country": "JP"
+        },
+        {
+          "company_id": "688012-CH",
+          "ticker": "688012.SS",
+          "bloomberg_ticker": "688012 CH Equity",
+          "name": "AMEC",
+          "cn_name": "中微公司",
+          "sub_sector": "WFE-China",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "8035-JT",
+          "ticker": "8035.T",
+          "bloomberg_ticker": "8035 JT Equity",
+          "name": "Tokyo Electron",
+          "cn_name": "东京电子",
+          "sub_sector": "WFE",
+          "priority": "P1",
+          "country": "JP"
+        },
+        {
+          "company_id": "AMAT-US",
+          "ticker": "AMAT",
+          "bloomberg_ticker": "AMAT US Equity",
+          "name": "Applied Materials",
+          "cn_name": "应用材料",
+          "sub_sector": "WFE",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "ASM-NA",
+          "ticker": "ASM.AS",
+          "bloomberg_ticker": "ASM NA Equity",
+          "name": "ASM International",
+          "cn_name": "ASM国际",
+          "sub_sector": "WFE",
+          "priority": "P1",
+          "country": "NL"
+        },
+        {
+          "company_id": "BESI-NA",
+          "ticker": "BESI.AS",
+          "bloomberg_ticker": "BESI NA Equity",
+          "name": "BE Semiconductor",
+          "cn_name": "BE半导体",
+          "sub_sector": "Bonding",
+          "priority": "P1",
+          "country": "NL"
+        },
+        {
+          "company_id": "KLAC-US",
+          "ticker": "KLAC",
+          "bloomberg_ticker": "KLAC US Equity",
+          "name": "KLA Corp",
+          "cn_name": "科磊",
+          "sub_sector": "WFE",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "LRCX-US",
+          "ticker": "LRCX",
+          "bloomberg_ticker": "LRCX US Equity",
+          "name": "Lam Research",
+          "cn_name": "泛林",
+          "sub_sector": "WFE",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "TER-US",
+          "ticker": "TER",
+          "bloomberg_ticker": "TER US Equity",
+          "name": "Teradyne Inc",
+          "cn_name": "泰瑞达",
+          "sub_sector": "Testing",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "2360-TT",
+          "ticker": "2360.TW",
+          "bloomberg_ticker": "2360 TT Equity",
+          "name": "Chroma ATE Inc",
+          "cn_name": "致茂",
+          "sub_sector": "Bonding",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "300604-CH",
+          "ticker": "300604.SZ",
+          "bloomberg_ticker": "300604 CH Equity",
+          "name": "Chang Chuan Technology",
+          "cn_name": "长川科技",
+          "sub_sector": "Testing-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "5536-TT",
+          "ticker": "5536.TW",
+          "bloomberg_ticker": "5536 TT Equity",
+          "name": "Acter Group Corp",
+          "cn_name": "圣晖",
+          "sub_sector": "Cleanroom",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "603929-CH",
+          "ticker": "603929.SS",
+          "bloomberg_ticker": "603929 CH Equity",
+          "name": "L&K Engineering Suzhou",
+          "cn_name": "亚翔苏州",
+          "sub_sector": "Cleanroom",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "6139-TT",
+          "ticker": "6139.TW",
+          "bloomberg_ticker": "6139 TT Equity",
+          "name": "L&K Engineering",
+          "cn_name": "亚翔工程",
+          "sub_sector": "Cleanroom",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "6361-JT",
+          "ticker": "6361.T",
+          "bloomberg_ticker": "6361 JT Equity",
+          "name": "Ebara Corp",
+          "cn_name": "荏原",
+          "sub_sector": "WFE",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "6510-TT",
+          "ticker": "6510.TW",
+          "bloomberg_ticker": "6510 TT Equity",
+          "name": "Chunghwa Precision Test",
+          "cn_name": "中华精测",
+          "sub_sector": "Bonding",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "6525-JT",
+          "ticker": "6525.T",
+          "bloomberg_ticker": "6525 JT Equity",
+          "name": "Kokusai Electric",
+          "cn_name": "Kokusai",
+          "sub_sector": "WFE",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "688037-CH",
+          "ticker": "688037.SS",
+          "bloomberg_ticker": "688037 CH Equity",
+          "name": "Kingsemi Co Ltd",
+          "cn_name": "芯源微",
+          "sub_sector": "WFE-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688072-CH",
+          "ticker": "688072.SS",
+          "bloomberg_ticker": "688072 CH Equity",
+          "name": "Piotech Inc",
+          "cn_name": "拓荆科技",
+          "sub_sector": "WFE-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688082-CH",
+          "ticker": "688082.SS",
+          "bloomberg_ticker": "688082 CH Equity",
+          "name": "ACM Research Shanghai",
+          "cn_name": "盛美上海",
+          "sub_sector": "WFE-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688120-CH",
+          "ticker": "688120.SS",
+          "bloomberg_ticker": "688120 CH Equity",
+          "name": "Hwatsing Technology",
+          "cn_name": "华海清科",
+          "sub_sector": "WFE-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688147-CH",
+          "ticker": "688147.SS",
+          "bloomberg_ticker": "688147 CH Equity",
+          "name": "Leadmicro Nano",
+          "cn_name": "微导纳米",
+          "sub_sector": "WFE-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688200-CH",
+          "ticker": "688200.SS",
+          "bloomberg_ticker": "688200 CH Equity",
+          "name": "Huafeng Test & Control",
+          "cn_name": "华峰测控",
+          "sub_sector": "Testing-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688361-CH",
+          "ticker": "688361.SS",
+          "bloomberg_ticker": "688361 CH Equity",
+          "name": "Skyverse Technology",
+          "cn_name": "中科飞测",
+          "sub_sector": "WFE-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688729-CH",
+          "ticker": "688729.SS",
+          "bloomberg_ticker": "688729 CH Equity",
+          "name": "E-Town Semiconductor",
+          "cn_name": "屹唐半导体",
+          "sub_sector": "WFE-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "6920-JT",
+          "ticker": "6920.T",
+          "bloomberg_ticker": "6920 JT Equity",
+          "name": "Lasertec Corp",
+          "cn_name": "Lasertec",
+          "sub_sector": "WFE",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "ACLS-US",
+          "ticker": "ACLS",
+          "bloomberg_ticker": "ACLS US Equity",
+          "name": "Axcelis Technologies",
+          "cn_name": "Axcelis",
+          "sub_sector": "WFE",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "ACMR-US",
+          "ticker": "ACMR",
+          "bloomberg_ticker": "ACMR US Equity",
+          "name": "ACM Research",
+          "cn_name": "ACM研究",
+          "sub_sector": "WFE",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "CAMT-US",
+          "ticker": "CAMT",
+          "bloomberg_ticker": "CAMT US Equity",
+          "name": "Camtek Ltd",
+          "cn_name": "康代",
+          "sub_sector": "WFE",
+          "priority": "P2",
+          "country": "IL"
+        },
+        {
+          "company_id": "KLIC-US",
+          "ticker": "KLIC",
+          "bloomberg_ticker": "KLIC US Equity",
+          "name": "Kulicke & Soffa",
+          "cn_name": "K&S",
+          "sub_sector": "Bonding",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "NDSN-US",
+          "ticker": "NDSN",
+          "bloomberg_ticker": "NDSN US Equity",
+          "name": "Nordson Corp",
+          "cn_name": "诺信",
+          "sub_sector": "Bonding",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "ONTO-US",
+          "ticker": "ONTO",
+          "bloomberg_ticker": "ONTO US Equity",
+          "name": "Onto Innovation",
+          "cn_name": "Onto",
+          "sub_sector": "WFE",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "002222-CH",
+          "ticker": "002222.SZ",
+          "bloomberg_ticker": "002222 CH Equity",
+          "name": "Castech Inc",
+          "cn_name": "福晶科技",
+          "sub_sector": "Litho-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "300480-CH",
+          "ticker": "300480.SZ",
+          "bloomberg_ticker": "300480 CH Equity",
+          "name": "Zhengzhou GL Tech",
+          "cn_name": "光力科技",
+          "sub_sector": "WFE-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "301392-CH",
+          "ticker": "301392.SZ",
+          "bloomberg_ticker": "301392 CH Equity",
+          "name": "Huicheng Vacuum",
+          "cn_name": "汇成真空",
+          "sub_sector": "Litho-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "301421-CH",
+          "ticker": "301421.SZ",
+          "bloomberg_ticker": "301421 CH Equity",
+          "name": "Wavelength Opto-Electr",
+          "cn_name": "波长光电",
+          "sub_sector": "Litho-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "3131-TT",
+          "ticker": "3131.TW",
+          "bloomberg_ticker": "3131 TT Equity",
+          "name": "Grand Process Technology",
+          "cn_name": "弘塑",
+          "sub_sector": "Bonding",
+          "priority": "P3",
+          "country": "TW"
+        },
+        {
+          "company_id": "3583-TT",
+          "ticker": "3583.TW",
+          "bloomberg_ticker": "3583 TT Equity",
+          "name": "Scientech Corp",
+          "cn_name": "辛耘",
+          "sub_sector": "Bonding",
+          "priority": "P3",
+          "country": "TW"
+        },
+        {
+          "company_id": "600895-CH",
+          "ticker": "600895.SS",
+          "bloomberg_ticker": "600895 CH Equity",
+          "name": "Zhangjiang High-Tech",
+          "cn_name": "张江高科",
+          "sub_sector": "Litho-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "601133-CH",
+          "ticker": "601133.SS",
+          "bloomberg_ticker": "601133 CH Equity",
+          "name": "BOTH Engineering",
+          "cn_name": "柏诚",
+          "sub_sector": "Cleanroom",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "603163-CH",
+          "ticker": "603163.SS",
+          "bloomberg_ticker": "603163 CH Equity",
+          "name": "Acter Technology Integration",
+          "cn_name": "圣晖A股",
+          "sub_sector": "Cleanroom",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "603283-CH",
+          "ticker": "603283.SS",
+          "bloomberg_ticker": "603283 CH Equity",
+          "name": "Secote Precision",
+          "cn_name": "赛腾精密",
+          "sub_sector": "WFE-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "6187-TT",
+          "ticker": "6187.TW",
+          "bloomberg_ticker": "6187 TT Equity",
+          "name": "All Ring Tech",
+          "cn_name": "万润",
+          "sub_sector": "Bonding",
+          "priority": "P3",
+          "country": "TW"
+        },
+        {
+          "company_id": "6266-JT",
+          "ticker": "6266.T",
+          "bloomberg_ticker": "6266 JT Equity",
+          "name": "Tazmo Co Ltd",
+          "cn_name": "Tazmo",
+          "sub_sector": "Bonding",
+          "priority": "P3",
+          "country": "JP"
+        },
+        {
+          "company_id": "6590-JT",
+          "ticker": "6590.T",
+          "bloomberg_ticker": "6590 JT Equity",
+          "name": "Shibaura Mechatronics",
+          "cn_name": "芝浦机电",
+          "sub_sector": "Bonding",
+          "priority": "P3",
+          "country": "JP"
+        },
+        {
+          "company_id": "688010-CH",
+          "ticker": "688010.SS",
+          "bloomberg_ticker": "688010 CH Equity",
+          "name": "Forecam Optics",
+          "cn_name": "福光",
+          "sub_sector": "Litho-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688502-CH",
+          "ticker": "688502.SS",
+          "bloomberg_ticker": "688502 CH Equity",
+          "name": "Mloptic Corp",
+          "cn_name": "茂莱光学",
+          "sub_sector": "Litho-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688627-CH",
+          "ticker": "688627.SS",
+          "bloomberg_ticker": "688627 CH Equity",
+          "name": "SEICHI Technologies",
+          "cn_name": "精智达",
+          "sub_sector": "Testing-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688652-CH",
+          "ticker": "688652.SS",
+          "bloomberg_ticker": "688652 CH Equity",
+          "name": "Jingyi Automation",
+          "cn_name": "京仪",
+          "sub_sector": "WFE-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "SMHN-GY",
+          "ticker": "SMHN.DE",
+          "bloomberg_ticker": "SMHN GY Equity",
+          "name": "SUSS MicroTec",
+          "cn_name": "SUESS MicroTec",
+          "sub_sector": "Bonding",
+          "priority": "P3",
+          "country": "DE"
+        }
+      ]
+    },
+    {
+      "sector": "Optical",
+      "label_zh": "光通信",
+      "count": 53,
+      "companies": [
+        {
+          "company_id": "300308-CH",
+          "ticker": "300308.SZ",
+          "bloomberg_ticker": "300308 CH Equity",
+          "name": "Zhongji Innolight Co Ltd",
+          "cn_name": "中际旭创",
+          "sub_sector": "Transceiver",
+          "priority": "P0",
+          "country": "CN"
+        },
+        {
+          "company_id": "300502-CH",
+          "ticker": "300502.SZ",
+          "bloomberg_ticker": "300502 CH Equity",
+          "name": "Eoptolink Technology Inc Ltd",
+          "cn_name": "新易盛",
+          "sub_sector": "Transceiver",
+          "priority": "P0",
+          "country": "CN"
+        },
+        {
+          "company_id": "LITE-US",
+          "ticker": "LITE",
+          "bloomberg_ticker": "LITE US Equity",
+          "name": "Lumentum Holdings Inc",
+          "cn_name": "Lumentum",
+          "sub_sector": "Component",
+          "priority": "P0",
+          "country": "US"
+        },
+        {
+          "company_id": "NOK-US",
+          "ticker": "NOK",
+          "bloomberg_ticker": "NOK US Equity",
+          "name": "Nokia Oyj",
+          "cn_name": "诺基亚",
+          "sub_sector": "Transceiver",
+          "priority": "P0",
+          "country": "FI"
+        },
+        {
+          "company_id": "300394-CH",
+          "ticker": "300394.SZ",
+          "bloomberg_ticker": "300394 CH Equity",
+          "name": "Suzhou TFC Optical",
+          "cn_name": "天孚通信",
+          "sub_sector": "Transceiver",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "301205-CH",
+          "ticker": "301205.SZ",
+          "bloomberg_ticker": "301205 CH Equity",
+          "name": "Linktel Technologies",
+          "cn_name": "联特科技",
+          "sub_sector": "Transceiver",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "4063-JT",
+          "ticker": "4063.T",
+          "bloomberg_ticker": "4063 JT Equity",
+          "name": "Shin-Etsu Chemical",
+          "cn_name": "信越化学",
+          "sub_sector": "SOI-Substrate",
+          "priority": "P1",
+          "country": "JP"
+        },
+        {
+          "company_id": "5801-JT",
+          "ticker": "5801.T",
+          "bloomberg_ticker": "5801 JT Equity",
+          "name": "Furukawa Electric",
+          "cn_name": "古河电气",
+          "sub_sector": "Fiber",
+          "priority": "P1",
+          "country": "JP"
+        },
+        {
+          "company_id": "5802-JT",
+          "ticker": "5802.T",
+          "bloomberg_ticker": "5802 JT Equity",
+          "name": "Sumitomo Electric",
+          "cn_name": "住友电气",
+          "sub_sector": "Chip/Substrate",
+          "priority": "P1",
+          "country": "JP"
+        },
+        {
+          "company_id": "5803-JT",
+          "ticker": "5803.T",
+          "bloomberg_ticker": "5803 JT Equity",
+          "name": "Fujikura Ltd",
+          "cn_name": "藤仓",
+          "sub_sector": "Fiber",
+          "priority": "P1",
+          "country": "JP"
+        },
+        {
+          "company_id": "CIEN-US",
+          "ticker": "CIEN",
+          "bloomberg_ticker": "CIEN US Equity",
+          "name": "Ciena Corp",
+          "cn_name": "Ciena",
+          "sub_sector": "OEM",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "COHR-US",
+          "ticker": "COHR",
+          "bloomberg_ticker": "COHR US Equity",
+          "name": "Coherent Corp",
+          "cn_name": "相干",
+          "sub_sector": "Component",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "FN-US",
+          "ticker": "FN",
+          "bloomberg_ticker": "FN US Equity",
+          "name": "Fabrinet",
+          "cn_name": "Fabrinet",
+          "sub_sector": "Fab",
+          "priority": "P1",
+          "country": "TH"
+        },
+        {
+          "company_id": "GLW-US",
+          "ticker": "GLW",
+          "bloomberg_ticker": "GLW US Equity",
+          "name": "Corning Inc",
+          "cn_name": "康宁",
+          "sub_sector": "Fiber",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "MTSI-US",
+          "ticker": "MTSI",
+          "bloomberg_ticker": "MTSI US Equity",
+          "name": "MACOM Technology Solutions",
+          "cn_name": "MACOM",
+          "sub_sector": "Component",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "TSEM-US",
+          "ticker": "TSEM",
+          "bloomberg_ticker": "TSEM US Equity",
+          "name": "Tower Semiconductor",
+          "cn_name": "塔尔半导体",
+          "sub_sector": "Silicon-photonics",
+          "priority": "P1",
+          "country": "IL"
+        },
+        {
+          "company_id": "000988-CH",
+          "ticker": "000988.SZ",
+          "bloomberg_ticker": "000988 CH Equity",
+          "name": "Hgtech Co Ltd",
+          "cn_name": "华工科技",
+          "sub_sector": "Transceiver",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "001267-CH",
+          "ticker": "001267.SZ",
+          "bloomberg_ticker": "001267 CH Equity",
+          "name": "Hui Lyu Ecological Technology",
+          "cn_name": "汇绿生态-钧恒",
+          "sub_sector": "Transceiver",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "002281-CH",
+          "ticker": "002281.SZ",
+          "bloomberg_ticker": "002281 CH Equity",
+          "name": "Accelink Technologies",
+          "cn_name": "光迅科技",
+          "sub_sector": "Transceiver",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "300548-CH",
+          "ticker": "300548.SZ",
+          "bloomberg_ticker": "300548 CH Equity",
+          "name": "EverProX Technologies",
+          "cn_name": "长芯博创",
+          "sub_sector": "Component-CPO",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "300570-CH",
+          "ticker": "300570.SZ",
+          "bloomberg_ticker": "300570 CH Equity",
+          "name": "T&S Communications",
+          "cn_name": "太辰光",
+          "sub_sector": "CPO-Fiber",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "300620-CH",
+          "ticker": "300620.SZ",
+          "bloomberg_ticker": "300620 CH Equity",
+          "name": "Advanced Fiber Resources",
+          "cn_name": "光库科技",
+          "sub_sector": "Component",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "300757-CH",
+          "ticker": "300757.SZ",
+          "bloomberg_ticker": "300757 CH Equity",
+          "name": "RoboTechnik Intelligent",
+          "cn_name": "罗博特科",
+          "sub_sector": "Coupling-Equip",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "3163-TT",
+          "ticker": "3163.TW",
+          "bloomberg_ticker": "3163 TT Equity",
+          "name": "Browave Corp",
+          "cn_name": "波若威",
+          "sub_sector": "CPO",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "3363-TT",
+          "ticker": "3363.TW",
+          "bloomberg_ticker": "3363 TT Equity",
+          "name": "FOCI Fiber Optic",
+          "cn_name": "上诠",
+          "sub_sector": "CPO",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "4979-TT",
+          "ticker": "4979.TW",
+          "bloomberg_ticker": "4979 TT Equity",
+          "name": "LuxNet Corp",
+          "cn_name": "华星光通",
+          "sub_sector": "CPO",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "5344-JT",
+          "ticker": "5344.T",
+          "bloomberg_ticker": "5344 JT Equity",
+          "name": "Maruwa Co Ltd/Aichi",
+          "cn_name": "丸和",
+          "sub_sector": "Component",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "5381-JT",
+          "ticker": "5381.T",
+          "bloomberg_ticker": "5381 JT Equity",
+          "name": "Mipox Corp",
+          "cn_name": "Mipox",
+          "sub_sector": "CPO-MT-ferrule",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "600487-CH",
+          "ticker": "600487.SS",
+          "bloomberg_ticker": "600487 CH Equity",
+          "name": "Hengtong Optic-electric",
+          "cn_name": "亨通光电",
+          "sub_sector": "Fiber",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "600498-CH",
+          "ticker": "600498.SS",
+          "bloomberg_ticker": "600498 CH Equity",
+          "name": "Fiberhome Telecommunication",
+          "cn_name": "烽火通信",
+          "sub_sector": "Fiber",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "600522-CH",
+          "ticker": "600522.SS",
+          "bloomberg_ticker": "600522 CH Equity",
+          "name": "Jiangsu Zhongtian Technology",
+          "cn_name": "中天科技",
+          "sub_sector": "Fiber",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "601869-CH",
+          "ticker": "601869.SS",
+          "bloomberg_ticker": "601869 CH Equity",
+          "name": "Yangtze Optical Fibre & Cable",
+          "cn_name": "长飞光纤A",
+          "sub_sector": "Fiber",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "603083-CH",
+          "ticker": "603083.SS",
+          "bloomberg_ticker": "603083 CH Equity",
+          "name": "CIG Shanghai Co Ltd",
+          "cn_name": "剑桥科技",
+          "sub_sector": "Transceiver",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "6442-TT",
+          "ticker": "6442.TW",
+          "bloomberg_ticker": "6442 TT Equity",
+          "name": "EZconn Corp",
+          "cn_name": "光红建圣",
+          "sub_sector": "CPO",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "6834-JT",
+          "ticker": "6834.T",
+          "bloomberg_ticker": "6834 JT Equity",
+          "name": "Seikoh Giken Co",
+          "cn_name": "精工技研",
+          "sub_sector": "CPO-MT-ferrule",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "6869-HK",
+          "ticker": "6869.HK",
+          "bloomberg_ticker": "6869 HK Equity",
+          "name": "Yangtze Optical Fibre & Cable",
+          "cn_name": "长飞光纤",
+          "sub_sector": "Fiber",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688048-CH",
+          "ticker": "688048.SS",
+          "bloomberg_ticker": "688048 CH Equity",
+          "name": "Suzhou Everbright Photonics",
+          "cn_name": "长光华芯",
+          "sub_sector": "Chip",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688167-CH",
+          "ticker": "688167.SS",
+          "bloomberg_ticker": "688167 CH Equity",
+          "name": "Focuslight Technologies",
+          "cn_name": "炬光科技",
+          "sub_sector": "Component",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688195-CH",
+          "ticker": "688195.SS",
+          "bloomberg_ticker": "688195 CH Equity",
+          "name": "Optowide Technologies",
+          "cn_name": "腾景科技",
+          "sub_sector": "Component",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688205-CH",
+          "ticker": "688205.SS",
+          "bloomberg_ticker": "688205 CH Equity",
+          "name": "Wuxi Taclink Optoelectronics",
+          "cn_name": "德科立",
+          "sub_sector": "DCI",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688313-CH",
+          "ticker": "688313.SS",
+          "bloomberg_ticker": "688313 CH Equity",
+          "name": "Henan Shijia Photons",
+          "cn_name": "仕佳光子",
+          "sub_sector": "Chip",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688388-CH",
+          "ticker": "688388.SS",
+          "bloomberg_ticker": "688388 CH Equity",
+          "name": "Jia Yuan Technology",
+          "cn_name": "嘉元-恩达通",
+          "sub_sector": "Transceiver",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688498-CH",
+          "ticker": "688498.SS",
+          "bloomberg_ticker": "688498 CH Equity",
+          "name": "Yuanjie Semiconductor",
+          "cn_name": "源杰半导体",
+          "sub_sector": "Chip",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "6961-JT",
+          "ticker": "6961.T",
+          "bloomberg_ticker": "6961 JT Equity",
+          "name": "Enplas Corp",
+          "cn_name": "Enplas",
+          "sub_sector": "Component",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "AAOI-US",
+          "ticker": "AAOI",
+          "bloomberg_ticker": "AAOI US Equity",
+          "name": "Applied Optoelectronics",
+          "cn_name": "AAOI",
+          "sub_sector": "Transceiver",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "AIXA-GR",
+          "ticker": "AIXA.DE",
+          "bloomberg_ticker": "AIXA GR Equity",
+          "name": "AIXTRON SE",
+          "cn_name": "爱思强",
+          "sub_sector": "MOCVD",
+          "priority": "P2",
+          "country": "DE"
+        },
+        {
+          "company_id": "AXTI-US",
+          "ticker": "AXTI",
+          "bloomberg_ticker": "AXTI US Equity",
+          "name": "AXT Inc",
+          "cn_name": "AXT",
+          "sub_sector": "InP-Substrate",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "VECO-US",
+          "ticker": "VECO",
+          "bloomberg_ticker": "VECO US Equity",
+          "name": "Veeco Instruments",
+          "cn_name": "Veeco",
+          "sub_sector": "MOCVD",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "301486-CH",
+          "ticker": "301486.SZ",
+          "bloomberg_ticker": "301486 CH Equity",
+          "name": "Shenzhen Zesum Technology",
+          "cn_name": "致尚科技",
+          "sub_sector": "CPO-Fiber",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "600105-CH",
+          "ticker": "600105.SS",
+          "bloomberg_ticker": "600105 CH Equity",
+          "name": "Jiangsu Etern Co Ltd",
+          "cn_name": "永鼎",
+          "sub_sector": "Chip",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "HIMX-US",
+          "ticker": "HIMX",
+          "bloomberg_ticker": "HIMX US Equity",
+          "name": "Himax Technologies",
+          "cn_name": "奇景光电",
+          "sub_sector": "CPO",
+          "priority": "P3",
+          "country": "TW"
+        },
+        {
+          "company_id": "POET-US",
+          "ticker": "POET",
+          "bloomberg_ticker": "POET US Equity",
+          "name": "POET Technologies",
+          "cn_name": "POET",
+          "sub_sector": "Interposer",
+          "priority": "P3",
+          "country": "CA"
+        },
+        {
+          "company_id": "SOI-FP",
+          "ticker": "SOI.PA",
+          "bloomberg_ticker": "SOI FP Equity",
+          "name": "SOITEC",
+          "cn_name": "SOITEC",
+          "sub_sector": "SOI-Substrate",
+          "priority": "P3",
+          "country": "FR"
+        }
+      ]
+    },
+    {
+      "sector": "PCB",
+      "label_zh": "PCB 与载板",
+      "count": 57,
+      "companies": [
+        {
+          "company_id": "002384-CH",
+          "ticker": "002384.SZ",
+          "bloomberg_ticker": "002384 CH Equity",
+          "name": "Suzhou Dongshan Precision",
+          "cn_name": "东山精密",
+          "sub_sector": "PCB",
+          "priority": "P0",
+          "country": "CN"
+        },
+        {
+          "company_id": "4062-JT",
+          "ticker": "4062.T",
+          "bloomberg_ticker": "4062 JT Equity",
+          "name": "Ibiden Co Ltd",
+          "cn_name": "揖斐电",
+          "sub_sector": "Substrate",
+          "priority": "P0",
+          "country": "JP"
+        },
+        {
+          "company_id": "002463-CH",
+          "ticker": "002463.SZ",
+          "bloomberg_ticker": "002463 CH Equity",
+          "name": "WUS Printed Circuit",
+          "cn_name": "沪士电子",
+          "sub_sector": "AI-PCB",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "002916-CH",
+          "ticker": "002916.SZ",
+          "bloomberg_ticker": "002916 CH Equity",
+          "name": "Shennan Circuits",
+          "cn_name": "深南电路",
+          "sub_sector": "AI-PCB",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "002938-CH",
+          "ticker": "002938.SZ",
+          "bloomberg_ticker": "002938 CH Equity",
+          "name": "Avary Holding Shenzhen",
+          "cn_name": "鹏鼎控股",
+          "sub_sector": "AI-PCB",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "009150-KS",
+          "ticker": "009150.KS",
+          "bloomberg_ticker": "009150 KS Equity",
+          "name": "Samsung Electro-Mechanics",
+          "cn_name": "三星电机",
+          "sub_sector": "Substrate/MLCC",
+          "priority": "P1",
+          "country": "KR"
+        },
+        {
+          "company_id": "2368-TT",
+          "ticker": "2368.TW",
+          "bloomberg_ticker": "2368 TT Equity",
+          "name": "Gold Circuit Electronics",
+          "cn_name": "金像电子",
+          "sub_sector": "AI-PCB",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "2383-TT",
+          "ticker": "2383.TW",
+          "bloomberg_ticker": "2383 TT Equity",
+          "name": "Elite Material Co Ltd",
+          "cn_name": "台光电子",
+          "sub_sector": "AI-CCL",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "2802-JT",
+          "ticker": "2802.T",
+          "bloomberg_ticker": "2802 JT Equity",
+          "name": "Ajinomoto Co Inc",
+          "cn_name": "味之素",
+          "sub_sector": "ABF-film",
+          "priority": "P1",
+          "country": "JP"
+        },
+        {
+          "company_id": "300476-CH",
+          "ticker": "300476.SZ",
+          "bloomberg_ticker": "300476 CH Equity",
+          "name": "Victory Giant Technology",
+          "cn_name": "胜宏科技",
+          "sub_sector": "AI-PCB",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "3037-TT",
+          "ticker": "3037.TW",
+          "bloomberg_ticker": "3037 TT Equity",
+          "name": "Unimicron Technology",
+          "cn_name": "欣兴电子",
+          "sub_sector": "Substrate",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "4958-TT",
+          "ticker": "4958.TW",
+          "bloomberg_ticker": "4958 TT Equity",
+          "name": "Zhen Ding Technology",
+          "cn_name": "臻鼎科技",
+          "sub_sector": "AI-PCB/Substrate",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "600183-CH",
+          "ticker": "600183.SS",
+          "bloomberg_ticker": "600183 CH Equity",
+          "name": "Shengyi Technology",
+          "cn_name": "生益科技",
+          "sub_sector": "AI-CCL",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "688183-CH",
+          "ticker": "688183.SS",
+          "bloomberg_ticker": "688183 CH Equity",
+          "name": "Shengyi Electronics",
+          "cn_name": "生益电子",
+          "sub_sector": "AI-PCB",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "8046-TT",
+          "ticker": "8046.TW",
+          "bloomberg_ticker": "8046 TT Equity",
+          "name": "Nan Ya Printed Circuit",
+          "cn_name": "南亚电路板",
+          "sub_sector": "Substrate",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "TTMI-US",
+          "ticker": "TTMI",
+          "bloomberg_ticker": "TTMI US Equity",
+          "name": "TTM Technologies",
+          "cn_name": "TTM",
+          "sub_sector": "AI-PCB",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "000150-KS",
+          "ticker": "000150.KS",
+          "bloomberg_ticker": "000150 KS Equity",
+          "name": "Doosan Co Ltd",
+          "cn_name": "斗山",
+          "sub_sector": "AI-CCL",
+          "priority": "P2",
+          "country": "KR"
+        },
+        {
+          "company_id": "002080-CH",
+          "ticker": "002080.SZ",
+          "bloomberg_ticker": "002080 CH Equity",
+          "name": "Sinoma Science & Technology",
+          "cn_name": "中材科技",
+          "sub_sector": "Fiberglass",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "002436-CH",
+          "ticker": "002436.SZ",
+          "bloomberg_ticker": "002436 CH Equity",
+          "name": "Fastprint Circuit Tech",
+          "cn_name": "兴森快捷",
+          "sub_sector": "Substrate",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "007660-KS",
+          "ticker": "007660.KS",
+          "bloomberg_ticker": "007660 KS Equity",
+          "name": "IsuPetasys Co Ltd",
+          "cn_name": "IsuPetasys",
+          "sub_sector": "AI-PCB",
+          "priority": "P2",
+          "country": "KR"
+        },
+        {
+          "company_id": "2313-TT",
+          "ticker": "2313.TW",
+          "bloomberg_ticker": "2313 TT Equity",
+          "name": "Compeq Manufacturing",
+          "cn_name": "华通",
+          "sub_sector": "PCB",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "301200-CH",
+          "ticker": "301200.SZ",
+          "bloomberg_ticker": "301200 CH Equity",
+          "name": "Han's CNC Technology",
+          "cn_name": "大族数控",
+          "sub_sector": "Tool",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "301377-CH",
+          "ticker": "301377.SZ",
+          "bloomberg_ticker": "301377 CH Equity",
+          "name": "Guangdong Dtech Technology",
+          "cn_name": "鼎泰高科",
+          "sub_sector": "Tool",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "3044-TT",
+          "ticker": "3044.TW",
+          "bloomberg_ticker": "3044 TT Equity",
+          "name": "Tripod Technology",
+          "cn_name": "健鼎",
+          "sub_sector": "PCB",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "3110-JT",
+          "ticker": "3110.T",
+          "bloomberg_ticker": "3110 JT Equity",
+          "name": "Nitto Boseki",
+          "cn_name": "日东纺",
+          "sub_sector": "Fiberglass",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "3189-TT",
+          "ticker": "3189.TW",
+          "bloomberg_ticker": "3189 TT Equity",
+          "name": "Kinsus Interconnect",
+          "cn_name": "景硕科技",
+          "sub_sector": "Substrate",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "3715-TT",
+          "ticker": "3715.TW",
+          "bloomberg_ticker": "3715 TT Equity",
+          "name": "Dynamic Holding Co Ltd",
+          "cn_name": "定颖",
+          "sub_sector": "AI-PCB",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "4004-JT",
+          "ticker": "4004.T",
+          "bloomberg_ticker": "4004 JT Equity",
+          "name": "Resonac Holdings",
+          "cn_name": "昭和电工",
+          "sub_sector": "Chemicals",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "4182-JT",
+          "ticker": "4182.T",
+          "bloomberg_ticker": "4182 JT Equity",
+          "name": "Mitsubishi Gas Chemical",
+          "cn_name": "三菱瓦斯",
+          "sub_sector": "Chemicals",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "4626-JT",
+          "ticker": "4626.T",
+          "bloomberg_ticker": "4626 JT Equity",
+          "name": "Taiyo Holdings",
+          "cn_name": "太阳控股",
+          "sub_sector": "Photoresist",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "5706-JT",
+          "ticker": "5706.T",
+          "bloomberg_ticker": "5706 JT Equity",
+          "name": "Mitsui Kinzoku",
+          "cn_name": "三井金属",
+          "sub_sector": "Copper-foil",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "603228-CH",
+          "ticker": "603228.SS",
+          "bloomberg_ticker": "603228 CH Equity",
+          "name": "Kinwong Electronic",
+          "cn_name": "景旺电子",
+          "sub_sector": "AI-PCB",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "603920-CH",
+          "ticker": "603920.SS",
+          "bloomberg_ticker": "603920 CH Equity",
+          "name": "Olympic Circuit Technology",
+          "cn_name": "世运电路",
+          "sub_sector": "PCB",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "6191-TT",
+          "ticker": "6191.TW",
+          "bloomberg_ticker": "6191 TT Equity",
+          "name": "Global Brands Manufacture",
+          "cn_name": "精成科技",
+          "sub_sector": "AI-PCB",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "6213-TT",
+          "ticker": "6213.TW",
+          "bloomberg_ticker": "6213 TT Equity",
+          "name": "ITEQ Corp",
+          "cn_name": "联茂",
+          "sub_sector": "AI-CCL",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "6274-TT",
+          "ticker": "6274.TW",
+          "bloomberg_ticker": "6274 TT Equity",
+          "name": "Taiwan Union Technology",
+          "cn_name": "台燿",
+          "sub_sector": "AI-CCL",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "6278-JT",
+          "ticker": "6278.T",
+          "bloomberg_ticker": "6278 JT Equity",
+          "name": "Union Tool Co",
+          "cn_name": "佑能工具",
+          "sub_sector": "Tool",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "688519-CH",
+          "ticker": "688519.SS",
+          "bloomberg_ticker": "688519 CH Equity",
+          "name": "Nanya New Material",
+          "cn_name": "南亚新材",
+          "sub_sector": "CCL",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688630-CH",
+          "ticker": "688630.SS",
+          "bloomberg_ticker": "688630 CH Equity",
+          "name": "Circuit Fabology",
+          "cn_name": "芯碁微装",
+          "sub_sector": "Tool",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "7911-JT",
+          "ticker": "7911.T",
+          "bloomberg_ticker": "7911 JT Equity",
+          "name": "TOPPAN Holdings",
+          "cn_name": "凸版印刷",
+          "sub_sector": "Substrate",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "8358-TT",
+          "ticker": "8358.TW",
+          "bloomberg_ticker": "8358 TT Equity",
+          "name": "Co-Tech Development",
+          "cn_name": "金居开发",
+          "sub_sector": "Copper-foil",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "AUS-GR",
+          "ticker": "AUS.DE",
+          "bloomberg_ticker": "AUS GR Equity",
+          "name": "AT&S Austria",
+          "cn_name": "奥特斯",
+          "sub_sector": "Substrate",
+          "priority": "P2",
+          "country": "AT"
+        },
+        {
+          "company_id": "MKSI-US",
+          "ticker": "MKSI",
+          "bloomberg_ticker": "MKSI US Equity",
+          "name": "MKS Inc",
+          "cn_name": "MKS",
+          "sub_sector": "Chemicals",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "002636-CH",
+          "ticker": "002636.SZ",
+          "bloomberg_ticker": "002636 CH Equity",
+          "name": "Goldenmax International",
+          "cn_name": "金安国纪",
+          "sub_sector": "CCL",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "002913-CH",
+          "ticker": "002913.SZ",
+          "bloomberg_ticker": "002913 CH Equity",
+          "name": "Aoshikang Technology",
+          "cn_name": "奥士康",
+          "sub_sector": "PCB",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "148-HK",
+          "ticker": "0148.HK",
+          "bloomberg_ticker": "148 HK Equity",
+          "name": "Kingboard Holdings",
+          "cn_name": "建滔集团",
+          "sub_sector": "CCL",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "1802-TT",
+          "ticker": "1802.TW",
+          "bloomberg_ticker": "1802 TT Equity",
+          "name": "Taiwan Glass Industry",
+          "cn_name": "台湾玻璃",
+          "sub_sector": "Fiberglass",
+          "priority": "P3",
+          "country": "TW"
+        },
+        {
+          "company_id": "1815-TT",
+          "ticker": "1815.TW",
+          "bloomberg_ticker": "1815 TT Equity",
+          "name": "Fulltech Fiber Glass",
+          "cn_name": "富乔",
+          "sub_sector": "Fiberglass",
+          "priority": "P3",
+          "country": "TW"
+        },
+        {
+          "company_id": "1888-HK",
+          "ticker": "1888.HK",
+          "bloomberg_ticker": "1888 HK Equity",
+          "name": "Kingboard Laminates",
+          "cn_name": "建滔积层板",
+          "sub_sector": "CCL",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "301362-CH",
+          "ticker": "301362.SZ",
+          "bloomberg_ticker": "301362 CH Equity",
+          "name": "Up-shine Lighting",
+          "cn_name": "民爆光电",
+          "sub_sector": "Drill",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "3103-JT",
+          "ticker": "3103.T",
+          "bloomberg_ticker": "3103 JT Equity",
+          "name": "Unitika Ltd",
+          "cn_name": "尤尼吉可",
+          "sub_sector": "Fiberglass",
+          "priority": "P3",
+          "country": "JP"
+        },
+        {
+          "company_id": "3407-JT",
+          "ticker": "3407.T",
+          "bloomberg_ticker": "3407 JT Equity",
+          "name": "Asahi Kasei Corp",
+          "cn_name": "旭化成",
+          "sub_sector": "Fiberglass",
+          "priority": "P3",
+          "country": "JP"
+        },
+        {
+          "company_id": "4971-JT",
+          "ticker": "4971.T",
+          "bloomberg_ticker": "4971 JT Equity",
+          "name": "MEC Co Ltd",
+          "cn_name": "MEC",
+          "sub_sector": "Copper-foil",
+          "priority": "P3",
+          "country": "JP"
+        },
+        {
+          "company_id": "5340-TT",
+          "ticker": "5340.TW",
+          "bloomberg_ticker": "5340 TT Equity",
+          "name": "Baotek Industrial Materials",
+          "cn_name": "建荣",
+          "sub_sector": "Fiberglass",
+          "priority": "P3",
+          "country": "TW"
+        },
+        {
+          "company_id": "603186-CH",
+          "ticker": "603186.SS",
+          "bloomberg_ticker": "603186 CH Equity",
+          "name": "Zhejiang Wazam New Materials",
+          "cn_name": "华正新材",
+          "sub_sector": "CCL",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "6507-JT",
+          "ticker": "6507.T",
+          "bloomberg_ticker": "6507 JT Equity",
+          "name": "Sinfonia Technology",
+          "cn_name": "昕芙旎雅",
+          "sub_sector": "Substrate",
+          "priority": "P3",
+          "country": "JP"
+        },
+        {
+          "company_id": "6960-JT",
+          "ticker": "6960.T",
+          "bloomberg_ticker": "6960 JT Equity",
+          "name": "Fukuda Denshi",
+          "cn_name": "福田电子",
+          "sub_sector": "Copper-foil",
+          "priority": "P3",
+          "country": "JP"
+        }
+      ]
+    },
+    {
+      "sector": "Server",
+      "label_zh": "服务器与 ODM",
+      "count": 20,
+      "companies": [
+        {
+          "company_id": "000977-CH",
+          "ticker": "000977.SZ",
+          "bloomberg_ticker": "000977 CH Equity",
+          "name": "IEIT Systems",
+          "cn_name": "浪潮信息",
+          "sub_sector": "China-OEM",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "2317-TT",
+          "ticker": "2317.TW",
+          "bloomberg_ticker": "2317 TT Equity",
+          "name": "Hon Hai Precision",
+          "cn_name": "鸿海",
+          "sub_sector": "NV-ODM",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "2356-TT",
+          "ticker": "2356.TW",
+          "bloomberg_ticker": "2356 TT Equity",
+          "name": "Inventec Corp",
+          "cn_name": "英业达",
+          "sub_sector": "ASIC-ODM",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "2382-TT",
+          "ticker": "2382.TW",
+          "bloomberg_ticker": "2382 TT Equity",
+          "name": "Quanta Computer",
+          "cn_name": "广达",
+          "sub_sector": "NV-ODM",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "3231-TT",
+          "ticker": "3231.TW",
+          "bloomberg_ticker": "3231 TT Equity",
+          "name": "Wistron Corp",
+          "cn_name": "纬创",
+          "sub_sector": "NV-ODM",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "5274-TT",
+          "ticker": "5274.TW",
+          "bloomberg_ticker": "5274 TT Equity",
+          "name": "ASPEED Technology",
+          "cn_name": "信骅",
+          "sub_sector": "BMC",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "601138-CH",
+          "ticker": "601138.SS",
+          "bloomberg_ticker": "601138 CH Equity",
+          "name": "Foxconn Industrial Internet",
+          "cn_name": "工业富联",
+          "sub_sector": "NV-ODM",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "6669-TT",
+          "ticker": "6669.TW",
+          "bloomberg_ticker": "6669 TT Equity",
+          "name": "Wiwynn Corp",
+          "cn_name": "纬颖",
+          "sub_sector": "ASIC-ODM",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "992-HK",
+          "ticker": "0992.HK",
+          "bloomberg_ticker": "992 HK Equity",
+          "name": "Lenovo Group",
+          "cn_name": "联想",
+          "sub_sector": "OEM",
+          "priority": "P1",
+          "country": "HK"
+        },
+        {
+          "company_id": "DELL-US",
+          "ticker": "DELL",
+          "bloomberg_ticker": "DELL US Equity",
+          "name": "Dell Technologies",
+          "cn_name": "戴尔",
+          "sub_sector": "OEM",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "HPE-US",
+          "ticker": "HPE",
+          "bloomberg_ticker": "HPE US Equity",
+          "name": "Hewlett Packard Enterprise",
+          "cn_name": "慧与",
+          "sub_sector": "OEM",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "SMCI-US",
+          "ticker": "SMCI",
+          "bloomberg_ticker": "SMCI US Equity",
+          "name": "Super Micro Computer",
+          "cn_name": "超微",
+          "sub_sector": "OEM",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "2059-TT",
+          "ticker": "2059.TW",
+          "bloomberg_ticker": "2059 TT Equity",
+          "name": "King Slide Works",
+          "cn_name": "川湖",
+          "sub_sector": "Rail/Chassis",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "2357-TT",
+          "ticker": "2357.TW",
+          "bloomberg_ticker": "2357 TT Equity",
+          "name": "Asustek Computer",
+          "cn_name": "华硕",
+          "sub_sector": "OEM",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "2376-TT",
+          "ticker": "2376.TW",
+          "bloomberg_ticker": "2376 TT Equity",
+          "name": "Gigabyte Technology",
+          "cn_name": "技嘉",
+          "sub_sector": "OEM",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "3533-TT",
+          "ticker": "3533.TW",
+          "bloomberg_ticker": "3533 TT Equity",
+          "name": "Lotes Co Ltd",
+          "cn_name": "嘉泽",
+          "sub_sector": "Socket-CPO",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "603019-CH",
+          "ticker": "603019.SS",
+          "bloomberg_ticker": "603019 CH Equity",
+          "name": "Dawning Information",
+          "cn_name": "曙光",
+          "sub_sector": "China-ODM",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "603296-CH",
+          "ticker": "603296.SS",
+          "bloomberg_ticker": "603296 CH Equity",
+          "name": "Huaqin Co Ltd",
+          "cn_name": "华勤",
+          "sub_sector": "China-ODM",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "SANM-US",
+          "ticker": "SANM",
+          "bloomberg_ticker": "SANM US Equity",
+          "name": "Sanmina Corp",
+          "cn_name": "Sanmina",
+          "sub_sector": "AMD-ODM",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "8210-TT",
+          "ticker": "8210.TW",
+          "bloomberg_ticker": "8210 TT Equity",
+          "name": "Chenbro Micom",
+          "cn_name": "勤诚",
+          "sub_sector": "Chassis",
+          "priority": "P3",
+          "country": "TW"
+        }
+      ]
+    },
+    {
+      "sector": "Switch",
+      "label_zh": "交换机与网络",
+      "count": 9,
+      "companies": [
+        {
+          "company_id": "2345-TT",
+          "ticker": "2345.TW",
+          "bloomberg_ticker": "2345 TT Equity",
+          "name": "Accton Technology",
+          "cn_name": "智邦",
+          "sub_sector": "ODM",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "ANET-US",
+          "ticker": "ANET",
+          "bloomberg_ticker": "ANET US Equity",
+          "name": "Arista Networks",
+          "cn_name": "Arista",
+          "sub_sector": "OEM",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "CLS-US",
+          "ticker": "CLS",
+          "bloomberg_ticker": "CLS US Equity",
+          "name": "Celestica Inc",
+          "cn_name": "天弘",
+          "sub_sector": "ODM",
+          "priority": "P1",
+          "country": "CA"
+        },
+        {
+          "company_id": "CSCO-US",
+          "ticker": "CSCO",
+          "bloomberg_ticker": "CSCO US Equity",
+          "name": "Cisco Systems",
+          "cn_name": "思科",
+          "sub_sector": "OEM",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "FLEX-US",
+          "ticker": "FLEX",
+          "bloomberg_ticker": "FLEX US Equity",
+          "name": "Flex Ltd",
+          "cn_name": "伟创力",
+          "sub_sector": "ODM",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "000938-CH",
+          "ticker": "000938.SZ",
+          "bloomberg_ticker": "000938 CH Equity",
+          "name": "Unisplendour Corp",
+          "cn_name": "紫光股份",
+          "sub_sector": "China-OEM",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "301165-CH",
+          "ticker": "301165.SZ",
+          "bloomberg_ticker": "301165 CH Equity",
+          "name": "Ruijie Networks",
+          "cn_name": "锐捷网络",
+          "sub_sector": "China-ODM",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688702-CH",
+          "ticker": "688702.SS",
+          "bloomberg_ticker": "688702 CH Equity",
+          "name": "Centec Communications",
+          "cn_name": "盛科通信",
+          "sub_sector": "Switch-chip",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688515-CH",
+          "ticker": "688515.SS",
+          "bloomberg_ticker": "688515 CH Equity",
+          "name": "Motorcomm Electronic",
+          "cn_name": "裕太微",
+          "sub_sector": "Switch-chip",
+          "priority": "P3",
+          "country": "CN"
+        }
+      ]
+    },
+    {
+      "sector": "Copper-link",
+      "label_zh": "铜互连",
+      "count": 12,
+      "companies": [
+        {
+          "company_id": "3665-TT",
+          "ticker": "3665.TW",
+          "bloomberg_ticker": "3665 TT Equity",
+          "name": "Bizlink Holding",
+          "cn_name": "贸联",
+          "sub_sector": "Cable",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "ALAB-US",
+          "ticker": "ALAB",
+          "bloomberg_ticker": "ALAB US Equity",
+          "name": "Astera Labs Inc",
+          "cn_name": "Astera Labs",
+          "sub_sector": "Retimer",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "APH-US",
+          "ticker": "APH",
+          "bloomberg_ticker": "APH US Equity",
+          "name": "Amphenol Corp",
+          "cn_name": "安费诺",
+          "sub_sector": "Connector",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "CRDO-US",
+          "ticker": "CRDO",
+          "bloomberg_ticker": "CRDO US Equity",
+          "name": "Credo Technology",
+          "cn_name": "Credo",
+          "sub_sector": "Retimer",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "002130-CH",
+          "ticker": "002130.SZ",
+          "bloomberg_ticker": "002130 CH Equity",
+          "name": "Woer Heat-Shrinkable",
+          "cn_name": "沃尔核材",
+          "sub_sector": "Cable",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "6088-HK",
+          "ticker": "6088.HK",
+          "bloomberg_ticker": "6088 HK Equity",
+          "name": "FIT Hon Teng",
+          "cn_name": "鸿腾精密",
+          "sub_sector": "Connector",
+          "priority": "P2",
+          "country": "HK"
+        },
+        {
+          "company_id": "688629-CH",
+          "ticker": "688629.SS",
+          "bloomberg_ticker": "688629 CH Equity",
+          "name": "Huafeng Technology",
+          "cn_name": "华丰科技",
+          "sub_sector": "Connector",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688668-CH",
+          "ticker": "688668.SS",
+          "bloomberg_ticker": "688668 CH Equity",
+          "name": "Dingtong Precision",
+          "cn_name": "鼎通精密",
+          "sub_sector": "Connector",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "SMTC-US",
+          "ticker": "SMTC",
+          "bloomberg_ticker": "SMTC US Equity",
+          "name": "Semtech Corp",
+          "cn_name": "Semtech",
+          "sub_sector": "Connector",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "1729-HK",
+          "ticker": "1729.HK",
+          "bloomberg_ticker": "1729 HK Equity",
+          "name": "Time Interconnect",
+          "cn_name": "汇聚科技",
+          "sub_sector": "Cable",
+          "priority": "P3",
+          "country": "HK"
+        },
+        {
+          "company_id": "300563-CH",
+          "ticker": "300563.SZ",
+          "bloomberg_ticker": "300563 CH Equity",
+          "name": "Shenyu Communication",
+          "cn_name": "神宇通信",
+          "sub_sector": "Cable",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "300913-CH",
+          "ticker": "300913.SZ",
+          "bloomberg_ticker": "300913 CH Equity",
+          "name": "Zhaolong Interconnect",
+          "cn_name": "兆龙互连",
+          "sub_sector": "Cable",
+          "priority": "P3",
+          "country": "CN"
+        }
+      ]
+    },
+    {
+      "sector": "Power-Cooling",
+      "label_zh": "供电与液冷",
+      "count": 9,
+      "companies": [
+        {
+          "company_id": "2308-TT",
+          "ticker": "2308.TW",
+          "bloomberg_ticker": "2308 TT Equity",
+          "name": "Delta Electronics",
+          "cn_name": "台达电子",
+          "sub_sector": "Power",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "3017-TT",
+          "ticker": "3017.TW",
+          "bloomberg_ticker": "3017 TT Equity",
+          "name": "Asia Vital Components",
+          "cn_name": "奇鋐",
+          "sub_sector": "Cooling",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "3324-TT",
+          "ticker": "3324.TW",
+          "bloomberg_ticker": "3324 TT Equity",
+          "name": "AURAS Technology",
+          "cn_name": "双鸿",
+          "sub_sector": "Cooling",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "VRT-US",
+          "ticker": "VRT",
+          "bloomberg_ticker": "VRT US Equity",
+          "name": "Vertiv Holdings",
+          "cn_name": "维谛",
+          "sub_sector": "Power",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "002837-CH",
+          "ticker": "002837.SZ",
+          "bloomberg_ticker": "002837 CH Equity",
+          "name": "Envicool Technology",
+          "cn_name": "英维克",
+          "sub_sector": "Cooling",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "002851-CH",
+          "ticker": "002851.SZ",
+          "bloomberg_ticker": "002851 CH Equity",
+          "name": "Megmeet Electrical",
+          "cn_name": "麦格米特",
+          "sub_sector": "Power",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "2301-TT",
+          "ticker": "2301.TW",
+          "bloomberg_ticker": "2301 TT Equity",
+          "name": "Lite-On Technology",
+          "cn_name": "光宝科技",
+          "sub_sector": "Power",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "002993-CH",
+          "ticker": "002993.SZ",
+          "bloomberg_ticker": "002993 CH Equity",
+          "name": "Aohai Technology",
+          "cn_name": "奥海",
+          "sub_sector": "Power",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "920808-CH",
+          "ticker": "920808.BJ",
+          "bloomberg_ticker": "920808 CH Equity",
+          "name": "Sugon Data Energy",
+          "cn_name": "曙光数创",
+          "sub_sector": "Cooling",
+          "priority": "P3",
+          "country": "CN"
+        }
+      ]
+    },
+    {
+      "sector": "Power-semi",
+      "label_zh": "功率半导体",
+      "count": 10,
+      "companies": [
+        {
+          "company_id": "2631-HK",
+          "ticker": "2631.HK",
+          "bloomberg_ticker": "2631 HK Equity",
+          "name": "SICC Co Ltd",
+          "cn_name": "天岳先进H",
+          "sub_sector": "SiC",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "300373-CH",
+          "ticker": "300373.SZ",
+          "bloomberg_ticker": "300373 CH Equity",
+          "name": "Yangjie Electronic",
+          "cn_name": "扬杰",
+          "sub_sector": "Power",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "600460-CH",
+          "ticker": "600460.SS",
+          "bloomberg_ticker": "600460 CH Equity",
+          "name": "Hangzhou Silan Microelectronic",
+          "cn_name": "士兰微",
+          "sub_sector": "Power",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "603290-CH",
+          "ticker": "603290.SS",
+          "bloomberg_ticker": "603290 CH Equity",
+          "name": "StarPower Semiconductor",
+          "cn_name": "斯达半导",
+          "sub_sector": "Power",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "605111-CH",
+          "ticker": "605111.SS",
+          "bloomberg_ticker": "605111 CH Equity",
+          "name": "Wuxi NCE Power",
+          "cn_name": "新洁能",
+          "sub_sector": "Power",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688187-CH",
+          "ticker": "688187.SS",
+          "bloomberg_ticker": "688187 CH Equity",
+          "name": "Zhuzhou CRRC Times Electric",
+          "cn_name": "时代电气",
+          "sub_sector": "Power",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688234-CH",
+          "ticker": "688234.SS",
+          "bloomberg_ticker": "688234 CH Equity",
+          "name": "SICC Co Ltd A",
+          "cn_name": "天岳先进A",
+          "sub_sector": "SiC",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688261-CH",
+          "ticker": "688261.SS",
+          "bloomberg_ticker": "688261 CH Equity",
+          "name": "Oriental Semiconductor",
+          "cn_name": "东微",
+          "sub_sector": "Power",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688711-CH",
+          "ticker": "688711.SS",
+          "bloomberg_ticker": "688711 CH Equity",
+          "name": "Macmic Science",
+          "cn_name": "宏微科技",
+          "sub_sector": "Power",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "WOLF-US",
+          "ticker": "WOLF",
+          "bloomberg_ticker": "WOLF US Equity",
+          "name": "Wolfspeed Inc",
+          "cn_name": "Wolfspeed",
+          "sub_sector": "SiC",
+          "priority": "P3",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "sector": "OSAT",
+      "label_zh": "封测",
+      "count": 17,
+      "companies": [
+        {
+          "company_id": "2449-TT",
+          "ticker": "2449.TW",
+          "bloomberg_ticker": "2449 TT Equity",
+          "name": "King Yuan Electronics",
+          "cn_name": "京元电子",
+          "sub_sector": "Testing",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "3711-TT",
+          "ticker": "3711.TW",
+          "bloomberg_ticker": "3711 TT Equity",
+          "name": "ASE Technology Holding",
+          "cn_name": "日月光",
+          "sub_sector": "Global",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "600584-CH",
+          "ticker": "600584.SS",
+          "bloomberg_ticker": "600584 CH Equity",
+          "name": "JCET Group",
+          "cn_name": "长电科技",
+          "sub_sector": "China",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "6239-TT",
+          "ticker": "6239.TW",
+          "bloomberg_ticker": "6239 TT Equity",
+          "name": "Powertech Technology",
+          "cn_name": "力成",
+          "sub_sector": "Packaging",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "AMKR-US",
+          "ticker": "AMKR",
+          "bloomberg_ticker": "AMKR US Equity",
+          "name": "Amkor Technology",
+          "cn_name": "安靠",
+          "sub_sector": "Packaging",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "ASX-US",
+          "ticker": "ASX",
+          "bloomberg_ticker": "ASX US Equity",
+          "name": "ASE Technology Holding ADR",
+          "cn_name": "日月光ADR",
+          "sub_sector": "Global",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "002156-CH",
+          "ticker": "002156.SZ",
+          "bloomberg_ticker": "002156 CH Equity",
+          "name": "TongFu Microelectronics",
+          "cn_name": "通富微电",
+          "sub_sector": "China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "002185-CH",
+          "ticker": "002185.SZ",
+          "bloomberg_ticker": "002185 CH Equity",
+          "name": "Tianshui Huatian",
+          "cn_name": "华天科技",
+          "sub_sector": "China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688372-CH",
+          "ticker": "688372.SS",
+          "bloomberg_ticker": "688372 CH Equity",
+          "name": "V-Test Semiconductor",
+          "cn_name": "伟测科技",
+          "sub_sector": "Testing-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "8131-TT",
+          "ticker": "8131.TW",
+          "bloomberg_ticker": "8131 TT Equity",
+          "name": "Formosa Advanced Tech",
+          "cn_name": "福懋科技",
+          "sub_sector": "Packaging",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "8150-TT",
+          "ticker": "8150.TW",
+          "bloomberg_ticker": "8150 TT Equity",
+          "name": "ChipMOS Technologies",
+          "cn_name": "南茂",
+          "sub_sector": "Packaging",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "603005-CH",
+          "ticker": "603005.SS",
+          "bloomberg_ticker": "603005 CH Equity",
+          "name": "Wafer Level CSP",
+          "cn_name": "晶方科技",
+          "sub_sector": "China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688135-CH",
+          "ticker": "688135.SS",
+          "bloomberg_ticker": "688135 CH Equity",
+          "name": "Leadyo IC Testing",
+          "cn_name": "利扬芯片",
+          "sub_sector": "Testing-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688352-CH",
+          "ticker": "688352.SS",
+          "bloomberg_ticker": "688352 CH Equity",
+          "name": "Chipmore Technology",
+          "cn_name": "颀中科技",
+          "sub_sector": "China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688362-CH",
+          "ticker": "688362.SS",
+          "bloomberg_ticker": "688362 CH Equity",
+          "name": "Forehope Electronic",
+          "cn_name": "甬矽电子",
+          "sub_sector": "China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688403-CH",
+          "ticker": "688403.SS",
+          "bloomberg_ticker": "688403 CH Equity",
+          "name": "Union Semiconductor Hefei",
+          "cn_name": "新汇成",
+          "sub_sector": "China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688593-CH",
+          "ticker": "688593.SS",
+          "bloomberg_ticker": "688593 CH Equity",
+          "name": "Shanghai New Vision",
+          "cn_name": "新相微",
+          "sub_sector": "China",
+          "priority": "P3",
+          "country": "CN"
+        }
+      ]
+    },
+    {
+      "sector": "EDA-IP",
+      "label_zh": "EDA 与 IP",
+      "count": 6,
+      "companies": [
+        {
+          "company_id": "ARM-US",
+          "ticker": "ARM",
+          "bloomberg_ticker": "ARM US Equity",
+          "name": "ARM Holdings",
+          "cn_name": "ARM",
+          "sub_sector": "IP",
+          "priority": "P1",
+          "country": "GB"
+        },
+        {
+          "company_id": "CDNS-US",
+          "ticker": "CDNS",
+          "bloomberg_ticker": "CDNS US Equity",
+          "name": "Cadence Design Systems",
+          "cn_name": "Cadence",
+          "sub_sector": "EDA",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "SNPS-US",
+          "ticker": "SNPS",
+          "bloomberg_ticker": "SNPS US Equity",
+          "name": "Synopsys Inc",
+          "cn_name": "新思",
+          "sub_sector": "EDA",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "301269-CH",
+          "ticker": "301269.SZ",
+          "bloomberg_ticker": "301269 CH Equity",
+          "name": "Empyrean Technology",
+          "cn_name": "华大九天",
+          "sub_sector": "EDA-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "3529-TT",
+          "ticker": "3529.TW",
+          "bloomberg_ticker": "3529 TT Equity",
+          "name": "eMemory Technology",
+          "cn_name": "力旺",
+          "sub_sector": "IP",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "6533-TT",
+          "ticker": "6533.TW",
+          "bloomberg_ticker": "6533 TT Equity",
+          "name": "Andes Technology",
+          "cn_name": "晶心科技",
+          "sub_sector": "IP",
+          "priority": "P3",
+          "country": "TW"
+        }
+      ]
+    },
+    {
+      "sector": "FPGA",
+      "label_zh": "FPGA",
+      "count": 5,
+      "companies": [
+        {
+          "company_id": "LSCC-US",
+          "ticker": "LSCC",
+          "bloomberg_ticker": "LSCC US Equity",
+          "name": "Lattice Semiconductor",
+          "cn_name": "莱迪斯",
+          "sub_sector": "FPGA",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "002049-CH",
+          "ticker": "002049.SZ",
+          "bloomberg_ticker": "002049 CH Equity",
+          "name": "Unigroup Guoxin",
+          "cn_name": "国芯",
+          "sub_sector": "FPGA-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "1385-HK",
+          "ticker": "1385.HK",
+          "bloomberg_ticker": "1385 HK Equity",
+          "name": "Fudan Microelectronic H",
+          "cn_name": "复旦微H",
+          "sub_sector": "FPGA-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688107-CH",
+          "ticker": "688107.SS",
+          "bloomberg_ticker": "688107 CH Equity",
+          "name": "Anlogic Infotech",
+          "cn_name": "安路科技",
+          "sub_sector": "FPGA-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688385-CH",
+          "ticker": "688385.SS",
+          "bloomberg_ticker": "688385 CH Equity",
+          "name": "Fudan Microelectronic A",
+          "cn_name": "复旦微A",
+          "sub_sector": "FPGA-China",
+          "priority": "P3",
+          "country": "CN"
+        }
+      ]
+    },
+    {
+      "sector": "Analog",
+      "label_zh": "模拟芯片",
+      "count": 17,
+      "companies": [
+        {
+          "company_id": "ADI-US",
+          "ticker": "ADI",
+          "bloomberg_ticker": "ADI US Equity",
+          "name": "Analog Devices",
+          "cn_name": "亚德诺",
+          "sub_sector": "Analog",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "IFX-GY",
+          "ticker": "IFX.DE",
+          "bloomberg_ticker": "IFX GY Equity",
+          "name": "Infineon Technologies",
+          "cn_name": "英飞凌",
+          "sub_sector": "Analog",
+          "priority": "P1",
+          "country": "DE"
+        },
+        {
+          "company_id": "MPWR-US",
+          "ticker": "MPWR",
+          "bloomberg_ticker": "MPWR US Equity",
+          "name": "Monolithic Power Systems",
+          "cn_name": "芯源系统",
+          "sub_sector": "Analog",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "NXPI-US",
+          "ticker": "NXPI",
+          "bloomberg_ticker": "NXPI US Equity",
+          "name": "NXP Semiconductors",
+          "cn_name": "恩智浦",
+          "sub_sector": "Analog",
+          "priority": "P1",
+          "country": "NL"
+        },
+        {
+          "company_id": "TXN-US",
+          "ticker": "TXN",
+          "bloomberg_ticker": "TXN US Equity",
+          "name": "Texas Instruments",
+          "cn_name": "德州仪器",
+          "sub_sector": "Analog",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "300661-CH",
+          "ticker": "300661.SZ",
+          "bloomberg_ticker": "300661 CH Equity",
+          "name": "SG Micro Corp",
+          "cn_name": "圣邦微",
+          "sub_sector": "Analog-CN",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "6415-TT",
+          "ticker": "6415.TW",
+          "bloomberg_ticker": "6415 TT Equity",
+          "name": "Silergy Corp",
+          "cn_name": "矽力-KY",
+          "sub_sector": "Analog-CN",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "6723-JT",
+          "ticker": "6723.T",
+          "bloomberg_ticker": "6723 JT Equity",
+          "name": "Renesas Electronics",
+          "cn_name": "瑞萨",
+          "sub_sector": "Analog",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "688052-CH",
+          "ticker": "688052.SS",
+          "bloomberg_ticker": "688052 CH Equity",
+          "name": "Novosense Microelectronics",
+          "cn_name": "纳芯微",
+          "sub_sector": "Analog-CN",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688536-CH",
+          "ticker": "688536.SS",
+          "bloomberg_ticker": "688536 CH Equity",
+          "name": "3peak Inc",
+          "cn_name": "思瑞浦",
+          "sub_sector": "Analog-CN",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "6963-JT",
+          "ticker": "6963.T",
+          "bloomberg_ticker": "6963 JT Equity",
+          "name": "Rohm Co Ltd",
+          "cn_name": "罗姆",
+          "sub_sector": "Analog",
+          "priority": "P2",
+          "country": "JP"
+        },
+        {
+          "company_id": "MCHP-US",
+          "ticker": "MCHP",
+          "bloomberg_ticker": "MCHP US Equity",
+          "name": "Microchip Technology",
+          "cn_name": "微芯",
+          "sub_sector": "Analog",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "ON-US",
+          "ticker": "ON",
+          "bloomberg_ticker": "ON US Equity",
+          "name": "ON Semiconductor",
+          "cn_name": "安森美",
+          "sub_sector": "Analog",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "STM-US",
+          "ticker": "STM",
+          "bloomberg_ticker": "STM US Equity",
+          "name": "STMicroelectronics",
+          "cn_name": "意法",
+          "sub_sector": "Analog",
+          "priority": "P2",
+          "country": "FR"
+        },
+        {
+          "company_id": "688141-CH",
+          "ticker": "688141.SS",
+          "bloomberg_ticker": "688141 CH Equity",
+          "name": "JoulWatt Technology",
+          "cn_name": "杰华特",
+          "sub_sector": "Analog-CN",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688484-CH",
+          "ticker": "688484.SS",
+          "bloomberg_ticker": "688484 CH Equity",
+          "name": "Southchip Semiconductor",
+          "cn_name": "南芯半导体",
+          "sub_sector": "Analog-CN",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "688798-CH",
+          "ticker": "688798.SS",
+          "bloomberg_ticker": "688798 CH Equity",
+          "name": "Awinic Technology",
+          "cn_name": "艾为",
+          "sub_sector": "Analog-CN",
+          "priority": "P3",
+          "country": "CN"
+        }
+      ]
+    },
+    {
+      "sector": "Passive",
+      "label_zh": "被动元件",
+      "count": 7,
+      "companies": [
+        {
+          "company_id": "6981-JT",
+          "ticker": "6981.T",
+          "bloomberg_ticker": "6981 JT Equity",
+          "name": "Murata Manufacturing",
+          "cn_name": "村田",
+          "sub_sector": "MLCC",
+          "priority": "P0",
+          "country": "JP"
+        },
+        {
+          "company_id": "2327-TT",
+          "ticker": "2327.TW",
+          "bloomberg_ticker": "2327 TT Equity",
+          "name": "Yageo Corp",
+          "cn_name": "国巨",
+          "sub_sector": "MLCC",
+          "priority": "P1",
+          "country": "TW"
+        },
+        {
+          "company_id": "6762-JT",
+          "ticker": "6762.T",
+          "bloomberg_ticker": "6762 JT Equity",
+          "name": "TDK Corp",
+          "cn_name": "TDK",
+          "sub_sector": "MLCC",
+          "priority": "P1",
+          "country": "JP"
+        },
+        {
+          "company_id": "6976-JT",
+          "ticker": "6976.T",
+          "bloomberg_ticker": "6976 JT Equity",
+          "name": "Taiyo Yuden",
+          "cn_name": "太阳诱电",
+          "sub_sector": "MLCC",
+          "priority": "P1",
+          "country": "JP"
+        },
+        {
+          "company_id": "002138-CH",
+          "ticker": "002138.SZ",
+          "bloomberg_ticker": "002138 CH Equity",
+          "name": "Sunlord Electronics",
+          "cn_name": "顺络电子",
+          "sub_sector": "Inductor",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "2492-TT",
+          "ticker": "2492.TW",
+          "bloomberg_ticker": "2492 TT Equity",
+          "name": "Walsin Technology",
+          "cn_name": "华新科",
+          "sub_sector": "Resistance",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "300408-CH",
+          "ticker": "300408.SZ",
+          "bloomberg_ticker": "300408 CH Equity",
+          "name": "Chaozhou Three-Circle",
+          "cn_name": "三环集团",
+          "sub_sector": "MLCC",
+          "priority": "P2",
+          "country": "CN"
+        }
+      ]
+    },
+    {
+      "sector": "CIS",
+      "label_zh": "图像传感器",
+      "count": 5,
+      "companies": [
+        {
+          "company_id": "6758-JT",
+          "ticker": "6758.T",
+          "bloomberg_ticker": "6758 JT Equity",
+          "name": "Sony Group Corp",
+          "cn_name": "索尼",
+          "sub_sector": "CIS",
+          "priority": "P1",
+          "country": "JP"
+        },
+        {
+          "company_id": "501-HK",
+          "ticker": "0501.HK",
+          "bloomberg_ticker": "501 HK Equity",
+          "name": "OmniVision IC H",
+          "cn_name": "豪威H",
+          "sub_sector": "CIS",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "603501-CH",
+          "ticker": "603501.SS",
+          "bloomberg_ticker": "603501 CH Equity",
+          "name": "OmniVision IC A",
+          "cn_name": "豪威A",
+          "sub_sector": "CIS",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688213-CH",
+          "ticker": "688213.SS",
+          "bloomberg_ticker": "688213 CH Equity",
+          "name": "Smartsens Technology",
+          "cn_name": "思特威",
+          "sub_sector": "CIS",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688728-CH",
+          "ticker": "688728.SS",
+          "bloomberg_ticker": "688728 CH Equity",
+          "name": "GalaxyCore Inc",
+          "cn_name": "格科微",
+          "sub_sector": "CIS",
+          "priority": "P3",
+          "country": "CN"
+        }
+      ]
+    },
+    {
+      "sector": "Hyperscaler",
+      "label_zh": "云厂商",
+      "count": 6,
+      "companies": [
+        {
+          "company_id": "AMZN-US",
+          "ticker": "AMZN",
+          "bloomberg_ticker": "AMZN US Equity",
+          "name": "Amazon.com Inc",
+          "cn_name": "亚马逊",
+          "sub_sector": "Cloud",
+          "priority": "P0",
+          "country": "US"
+        },
+        {
+          "company_id": "GOOGL-US",
+          "ticker": "GOOGL",
+          "bloomberg_ticker": "GOOGL US Equity",
+          "name": "Alphabet Inc",
+          "cn_name": "谷歌",
+          "sub_sector": "Cloud",
+          "priority": "P0",
+          "country": "US"
+        },
+        {
+          "company_id": "META-US",
+          "ticker": "META",
+          "bloomberg_ticker": "META US Equity",
+          "name": "Meta Platforms Inc",
+          "cn_name": "Meta",
+          "sub_sector": "Cloud",
+          "priority": "P0",
+          "country": "US"
+        },
+        {
+          "company_id": "MSFT-US",
+          "ticker": "MSFT",
+          "bloomberg_ticker": "MSFT US Equity",
+          "name": "Microsoft Corp",
+          "cn_name": "微软",
+          "sub_sector": "Cloud",
+          "priority": "P0",
+          "country": "US"
+        },
+        {
+          "company_id": "ORCL-US",
+          "ticker": "ORCL",
+          "bloomberg_ticker": "ORCL US Equity",
+          "name": "Oracle Corp",
+          "cn_name": "甲骨文",
+          "sub_sector": "Cloud",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "9984-JT",
+          "ticker": "9984.T",
+          "bloomberg_ticker": "9984 JT Equity",
+          "name": "SoftBank Group",
+          "cn_name": "软银",
+          "sub_sector": "Cloud",
+          "priority": "P2",
+          "country": "JP"
+        }
+      ]
+    },
+    {
+      "sector": "Neocloud",
+      "label_zh": "算力云与数据中心",
+      "count": 10,
+      "companies": [
+        {
+          "company_id": "CRWV-US",
+          "ticker": "CRWV",
+          "bloomberg_ticker": "CRWV US Equity",
+          "name": "CoreWeave Inc",
+          "cn_name": "CoreWeave",
+          "sub_sector": "GPU-Cloud",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "NBIS-US",
+          "ticker": "NBIS",
+          "bloomberg_ticker": "NBIS US Equity",
+          "name": "Nebius Group",
+          "cn_name": "Nebius",
+          "sub_sector": "GPU-Cloud",
+          "priority": "P1",
+          "country": "NL"
+        },
+        {
+          "company_id": "300442-CH",
+          "ticker": "300442.SZ",
+          "bloomberg_ticker": "300442 CH Equity",
+          "name": "Range Intelligent Computing",
+          "cn_name": "润泽智算",
+          "sub_sector": "DC-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "GDS-US",
+          "ticker": "GDS",
+          "bloomberg_ticker": "GDS US Equity",
+          "name": "GDS Holdings",
+          "cn_name": "万国数据",
+          "sub_sector": "DC-China",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "IREN-US",
+          "ticker": "IREN",
+          "bloomberg_ticker": "IREN US Equity",
+          "name": "IREN Ltd",
+          "cn_name": "IREN",
+          "sub_sector": "GPU-Cloud",
+          "priority": "P2",
+          "country": "AU"
+        },
+        {
+          "company_id": "300383-CH",
+          "ticker": "300383.SZ",
+          "bloomberg_ticker": "300383 CH Equity",
+          "name": "Beijing Sinnet Technology",
+          "cn_name": "光环新网",
+          "sub_sector": "DC-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "603881-CH",
+          "ticker": "603881.SS",
+          "bloomberg_ticker": "603881 CH Equity",
+          "name": "Shanghai AtHub",
+          "cn_name": "数据港",
+          "sub_sector": "DC-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "KC-US",
+          "ticker": "KC",
+          "bloomberg_ticker": "KC US Equity",
+          "name": "Kingsoft Cloud",
+          "cn_name": "金山云",
+          "sub_sector": "DC-China",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "NB2-GY",
+          "ticker": "NB2.DE",
+          "bloomberg_ticker": "NB2 GY Equity",
+          "name": "Northern Data AG",
+          "cn_name": "Northern Data",
+          "sub_sector": "GPU-Cloud",
+          "priority": "P3",
+          "country": "DE"
+        },
+        {
+          "company_id": "VNET-US",
+          "ticker": "VNET",
+          "bloomberg_ticker": "VNET US Equity",
+          "name": "Vnet Group",
+          "cn_name": "世纪互联",
+          "sub_sector": "DC-China",
+          "priority": "P3",
+          "country": "CN"
+        }
+      ]
+    },
+    {
+      "sector": "Colocation",
+      "label_zh": "托管与矿场转型算力",
+      "count": 7,
+      "companies": [
+        {
+          "company_id": "APLD-US",
+          "ticker": "APLD",
+          "bloomberg_ticker": "APLD US Equity",
+          "name": "Applied Digital Corp",
+          "cn_name": "Applied Digital",
+          "sub_sector": "Crypto-AI",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "CIFR-US",
+          "ticker": "CIFR",
+          "bloomberg_ticker": "CIFR US Equity",
+          "name": "Cipher Digital",
+          "cn_name": "Cipher",
+          "sub_sector": "Crypto-AI",
+          "priority": "P3",
+          "country": "US"
+        },
+        {
+          "company_id": "CORZ-US",
+          "ticker": "CORZ",
+          "bloomberg_ticker": "CORZ US Equity",
+          "name": "Core Scientific",
+          "cn_name": "Core Scientific",
+          "sub_sector": "Crypto-AI",
+          "priority": "P3",
+          "country": "US"
+        },
+        {
+          "company_id": "GLXY-US",
+          "ticker": "GLXY",
+          "bloomberg_ticker": "GLXY US Equity",
+          "name": "Galaxy Digital",
+          "cn_name": "Galaxy",
+          "sub_sector": "Crypto-AI",
+          "priority": "P3",
+          "country": "US"
+        },
+        {
+          "company_id": "HUT-US",
+          "ticker": "HUT",
+          "bloomberg_ticker": "HUT US Equity",
+          "name": "Hut 8 Corp",
+          "cn_name": "Hut 8",
+          "sub_sector": "Crypto-AI",
+          "priority": "P3",
+          "country": "US"
+        },
+        {
+          "company_id": "RIOT-US",
+          "ticker": "RIOT",
+          "bloomberg_ticker": "RIOT US Equity",
+          "name": "Riot Platforms",
+          "cn_name": "Riot",
+          "sub_sector": "Crypto-AI",
+          "priority": "P3",
+          "country": "US"
+        },
+        {
+          "company_id": "WULF-US",
+          "ticker": "WULF",
+          "bloomberg_ticker": "WULF US Equity",
+          "name": "Terawulf Inc",
+          "cn_name": "Terawulf",
+          "sub_sector": "Crypto-AI",
+          "priority": "P3",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "sector": "BTC-mining",
+      "label_zh": "矿企算力",
+      "count": 4,
+      "companies": [
+        {
+          "company_id": "BITF-US",
+          "ticker": "BITF",
+          "bloomberg_ticker": "BITF US Equity",
+          "name": "Bitfarms Ltd",
+          "cn_name": "Bitfarms",
+          "sub_sector": "Mining",
+          "priority": "P3",
+          "country": "CA"
+        },
+        {
+          "company_id": "BTDR-US",
+          "ticker": "BTDR",
+          "bloomberg_ticker": "BTDR US Equity",
+          "name": "Bitdeer Technologies",
+          "cn_name": "比特小鹿",
+          "sub_sector": "Mining",
+          "priority": "P3",
+          "country": "US"
+        },
+        {
+          "company_id": "CLSK-US",
+          "ticker": "CLSK",
+          "bloomberg_ticker": "CLSK US Equity",
+          "name": "Cleanspark",
+          "cn_name": "Cleanspark",
+          "sub_sector": "Mining",
+          "priority": "P3",
+          "country": "US"
+        },
+        {
+          "company_id": "MARA-US",
+          "ticker": "MARA",
+          "bloomberg_ticker": "MARA US Equity",
+          "name": "MARA Holdings",
+          "cn_name": "MARA",
+          "sub_sector": "Mining",
+          "priority": "P3",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "sector": "Consumer",
+      "label_zh": "消费电子与终端",
+      "count": 25,
+      "companies": [
+        {
+          "company_id": "002475-CH",
+          "ticker": "002475.SZ",
+          "bloomberg_ticker": "002475 CH Equity",
+          "name": "Luxshare Precision",
+          "cn_name": "立讯精密",
+          "sub_sector": "Apple-supplier",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "011070-KS",
+          "ticker": "011070.KS",
+          "bloomberg_ticker": "011070 KS Equity",
+          "name": "LG Innotek",
+          "cn_name": "LG伊诺特",
+          "sub_sector": "Apple-supplier",
+          "priority": "P1",
+          "country": "KR"
+        },
+        {
+          "company_id": "1810-HK",
+          "ticker": "1810.HK",
+          "bloomberg_ticker": "1810 HK Equity",
+          "name": "Xiaomi Corp",
+          "cn_name": "小米",
+          "sub_sector": "Smartphone",
+          "priority": "P1",
+          "country": "CN"
+        },
+        {
+          "company_id": "AAPL-US",
+          "ticker": "AAPL",
+          "bloomberg_ticker": "AAPL US Equity",
+          "name": "Apple Inc",
+          "cn_name": "苹果",
+          "sub_sector": "Smartphone",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "QCOM-US",
+          "ticker": "QCOM",
+          "bloomberg_ticker": "QCOM US Equity",
+          "name": "QUALCOMM Inc",
+          "cn_name": "高通",
+          "sub_sector": "Smartphone",
+          "priority": "P1",
+          "country": "US"
+        },
+        {
+          "company_id": "002241-CH",
+          "ticker": "002241.SZ",
+          "bloomberg_ticker": "002241 CH Equity",
+          "name": "GoerTek Inc",
+          "cn_name": "歌尔",
+          "sub_sector": "Apple-supplier",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "2018-HK",
+          "ticker": "2018.HK",
+          "bloomberg_ticker": "2018 HK Equity",
+          "name": "AAC Technologies",
+          "cn_name": "瑞声",
+          "sub_sector": "Apple-supplier",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "2382-HK",
+          "ticker": "2382.HK",
+          "bloomberg_ticker": "2382 HK Equity",
+          "name": "Sunny Optical Technology",
+          "cn_name": "舜宇光学",
+          "sub_sector": "Apple-supplier",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "285-HK",
+          "ticker": "0285.HK",
+          "bloomberg_ticker": "285 HK Equity",
+          "name": "BYD Electronic",
+          "cn_name": "比亚迪电子",
+          "sub_sector": "Apple-supplier",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "300433-CH",
+          "ticker": "300433.SZ",
+          "bloomberg_ticker": "300433 CH Equity",
+          "name": "Lens Technology A",
+          "cn_name": "蓝思A",
+          "sub_sector": "Apple-supplier",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "3008-TT",
+          "ticker": "3008.TW",
+          "bloomberg_ticker": "3008 TT Equity",
+          "name": "Largan Precision",
+          "cn_name": "大立光",
+          "sub_sector": "Apple-supplier",
+          "priority": "P2",
+          "country": "TW"
+        },
+        {
+          "company_id": "603893-CH",
+          "ticker": "603893.SS",
+          "bloomberg_ticker": "603893 CH Equity",
+          "name": "Rockchip Electronics",
+          "cn_name": "瑞芯微",
+          "sub_sector": "IoT",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "6613-HK",
+          "ticker": "6613.HK",
+          "bloomberg_ticker": "6613 HK Equity",
+          "name": "Lens Technology",
+          "cn_name": "蓝思H",
+          "sub_sector": "Apple-supplier",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688018-CH",
+          "ticker": "688018.SS",
+          "bloomberg_ticker": "688018 CH Equity",
+          "name": "Espressif Systems",
+          "cn_name": "乐鑫",
+          "sub_sector": "IoT",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688036-CH",
+          "ticker": "688036.SS",
+          "bloomberg_ticker": "688036 CH Equity",
+          "name": "Transsion Holdings",
+          "cn_name": "传音控股",
+          "sub_sector": "Smartphone",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688099-CH",
+          "ticker": "688099.SS",
+          "bloomberg_ticker": "688099 CH Equity",
+          "name": "Amlogic Shanghai",
+          "cn_name": "晶晨",
+          "sub_sector": "IoT",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "688608-CH",
+          "ticker": "688608.SS",
+          "bloomberg_ticker": "688608 CH Equity",
+          "name": "Bestechnic Shanghai",
+          "cn_name": "恒玄科技",
+          "sub_sector": "IoT",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "HPQ-US",
+          "ticker": "HPQ",
+          "bloomberg_ticker": "HPQ US Equity",
+          "name": "HP Inc",
+          "cn_name": "惠普",
+          "sub_sector": "PC",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "1478-HK",
+          "ticker": "1478.HK",
+          "bloomberg_ticker": "1478 HK Equity",
+          "name": "Q Technology Group",
+          "cn_name": "丘钛",
+          "sub_sector": "Apple-supplier",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "2353-TT",
+          "ticker": "2353.TW",
+          "bloomberg_ticker": "2353 TT Equity",
+          "name": "Acer Inc",
+          "cn_name": "宏碁",
+          "sub_sector": "PC",
+          "priority": "P3",
+          "country": "TW"
+        },
+        {
+          "company_id": "688591-CH",
+          "ticker": "688591.SS",
+          "bloomberg_ticker": "688591 CH Equity",
+          "name": "Telink Semiconductor",
+          "cn_name": "泰凌微",
+          "sub_sector": "IoT",
+          "priority": "P3",
+          "country": "CN"
+        },
+        {
+          "company_id": "AMBQ-US",
+          "ticker": "AMBQ",
+          "bloomberg_ticker": "AMBQ US Equity",
+          "name": "Ambiq Micro",
+          "cn_name": "Ambiq",
+          "sub_sector": "IoT",
+          "priority": "P3",
+          "country": "US"
+        },
+        {
+          "company_id": "NOD-NO",
+          "ticker": "NOD.OL",
+          "bloomberg_ticker": "NOD NO Equity",
+          "name": "Nordic Semiconductor",
+          "cn_name": "Nordic",
+          "sub_sector": "IoT",
+          "priority": "P3",
+          "country": "NO"
+        },
+        {
+          "company_id": "SLAB-US",
+          "ticker": "SLAB",
+          "bloomberg_ticker": "SLAB US Equity",
+          "name": "Silicon Laboratories",
+          "cn_name": "Silicon Labs",
+          "sub_sector": "IoT",
+          "priority": "P3",
+          "country": "US"
+        },
+        {
+          "company_id": "SYNA-US",
+          "ticker": "SYNA",
+          "bloomberg_ticker": "SYNA US Equity",
+          "name": "Synaptics Inc",
+          "cn_name": "Synaptics",
+          "sub_sector": "IoT",
+          "priority": "P3",
+          "country": "US"
+        }
+      ]
+    },
+    {
+      "sector": "Auto",
+      "label_zh": "车载与智驾",
+      "count": 3,
+      "companies": [
+        {
+          "company_id": "9660-HK",
+          "ticker": "9660.HK",
+          "bloomberg_ticker": "9660 HK Equity",
+          "name": "Horizon Robotics",
+          "cn_name": "地平线",
+          "sub_sector": "ADAS",
+          "priority": "P2",
+          "country": "CN"
+        },
+        {
+          "company_id": "MBLY-US",
+          "ticker": "MBLY",
+          "bloomberg_ticker": "MBLY US Equity",
+          "name": "Mobileye Global",
+          "cn_name": "Mobileye",
+          "sub_sector": "ADAS",
+          "priority": "P2",
+          "country": "US"
+        },
+        {
+          "company_id": "2533-HK",
+          "ticker": "2533.HK",
+          "bloomberg_ticker": "2533 HK Equity",
+          "name": "Black Sesame International",
+          "cn_name": "黑芝麻智能",
+          "sub_sector": "ADAS",
+          "priority": "P3",
+          "country": "CN"
+        }
+      ]
+    }
+  ]
+}

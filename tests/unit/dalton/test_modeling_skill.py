@@ -132,8 +132,8 @@ def test_dalton_model_registration_core_and_everflow(monkeypatch: pytest.MonkeyP
 
     assert ("dalton-model", "dalton-model", ("dalton-conventions",)) in dr_mod._DALTON_SKILL_SPECS
     assert dr_mod.DALTON_SKILL_CAPABILITY_MAP["dalton-model"] is CORE_CAPABILITY
-    assert len(dr_mod._DALTON_SKILL_SPECS) == 61
-    assert len(dr_mod.DALTON_SKILL_DEFINITIONS) == 61
+    assert len(dr_mod._DALTON_SKILL_SPECS) == 62
+    assert len(dr_mod.DALTON_SKILL_DEFINITIONS) == 62
 
     defn = dr_mod.DALTON_SKILL_DEFINITIONS["dalton-model"]
     assert defn.command == "dalton-model"

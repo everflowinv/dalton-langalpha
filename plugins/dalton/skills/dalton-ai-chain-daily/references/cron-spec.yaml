@@ -1,0 +1,15 @@
+# Dalton 对话型自动任务规格。以 Markdown 正文提交，接收方由报告配置决定。
+automations:
+  - name: ai-chain-daily
+    schedule: "50 8 * * 1-5"
+    tz: America/New_York
+    model_tier: standard
+    success: NO_REPLY
+    on_failure: failure_text
+    instruction: "完整读取并执行 .agents/skills/dalton-ai-chain-daily/SKILL.md。"
+
+notes:
+  - 报告配置名取自 SKILL.md 头部 `report_profiles`，`report_run_id` 取 `plan` 输出。
+  - 美东工作日（周一至周五）08:50（时区 America/New_York）运行，窗口终点固定为美东 08:50。
+  - 周一回看 3 天（美东上周五 08:50 至周一 08:50），周二至周五回看 1 天（过去 24 小时）。
+  - 公司级任务，在「AI 产业链」工作区运行，使用一般档模型（standard）。

@@ -1,0 +1,156 @@
+---
+name: dalton-ai-chain-daily
+description: "无人值守的 AI 产业链日报：按美东窗口采集公告、内部研究、X 动态、公开新闻与行情异动，事件去重入账，产出日报与重要事件内容。"
+report_profiles: [ai-chain-daily]
+report_profile_labels: {ai-chain-daily: {zh-CN: "AI 产业链日报", en-US: "AI Supply Chain Daily"}}
+requires_capabilities: [fund_automations]
+release: everflow_only
+---
+
+# AI 产业链日报
+
+美东工作日早间无人值守运行一轮：直接执行，不提问，不派子任务。有重要事件时以 Markdown 正文提交，接收方由报告配置决定；正文和工具参数只写报告内容，接收方名称与群编号留在报告配置里。
+
+安装路径 `.agents/skills/dalton-ai-chain-daily/`，脚本 `scripts/ai_chain_cli.py`（所有命令均带 `--workspace-dir <workspace>` 与 `--json`，路径均相对工作区根目录）。覆盖池名单见 `references/universe.json`，分级口径见 `references/severity.md`，定时规格见 `references/cron-spec.yaml`。
+
+## 1. 生成窗口与查询计划（`plan`）
+
+```bash
+python3 .agents/skills/dalton-ai-chain-daily/scripts/ai_chain_cli.py \
+  --json --workspace-dir <workspace> plan
+```
+
+窗口终点固定为排程时刻美东 08:50（周一回看 3 天覆盖上周五 08:50 至周一 08:50，周二至周五回看 1 天）。后续步骤统一沿用返回的 `window`、`report_run_id`（`ai-chain-daily-<date>`）、`paths` 与 `queries`。
+
+## 2. 按五路数据源取数
+
+逐路按 `plan` 返回的 `queries` 取数，只收录可核查的事实与原始链接。
+
+### 2a. 美股公司公告（`dalton_sec`）
+
+在 `ExecuteCode` 里按 `queries.sec.tickers` 检索 8-K、6-K、10-Q、10-K、20-F：
+
+```python
+from tools import dalton_sec
+
+dalton_sec.list_filings(ticker=TICKER, forms="8-K,6-K,10-Q,10-K,20-F", limit=10)
+```
+
+只保留申报日期在窗口内的公告：`source` 写 `"sec"`，`source_id` 写 `accession_no`（申报编号），`url` 写 SEC 原文链接。
+
+### 2b. 研报、电话会纪要与内部研究（`dalton_research_all`）
+
+```python
+from tools import dalton_research_all
+
+dalton_research_all.search(query=QUERY, start=START_DATE, end=END_DATE, limit=20)
+dalton_research_all.read(document=DOC_ID)
+```
+
+命中重点条目后读取全文核对数字。`source` 写 `"research_all"`，`source_id` 写 `document_id`（文档编号）。返回部分成功（`status == "partial"`）时，保留已返回结果，`scanned` 记实际扫描条数，失败子来源写入 `failed_subsources` 并做缺口上报。
+
+### 2c. X 动态
+
+优先在 `ExecuteCode` 里用 `alternative_data` 的 `x_api`（从 vault（凭据库）读 `X_BEARER_TOKEN`，按 `queries.x.primary` 传完整 UTC（协调世界时）时间边界 `start_time` / `end_time` 调用 `search_posts`）；未配置令牌时改调直接工具 `x_search`（按 `queries.x.fallback` 传日期，并按原帖发布时间 `published_at` 过滤到窗口内）：
+
+```python
+x_search(query=QUERY, from_date=START_DATE, to_date=END_DATE)
+```
+
+只收录作者、原帖链接与时间均可核对的帖子：`source` 写 `"x"`，`source_id` 写原帖编号。
+
+### 2d. 公开新闻（`WebSearch`）
+
+按 `queries.web_news` 调用默认 Serper 新闻检索（省略 `topic` 参数）：
+
+```python
+WebSearch(query=QUERY, search_type="news", start_date=START_DATE, end_date=END_DATE)
+```
+
+收录逐条可核查来源的标题与 `https://` 链接，核对发布时间后写入 `published_at`；`source` 写 `"web_news"`，`source_id` 写规范化 URL 或文章唯一编号。
+
+### 2e. 行情异动与财报日历
+
+在 `ExecuteCode` 里按 `queries.price.tickers` 和 `queries.price.history_period` 拉取历史日线，对照 `queries.price.anomaly_gate`（异动门槛）筛选异动：
+
+```python
+from tools import yf_price
+
+yf_price.get_multiple_stocks_history(tickers=TICKERS, period=HISTORY_PERIOD, interval="1d")
+```
+
+价格异动永久归 `low`（仅写入事件账本），`source` 写 `"price"`、`kind` 写 `"price_move"`、`trading_date` 填该日收盘日线的实际交易日（`YYYY-MM-DD`），`source_id` 写 `<company_id>:<实际交易日>`；冷却去重由 `ingest` 按 `anomaly_gate` 与交易日规则自动执行。
+
+同时调用 `yf_market` 的 `get_earnings_calendar`（按 `queries.price.earnings_calendar` 传 `start` 与 `end`）筛出覆盖池未来 7 天待公布财报，填入输入对象的 `upcoming_earnings`（只展示公司与日期，不参与重要程度分级）。
+
+### 数据不全处理约定
+
+任一路因能力关闭、超时、缺令牌或子来源异常未能取全数据时，其余通路照常执行，并立即登记缺口：
+
+```python
+automation_report(
+    action="gaps",
+    gaps=[{"item": "内部研究 / alphaengine", "reason": "子来源超时，已跳过", "source": "alphaengine"}],
+)
+```
+
+## 3. 校验并去重入账（`ingest`）
+
+对照 `references/severity.md` 标定每条事件的 `severity`（重要程度）与 `quantified_delta`（量化变化，单位如美元 USD、兆瓦 MW、百分比），写入 `state/ai-chain/runs/<date>-input.json`（对象含 `report_date`、`source_status`、`events`、`upcoming_earnings`）：
+
+```json
+{
+  "report_date": "2026-12-10",
+  "source_status": {"sec": {"ok": true, "status": "ok", "scanned": 12}, "research_all": {"ok": true, "status": "partial", "scanned": 14, "failed_subsources": [{"source": "alphaengine", "reason": "超时"}]}},
+  "events": [{"source": "sec", "source_id": "0001045810-26-000123", "severity": "high", "company_id": "NVDA-US", "title": "季度指引上调", "quantified_delta": "下季收入指引中值上调 8% 至 USD 48.0B", "published_at": "2026-12-10T12:00:00Z", "url": "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000123/index.htm"}],
+  "upcoming_earnings": [{"company_id": "AVGO-US", "earnings_date": "2026-12-11", "session": "AMC"}]
+}
+```
+
+再运行 `ingest`：
+
+```bash
+python3 .agents/skills/dalton-ai-chain-daily/scripts/ai_chain_cli.py \
+  --json --workspace-dir <workspace> ingest \
+  --date <date> --input state/ai-chain/runs/<date>-input.json
+```
+
+`ingest` 先校验全部字段（必填项、来源 `url`、摘要内 Markdown 链接、真实交易日、禁用标识如接收方编号与本机路径），不合格时直接报错且不写入账本；修正输入文件后重新运行 `ingest` 即可。校验通过后按 `source + source_id` 去重写入 `state/ai-chain/events.jsonl`，并更新 `state/ai-chain/source_health.json` 与 `state/ai-chain/upcoming_earnings.json`。
+
+## 4. 生成日报与校验（`render` → `check`）
+
+```bash
+python3 .agents/skills/dalton-ai-chain-daily/scripts/ai_chain_cli.py \
+  --json --workspace-dir <workspace> render --date <date>
+python3 .agents/skills/dalton-ai-chain-daily/scripts/ai_chain_cli.py \
+  --json --workspace-dir <workspace> check --date <date>
+```
+
+`render` 产出完整日报 `reports/ai-chain/<date>.md`，非平静日同时产出重要事件正文 `reports/ai-chain/<date>-highlights.md`。若 `render` 返回 `stale_sources`（连续零记录源），补充调用一次 `automation_report(action="gaps", ...)` 上报。`check` 确认标题结构、链接与平静日一致性均通过后再进入投递。
+
+## 5. 投递与收尾（`automation_report`）
+
+直接调用 `automation_report`，以 Markdown 正文提交，接收方由报告配置决定，`RUN_ID` 取 `plan` 的 `report_run_id`：
+
+- **有重要事件（`is_quiet` 为 false）**：读取 `reports/ai-chain/<date>-highlights.md` 作为 `HIGHLIGHTS` 提交：
+
+```python
+automation_report(action="submit", report_run_id=RUN_ID, material="yes", text=HIGHLIGHTS)
+automation_report(action="status", report_run_id=RUN_ID)
+```
+
+确认返回 `report_run_id` 一致、`ok` 为 true、`delivery_confirmed` 为 true 且 `status` 为 `sent`。未确认时用同一 `RUN_ID` 原样重试一次；遇 `content_conflict`（内容冲突）保持原稿并结束重试。
+
+- **平静日（`is_quiet` 为 true）**：日报已落盘工作区留档，只上报平静：
+
+```python
+automation_report(action="submit", report_run_id=RUN_ID, material="no")
+```
+
+- **整轮失败**：五路数据源全部失败或脚本步骤报错无法成稿时，提交一行失败说明：
+
+```python
+automation_report(action="submit", report_run_id=RUN_ID, material="yes", failure_text="AI 产业链日报失败：<环节与直白原因>")
+```
+
+完成后最终回复只写 `NO_REPLY`。写作要求：先给判断与量化变化，再写事实与传导；美元金额写 `USD` 或 `美元`，区间用 `至` 或 `–`，使用正面直接的中文陈述。
