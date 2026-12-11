@@ -982,7 +982,6 @@ async def test_creation_entrypoints_refuse_company_smuggling_and_compute_scope(
     dalton_app = FastAPI()
     dalton_app.include_router(dalton_router_mod.router)
     dalton_app.dependency_overrides[api_utils.get_current_user_id] = lambda: INTERNAL_UID
-    monkeypatch.setattr(dalton_router_mod, "_require_dalton_enabled", lambda: None)
 
     async with AsyncClient(
         transport=ASGITransport(app=dalton_app), base_url="http://test"

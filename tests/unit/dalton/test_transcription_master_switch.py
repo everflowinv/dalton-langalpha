@@ -47,7 +47,6 @@ def _clean_transcription_switch_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("DALTON_PROFILE", "")
     monkeypatch.setenv("APP_ENV", "")
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     dalton_settings.get_dalton_config.cache_clear()
     yield
     dalton_settings.get_dalton_config.cache_clear()

@@ -36,7 +36,6 @@ from src.dalton.services.transcriptions import (
     verify_transcription_ticket,
 )
 from src.dalton.settings import (
-    get_dalton_settings,
     get_dalton_transcription_token,
     parse_env_bool,
 )
@@ -44,15 +43,13 @@ from src.server.utils.api import admit_caller, get_current_user_id, handle_api_e
 
 logger = logging.getLogger(__name__)
 
-def _require_dalton_enabled() -> None:
+def _require_transcription_enabled() -> None:
     """Single gate every endpoint passes through (via `_resolve_caller_and_ticket` or directly).
 
-    Both checks read as "feature does not exist" (404), never 403/503: the
-    transcription master switch is off exactly when the deployment must not
-    expose the feature at all.
+    Reads as "feature does not exist" (404), never 403/503: the transcription
+    master switch is off exactly when the deployment must not expose the
+    feature at all.
     """
-    if not get_dalton_settings().enabled:
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
     if not is_transcription_enabled():
         raise HTTPException(status_code=404, detail="Transcription is not enabled")
 
@@ -193,7 +190,7 @@ def _build_transcription_runtime_credentials_payload() -> dict[str, Any]:
 _internal_router = APIRouter(
     prefix="/api/v1/dalton/transcriptions",
     tags=["Dalton Transcriptions"],
-    dependencies=[Depends(_require_dalton_enabled)],
+    dependencies=[Depends(_require_transcription_enabled)],
 )
 
 
@@ -216,7 +213,7 @@ async def internal_transcription_runtime_credentials_endpoint() -> JSONResponse:
 _user_router = APIRouter(
     prefix="/api/v1/dalton/transcriptions",
     tags=["Dalton Transcriptions"],
-    dependencies=[Depends(_require_dalton_enabled), Depends(_transcription_caller_gate)],
+    dependencies=[Depends(_require_transcription_enabled), Depends(_transcription_caller_gate)],
 )
 
 
@@ -267,7 +264,7 @@ async def _resolve_caller_and_ticket(
 
     Never reads `X-Dalton-User`, `X-Dalton-Workspace`, or `X-Dalton-Thread` headers.
     """
-    _require_dalton_enabled()
+    _require_transcription_enabled()
     from src.dalton.company_identity import reject_company_system_auth
 
     has_ticket, raw_ticket = _extract_ticket_from_request(request, credentials)
@@ -371,7 +368,7 @@ async def get_transcription_usage_endpoint(
     offset: int = 0,
     credentials: HTTPAuthorizationCredentials | None = Depends(_optional_bearer),
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
+    _require_transcription_enabled()
     has_ticket, _raw_ticket = _extract_ticket_from_request(request, credentials)
     if has_ticket:
         raise HTTPException(

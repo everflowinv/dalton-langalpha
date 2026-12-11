@@ -182,11 +182,6 @@ async def test_s19_dev_fallback_transcription_ticket_loopback_gate(
 
     monkeypatch.setattr(asr_router_mod, "is_transcription_enabled", lambda: True)
     monkeypatch.setattr(asr_router_mod, "admit_caller", create_autospec(asr_router_mod.admit_caller, return_value=None))
-    monkeypatch.setattr(
-        asr_router_mod,
-        "get_dalton_settings",
-        lambda: SimpleNamespace(enabled=True),
-    )
 
     job_id = str(uuid.uuid4())
     ticket, _exp = asr_svc.issue_transcription_ticket(

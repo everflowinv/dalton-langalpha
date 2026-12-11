@@ -67,49 +67,37 @@ class TestEdgarIdentityCompat:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("dalton_enabled", "sec_ua", "raw_edgar", "expected_edgar", "expected_sec"),
+        ("sec_ua", "raw_edgar", "expected_edgar", "expected_sec"),
         [
             (
-                "1",
                 "Everflow Research research@everflow.ai",
                 "Legacy old@example.com",
                 "Everflow Research research@everflow.ai",
                 "Everflow Research research@everflow.ai",
             ),
             (
-                "1",
                 "Everflow Research research@everflow.ai",
                 "${EDGAR_IDENTITY}",
                 "Everflow Research research@everflow.ai",
                 "Everflow Research research@everflow.ai",
             ),
             (
-                "1",
                 None,
                 "   ",
                 None,
                 sec_identity.DEFAULT_SEC_USER_AGENT,
             ),
             (
-                "1",
                 "${SEC_USER_AGENT}",
                 "${EDGAR_IDENTITY}",
                 None,
                 sec_identity.DEFAULT_SEC_USER_AGENT,
-            ),
-            (
-                "0",
-                "${SEC_USER_AGENT}",
-                "${EDGAR_IDENTITY}",
-                None,
-                None,
             ),
         ],
     )
     async def test_boot_fallback_normalizes_sec_identity_before_config_load(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        dalton_enabled: str,
         sec_ua: str | None,
         raw_edgar: str,
         expected_edgar: str | None,
@@ -118,7 +106,6 @@ class TestEdgarIdentityCompat:
         orig_sec_env = {k: os.environ.get(k) for k in sec_identity.SEC_IDENTITY_ENV_KEYS}
         for key in sec_identity.SEC_IDENTITY_ENV_KEYS:
             monkeypatch.delenv(key, raising=False)
-        monkeypatch.setenv("DALTON_ENABLED", dalton_enabled)
         monkeypatch.setattr(setup_env, "_at_start", None)
         dc_snapshot.reset_active_snapshot_for_test()
         if sec_ua is not None:
@@ -146,12 +133,11 @@ class TestEdgarIdentityCompat:
             clear_cache_mock.assert_called_once_with()
 
             # Subsequent in-process EDGAR sync and Dalton env sync must never restore placeholders.
-            if dalton_enabled == "1":
-                expected_sync = expected_sec or sec_identity.DEFAULT_SEC_USER_AGENT
-                assert sec_identity.ensure_edgar_identity_env() == expected_sync
-                dc_hooks.sync_sec_identity_env()
-                assert os.environ["SEC_USER_AGENT"] == expected_sync
-                assert os.environ["EDGAR_IDENTITY"] == expected_sync
+            expected_sync = expected_sec or sec_identity.DEFAULT_SEC_USER_AGENT
+            assert sec_identity.ensure_edgar_identity_env() == expected_sync
+            dc_hooks.sync_sec_identity_env()
+            assert os.environ["SEC_USER_AGENT"] == expected_sync
+            assert os.environ["EDGAR_IDENTITY"] == expected_sync
         finally:
             dc_snapshot.reset_active_snapshot_for_test()
             for key, prev in orig_sec_env.items():

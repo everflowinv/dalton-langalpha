@@ -1122,11 +1122,6 @@ def test_transcription_resubmit_real_endpoint_to_result_and_raw(
     )
     monkeypatch.setattr(
         transcriptions_app,
-        "get_dalton_settings",
-        create_autospec(transcriptions_app.get_dalton_settings, return_value=type("S", (), {"enabled": True})()),
-    )
-    monkeypatch.setattr(
-        transcriptions_app,
         "admit_caller",
         create_autospec(transcriptions_app.admit_caller, return_value=None),
     )

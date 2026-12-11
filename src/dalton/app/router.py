@@ -56,7 +56,6 @@ from src.dalton.deployment_credentials.auth import (
     refuse_non_web_session,
     require_deployment_admin_session,
 )
-from src.dalton.settings import get_dalton_settings
 from src.server.dependencies.principal import CurrentPrincipal
 from src.server.utils.api import (
     CurrentUserId,
@@ -188,13 +187,7 @@ class CoverageUnitBindRequest(BaseModel):
     workspace_id: str
 
 
-def _require_dalton_enabled() -> None:
-    if not get_dalton_settings().enabled:
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
-
-
 def _require_pm_user(user_id: str) -> None:
-    _require_dalton_enabled()
     from src.dalton.autonomy.system_jobs import require_pm_user
 
     try:
@@ -204,7 +197,6 @@ def _require_pm_user(user_id: str) -> None:
 
 
 async def _require_pm_user_async(user_id: str) -> None:
-    _require_dalton_enabled()
     from src.dalton.autonomy.system_jobs import require_pm_user_async
 
     try:
@@ -215,7 +207,6 @@ async def _require_pm_user_async(user_id: str) -> None:
 
 async def _verify_workspace_access(workspace_id: str, user_id: str) -> dict[str, Any]:
     """Verify that ``workspace_id`` belongs to ``user_id`` fail-closed (G2 #2, R4-8, R5-1, P0J §8.1 #14)."""
-    _require_dalton_enabled()
     from src.dalton.auth import verify_workspace_access
 
     return await verify_workspace_access(workspace_id, user_id)
@@ -349,7 +340,6 @@ async def get_capabilities_endpoint(
 ) -> dict[str, Any]:
     """Read-only deployment capability set and public brand metadata for the frontend."""
     _ = user_id
-    _require_dalton_enabled()
     return get_capabilities_payload()
 
 
@@ -358,7 +348,6 @@ async def get_capabilities_endpoint(
 async def get_openclaw_health_endpoint(
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     return await probe_health(user_id=user_id)
 
 
@@ -397,7 +386,6 @@ async def get_maintenance_admission_status_endpoint(
     request: Request,
 ) -> dict[str, Any]:
     """Read-only maintenance gate status for host ops verification (§6.4b (1) #2)."""
-    _require_dalton_enabled()
     _require_maintenance_service_token(request)
     from src.dalton.maintenance_gate import (
         read_maintenance_state,
@@ -420,7 +408,6 @@ async def probe_maintenance_admission_endpoint(
     workspace_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     """Admission probe endpoint: returns 503 ``maintenance_in_progress`` when paused (§6.4b (1) #2)."""
-    _require_dalton_enabled()
     _require_maintenance_service_token(request)
     from src.dalton.maintenance_gate import enforce_maintenance_admission
 
@@ -549,7 +536,6 @@ def _raise_catalog_http(exc: Exception) -> None:
 
 
 async def _require_catalog_admin(user_id: str) -> None:
-    _require_dalton_enabled()
     from src.dalton.credentials import require_catalog_admin_async
 
     await require_catalog_admin_async(user_id)
@@ -912,7 +898,6 @@ async def restore_team_model_default_endpoint(
 async def get_providers_status_endpoint(
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     return await get_providers_status(user_id=user_id)
 
 
@@ -923,7 +908,6 @@ async def probe_provider_endpoint(
     user_id: CurrentUserId,
     body: ProviderProbeRequest | None = None,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     return await probe_provider(
         user_id=user_id,
         provider=provider,
@@ -936,7 +920,6 @@ async def probe_provider_endpoint(
 async def get_available_models_endpoint(
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     return await get_available_models_report(user_id=user_id)
 
 
@@ -948,7 +931,6 @@ async def get_available_models_endpoint(
 @router.get("/budget")
 @handle_api_exceptions("get dalton budget settings", logger)
 async def get_budget_endpoint(user_id: CurrentUserId) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.access_tiers import is_admin_user
     from src.dalton.settings import is_dalton_auth_enabled
 
@@ -969,7 +951,6 @@ async def update_budget_endpoint(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_budget_optional_bearer),
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.access_tiers import is_admin_user
     from src.dalton.database.budget import _UNSET
     from src.dalton.settings import is_dalton_auth_enabled, is_dalton_single_user_oss_mode
@@ -1034,7 +1015,6 @@ async def upsert_task_cap_endpoint(
     body: TaskCapUpdateRequest,
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     try:
         return await put_scoped_task_cap(user_id, scope_kind, scope_id, body.cap_usd)
     except ValueError as exc:
@@ -1048,7 +1028,6 @@ async def delete_task_cap_endpoint(
     scope_id: str,
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     deleted = await remove_scoped_task_cap(user_id, scope_kind, scope_id)
     return {"deleted": deleted}
 
@@ -1056,7 +1035,6 @@ async def delete_task_cap_endpoint(
 @router.get("/budget/today")
 @handle_api_exceptions("get dalton budget today", logger)
 async def get_budget_today_endpoint(user_id: CurrentUserId) -> dict[str, Any]:
-    _require_dalton_enabled()
     return await get_budget_today(user_id=user_id)
 
 
@@ -1919,7 +1897,6 @@ async def list_knowledge_versions_endpoint(
     limit: int = Query(default=50, ge=1, le=200),
     before: int | None = Query(default=None),
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.database import knowledge as db_knowledge
     from src.dalton.settings import is_dalton_supabase_auth_enabled
     from src.dalton.sharing import require_workspace_reader
@@ -1945,7 +1922,6 @@ async def get_knowledge_version_endpoint(
     n: int,
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.database import knowledge as db_knowledge
     from src.dalton.settings import is_dalton_supabase_auth_enabled
     from src.dalton.sharing import require_workspace_reader
@@ -1973,7 +1949,6 @@ async def diff_knowledge_versions_endpoint(
     from_version: int = Query(..., alias="from"),
     to_version: int = Query(..., alias="to"),
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.knowledge import service as knowledge_service
     from src.dalton.settings import is_dalton_supabase_auth_enabled
     from src.dalton.sharing import require_workspace_reader
@@ -2032,7 +2007,6 @@ async def list_verdicts_endpoint(
     until: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.database import verdicts as verdicts_db
     from src.dalton.settings import is_dalton_supabase_auth_enabled
     from src.dalton.sharing import require_workspace_reader
@@ -2060,7 +2034,6 @@ async def list_publications_endpoint(
     user_id: CurrentUserId,
     workspace_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.database import publications as pub_db
     from src.dalton.settings import is_dalton_supabase_auth_enabled
     from src.dalton.sharing import require_workspace_reader
@@ -2084,7 +2057,6 @@ async def get_publication_endpoint(
     publication_id: str,
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.database import publications as pub_db
     from src.dalton.settings import is_dalton_supabase_auth_enabled
     from src.dalton.sharing import require_team_reader, require_workspace_reader
@@ -2113,7 +2085,6 @@ async def list_publish_requests_endpoint(
     user_id: CurrentUserId,
     status: str = Query(default="awaiting_pm"),
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.database import publications as pub_db
 
     items = await pub_db.list_pending(user_id=user_id, status=status)
@@ -2127,7 +2098,6 @@ async def put_dalton_automation_endpoint(
     body: DaltonAutomationWriteRequest,
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.auth import resolve_caller_home_workspace_id
     from src.dalton.autonomy.schedule import AutomationLockError
     from src.dalton.company_identity import is_company_system_user
@@ -2212,7 +2182,6 @@ async def get_coverage_board_endpoint(
     if is_coverage_units_enabled():
         uid = await _require_coverage_team_member(user_id)
     else:
-        _require_dalton_enabled()
         uid = str(user_id or "").strip()
         if not uid:
             raise HTTPException(status_code=401, detail="Authentication required")
@@ -2232,7 +2201,6 @@ async def get_coverage_board_endpoint(
 
 async def _require_coverage_team_member(user_id: str | None) -> str:
     """Enforce internal/admin access on every coverage-unit endpoint (C8)."""
-    _require_dalton_enabled()
     from src.dalton.access_tiers import is_internal_or_admin
 
     uid = str(user_id or "").strip()
@@ -2285,7 +2253,6 @@ async def get_coverage_unit_detail_endpoint(
 
 
 def _require_coverage_units_enabled() -> None:
-    _require_dalton_enabled()
     from src.dalton.settings import is_coverage_units_enabled
 
     if not is_coverage_units_enabled():
@@ -2386,7 +2353,6 @@ async def get_autonomy_report_endpoint(
     user_id: CurrentUserId,
     week: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.autonomy.report import generate_weekly_autonomy_report
 
     return await generate_weekly_autonomy_report(user_id=user_id, week=week)
@@ -2399,7 +2365,6 @@ async def _resolve_tracking_workspace_owner(
     require_write: bool,
 ) -> tuple[str, bool]:
     """Verify workspace access for tracking and return ``(task_owner_user_id, can_edit)``."""
-    _require_dalton_enabled()
     from src.dalton.access_tiers import is_admin_user
     from src.dalton.autonomy.tracking import resolve_workspace_tracking_owner
     from src.dalton.database.coverage_units import get_active_unit_by_workspace
@@ -2632,7 +2597,6 @@ async def update_workspace_tracking_endpoint(
 
 async def _authorize_system_job_mutation(key: str, user_id: str) -> str:
     """Resolve effective owner ``user_id`` for company/sector/data jobs; Home/host/ops permissions are enforced in ``system_jobs``."""
-    _require_dalton_enabled()
     from src.dalton.access_tiers import get_primary_admin_user_id, get_user_tier
     from src.dalton.autonomy.system_jobs import (
         _resolve_company_workspace_id,
@@ -2739,7 +2703,6 @@ async def _authorize_system_job_mutation(key: str, user_id: str) -> str:
 async def list_system_jobs_endpoint(
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.autonomy.schedule import AutomationLockError
     from src.dalton.autonomy.system_jobs import list_system_jobs
 
@@ -2949,7 +2912,6 @@ def _parse_tickers_payload(tickers: list[str] | str) -> list[str]:
 async def get_user_coverage_endpoint(
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.coverage import list_user_coverage_summary
 
     return await list_user_coverage_summary(str(user_id).strip())
@@ -2961,7 +2923,6 @@ async def mutate_user_coverage_endpoint(
     body: CoverageMutateRequest,
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.coverage import CoverageDataSourceError
     from src.dalton.watchlist.service import (
         WatchlistMutationService,
@@ -3027,7 +2988,6 @@ async def mutate_user_coverage_endpoint(
 async def list_user_coverage_groups_endpoint(
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.coverage import list_user_coverage_summary
 
     summary = await list_user_coverage_summary(str(user_id).strip())
@@ -3047,7 +3007,6 @@ async def preview_user_coverage_group_endpoint(
     body: CoverageGroupPreviewRequest,
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.coverage import CoverageDataSourceError
     from src.dalton.watchlist.service import WatchlistMutationService
 
@@ -3082,7 +3041,6 @@ async def create_user_coverage_group_endpoint(
     body: CoverageGroupCreateRequest,
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.coverage import CoverageDataSourceError, add_coverage_group
     from src.dalton.watchlist.service import WatchlistScopeChangedError
 
@@ -3113,7 +3071,6 @@ async def delete_user_coverage_group_endpoint(
     user_id: CurrentUserId,
     snapshot_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.coverage import remove_coverage_group
     from src.dalton.watchlist.service import WatchlistScopeChangedError
 
@@ -3140,7 +3097,6 @@ async def resolve_user_coverage_group_endpoint(
     user_id: CurrentUserId,
     snapshot_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.coverage import CoverageDataSourceError, resolve_coverage_group
     from src.dalton.watchlist.service import WatchlistScopeChangedError
 
@@ -3174,7 +3130,6 @@ async def get_user_earnings_calendar_endpoint(
     from_date: str | None = Query(default=None, alias="from"),
     to_date: str | None = Query(default=None, alias="to"),
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.coverage import query_user_earnings_calendar
 
     return await query_user_earnings_calendar(
@@ -3190,7 +3145,6 @@ async def put_user_earnings_calendar_mirror_endpoint(
     body: EarningsCalendarMirrorRequest,
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.coverage import publish_user_earnings_calendar_mirror
 
     if isinstance(body.ledger, dict):
@@ -3434,7 +3388,6 @@ async def list_members_endpoint(
 ) -> JSONResponse:
     """List team members with their role tier, grantor, updated_at, holder flag, and active removals."""
     _ = admin_user_id
-    _require_dalton_enabled()
     from src.dalton.database import member_removals as member_removals_db
     from src.dalton.database import members as members_db
 
@@ -3467,7 +3420,6 @@ async def update_member_tier_endpoint(
     admin_user_id: AdminSessionUserId,
 ) -> JSONResponse:
     """Update a member's tier with last-admin/holder protection, audit, and cache invalidation."""
-    _require_dalton_enabled()
     from src.dalton.auth import roles as auth_roles
     from src.dalton.auth.sessions import account_advisory_lock_key, extract_client_ip
     from src.dalton.company_identity import is_company_system_user
@@ -3577,7 +3529,6 @@ async def remove_member_endpoint(
     admin_user_id: AdminSessionUserId,
 ) -> JSONResponse:
     """Remove a team member via Phase 1 cutoff (external seal, transfer to admin, or 30-day trash)."""
-    _require_dalton_enabled()
     from src.dalton.auth import roles as auth_roles
     from src.dalton.auth.sessions import extract_client_ip
     from src.dalton.company_identity import is_company_system_user
@@ -3692,7 +3643,6 @@ async def restore_member_endpoint(
     body: MemberRestoreRequest | None = Body(default=None),
 ) -> JSONResponse:
     """Restore a member from the 30-day trash or unseal a sealed external member."""
-    _require_dalton_enabled()
     from src.dalton.auth.sessions import extract_client_ip
     from src.dalton.company_identity import is_company_system_user
     from src.dalton.database import members as members_db
@@ -3954,7 +3904,6 @@ async def dalton_notify_feishu_bot_endpoint(
 
 async def _require_notify_admin(user_id: str | None) -> str:
     """Group push is available to internal and admin members (`get_user_tier`)."""
-    _require_dalton_enabled()
     from src.dalton.access_tiers import is_internal_or_admin
 
     uid = str(user_id or "").strip()
@@ -3967,7 +3916,6 @@ async def _require_notify_admin(user_id: str | None) -> str:
 
 async def _require_notify_tier_admin(user_id: str | None) -> str:
     """Discord channel management is restricted to admin tier (`get_user_tier == 'admin'`)."""
-    _require_dalton_enabled()
     from src.dalton.access_tiers import get_user_tier
 
     uid = str(user_id or "").strip()
@@ -4164,7 +4112,6 @@ async def report_delivery_precheck_endpoint(
     principal: CurrentPrincipal,
     http_request: Request,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     require_capability(CapabilityId.CHANNEL_GATEWAY)
     _require_web_session_for_report_delivery_confirm(principal, http_request)
     from src.dalton.services.report_delivery import (
@@ -4214,7 +4161,6 @@ async def issue_report_delivery_confirmation_endpoint(
     principal: CurrentPrincipal,
     http_request: Request,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     require_capability(CapabilityId.CHANNEL_GATEWAY)
     _require_web_session_for_report_delivery_confirm(principal, http_request)
     from src.dalton.services.report_delivery import (
@@ -4415,7 +4361,6 @@ class UnderwritingMandateUpdateRequest(BaseModel):
 async def get_underwriting_mandate_endpoint(user_id: CurrentUserId) -> JSONResponse:
     """Odds hurdles for the settings page: ``dalton.yaml`` defaults, the team set and, for an
     external member, their own set. Every member reads; ``viewer_tier`` tells the page who edits."""
-    _require_dalton_enabled()
     from src.config.encryption import encryption_configured
     from src.dalton.access_tiers import classify_owner_tier
     from src.dalton.mandate import (
@@ -4466,7 +4411,6 @@ async def put_underwriting_mandate_endpoint(
     user_id: AdminSessionUserId,
 ) -> JSONResponse:
     """Replace the team odds hurdles (versioned and audited); saved theses keep their snapshot."""
-    _require_dalton_enabled()
     from src.dalton.auth.sessions import extract_client_ip
     from src.dalton.mandate import write_team_mandate
 
@@ -4506,7 +4450,6 @@ async def put_member_mandate_endpoint(
     The external member writes their own set; an administrator may write it for them.
     Anyone else gets 403.
     """
-    _require_dalton_enabled()
     from src.dalton.access_tiers import classify_owner_tier
     from src.dalton.auth.sessions import extract_client_ip
     from src.dalton.mandate import write_user_mandate
@@ -4558,7 +4501,6 @@ async def get_ops_notify_targets_endpoint(
     user_id: AdminSessionUserId,
 ) -> JSONResponse:
     """Return global ops notify targets, revision, and registered chat/DM candidates."""
-    _require_dalton_enabled()
     require_capability(CapabilityId.CHANNEL_GATEWAY)
     from src.dalton.ops_notify_targets import (
         MAX_OPS_NOTIFY_TARGETS,
@@ -4595,7 +4537,6 @@ async def put_ops_notify_targets_endpoint(
     user_id: AdminSessionUserId,
 ) -> JSONResponse:
     """Atomically save or clear global ops notify targets with optimistic locking."""
-    _require_dalton_enabled()
     require_capability(CapabilityId.CHANNEL_GATEWAY)
     from src.dalton.auth.sessions import extract_client_ip
     from src.dalton.ops_notify_targets import write_ops_notify_targets
@@ -4636,7 +4577,6 @@ async def test_ops_notify_target_endpoint(
 ) -> JSONResponse:
     """Send a plain-text test ops notification to one target via the channel gateway."""
     _ = user_id
-    _require_dalton_enabled()
     require_capability(CapabilityId.CHANNEL_GATEWAY)
     from src.dalton.ops_notify_targets import send_ops_notify_target_test
 
@@ -4660,7 +4600,6 @@ async def test_ops_notify_target_endpoint(
 async def get_admin_redis_diagnostics_endpoint(
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    _require_dalton_enabled()
     from src.dalton.auth_guards import require_admin_member
     from src.dalton.observability.redis_diagnostics import aggregate_redis_diagnostics
 
@@ -4681,7 +4620,6 @@ async def global_search_endpoint(
     # file content is stored in external blobs rather than workspace_files.content_text
     # (which is NULL in Postgres). In that case workspace_files are matched by
     # file_name and file_path only.
-    _require_dalton_enabled()
     cleaned_q = (q or "").strip()
     if len(cleaned_q) < 2:
         raise HTTPException(

@@ -2055,7 +2055,6 @@ class _InMemoryDataTaskStore:
 
     def wire(self, monkeypatch: pytest.MonkeyPatch, tier_by_user: dict[str, str]) -> None:
         from src.dalton import access_tiers as access_tiers_mod
-        import src.dalton.app.router as router_mod
 
         @asynccontextmanager
         async def _get_db_conn(conn: Any = None):
@@ -2074,7 +2073,6 @@ class _InMemoryDataTaskStore:
         mock_get_tier = create_autospec(access_tiers_mod.get_user_tier, side_effect=_fake_get_tier)
         monkeypatch.setattr(access_tiers_mod, "get_user_tier", mock_get_tier)
         monkeypatch.setattr(system_jobs_mod, "get_user_tier", mock_get_tier)
-        monkeypatch.setattr(router_mod, "_require_dalton_enabled", lambda: None)
         monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
         from tests.unit.dalton.conftest import wire_db_roster_doubles
 

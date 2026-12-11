@@ -38,7 +38,7 @@ from src.dalton.deployment_credentials.snapshot import (
 from src.dalton.deployment_credentials.store import read_settings_snapshot
 from src.dalton.deployment_credentials.worker_status import report_worker_applied_state
 from src.dalton.sec_identity import resolve_sec_user_agent
-from src.dalton.settings import get_dalton_config, is_dalton_enabled
+from src.dalton.settings import get_dalton_config
 
 logger = logging.getLogger(__name__)
 
@@ -63,19 +63,13 @@ class DaltonReadState:
 
 
 async def read_dalton_snapshot_state() -> DaltonReadState | None:
-    """Read ``(revision, rows)`` when Dalton mode is enabled.
-
-    Returns ``None`` when Dalton is disabled so upstream OSS deployments follow
-    their original ``read_deployment_settings()`` path unchanged.
+    """Read ``(revision, rows)`` consistently for deployment settings.
 
     A cold-start team model catalog failure is isolated to catalog-dependent
     LLM provider keys (logged as a warning) so Batches 1–3 and all other
     persisted deployment settings still load and export normally.
     """
     global _snapshot_catalog_unavailable
-    if not is_dalton_enabled():
-        _snapshot_catalog_unavailable = False
-        return None
     from src.dalton.deployment_credentials import catalog as dc_catalog
 
     catalog_unavailable = False
@@ -126,8 +120,6 @@ def sync_sec_identity_env() -> set[str]:
     ``_rebuild_config()`` / ``clear_config_cache()`` expands ``plugins/dalton_sec/mcp.json``
     so MCP configs and in-process EDGAR calls always observe the resolved identity (§2.1, §2.4).
     """
-    if not is_dalton_enabled():
-        return set()
     identity, _configured = resolve_sec_user_agent()
     changed: set[str] = set()
     for key in (SEC_USER_AGENT_KEY, EDGAR_IDENTITY_KEY):
@@ -140,12 +132,10 @@ def sync_sec_identity_env() -> set[str]:
 def collect_dalton_snapshot_names(base_names: Iterable[str]) -> tuple[str, ...]:
     """Return startup env names to freeze in ``setup_settings.environment._at_start``.
 
-    In Dalton mode, adds all registered deployment credential fields, compatibility
+    Adds all registered deployment credential fields, compatibility
     aliases (SEC aliases, ``APNS_PRIVATE_KEY_PATH``), and any dynamic
     ``FIRECRAWL_API_KEY_k`` currently present in ``os.environ``.
     """
-    if not is_dalton_enabled():
-        return tuple(base_names)
     from src.dalton.deployment_credentials.catalog import (
         extra_snapshot_env_names,
         is_firecrawl_pool_key,
@@ -165,9 +155,7 @@ def collect_dalton_snapshot_names(base_names: Iterable[str]) -> tuple[str, ...]:
 
 
 def filter_dalton_saved_rows(rows: Mapping[str, str]) -> Mapping[str, str]:
-    """Filter saved DB rows to active deployment setting names when Dalton mode is active."""
-    if not is_dalton_enabled():
-        return rows
+    """Filter saved DB rows to active deployment setting names."""
     from src.dalton.deployment_credentials.catalog import (
         allowed_db_setting_names,
         catalog_dependent_llm_env_names,
@@ -228,9 +216,6 @@ def apply_dalton_effective_overrides(
     at_start: Mapping[str, str],
 ) -> dict[str, str | None]:
     """Apply Dalton group-level env locks, whole-pool rules, and owner filtering to ``effective_values``."""
-    if not is_dalton_enabled():
-        return values
-
     from src.dalton.deployment_credentials.catalog import (
         FIRECRAWL_WEB_POOL_KEYS,
         LlmProviderOwner,
@@ -465,8 +450,6 @@ async def report_dalton_refresh_failed(state: DaltonReadState | None = None) -> 
     global _snapshot_catalog_unavailable
     _snapshot_catalog_unavailable = False
     _ = state
-    if not is_dalton_enabled():
-        return
     await report_worker_applied_state(
         applied_revision=get_applied_revision(),
         unapplied=True,

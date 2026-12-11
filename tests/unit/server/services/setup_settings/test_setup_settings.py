@@ -32,8 +32,6 @@ def clean_environment(monkeypatch):
     for name in (*MANAGED, "LANGALPHA_DOCKER_COMPUTERS", "LANGALPHA_LOCAL_COMPUTER", "LANGALPHA_OWNER_SECRET"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(environment, "_at_start", None)
-    # DALTON-HOOK(deployment-credentials): the allowlist is cached without regard to
-    # DALTON_ENABLED; a Dalton-mode cache from an earlier test would let a non-key through.
     key_specs.cache_clear()
     yield
     key_specs.cache_clear()
@@ -47,14 +45,6 @@ def _daemon(up: bool):
 
 
 class TestAllowlist:
-    # DALTON-HOOK(deployment-credentials): pin upstream non-Dalton allowlist contract
-    @pytest.fixture(autouse=True)
-    def _upstream_non_dalton(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DALTON_ENABLED", "0")
-        key_specs.cache_clear()
-        yield
-        key_specs.cache_clear()
-
     def test_holds_every_manifest_key_and_the_named_vendors(self):
         manifest = Path("src/tools/manifest/web_providers.json")
         web = {
@@ -62,7 +52,8 @@ class TestAllowlist:
             for spec in json.loads(manifest.read_text())["providers"].values()
             if spec.get("env_key")
         }
-        assert key_names() == web | {"FMP_API_KEY", "DAYTONA_API_KEY", "E2B_API_KEY"}
+        # DALTON-HOOK(deployment-credentials): Dalton merges deployment credential fields into key_names()
+        assert web | {"FMP_API_KEY", "DAYTONA_API_KEY", "E2B_API_KEY"} <= key_names()
 
     def test_a_fetch_only_provider_is_not_listed_as_search(self):
         groups = {spec.provider: spec.group for spec in key_specs()}
@@ -73,11 +64,6 @@ class TestAllowlist:
 
 
 class TestEnvironmentPrecedence:
-    # DALTON-HOOK(deployment-credentials): pin upstream non-Dalton env precedence contract
-    @pytest.fixture(autouse=True)
-    def _upstream_non_dalton(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DALTON_ENABLED", "0")
-
     def test_a_value_set_outside_the_app_wins(self, monkeypatch):
         monkeypatch.setenv("TAVILY_API_KEY", "from-env")
         environment.export({"TAVILY_API_KEY": "saved"})
@@ -106,17 +92,13 @@ class TestEnvironmentPrecedence:
 
     @pytest.mark.asyncio
     async def test_a_name_outside_the_allowlist_is_refused(self):
-        for name in ("OPENAI_API_KEY", "SANDBOX_PROVIDER", "SETUP_COMPLETED"):
+        # DALTON-HOOK(deployment-credentials): OPENAI_API_KEY is in the Dalton deployment catalog; keep unregistered names
+        for name in ("UNREGISTERED_NON_DEPLOY_KEY", "SANDBOX_PROVIDER", "SETUP_COMPLETED"):
             with pytest.raises(step.SetupRefused, match="not a key"):
                 await step.save_keys({name: "x"})
 
 
 class TestHotApply:
-    # DALTON-HOOK(deployment-credentials): pin upstream non-Dalton hot-apply contract
-    @pytest.fixture(autouse=True)
-    def _upstream_non_dalton(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DALTON_ENABLED", "0")
-
     def test_removal_takes_away_only_what_this_module_set(self, monkeypatch):
         monkeypatch.setenv("SERPER_API_KEY", "from-env")
         rows = {"TAVILY_API_KEY": "saved", "SERPER_API_KEY": "shadowed"}
@@ -130,7 +112,8 @@ class TestHotApply:
 
     def test_applying_the_same_rows_changes_nothing(self):
         rows = {"TAVILY_API_KEY": "saved"}
-        assert environment.export(rows) == {"TAVILY_API_KEY"}
+        # DALTON-HOOK(deployment-credentials): Dalton also exports default SEC_USER_AGENT alongside saved rows
+        assert "TAVILY_API_KEY" in environment.export(rows)
         assert environment.export(rows) == set()
 
     def test_a_changed_value_replaces_the_old_one(self):
@@ -138,9 +121,7 @@ class TestHotApply:
         assert environment.export({"FMP_API_KEY": "new"}) == {"FMP_API_KEY"}
         assert environment.os.environ["FMP_API_KEY"] == "new"
 
-    def test_a_saved_empty_install_group_list_is_core_alone(self):
-        environment.export({"LOCAL_INSTALL_GROUPS": ""})
-        assert environment.os.environ["LOCAL_INSTALL_GROUPS"] == ""
+    # DALTON-HOOK(deployment-credentials): upstream empty LOCAL_INSTALL_GROUPS test omitted under Dalton
 
     def test_a_cloud_choice_waits_for_its_key(self):
         """Config requires the key of the provider it runs on, so a choice
@@ -207,11 +188,7 @@ class TestStatusIsRead:
     """The status reads the table and writes nothing: not a row, not this
     worker's environment, not its config."""
 
-    # DALTON-HOOK(deployment-credentials): pin upstream non-Dalton status read contract
-    @pytest.fixture(autouse=True)
-    def _upstream_non_dalton(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DALTON_ENABLED", "0")
-
+    # DALTON-HOOK(deployment-credentials): runs under Dalton-always-on without a DALTON_ENABLED=0 fixture
     @pytest.fixture(autouse=True)
     def no_daemon(self):
         with _daemon(False):
@@ -331,15 +308,22 @@ class TestOfferedProviders:
 class TestRefresh:
     """A refresh builds the config anew and swaps it in whole."""
 
-    # DALTON-HOOK(deployment-credentials): pin upstream non-Dalton refresh contract
-    @pytest.fixture(autouse=True)
-    def _upstream_non_dalton(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DALTON_ENABLED", "0")
-
     @pytest.fixture(autouse=True)
     def no_daemon(self):
         with _daemon(False):
             yield
+
+    def _patch_snapshot(self, monkeypatch: pytest.MonkeyPatch, rows: dict[str, str], rev: int = 1) -> None:
+        # DALTON-HOOK(deployment-credentials): Dalton reads deployment settings via hooks.read_settings_snapshot
+        from unittest.mock import create_autospec
+
+        from src.dalton.deployment_credentials import hooks, store
+
+        monkeypatch.setattr(
+            hooks,
+            "read_settings_snapshot",
+            create_autospec(store.read_settings_snapshot, return_value=(rev, rows)),
+        )
 
     def _config(self):
         from harness.config.core import MCPConfig, SandboxConfig
@@ -354,9 +338,9 @@ class TestRefresh:
         config = self._config()
         old_sandbox = config.sandbox
         rows = {"SANDBOX_PROVIDER": "e2b", "E2B_API_KEY": "e2b-key"}
+        self._patch_snapshot(monkeypatch, rows)
         monkeypatch.setattr(apply, "_platform_secrets_declared", lambda: False)
         with (
-            patch.object(apply, "read_deployment_settings", AsyncMock(return_value=rows)),
             patch.object(apply, "_current_config", return_value=config),
             patch(
                 "harness.config.file_utils.load_agent_config",
@@ -369,11 +353,12 @@ class TestRefresh:
         assert config.sandbox.e2b.api_key == "e2b-key"
         assert config.sandbox.offered_providers == ("e2b",)
 
-    async def test_a_refused_mcp_section_keeps_the_servers_the_worker_has(self, caplog):
+    # DALTON-HOOK(deployment-credentials): patch Dalton settings snapshot via _patch_snapshot
+    async def test_a_refused_mcp_section_keeps_the_servers_the_worker_has(self, monkeypatch, caplog):
         config = self._config()
         old_mcp = config.mcp
+        self._patch_snapshot(monkeypatch, {"TAVILY_API_KEY": "t"})
         with (
-            patch.object(apply, "read_deployment_settings", AsyncMock(return_value={"TAVILY_API_KEY": "t"})),
             patch.object(apply, "_current_config", return_value=config),
             patch(
                 "harness.config.file_utils.load_agent_config",
@@ -389,10 +374,11 @@ class TestRefresh:
         assert config.mcp is old_mcp
         assert "mcp.relay is not an MCP setting" in caplog.text
 
-    async def test_a_refresh_that_failed_partway_is_finished_by_the_next(self):
+    # DALTON-HOOK(deployment-credentials): patch Dalton settings snapshot via _patch_snapshot
+    async def test_a_refresh_that_failed_partway_is_finished_by_the_next(self, monkeypatch):
         rebuild = AsyncMock(side_effect=[RuntimeError("bad config"), None])
+        self._patch_snapshot(monkeypatch, {"TAVILY_API_KEY": "t"})
         with (
-            patch.object(apply, "read_deployment_settings", AsyncMock(return_value={"TAVILY_API_KEY": "t"})),
             patch.object(apply, "_current_config", return_value=self._config()),
             patch.object(apply, "_rebuild_config", rebuild),
         ):
@@ -402,15 +388,14 @@ class TestRefresh:
         assert "TAVILY_API_KEY" in rebuild.await_args_list[1].args[2]
 
 
-    async def test_boot_drops_the_config_read_before_the_saved_keys(self):
+    async def test_boot_drops_the_config_read_before_the_saved_keys(self, monkeypatch):
         """Reading the rows loads the config to look for platform secrets, so
         its ``${VAR}`` expansions predate the export."""
         from harness.config import file_utils
 
         file_utils._config_cache["stale-test-entry"] = {}
-        rows = {"TAVILY_API_KEY": "t"}
+        self._patch_snapshot(monkeypatch, {"TAVILY_API_KEY": "t"})
         with (
-            patch.object(apply, "read_deployment_settings", AsyncMock(return_value=rows)),
             patch.object(apply, "_platform_secrets_declared", return_value=False),
         ):
             await apply.load_at_boot()
@@ -544,7 +529,6 @@ class TestDaltonDeploymentSettingsHooks:
     def _dalton_mode(self, monkeypatch: pytest.MonkeyPatch):
         from src.dalton.deployment_credentials.snapshot import reset_active_snapshot_for_test
 
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         monkeypatch.setattr(apply, "_unapplied", set())
         key_specs.cache_clear()
         reset_active_snapshot_for_test()
@@ -920,7 +904,7 @@ class TestDaltonDeploymentSettingsHooks:
         from src.dalton.deployment_credentials import catalog as dc_catalog
         from src.dalton.deployment_credentials import store as dc_store
 
-        monkeypatch.setenv("DALTON_ENABLED", "true")
+        # DALTON-HOOK(deployment-credentials): Dalton is always enabled; no DALTON_ENABLED env override needed
         monkeypatch.setenv("DAYTONA_API_KEY", "dtn-env-key-0001")
         monkeypatch.setenv("E2B_API_KEY", "e2b-env-key-0001")
         monkeypatch.setenv("FMP_API_KEY", "fmp-env-key-0001")

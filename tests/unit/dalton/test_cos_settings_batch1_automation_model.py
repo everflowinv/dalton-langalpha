@@ -185,7 +185,6 @@ async def test_rest_put_automation_llm_model_semantics_and_status_codes(
 ) -> None:
     captured: list[dict[str, Any]] = []
 
-    monkeypatch.setattr(dalton_router, "_require_dalton_enabled", create_autospec(dalton_router._require_dalton_enabled))
     monkeypatch.setattr(
         dalton_router,
         "_verify_workspace_access",

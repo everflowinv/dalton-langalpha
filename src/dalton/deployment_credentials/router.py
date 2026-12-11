@@ -15,7 +15,7 @@ from collections.abc import Callable, Coroutine, Mapping
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -63,7 +63,6 @@ from src.dalton.settings import (
     get_dalton_public_app_url,
     get_default_brand_name,
     get_profile_dalton_config,
-    is_dalton_enabled,
     resolve_runtime_boolean_setting,
 )
 from src.dalton.web_search_spec import resolve_deployment_search_routing
@@ -77,11 +76,6 @@ _NO_STORE_HEADERS: dict[str, str] = {
     "Cache-Control": "no-store",
     "Pragma": "no-cache",
 }
-
-
-def _require_dalton_enabled() -> None:
-    if not is_dalton_enabled():
-        raise HTTPException(status_code=404, detail={"code": "dalton_disabled"})
 
 
 _REQUEST_MODEL_FIELDS: frozenset[str] = frozenset(
@@ -245,7 +239,6 @@ class ResearchSourceAccessUpdateRequest(BaseModel):
 router = APIRouter(
     prefix="/api/v1/dalton/deployment-settings",
     tags=["Dalton Deployment Credentials"],
-    dependencies=[Depends(_require_dalton_enabled)],
     route_class=RedactedDeploymentSettingsRoute,
 )
 

@@ -975,13 +975,7 @@ async def test_phase1_row7_tracking_owner_resolution_ticker_priority_and_auth_ga
         "kind": "company",
     }
 
-    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: True)
     monkeypatch.setattr(dalton_settings, "is_coverage_units_enabled", lambda: True)
-    monkeypatch.setattr(
-        dalton_router,
-        "get_dalton_settings",
-        lambda: dalton_settings.DaltonConfig(enabled=True, pm_user_ids=["pm-user"]),
-    )
     monkeypatch.setattr(
         dalton_settings,
         "get_dalton_settings",
@@ -1721,11 +1715,6 @@ async def test_round11_pause_resume_by_automation_id_enforces_workspace_and_uses
 
     import src.dalton.app.router as router_mod
 
-    monkeypatch.setattr(
-        router_mod,
-        "_require_dalton_enabled",
-        create_autospec(router_mod._require_dalton_enabled, return_value=None),
-    )
     monkeypatch.setattr(
         router_mod,
         "_verify_workspace_access",

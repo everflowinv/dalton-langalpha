@@ -350,7 +350,6 @@ def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
     for k in list(os.environ):
         if dc_catalog.is_firecrawl_pool_key(k):
             monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-byok-key-not-real-0123456789abcdef")
     monkeypatch.setattr(setup_env, "_at_start", None)
     monkeypatch.setattr(setup_apply, "_unapplied", set())
@@ -4659,7 +4658,6 @@ class TestBatch3Step3aDeploymentCredentials:
         from src.dalton.app.router import router as dalton_router
 
         svc_token = "test-service-token-runtime-creds-0123456789"
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", svc_token)
         monkeypatch.setenv("PUBLIC_APP_URL", "https://fallback.example.com/")

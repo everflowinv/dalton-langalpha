@@ -311,7 +311,6 @@ def test_router_forwards_document_search_params(
     app = FastAPI()
     app.include_router(dalton_router)
     app.dependency_overrides[get_current_user_id] = lambda: "user-alice"
-    monkeypatch.setattr("src.dalton.app.router._require_dalton_enabled", lambda: None)
 
     client = TestClient(app)
 
@@ -537,7 +536,6 @@ async def test_invalid_workspace_id_returns_422_and_skips_file_sql(
     app = FastAPI()
     app.include_router(dalton_router)
     app.dependency_overrides[get_current_user_id] = lambda: "user-alice"
-    monkeypatch.setattr("src.dalton.app.router._require_dalton_enabled", lambda: None)
 
     client = TestClient(app)
     resp = client.get("/api/v1/dalton/search", params={"q": "memo", "workspace_id": "not-a-uuid"})

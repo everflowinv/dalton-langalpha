@@ -61,7 +61,6 @@ from src.dalton.sec_identity import validate_sec_user_agent_header
 from src.dalton.services.channel_vault_credentials import DEDICATED_FEISHU_VAULT_KEYS
 from src.dalton.settings import (
     get_dalton_public_app_url,
-    is_dalton_enabled,
     parse_env_bool,
     resolve_runtime_boolean_setting,
 )
@@ -405,7 +404,7 @@ def resolve_firecrawl_key_pool(
     if environ_override is not None:
         env_map: Mapping[str, str] = environ_override
         booted = True
-    elif is_dalton_enabled() and setup_env._at_start is not None:
+    elif setup_env._at_start is not None:
         env_map = setup_env._at_start
         booted = True
     else:
@@ -728,7 +727,7 @@ def get_feishu_event_credentials() -> CredentialGroupResult:
 
 def get_marketplace_credentials() -> MarketplaceCredentialSnapshot:
     """Return one revision-bound ``(revision, url, token)`` snapshot for the plugin marketplace."""
-    if is_dalton_enabled() and setup_env._at_start is not None:
+    if setup_env._at_start is not None:
         res = get_credential_group("plugin_marketplace")
         return MarketplaceCredentialSnapshot(
             revision=res.revision,
@@ -761,8 +760,8 @@ def marketplace_url_fingerprint(url: str) -> str:
 
 
 def resolve_fmp_api_key() -> str:
-    """Return the active ``FMP_API_KEY`` from the Dalton snapshot when enabled, or ``os.environ`` otherwise."""
-    if is_dalton_enabled() and setup_env._at_start is not None:
+    """Return the active ``FMP_API_KEY`` from the deployment snapshot when booted, or ``os.environ`` otherwise."""
+    if setup_env._at_start is not None:
         res = get_credential_group("fmp")
         return res.values.get(FMP_API_KEY, "")
     return os.getenv(FMP_API_KEY, "").strip()

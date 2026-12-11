@@ -35,7 +35,6 @@ import os
 import time
 import tracemalloc
 from datetime import datetime, timezone
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec
 import uuid
@@ -675,11 +674,6 @@ async def test_e2e_s19_unkeyed_oss_remote_and_dev_fallback_transcription_ticket_
         asr_router_mod,
         "admit_caller",
         create_autospec(asr_router_mod.admit_caller, return_value=None),
-    )
-    monkeypatch.setattr(
-        asr_router_mod,
-        "get_dalton_settings",
-        lambda: SimpleNamespace(enabled=True),
     )
 
     # Mount REAL production routers (no hand-written stub endpoints)

@@ -871,7 +871,6 @@ def upload_env(monkeypatch: pytest.MonkeyPatch):
     enabled_settings = DaltonConfig(enabled=True)
     mock_get_settings = create_autospec(get_dalton_config, return_value=enabled_settings)
     monkeypatch.setattr(svc, "get_dalton_settings", mock_get_settings)
-    monkeypatch.setattr(chat_uploads_app, "get_dalton_settings", mock_get_settings)
 
     # Wire DB functions via create_autospec to guarantee signature fidelity
     for fn_name in (
