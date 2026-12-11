@@ -906,7 +906,6 @@ async def update_unattended_cash_daily_cap(
         subject_id,
         _UNSET,
         _UNSET,
-        str(get_dalton_settings().timezone),
         unattended_cash_daily_cap_usd=ucash_dec,
     )
     return await get_budget_settings(subject_id)
@@ -967,7 +966,6 @@ async def save_budget_settings(
             user_id,
             cap_dec if cap_dec is not None else _UNSET,
             task_dec,
-            str(get_dalton_settings().timezone),
             unattended_cash_daily_cap_usd=ucash_arg,
         )
     if company_unattended_cash_daily_cap_usd is not _UNSET:

@@ -853,8 +853,8 @@ async def test_company_budget_idempotency_and_external_auth_rejection_real_db(
         # Customize DB cap, then run initialization again -> MUST NOT overwrite!
         await db_conn.execute(
             """
-            INSERT INTO dalton_budget_config (user_id, daily_cap_usd, default_task_cap_usd, timezone, updated_at)
-            VALUES (%s, 88.500000, 12.000000, 'Asia/Shanghai', NOW())
+            INSERT INTO dalton_budget_config (user_id, daily_cap_usd, default_task_cap_usd, updated_at)
+            VALUES (%s, 88.500000, 12.000000, NOW())
             ON CONFLICT (user_id) DO UPDATE SET daily_cap_usd = EXCLUDED.daily_cap_usd
             """,
             (COMPANY_SYSTEM_USER_ID,),

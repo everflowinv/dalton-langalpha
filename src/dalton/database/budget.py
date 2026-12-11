@@ -35,7 +35,7 @@ async def fetch_budget_config(conn: Any, user_id: str) -> dict[str, Any] | None:
         await cur.execute(
             """
             SELECT user_id, daily_cap_usd, default_task_cap_usd,
-                   unattended_cash_daily_cap_usd, timezone, updated_at
+                   unattended_cash_daily_cap_usd, updated_at
             FROM dalton_budget_config
             WHERE user_id = %s
             """,
@@ -48,7 +48,6 @@ async def upsert_budget_config(
     user_id: str,
     daily_cap_usd: Any,
     default_task_cap_usd: Any,
-    timezone_str: str,
     unattended_cash_daily_cap_usd: Any = _UNSET,
 ) -> dict[str, Any]:
     """Write the budget fields that were passed; a field passed as ``_UNSET`` keeps
@@ -67,18 +66,17 @@ async def upsert_budget_config(
                 f"""
                 INSERT INTO dalton_budget_config (
                     user_id, daily_cap_usd, default_task_cap_usd,
-                    unattended_cash_daily_cap_usd, timezone, updated_at
+                    unattended_cash_daily_cap_usd, updated_at
                 )
-                VALUES (%s, %s, %s, %s, %s, NOW())
+                VALUES (%s, %s, %s, %s, NOW())
                 ON CONFLICT (user_id) DO UPDATE
-                SET {set_clause}timezone = EXCLUDED.timezone, updated_at = NOW()
+                SET {set_clause}updated_at = NOW()
                 RETURNING user_id, daily_cap_usd, default_task_cap_usd,
-                          unattended_cash_daily_cap_usd, timezone, updated_at
+                          unattended_cash_daily_cap_usd, updated_at
                 """,
                 (
                     user_id,
                     *(None if value is _UNSET else value for value in fields.values()),
-                    timezone_str,
                 ),
             )
             row = await cur.fetchone()

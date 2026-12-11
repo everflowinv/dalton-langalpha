@@ -513,7 +513,6 @@ def _restore_budget_state(
                 json_body={
                     "daily_cap_usd": float(prior_budget["daily_cap_usd"]),
                     "default_task_cap_usd": prior_budget.get("default_task_cap_usd"),
-                    "timezone": str(prior_budget.get("timezone") or "Asia/Shanghai"),
                 },
             )
             if st_put != 200:

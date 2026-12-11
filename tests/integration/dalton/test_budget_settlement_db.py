@@ -235,7 +235,7 @@ async def test_completed_subagent_without_usage_settled_at_blocks_early_zero_set
     _ = (budget_service, budget_db)
     user_id = str(seed_workspace["user_id"])
     ws_id = str(seed_workspace["workspace_id"])
-    await upsert_budget_config(user_id, Decimal("30.00"), None, "Asia/Shanghai")
+    await upsert_budget_config(user_id, Decimal("30.00"), None)
 
     thread_id = str(uuid.uuid4())
     await create_thread(
@@ -327,7 +327,7 @@ async def test_already_settled_zero_reservation_ratchets_up_when_late_task_usage
 
     user_id = str(seed_workspace["user_id"])
     ws_id = str(seed_workspace["workspace_id"])
-    await upsert_budget_config(user_id, Decimal("30.00"), None, "Asia/Shanghai")
+    await upsert_budget_config(user_id, Decimal("30.00"), None)
 
     thread_id = str(uuid.uuid4())
     await create_thread(
@@ -416,7 +416,7 @@ async def test_abandoned_subagent_settles_conservatively_only_after_30m_grace(
 
     user_id = str(seed_workspace["user_id"])
     ws_id = str(seed_workspace["workspace_id"])
-    await upsert_budget_config(user_id, Decimal("30.00"), None, "Asia/Shanghai")
+    await upsert_budget_config(user_id, Decimal("30.00"), None)
 
     thread_id = str(uuid.uuid4())
     await create_thread(
@@ -550,7 +550,7 @@ async def test_in_progress_subagent_blocks_settlement(
 
     user_id = str(seed_workspace["user_id"])
     ws_id = str(seed_workspace["workspace_id"])
-    await upsert_budget_config(user_id, Decimal("30.00"), None, "Asia/Shanghai")
+    await upsert_budget_config(user_id, Decimal("30.00"), None)
 
     thread_id = str(uuid.uuid4())
     await create_thread(
@@ -616,7 +616,7 @@ async def test_workflow_driver_with_complete_usage_settles_at_actual_usage(
 
     user_id = str(seed_workspace["user_id"])
     ws_id = str(seed_workspace["workspace_id"])
-    await upsert_budget_config(user_id, Decimal("30.00"), None, "Asia/Shanghai")
+    await upsert_budget_config(user_id, Decimal("30.00"), None)
 
     thread_id = str(uuid.uuid4())
     await create_thread(
@@ -808,7 +808,7 @@ async def test_workflow_driver_with_missing_or_live_workflow_child_usage_stays_c
 
     user_id = str(seed_workspace["user_id"])
     ws_id = str(seed_workspace["workspace_id"])
-    await upsert_budget_config(user_id, Decimal("30.00"), None, "Asia/Shanghai")
+    await upsert_budget_config(user_id, Decimal("30.00"), None)
 
     thread_id = str(uuid.uuid4())
     await create_thread(
@@ -946,7 +946,7 @@ async def test_direct_subagent_stamped_by_recovery_without_usage_row_stays_conse
 
     user_id = str(seed_workspace["user_id"])
     ws_id = str(seed_workspace["workspace_id"])
-    await upsert_budget_config(user_id, Decimal("30.00"), None, "Asia/Shanghai")
+    await upsert_budget_config(user_id, Decimal("30.00"), None)
 
     thread_id = str(uuid.uuid4())
     await create_thread(
@@ -1049,7 +1049,7 @@ async def test_byok_usage_row_missing_per_call_costs_stays_conservative(
 
     user_id = str(seed_workspace["user_id"])
     ws_id = str(seed_workspace["workspace_id"])
-    await upsert_budget_config(user_id, Decimal("30.00"), None, "Asia/Shanghai")
+    await upsert_budget_config(user_id, Decimal("30.00"), None)
 
     thread_id = str(uuid.uuid4())
     await create_thread(
@@ -1214,7 +1214,7 @@ async def test_historical_unmarked_driver_stays_conservative_and_in_progress_dri
 
     user_id = str(seed_workspace["user_id"])
     ws_id = str(seed_workspace["workspace_id"])
-    await upsert_budget_config(user_id, Decimal("30.00"), None, "Asia/Shanghai")
+    await upsert_budget_config(user_id, Decimal("30.00"), None)
 
     thread_id = str(uuid.uuid4())
     await create_thread(

@@ -99,7 +99,7 @@ Dalton 在上游库之外维护独立的 Alembic 版本表 `alembic_version_dalt
 
 | 迁移范围 | 核心表与数据结构 | 用途说明 |
 |---|---|---|
-| `d001`, `d007`, `d044`, `d067`, `d079` | `dalton_budget_config`（`d079` 起个人日预算留空时跟随团队默认值）、`dalton_budget_task_caps`、`dalton_budget_reservations`、`dalton_llm_journal`、`dalton_llm_journal_attempts`、`dalton_provider_events`、无人值守现金保底账本 | 本地美元预算与预占账本、LLM 逐次调用记账、模型事件（含安全拒答）与无人值守现金保底 |
+| `d001`, `d007`, `d044`, `d067`, `d079`, `d083` | `dalton_budget_config`（`d079` 起个人日预算留空时跟随团队默认值；`d083` 删除不再读取的时区列，预算日按部署时区计算）、`dalton_budget_task_caps`、`dalton_budget_reservations`、`dalton_llm_journal`、`dalton_llm_journal_attempts`、`dalton_provider_events`、无人值守现金保底账本 | 本地美元预算与预占账本、LLM 逐次调用记账、模型事件（含安全拒答）与无人值守现金保底 |
 | `d002`, `d012`, `d051`, `d055` | `dalton_openclaw_sync_runs`、团队模型目录与版本历史表（`d055` 删除未启用价格提醒表） | 原生模型巡检台账、团队模型目录在线增改与退役回滚 |
 | `d003`–`d005`, `d021`, `d024` | `dalton_knowledge_versions`、`dalton_verdicts`、`dalton_publish_requests`、`dalton_publications`、`dalton_publication_files`、`dalton_report_issues`、`provenance_records` | 知识版本、跨模型审阅、正式发布、行业知识文档与问题上报 |
 | `d006`, `d008`, `d013`, `d037`, `d050`, `d057`, `d062`, `d066`, `d077` | `dalton_watch_state`、`dalton_signals`、`dalton_preflight_log`、`dalton_daily_plans`、`dalton_price_move_firings`、外发配置确认、失败通知回执与后端排空状态表（`d077` 为早期财报任务补写 `metadata.dalton_kind`） | 自主研判状态、唤醒预检、自动化系统执行与外发确认、额度失败回执与部署有界排空 |
