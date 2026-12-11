@@ -3162,10 +3162,13 @@ class TestUpstreamResearchSkillsGate:
         assert "onboarding" in UPSTREAM_RESEARCH_GATED_SKILLS
         assert len(UPSTREAM_RESEARCH_BUNDLE_SKILLS) == 21
 
-        # Non-research upstream bundles (service, deliverables) stay active
-        for kept_upstream in ("run-workflow", "langalpha-doc", "order-execution", "xlsx", "pdf"):
+        # Non-research upstream bundles (service, deliverables) stay active,
+        # except `order-execution` which stays hidden in every profile (hide-trading).
+        for kept_upstream in ("run-workflow", "langalpha-doc", "xlsx", "pdf"):
             assert get_skill(kept_upstream) is not None, kept_upstream
             assert kept_upstream not in outside, kept_upstream
+        assert get_skill("order-execution") is None
+        assert "order-execution" in outside
 
         # All 8 unflagged retained dalton-* skills stay active and synced to sandbox;
         # dalton-market-watch follows the wakeups feature flag (opt-in per user).
@@ -3214,8 +3217,8 @@ class TestUpstreamResearchSkillsGate:
         core_cmds = get_command_to_skill_map()
         core_outside = skills_outside_sandbox()
 
-        # Decision 1 (12-02 update): all 13 SUPERSEDED_UPSTREAM_SKILLS stay hidden in Core too
-        assert len(SUPERSEDED_UPSTREAM_SKILLS) == 13
+        # All 20 SUPERSEDED_UPSTREAM_SKILLS (19 replaced research skills + order-execution) stay hidden in Core too
+        assert len(SUPERSEDED_UPSTREAM_SKILLS) == 20
         for sup_name in SUPERSEDED_UPSTREAM_SKILLS:
             assert get_skill(sup_name) is None, sup_name
             assert sup_name not in core_registry, sup_name
@@ -3223,8 +3226,8 @@ class TestUpstreamResearchSkillsGate:
             assert sup_name not in core_cmds.values(), sup_name
             assert sup_name in core_outside, sup_name
 
-        # Non-superseded 8 research skills + onboarding stay enabled in Core
-        assert len(UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS) == 9
+        # Non-superseded 2 research skills (dcf-model, market-watch) + onboarding stay enabled in Core
+        assert len(UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS) == 3
         for kept_name in UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS:
             if kept_name == "market-watch":
                 assert kept_name in get_skill_registry(feature_resolver=lambda k: True)
@@ -3234,18 +3237,59 @@ class TestUpstreamResearchSkillsGate:
                 assert kept_name in core_listed, kept_name
                 assert kept_name not in core_outside, kept_name
 
-        # Explicit override re-enables the 8+1 under Everflow, still hiding the 13 superseded
+        # Remaining upstream skills redirect superseded `research-conventions` dependency & pointers to `dalton-conventions`
+        from harness.agent.middleware.skills.content import load_skill_content, resolve_skill_dir
+        from harness.agent.middleware.skills.registry import builtin_skills
+        from src.dalton.content_assembly import read_assembled_text
+
+        assert builtin_skills()["dcf-model"].requires == ("dalton-conventions",)
+        assert builtin_skills()["market-watch"].requires == ("dalton-conventions",)
+        dcf_body = load_skill_content("dcf-model")
+        assert dcf_body is not None
+        assert ".agents/skills/research-conventions/" not in dcf_body
+        assert ".agents/skills/dalton-conventions/SKILL.md" in dcf_body
+        assert ".agents/skills/dalton-conventions/references/writing.md" in dcf_body
+        assert ".agents/skills/dalton-conventions/references/risk-reward.md" in dcf_body
+
+        # Every `.agents/skills/...` path across assembled dcf-model files resolves to a real shipped file
+        dcf_dir = resolve_skill_dir("dcf-model")
+        assert dcf_dir is not None
+        skill_path_re = re.compile(
+            r"(?<![A-Za-z0-9_/-])\.agents/skills/([a-z0-9_-]+)/([A-Za-z0-9_/-]+(?:\.[A-Za-z0-9_-]+)*)"
+        )
+        found_refs: set[tuple[str, str]] = set()
+        for md_file in sorted(dcf_dir.rglob("*.md")):
+            assembled = read_assembled_text(md_file)
+            for target_skill, rel_path in skill_path_re.findall(assembled):
+                found_refs.add((target_skill, rel_path))
+                target_dir = resolve_skill_dir(target_skill)
+                assert target_dir is not None, f"{md_file.name} points to missing skill {target_skill}"
+                assert (target_dir / rel_path).is_file(), (
+                    f"{md_file.name} points to missing file {target_skill}/{rel_path}"
+                )
+        assert ("dalton-conventions", "references/risk-reward.md") in found_refs
+        assert ("dalton-conventions", "references/writing.md") in found_refs
+        assert ("dalton-model", "SKILL.md") in found_refs
+
+        # market-watch redirects references/evidence.md to dalton-conventions/references/evidence-and-sources.md
+        mw_path = REPO_ROOT / "plugins/langalpha_research/skills/market-watch/SKILL.md"
+        mw_body = read_assembled_text(mw_path)
+        assert ".agents/skills/research-conventions/" not in mw_body
+        assert ".agents/skills/dalton-conventions/SKILL.md" in mw_body
+        assert ".agents/skills/dalton-conventions/references/evidence-and-sources.md" in mw_body
+
+        # Explicit override re-enables the 2+1 under Everflow, still hiding the 20 superseded
         _clean_cap_env(monkeypatch, app_env="dalton")
         monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "true")
         assert is_upstream_research_skills_enabled() is True
         assert "langalpha_research" in {b.name for b in bundles()}
-        assert get_skill("comps-analysis") is not None
+        assert get_skill("dcf-model") is not None
         assert get_skill("onboarding") is not None
         for sup_name in SUPERSEDED_UPSTREAM_SKILLS:
             assert get_skill(sup_name) is None, sup_name
 
         # Pure OSS (DALTON_ENABLED=false): direct call, explicit effective_capabilities(),
-        # bundle loader, and registry all agree upstream research skills stay enabled
+        # bundle loader, and registry all agree capability-gated upstream research skills stay enabled
         from harness.config.plugins import bundled_skill_dirs
 
         _clean_cap_env(monkeypatch, app_env="dalton")
@@ -3258,15 +3302,15 @@ class TestUpstreamResearchSkillsGate:
         assert is_bundled_plugin_enabled_by_capability("langalpha-research", capabilities=oss_caps) is True
         assert "langalpha_research" in {b.name for b in bundles()}
         assert any(d.parent.name == "langalpha_research" for d in bundled_skill_dirs())
-        assert get_skill("comps-analysis") is not None
+        assert get_skill("dcf-model") is not None
         assert get_skill("onboarding") is not None
-        # Core explicit override disabling upstream_research_skills hides the 8+1
+        # Core explicit override disabling upstream_research_skills hides the 2+1
         _clean_cap_env(monkeypatch, app_env="core")
         monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "false")
         assert is_upstream_research_skills_enabled() is False
         assert "langalpha_research" not in {b.name for b in bundles()}
         assert not any(d.parent.name == "langalpha_research" for d in bundled_skill_dirs())
-        assert get_skill("comps-analysis") is None
+        assert get_skill("dcf-model") is None
         assert get_skill("onboarding") is None
         assert "onboarding" in skills_outside_sandbox()
 
@@ -3494,21 +3538,116 @@ class TestUpstreamResearchSkillsGate:
         assert "`dalton-thesis-delta`" in ef_order and "`dalton-agenda`" in ef_order
         assert "`market-watch`" not in ef_order and "`thesis-tracker`" not in ef_order
 
-        # Core (upstream_research_skills on): preserves available upstream model & watch refs
+        # Core (upstream_research_skills on): keeps dcf-model and routes hidden model skills to Dalton
         _clean_cap_env(monkeypatch, app_env="core")
         core_xlsx = read_assembled_text(xlsx_path)
         core_order = read_assembled_text(order_path)
-        assert "`dcf-model`" in core_xlsx and "`3-statements`" in core_xlsx and "`comps-analysis`" in core_xlsx
+        assert "`dcf-model`" in core_xlsx and "`dalton-model`" in core_xlsx and "`dalton-comps-analysis`" in core_xlsx
+        assert "`3-statements`" not in core_xlsx and "`comps-analysis`" not in core_xlsx
         assert "`market-watch`" in core_order
 
-        # Pure OSS (DALTON_ENABLED=false): also preserves upstream refs
+        # Pure OSS (DALTON_ENABLED=false): matches the same non-hidden model references
         _clean_cap_env(monkeypatch, app_env="dalton")
         monkeypatch.setenv("DALTON_ENABLED", "false")
         oss_xlsx = read_assembled_text(xlsx_path)
         oss_order = read_assembled_text(order_path)
-        assert "`dcf-model`" in oss_xlsx and "`3-statements`" in oss_xlsx and "`comps-analysis`" in oss_xlsx
+        assert "`dcf-model`" in oss_xlsx and "`dalton-model`" in oss_xlsx and "`dalton-comps-analysis`" in oss_xlsx
+        assert "`3-statements`" not in oss_xlsx and "`comps-analysis`" not in oss_xlsx
         assert "`market-watch`" in oss_order and "`thesis-tracker`" not in oss_order
         assert "`dalton-thesis-delta`" in oss_order and "`dalton-agenda`" in oss_order
+
+    def test_superseded_path_rewrite_skips_user_skills_and_user_subagents(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        from src.dalton.content_assembly import (
+            assemble_file_bytes,
+            assemble_markdown_text,
+            read_assembled_text,
+        )
+
+        user_note = tmp_path / "user-skills" / "custom-skill" / "references" / "notes.txt"
+        user_note.parent.mkdir(parents=True)
+        raw = (
+            "Legacy path: old-project/.agents/skills/model-update/SKILL.md\n"
+            "Direct ref: .agents/skills/research-conventions/references/judgment.md\n"
+        )
+        user_note.write_text(raw, encoding="utf-8")
+
+        assert assemble_file_bytes(user_note) == raw.encode("utf-8")
+        assert read_assembled_text(user_note) == raw
+        assert assemble_markdown_text(raw, path="agents/custom-user-agent.md") == raw
+        assert assemble_markdown_text(raw, path=None) == raw
+
+    @pytest.mark.pack("finance")
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("app_env", ["dalton", "core"])
+    async def test_patch_skill_endpoints_return_404_for_hidden_skills(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        app_env: str,
+    ) -> None:
+        from fastapi import HTTPException
+
+        import src.server.app.skills as skills_app
+        from src.server.models.skill import SkillEnabledInput
+
+        _clean_cap_env(monkeypatch, app_env=app_env)
+
+        monkeypatch.setattr(
+            skills_app,
+            "set_user_skill_enabled",
+            create_autospec(skills_app.set_user_skill_enabled, return_value=None),
+        )
+        monkeypatch.setattr(
+            skills_app,
+            "set_user_skill_command",
+            create_autospec(skills_app.set_user_skill_command, return_value=None),
+        )
+        monkeypatch.setattr(
+            skills_app,
+            "get_user_skill",
+            create_autospec(skills_app.get_user_skill, return_value=None),
+        )
+        monkeypatch.setattr(
+            skills_app,
+            "withheld_skills",
+            create_autospec(skills_app.withheld_skills, return_value=frozenset()),
+        )
+        monkeypatch.setattr(
+            skills_app,
+            "reader_feature_gate",
+            create_autospec(skills_app.reader_feature_gate, return_value=lambda _key: True),
+        )
+        monkeypatch.setattr(
+            skills_app,
+            "_require_owned_workspace",
+            create_autospec(skills_app._require_owned_workspace, return_value=None),
+        )
+        set_builtin_mock = create_autospec(
+            skills_app.set_builtin_skill_disabled, return_value=set()
+        )
+        set_ws_mock = create_autospec(skills_app.set_workspace_skill_disable, return_value=None)
+        monkeypatch.setattr(skills_app, "set_builtin_skill_disabled", set_builtin_mock)
+        monkeypatch.setattr(skills_app, "set_workspace_skill_disable", set_ws_mock)
+
+        for hidden_name in ("order-execution", "comps-analysis"):
+            with pytest.raises(HTTPException) as exc_info:
+                await skills_app.patch_skill(
+                    hidden_name, SkillEnabledInput(enabled=True), user_id="u-1"
+                )
+            assert exc_info.value.status_code == 404
+            assert exc_info.value.detail == "Skill not found"
+
+            with pytest.raises(HTTPException) as ws_exc:
+                await skills_app.patch_workspace_skill(
+                    "ws-1", hidden_name, SkillEnabledInput(enabled=True), user_id="u-1"
+                )
+            assert ws_exc.value.status_code == 404
+            assert ws_exc.value.detail == "Skill not found"
+
+        assert set_builtin_mock.await_count == 0
+        assert set_ws_mock.await_count == 0
 
     @pytest.mark.asyncio
     async def test_sandbox_sync_continues_when_hidden_skill_prune_fails(

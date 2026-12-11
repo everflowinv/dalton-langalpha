@@ -243,11 +243,13 @@ def _builtins(parts: tuple[AgentPart, ...]) -> _Builtins:
     # hidden skills drop out of every accessor (listings, slash commands, explicit
     # additional_context requests, and sandbox sync) while staying in the catalog
     # so filesystem discovery never re-adds them as user skills:
-    # 1. `SUPERSEDED_UPSTREAM_SKILLS` (upstream task skills replaced by Dalton
-    #    workflows) stay unconditionally off in both Core and Everflow.
-    # 2. `UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS` (the remaining research
+    # 1. `SUPERSEDED_UPSTREAM_SKILLS` (20 skills: 19 replaced by Dalton workflows
+    #    plus `order-execution` under `hide-trading`) stay unconditionally off
+    #    in both Core and Everflow.
+    # 2. `UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS` (the 2 remaining research
     #    skills + upstream `onboarding`) follow `CapabilityId.UPSTREAM_RESEARCH_SKILLS`
-    #    (Core default on, Everflow default off).
+    #    (Core default on, Everflow default off), with superseded `requires`
+    #    redirected to their Dalton replacements.
     for name, defn in DALTON_SKILL_DEFINITIONS.items():
         if name not in skills:
             order.append(name)
@@ -260,6 +262,7 @@ def _builtins(parts: tuple[AgentPart, ...]) -> _Builtins:
             skills[gated] = replace(
                 skills[gated],
                 system_gate=is_upstream_research_skills_enabled,
+                requires=remap_superseded_requires(skills[gated].requires),
             )
     return _Builtins(
         skills=MappingProxyType({name: skills[name] for name in order}),
@@ -531,6 +534,7 @@ from .dalton_registry import (  # noqa: E402
     DALTON_SKILL_DEFINITIONS,
     SUPERSEDED_UPSTREAM_SKILLS,
     UPSTREAM_RESEARCH_CAPABILITY_GATED_SKILLS,
+    remap_superseded_requires,
 )
 
 

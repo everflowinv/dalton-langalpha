@@ -70,10 +70,15 @@ _STRAY_MARKER_RE = re.compile(r"(?:/?DALTON_CAP(?:_ELSE|:)?)", re.IGNORECASE)
 _STRAY_INCLUDE_RE = re.compile(r"DALTON_INCLUDE", re.IGNORECASE)
 
 _DEFAULT_WORKFLOWS_DIR = Path(__file__).resolve().parents[2] / "workflows"
+_PLUGINS_DIR = Path(__file__).resolve().parents[2] / "plugins"
 
 # Strip developer-only DALTON hook HTML comments from assembled markdown so they never reach the model.
 _DALTON_HOOK_HTML_COMMENT_RE = re.compile(
     r"<!--\s*DALTON-" r"HOOK\([^)]*\)[\s\S]*?-->\n?"
+)
+
+_SKILL_PATH_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_/-])\.agents/skills/([a-z0-9_-]+)/([A-Za-z0-9_/-]+(?:\.[A-Za-z0-9_-]+)*)"
 )
 
 _ASSEMBLED_TEXT_EXTENSIONS: frozenset[str] = frozenset(
@@ -475,6 +480,52 @@ def _assemble_langalpha_doc_markdown(text: str, path_str: str) -> str:
     return out
 
 
+def _is_builtin_skill_path(path: Path | str | None) -> bool:
+    """Return True only for built-in (shipped plugin) skill files, never user content."""
+    if path is None:
+        return False
+    p = Path(path)
+    if p.is_absolute():
+        try:
+            rel = p.resolve().relative_to(_PLUGINS_DIR.resolve())
+        except ValueError:
+            return False
+        return len(rel.parts) >= 3 and rel.parts[1] == "skills"
+    parts = p.parts
+    return (len(parts) >= 4 and parts[0] == "plugins" and parts[2] == "skills") or (
+        len(parts) >= 3 and parts[0] == "skills"
+    )
+
+
+def _rewrite_superseded_skill_paths(text: str, path: Path | str | None) -> str:
+    """Redirect `.agents/skills/<superseded>/...` pointers in built-in skills to Dalton replacements.
+
+    Only built-in skill files are rewritten; user-uploaded skills and user subagent
+    prompts stay verbatim. Sub-files mapped via ``SUPERSEDED_UPSTREAM_FILE_REPLACEMENTS``
+    point at their Dalton equivalent, falling back to ``SKILL.md`` only when no target
+    sub-file exists.
+    """
+    if not _is_builtin_skill_path(path) or ".agents/skills/" not in text:
+        return text
+    from harness.agent.middleware.skills.dalton_registry import (
+        DALTON_SKILLS_DIR,
+        SUPERSEDED_UPSTREAM_FILE_REPLACEMENTS,
+        SUPERSEDED_UPSTREAM_REPLACEMENTS,
+    )
+
+    def _replace(match: re.Match[str]) -> str:
+        skill_name, rel_path = match.group(1), match.group(2)
+        replacement = SUPERSEDED_UPSTREAM_REPLACEMENTS.get(skill_name)
+        if replacement is None:
+            return match.group(0)
+        target_rel = SUPERSEDED_UPSTREAM_FILE_REPLACEMENTS.get((skill_name, rel_path), rel_path)
+        if (DALTON_SKILLS_DIR / replacement / target_rel).is_file():
+            return f".agents/skills/{replacement}/{target_rel}"
+        return f".agents/skills/{replacement}/SKILL.md"
+
+    return _SKILL_PATH_REF_RE.sub(_replace, text)
+
+
 def assemble_markdown_text(
     text: str,
     *,
@@ -495,6 +546,7 @@ def assemble_markdown_text(
         out = _DALTON_HOOK_HTML_COMMENT_RE.sub("", out)
     if path is not None:
         out = _assemble_langalpha_doc_markdown(out, Path(path).as_posix())
+    out = _rewrite_superseded_skill_paths(out, path)
     if not any(cap in active_caps for cap in _PROPRIETARY_RESEARCH_CAPS) and not (
         runtime_flags or {}
     ).get("research_all"):
