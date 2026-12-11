@@ -117,9 +117,6 @@ const DALTON_DISCORD_BOT_TOKEN_KEY = 'DALTON_DISCORD_BOT_TOKEN';
 const DALTON_DISCORD_APPLICATION_ID_KEY = 'DALTON_DISCORD_APPLICATION_ID';
 
 const WEB_BASE_URL_KEY = 'WEB_BASE_URL';
-const DALTON_FEISHU_ENABLED_KEY = 'DALTON_FEISHU_ENABLED';
-const DALTON_DISCORD_ENABLED_KEY = 'DALTON_DISCORD_ENABLED';
-const DALTON_WEIXIN_ENABLED_KEY = 'DALTON_WEIXIN_ENABLED';
 const DALTON_STATUS_FEEDBACK_ENABLED_KEY = 'DALTON_STATUS_FEEDBACK_ENABLED';
 const DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY = 'DALTON_FEISHU_STATUS_FEEDBACK_ENABLED';
 const DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY = 'DALTON_DISCORD_STATUS_FEEDBACK_ENABLED';
@@ -172,19 +169,6 @@ const CHANNEL_CAPABILITY_TOGGLE_KEYS: readonly string[] = [
   DALTON_CAP_CHANNEL_WEIXIN_KEY,
 ];
 
-const CHANNEL_GATEWAY_ADAPTER_TOGGLE_KEYS: readonly string[] = [
-  DALTON_FEISHU_ENABLED_KEY,
-  DALTON_DISCORD_ENABLED_KEY,
-  DALTON_WEIXIN_ENABLED_KEY,
-];
-
-/** Each channel's capability switch and the gateway adapter switch it turns on. */
-const CHANNEL_CAP_ADAPTER_PAIRS: readonly (readonly [string, string])[] = [
-  [DALTON_CAP_CHANNEL_FEISHU_KEY, DALTON_FEISHU_ENABLED_KEY],
-  [DALTON_CAP_CHANNEL_DISCORD_KEY, DALTON_DISCORD_ENABLED_KEY],
-  [DALTON_CAP_CHANNEL_WEIXIN_KEY, DALTON_WEIXIN_ENABLED_KEY],
-];
-
 const CHANNEL_STATUS_FEEDBACK_TOGGLE_KEYS: readonly string[] = [
   DALTON_STATUS_FEEDBACK_ENABLED_KEY,
   DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY,
@@ -202,9 +186,6 @@ const GATEWAY_HINT_KEYS: ReadonlySet<string> = new Set([
   DALTON_DISCORD_BOT_TOKEN_KEY,
   DALTON_DISCORD_APPLICATION_ID_KEY,
   WEB_BASE_URL_KEY,
-  DALTON_FEISHU_ENABLED_KEY,
-  DALTON_DISCORD_ENABLED_KEY,
-  DALTON_WEIXIN_ENABLED_KEY,
   DALTON_STATUS_FEEDBACK_ENABLED_KEY,
   DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY,
   DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY,
@@ -1316,7 +1297,6 @@ export default function DaltonDeploymentCredentialsPanel() {
   // Draft capability switch overrides keyed by DALTON_CAP_* env name for instant expand/collapse
   // and atomic single-PUT enable-and-fill (§2.1, §5.4.2).
   const [capDrafts, setCapDrafts] = useState<Record<string, boolean>>({});
-  const [channelsAdvancedOpen, setChannelsAdvancedOpen] = useState(false);
   // Each edited group records the revision active when editing began so concurrent saves never bypass 409.
   const [draftBaseRevisions, setDraftBaseRevisions] = useState<
     Partial<Record<EditableGroup, number>>
@@ -2379,21 +2359,6 @@ export default function DaltonDeploymentCredentialsPanel() {
   };
 
   // ── Card F: Discord Bot credential group ──────────────────────────────────
-  /** A channel switched on here also turns on its gateway adapter when the server lists that
-   *  adapter as writable and it is off, so one visible switch is enough to bring the channel up. */
-  const withChannelAdapters = <T extends Record<string, string | null>>(values: T): T => {
-    const next: Record<string, string | null> = { ...values };
-    for (const [capKey, adapterKey] of CHANNEL_CAP_ADAPTER_PAIRS) {
-      if (next[capKey] !== 'true' || adapterKey in next) continue;
-      // Only an adapter the server lists as writable is staged: an adapter set in the
-      // process environment is locked there, and writing it would fail the whole save.
-      const adapter = findField(fields, adapterKey);
-      if (!adapter || adapter.readonly || adapter.effective_value === true) continue;
-      next[adapterKey] = adapter.input_kind === 'boolean_one' ? '1' : 'true';
-    }
-    return next as T;
-  };
-
   const handleSaveDiscordBot = () => {
     const caps: Record<string, string> = {};
     if (channelGatewayCapDraftDirty && channelGatewayReady) {
@@ -2404,7 +2369,7 @@ export default function DaltonDeploymentCredentialsPanel() {
     }
     saveValues(
       'discord_bot',
-      { ...withChannelAdapters(caps), ...draftValues(GROUP_FIELDS.discord_bot) },
+      { ...caps, ...draftValues(GROUP_FIELDS.discord_bot) },
       { skipEmpty: true },
     );
   };
@@ -2488,7 +2453,7 @@ export default function DaltonDeploymentCredentialsPanel() {
           : 'false';
       }
     }
-    saveValues(null, withChannelAdapters(values), { skipEmpty: true });
+    saveValues(null, values, { skipEmpty: true });
   };
 
   const handleCancelChannelCapDrafts = () => {
@@ -2518,9 +2483,6 @@ export default function DaltonDeploymentCredentialsPanel() {
       key === FEISHU_SEND_CARD_TIMEOUT_S_KEY ||
       key === DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY ||
       key === WEB_BASE_URL_KEY ||
-      CHANNEL_GATEWAY_ADAPTER_TOGGLE_KEYS.includes(
-        key as (typeof CHANNEL_GATEWAY_ADAPTER_TOGGLE_KEYS)[number],
-      ) ||
       CHANNEL_STATUS_FEEDBACK_TOGGLE_KEYS.includes(
         key as (typeof CHANNEL_STATUS_FEEDBACK_TOGGLE_KEYS)[number],
       );
@@ -2530,7 +2492,6 @@ export default function DaltonDeploymentCredentialsPanel() {
     }
     if (
       (key === FEISHU_SEND_CARD_TIMEOUT_S_KEY ||
-        key === DALTON_FEISHU_ENABLED_KEY ||
         key === DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY) &&
       channelFeishuCapDraftDirty &&
       channelFeishuEffectiveEnabled
@@ -2538,7 +2499,7 @@ export default function DaltonDeploymentCredentialsPanel() {
       extra[DALTON_CAP_CHANNEL_FEISHU_KEY] = 'true';
     }
     if (
-      (key === DALTON_DISCORD_ENABLED_KEY || key === DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY) &&
+      key === DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY &&
       channelDiscordCapDraftDirty &&
       channelDiscordEffectiveEnabled
     ) {
@@ -2546,14 +2507,13 @@ export default function DaltonDeploymentCredentialsPanel() {
     }
     if (
       (key === DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY ||
-        key === DALTON_WEIXIN_ENABLED_KEY ||
         key === DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY) &&
       channelWeixinCapDraftDirty &&
       channelWeixinEffectiveEnabled
     ) {
       extra[DALTON_CAP_CHANNEL_WEIXIN_KEY] = 'true';
     }
-    return withChannelAdapters(extra);
+    return extra;
   };
 
   // ── Boolean toggle handlers ───────────────────────────────────────────────
@@ -4480,9 +4440,6 @@ export default function DaltonDeploymentCredentialsPanel() {
                     !checked &&
                     (!channelGatewayReady || !feishuAppCredentialsReady);
                   const prereqBlocked = feishuPrereqBlocked;
-                  const adapterKey = CHANNEL_CAP_ADAPTER_PAIRS.find(([cap]) => cap === key)?.[1];
-                  const adapterOn =
-                    adapterKey !== undefined && resolveChannelSubordinateSavedState(adapterKey, false);
                   const disabled = field.readonly || prereqBlocked || saveMutation.isPending;
 
                   return (
@@ -4519,38 +4476,6 @@ export default function DaltonDeploymentCredentialsPanel() {
                             data-testid="channel-feishu-prereq-hint"
                           >
                             {t('settings:dalton.deploymentCredentials.channelFeishuPrereqHint')}
-                          </p>
-                        )}
-                        {adapterKey && checked && !adapterOn && (
-                          <p
-                            className="settings-row-desc flex flex-wrap items-center gap-x-2"
-                            data-testid={`channel-adapter-off-hint-${key}`}
-                          >
-                            <span>
-                              {t('settings:dalton.deploymentCredentials.channelAdapterOffHint')}
-                            </span>
-                            <Button
-                              type="button"
-                              variant="link"
-                              size="sm"
-                              className="tap-target h-auto p-0 text-xs"
-                              onClick={() => {
-                                const scrollToAdapter = () =>
-                                  document
-                                    .getElementById(`${baseId}-row-${adapterKey}`)
-                                    ?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
-                                if (channelsAdvancedOpen) {
-                                  window.requestAnimationFrame(scrollToAdapter);
-                                } else {
-                                  // Scroll once the fold has finished opening.
-                                  setChannelsAdvancedOpen(true);
-                                  window.setTimeout(scrollToAdapter, 500);
-                                }
-                              }}
-                              data-testid={`channel-adapter-open-${key}`}
-                            >
-                              {t('settings:dalton.deploymentCredentials.channelAdapterOpenBtn')}
-                            </Button>
                           </p>
                         )}
                       </div>
@@ -4804,96 +4729,11 @@ export default function DaltonDeploymentCredentialsPanel() {
 
                   <DaltonAdvancedFold
                     testId="channels-advanced"
-                    open={channelsAdvancedOpen}
-                    onOpenChange={setChannelsAdvancedOpen}
                     label={t('settings:dalton.deploymentCredentials.channelsAdvancedLabel')}
                   >
                     <p className="text-xs text-[var(--color-text-tertiary)]">
-                      {t('settings:dalton.deploymentCredentials.channelsAdvancedHint')}
+                      {t('settings:dalton.deploymentCredentials.advancedFoldHint')}
                     </p>
-
-                    {(channelFeishuEffectiveEnabled ||
-                      channelDiscordEffectiveEnabled ||
-                      channelWeixinEffectiveEnabled) && (
-                      <div className="space-y-2">
-                        <div className="text-xs font-medium text-[var(--color-text-secondary)]">
-                          {t('settings:dalton.deploymentCredentials.channelsGatewaySwitchesTitle')}
-                        </div>
-                        <div className="divide-y divide-[var(--color-border-muted)]">
-                          {CHANNEL_GATEWAY_ADAPTER_TOGGLE_KEYS.map((key) => {
-                            const enabledByDraft =
-                              (key === DALTON_FEISHU_ENABLED_KEY && channelFeishuEffectiveEnabled) ||
-                              (key === DALTON_DISCORD_ENABLED_KEY &&
-                                channelDiscordEffectiveEnabled) ||
-                              (key === DALTON_WEIXIN_ENABLED_KEY && channelWeixinEffectiveEnabled);
-                            if (!enabledByDraft) return null;
-                            const adapterFallback: Record<string, [string, string]> = {
-                              [DALTON_FEISHU_ENABLED_KEY]: ['飞书渠道适配器', 'Feishu Channel Adapter'],
-                              [DALTON_DISCORD_ENABLED_KEY]: [
-                                'Discord 渠道适配器',
-                                'Discord Channel Adapter',
-                              ],
-                              [DALTON_WEIXIN_ENABLED_KEY]: ['微信渠道适配器', 'Weixin Channel Adapter'],
-                            };
-                            const field = resolveSubordinateField(
-                              key,
-                              'channels',
-                              adapterFallback[key]?.[0] ?? key,
-                              adapterFallback[key]?.[1] ?? key,
-                              'boolean',
-                              'gateway_hint',
-                            );
-                            const label = isZh ? field.label_zh : field.label_en;
-                            const checked = Boolean(field.effective_value);
-                            return (
-                              <div
-                                key={key}
-                                id={`${baseId}-row-${key}`}
-                                className="settings-row is-inline py-3 first:pt-0 last:pb-0"
-                                data-testid={`switch-row-${key}`}
-                              >
-                                <div className="settings-row-text">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <span className="settings-row-label">{label}</span>
-                                    <DaltonStatusBadge
-                                      tone={SOURCE_TONE[field.source]}
-                                      label={sourceBadgeLabel(field.source, t)}
-                                      testId={`source-badge-${key}`}
-                                    />
-                                  </div>
-                                  {field.source === 'env' && (
-                                    <p className="settings-row-desc">
-                                      {t('settings:dalton.deploymentCredentials.envLockedHint')}
-                                    </p>
-                                  )}
-                                </div>
-                                <div className="settings-row-control flex items-center gap-2">
-                                  {field.source === 'saved' && (
-                                    <Button
-                                      type="button"
-                                      variant="ghost"
-                                      size="sm"
-                                      disabled={saveMutation.isPending}
-                                      onClick={() => handleResetBoolean(field)}
-                                      data-testid={`reset-switch-${key}`}
-                                    >
-                                      {t('settings:dalton.deploymentCredentials.restoreDefault')}
-                                    </Button>
-                                  )}
-                                  <ToggleSwitch
-                                    id={`${baseId}-sw-${key}`}
-                                    checked={checked}
-                                    disabled={field.readonly || saveMutation.isPending}
-                                    ariaLabel={label}
-                                    onChange={() => handleToggleBoolean(field, !checked)}
-                                  />
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
 
                     <div className="space-y-2">
                       <div className="text-xs font-medium text-[var(--color-text-secondary)]">

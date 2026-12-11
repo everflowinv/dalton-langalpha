@@ -557,7 +557,6 @@ def test_runtime_credentials_snapshot_exports_feishu_creds_for_feishu_docs_only(
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "false")
     monkeypatch.setenv("DALTON_CAP_FEISHU_DOCS", "true")
-    monkeypatch.setenv("DALTON_FEISHU_ENABLED", "true")
 
     fake_group = dc_snapshot.CredentialGroupResult(
         group="feishu_app",
@@ -601,46 +600,23 @@ def test_runtime_credentials_snapshot_exports_feishu_creds_for_feishu_docs_only(
     }
 
 
-def test_runtime_credentials_adapter_switch_follows_capability_when_unset(
+def test_runtime_credentials_channel_enabled_follows_capability(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An adapter switch never saved follows its channel capability; an explicit false still wins."""
+    """Gateway payload channel enabled flags directly reflect channel capabilities."""
     monkeypatch.setenv("DALTON_PROFILE", "core")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
     for ch in ("FEISHU", "DISCORD", "WEIXIN"):
         monkeypatch.setenv(f"DALTON_CAP_CHANNEL_{ch}", "true")
-        monkeypatch.delenv(f"DALTON_{ch}_ENABLED", raising=False)
 
     payload = dc_snapshot.build_channel_gateway_runtime_credentials()
     assert payload["feishu"]["enabled"] is True
     assert payload["discord"]["enabled"] is True
     assert payload["weixin"]["enabled"] is True
 
-    monkeypatch.setenv("DALTON_DISCORD_ENABLED", "false")
-    assert dc_snapshot.build_channel_gateway_runtime_credentials()["discord"]["enabled"] is False
-
-    monkeypatch.setenv("DALTON_CAP_CHANNEL_WEIXIN", "false")
-    assert dc_snapshot.build_channel_gateway_runtime_credentials()["weixin"]["enabled"] is False
-
-
-def test_admin_effective_value_matches_runtime_payload_for_adapter_switches(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Settings page and gateway payload read an unsaved adapter switch the same way."""
-    from src.dalton.settings import resolve_runtime_boolean_setting
-
-    monkeypatch.setenv("DALTON_PROFILE", "core")
-    monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
-    monkeypatch.setenv("DALTON_CAP_CHANNEL_DISCORD", "true")
-    monkeypatch.delenv("DALTON_DISCORD_ENABLED", raising=False)
-    assert resolve_runtime_boolean_setting("DALTON_DISCORD_ENABLED") is True
-    assert dc_snapshot.build_channel_gateway_runtime_credentials()["discord"]["enabled"] is True
-
-    monkeypatch.setenv("DALTON_DISCORD_ENABLED", "false")
-    assert resolve_runtime_boolean_setting("DALTON_DISCORD_ENABLED") is False
-    assert dc_snapshot.build_channel_gateway_runtime_credentials()["discord"]["enabled"] is False
-
-    monkeypatch.setenv("DALTON_DISCORD_ENABLED", "")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_DISCORD", "false")
-    assert resolve_runtime_boolean_setting("DALTON_DISCORD_ENABLED") is False
-    assert dc_snapshot.build_channel_gateway_runtime_credentials()["discord"]["enabled"] is False
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_WEIXIN", "false")
+    updated = dc_snapshot.build_channel_gateway_runtime_credentials()
+    assert updated["feishu"]["enabled"] is True
+    assert updated["discord"]["enabled"] is False
+    assert updated["weixin"]["enabled"] is False

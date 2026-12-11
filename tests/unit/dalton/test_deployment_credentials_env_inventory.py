@@ -410,11 +410,19 @@ def test_design_doc_four_categories_are_disjoint_and_cover_all_b1_and_b2_fields(
     )
 
     b3_catalog_names = {spec.name for spec in BATCH3_FIELD_SPECS}
-    assert len(b3_catalog_names) == 16
-    b5_env_kept = frozenset({"DALTON_WEIXIN_API_BASE_URL", "DALTON_WEIXIN_CDN_BASE_URL"})
+    assert len(b3_catalog_names) == 13
+    b5_env_kept = frozenset(
+        {
+            "DALTON_WEIXIN_API_BASE_URL",
+            "DALTON_WEIXIN_CDN_BASE_URL",
+            "DALTON_FEISHU_ENABLED",
+            "DALTON_DISCORD_ENABLED",
+            "DALTON_WEIXIN_ENABLED",
+        }
+    )
     assert len(inv["B5"]) == 18
     assert b3_catalog_names | b5_env_kept == inv["B5"], (
-        f"Batch 3 catalog + 2 kept Weixin URLs differ from §1.3 B5: "
+        f"Batch 3 catalog + 5 gateway-env-only keys differ from §1.3 B5: "
         f"extra={sorted((b3_catalog_names | b5_env_kept) - inv['B5'])}, "
         f"missing={sorted(inv['B5'] - (b3_catalog_names | b5_env_kept))}"
     )

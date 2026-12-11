@@ -2732,57 +2732,6 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         value: null,
       },
       {
-        name: 'DALTON_FEISHU_ENABLED',
-        section: 'channels',
-        label_zh: '网关启用飞书机器人适配器',
-        label_en: 'Enable Feishu Adapter in Gateway',
-        secret: false,
-        credential_group: null,
-        pair_with: null,
-        input_kind: 'boolean',
-        requires_restart: 'gateway_hint',
-        test_kind: null,
-        configured: false,
-        source: 'unset',
-        readonly: false,
-        updated_at: null,
-        effective_value: false,
-      },
-      {
-        name: 'DALTON_DISCORD_ENABLED',
-        section: 'channels',
-        label_zh: '网关启用 Discord 机器人适配器',
-        label_en: 'Enable Discord Adapter in Gateway',
-        secret: false,
-        credential_group: null,
-        pair_with: null,
-        input_kind: 'boolean',
-        requires_restart: 'gateway_hint',
-        test_kind: null,
-        configured: false,
-        source: 'unset',
-        readonly: false,
-        updated_at: null,
-        effective_value: false,
-      },
-      {
-        name: 'DALTON_WEIXIN_ENABLED',
-        section: 'channels',
-        label_zh: '网关启用微信机器人适配器',
-        label_en: 'Enable Weixin Adapter in Gateway',
-        secret: false,
-        credential_group: null,
-        pair_with: null,
-        input_kind: 'boolean',
-        requires_restart: 'gateway_hint',
-        test_kind: null,
-        configured: false,
-        source: 'unset',
-        readonly: false,
-        updated_at: null,
-        effective_value: false,
-      },
-      {
         name: 'DALTON_STATUS_FEEDBACK_ENABLED',
         section: 'channels',
         label_zh: '渠道对话进度反馈总开关',
@@ -2857,7 +2806,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     ];
   }
 
-  it('Batch 3 Card F renders all 16 channel fields on Everflow, supports discord_bot probe/save, confirms Feishu App ID change, and displays gateway restart banner', async () => {
+  it('Batch 3 Card F renders all 13 channel fields on Everflow, supports discord_bot probe/save, confirms Feishu App ID change, and displays gateway restart banner', async () => {
     await i18n.changeLanguage('zh-CN');
     mocks.profile = 'everflow';
     mocks.brandName = 'Everflow';
@@ -2897,10 +2846,9 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
 
     // Channel toggles live in Card F, not in the Batch 1 connector switches card
     expect(screen.getByTestId('switch-row-DALTON_CAP_CHANNEL_GATEWAY')).toBeInTheDocument();
-    // Adapter, progress-feedback and delivery tuning sit in the folded "Advanced" group
-    expect(screen.queryByTestId('switch-row-DALTON_FEISHU_ENABLED')).not.toBeInTheDocument();
+    // Progress-feedback and delivery tuning sit in the folded "Advanced" group
+    expect(screen.queryByTestId('switch-row-DALTON_STATUS_FEEDBACK_ENABLED')).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId('channels-advanced-toggle'));
-    expect(screen.getByTestId('switch-row-DALTON_FEISHU_ENABLED')).toBeInTheDocument();
     expect(screen.getByTestId('switch-row-DALTON_STATUS_FEEDBACK_ENABLED')).toBeInTheDocument();
     expect(screen.getByTestId('input-FEISHU_SEND_CARD_TIMEOUT_S')).toBeInTheDocument();
     expect(screen.getByTestId('input-DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS')).toBeInTheDocument();
@@ -3476,8 +3424,6 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         expected_revision: 60,
         values: {
           DALTON_CAP_CHANNEL_DISCORD: 'true',
-          // The channel switched on here turns its gateway adapter on as well
-          DALTON_DISCORD_ENABLED: 'true',
           DALTON_DISCORD_BOT_TOKEN: 'disc-atomic-token-0001',
         },
       });
@@ -3645,18 +3591,19 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
         expected_revision: 70,
         values: {
           DALTON_CAP_CHANNEL_DISCORD: 'true',
-          DALTON_DISCORD_ENABLED: 'true',
         },
       });
     });
 
-    // Toggling Feishu OFF in draft collapses Feishu timeout & adapter switches without PUT
+    // Toggling Feishu OFF in draft collapses Feishu timeout & status feedback without PUT
     const feishuSwitch = screen
       .getByTestId('switch-row-DALTON_CAP_CHANNEL_FEISHU')
       .querySelector('button[role="switch"]');
     fireEvent.click(feishuSwitch!);
     expect(screen.queryByTestId('input-FEISHU_SEND_CARD_TIMEOUT_S')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('switch-row-DALTON_FEISHU_ENABLED')).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId('switch-row-DALTON_FEISHU_STATUS_FEEDBACK_ENABLED'),
+    ).not.toBeInTheDocument();
     expect(mocks.updateMock).toHaveBeenCalledTimes(1);
 
     // Toggling an already-enabled Discord OFF in draft collapses discord-bot-section without PUT
@@ -3720,7 +3667,6 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
           DALTON_CAP_CHANNEL_DISCORD: true,
           DALTON_CAP_CHANNEL_FEISHU: false,
           DALTON_CAP_CHANNEL_WEIXIN: false,
-          DALTON_DISCORD_ENABLED: true,
         },
         fields: [...batch2FieldsSavedDispatch, ...gwOnlyField],
       }),
@@ -4227,7 +4173,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
       expect(request).toEqual(body({ DALTON_EMBED_MAX_CONCURRENCY: '4' }));
     });
 
-    it('turns on the gateway adapter together with a channel switched on', async () => {
+    it('saves only the channel capability switch when turning a channel on', async () => {
       useEverflow();
       const resp = everflowResponse();
       resp.fields = resp.fields.map((f) =>
@@ -4247,66 +4193,8 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
       await waitFor(() => expect(mocks.updateMock).toHaveBeenCalledTimes(1));
       expect(mocks.updateMock.mock.calls[0][0]).toEqual({
         expected_revision: 40,
-        values: { DALTON_CAP_CHANNEL_WEIXIN: 'true', DALTON_WEIXIN_ENABLED: 'true' },
-      });
-    });
-
-    it.each([
-      ['absent', (fields: DeploymentSettingField[]) =>
-        fields.filter((f) => f.name !== 'DALTON_WEIXIN_ENABLED')],
-      ['locked by the environment', (fields: DeploymentSettingField[]) =>
-        fields.map((f) =>
-          f.name === 'DALTON_WEIXIN_ENABLED'
-            ? { ...f, source: 'env' as const, readonly: true, effective_value: false }
-            : f,
-        )],
-    ])('sends only the channel switch when its adapter field is %s', async (_label, shape) => {
-      useEverflow();
-      const resp = everflowResponse();
-      resp.fields = shape(
-        resp.fields.map((f) =>
-          f.name === 'DALTON_CAP_CHANNEL_WEIXIN' ? { ...f, effective_value: false } : f,
-        ),
-      );
-      mocks.fetchMock.mockResolvedValue(resp);
-      mocks.updateMock.mockResolvedValue({
-        revision: 41,
-        changed: [],
-        pending_apply: true,
-        warnings: [],
-      });
-      renderPanel();
-      await screen.findByTestId('channels-card');
-      flip('switch-row-DALTON_CAP_CHANNEL_WEIXIN');
-      click('save-channel-caps-btn');
-      await waitFor(() => expect(mocks.updateMock).toHaveBeenCalledTimes(1));
-      expect(mocks.updateMock.mock.calls[0][0]).toEqual({
-        expected_revision: 40,
         values: { DALTON_CAP_CHANNEL_WEIXIN: 'true' },
       });
-    });
-
-    it.each([
-      ['off', false],
-      ['on', true],
-    ])('notes a channel whose gateway adapter is %s', async (_label, adapterOn) => {
-      useEverflow();
-      const resp = everflowResponse();
-      resp.fields = resp.fields.map((f) =>
-        f.name === 'DALTON_WEIXIN_ENABLED' ? { ...f, effective_value: adapterOn } : f,
-      );
-      mocks.fetchMock.mockResolvedValue(resp);
-      renderPanel();
-      await screen.findByTestId('channels-card');
-      const note = 'channel-adapter-off-hint-DALTON_CAP_CHANNEL_WEIXIN';
-      if (adapterOn) {
-        expect(screen.queryByTestId(note)).not.toBeInTheDocument();
-        return;
-      }
-      expect(screen.getByTestId(note)).toBeInTheDocument();
-      expect(screen.queryByTestId('switch-row-DALTON_WEIXIN_ENABLED')).not.toBeInTheDocument();
-      click('channel-adapter-open-DALTON_CAP_CHANNEL_WEIXIN');
-      expect(screen.getByTestId('switch-row-DALTON_WEIXIN_ENABLED')).toBeInTheDocument();
     });
 
     function visibleControls(container: HTMLElement): string[] {
@@ -4346,9 +4234,6 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
 
 // Rows inside the folded "Advanced" groups, shown once each group is opened.
 const ADVANCED_CONTROLS: ReadonlySet<string> = new Set([
-  'switch-row-DALTON_FEISHU_ENABLED',
-  'switch-row-DALTON_DISCORD_ENABLED',
-  'switch-row-DALTON_WEIXIN_ENABLED',
   'switch-row-DALTON_STATUS_FEEDBACK_ENABLED',
   'switch-row-DALTON_FEISHU_STATUS_FEEDBACK_ENABLED',
   'switch-row-DALTON_DISCORD_STATUS_FEEDBACK_ENABLED',
@@ -4455,9 +4340,6 @@ const EVERFLOW_CONTROLS: string[] = [
   'input-WEB_BASE_URL',
   'save-WEB_BASE_URL-btn',
   'clear-WEB_BASE_URL-btn',
-  'switch-row-DALTON_FEISHU_ENABLED',
-  'switch-row-DALTON_DISCORD_ENABLED',
-  'switch-row-DALTON_WEIXIN_ENABLED',
   'switch-row-DALTON_STATUS_FEEDBACK_ENABLED',
   'switch-row-DALTON_FEISHU_STATUS_FEEDBACK_ENABLED',
   'switch-row-DALTON_DISCORD_STATUS_FEEDBACK_ENABLED',

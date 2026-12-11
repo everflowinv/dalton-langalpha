@@ -558,10 +558,10 @@ class TestReadWriteValidationAndConflicts:
             b1_names = {s.name for s in dc_catalog.BATCH1_FIELD_SPECS}
             assert len([f for f in data0["fields"] if f["name"] in b1_names]) == 10
             # Everflow:
-            # 10 B1 (6 creds + 4 personal connector caps) + 25 B2 (excludes Core-only DALTON_INVITE_EMAIL_DOMAIN) + 16 B3
+            # 10 B1 (6 creds + 4 personal connector caps) + 25 B2 (excludes Core-only DALTON_INVITE_EMAIL_DOMAIN) + 13 B3
             # + 13 default active LLM + 1 archive cap + 8 embedding (archive default ON in Everflow)
-            # + 1 transcription cap = 74; FMP_API_KEY comes with the finance pack
-            assert len(data0["fields"]) == (74 if runs("finance") else 73)
+            # + 1 transcription cap = 71; FMP_API_KEY comes with the finance pack
+            assert len(data0["fields"]) == (71 if runs("finance") else 70)
             assert all(f["owner_enabled"] is True and isinstance(f["owner"], dict) for f in data0["fields"])
 
             # Write all 6 B1 credentials in one atomic request
@@ -2078,7 +2078,7 @@ class TestBatch2DeploymentCredentials:
         assert "DALTON_INVITE_EMAIL_DOMAIN" not in ef_names
         assert "DALTON_COLLEAGUE_DISPATCH_ENABLED" in ef_names
         assert "DALTON_GOOGLE_OAUTH_CLIENT_ID" in ef_names
-        assert len(ef_names) == (74 if runs("finance") else 73)
+        assert len(ef_names) == (71 if runs("finance") else 70)
 
     def test_batch2_local_validators_and_apns_pem_check(
         self, monkeypatch: pytest.MonkeyPatch
@@ -4370,7 +4370,7 @@ class TestBatch3Step3aDeploymentCredentials:
         _patch_local_admin(monkeypatch)
         client = _make_client()
 
-        # Core profile hides all 16 Batch 3 fields in Core profile
+        # Core profile hides all 13 Batch 3 fields in Core profile
         monkeypatch.setenv("DALTON_PROFILE", "core")
         g_core = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_core.status_code == 200
@@ -4378,7 +4378,7 @@ class TestBatch3Step3aDeploymentCredentials:
         for spec in dc_catalog.BATCH3_FIELD_SPECS:
             assert spec.name not in core_names
 
-        # Everflow profile exposes all 16 Batch 3 fields
+        # Everflow profile exposes all 13 Batch 3 fields
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         g_ef = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_ef.status_code == 200
@@ -4393,8 +4393,7 @@ class TestBatch3Step3aDeploymentCredentials:
         ):
             assert ef_fields[cap_key]["requires_restart"] == "gateway_hint"
         assert ef_fields["DALTON_STATUS_FEEDBACK_ENABLED"]["effective_value"] is True
-        # Never saved: the adapter switch follows the (on) Feishu channel capability.
-        assert ef_fields["DALTON_FEISHU_ENABLED"]["effective_value"] is True
+        assert ef_fields["DALTON_CAP_CHANNEL_FEISHU"]["effective_value"] is True
 
         # Discord bot token rejects "Bot " prefix and whitespace
         r_bot_prefix = client.put(
@@ -4668,11 +4667,8 @@ class TestBatch3Step3aDeploymentCredentials:
                 {
                     "DALTON_FEISHU_APP_ID": "cli_rt_9",
                     "DALTON_FEISHU_APP_SECRET": FAKE_FEISHU_SECRET,
-                    "DALTON_FEISHU_ENABLED": "true",
                     "DALTON_DISCORD_BOT_TOKEN": "discord-rt-tok-not-real-0009",
                     "DALTON_DISCORD_APPLICATION_ID": "123456789012345678",
-                    "DALTON_DISCORD_ENABLED": "true",
-                    "DALTON_WEIXIN_ENABLED": "true",
                     "DALTON_DISCORD_STATUS_FEEDBACK_ENABLED": "false",
                     "DALTON_COLLEAGUE_DISPATCH_ENABLED": "false",
                 },
@@ -6484,7 +6480,7 @@ class TestStep4cPrimeOwnerGating:
         assert by_name_off["DALTON_CAP_CHANNEL_DISCORD"]["effective_value"] is False
         assert "DALTON_DISCORD_BOT_TOKEN" not in by_name_off
         assert "DALTON_DISCORD_APPLICATION_ID" not in by_name_off
-        assert "DALTON_DISCORD_ENABLED" not in by_name_off
+        assert "DALTON_DISCORD_STATUS_FEEDBACK_ENABLED" not in by_name_off
         assert setup_env.effective_values(fake_db.rows)["DALTON_DISCORD_BOT_TOKEN"] is None
 
         # Updating a Discord field while capability stays off returns 422 owner_disabled.
