@@ -18,7 +18,7 @@
 - [external-member-permissions.md](./features/external-member-permissions.md)：外部成员权限统一与收敛——多认证模式下的服务端守卫、前端统一调用者身份及权限边界。
 - [external-onboarding.md](./features/external-onboarding.md)：新用户注册引导全链路——邀请兑换、本地账号与 Supabase 引导、Everflow 5 档精选模型评分与核心版工具调用探测、自动任务备用链。
 - [team-model-catalog.md](./features/team-model-catalog.md)：团队模型目录——管理员网页增改、隐藏、退役与回滚模型，价格来源标注与运行快照校验。
-- [antigravity-effort-picker.md](./features/antigravity-effort-picker.md)：Antigravity 系列合并与思考强度——界面按系列折叠、系列默认强度集中配置、定时任务思考强度（`d042`）与 Opus 回填脚本、厂商级额度冷却及周报按系列汇总。
+- [antigravity-effort-picker.md](./features/antigravity-effort-picker.md)：Antigravity 系列合并与思考强度——界面按系列折叠、系列默认强度集中配置、定时任务思考强度（`d042`）、厂商级额度冷却及周报按系列汇总。
 - [settings.md](./features/settings.md)：设置页结构与权限边界——个人设置与团队管理双分组、`minTier` 与能力门控、历史路由重映射及只读/管理员专属卡片说明。
 - [brand.md](./features/brand.md)：品牌规则——双形态默认品牌（`Dalton` / `Everflow`）、运行期公开配置下发、前后端注入与分享失效页适配。
 

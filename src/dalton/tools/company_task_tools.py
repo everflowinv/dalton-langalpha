@@ -29,6 +29,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, ValidationError
 
 from src.dalton.company_identity import is_company_system_user
+from src.dalton.confirm_tokens import verify_confirm_token
 from src.dalton.services import company_agent_writes as writes
 from src.dalton.services.company_task_approval import (
     AUTOMATION_TURN_READ_ONLY_MESSAGE,
@@ -38,7 +39,6 @@ from src.dalton.services.company_task_approval import (
     FORBIDDEN_MESSAGE,
     NEEDS_COMPUTER_MESSAGE,
     OSS_UNSUPPORTED_MESSAGE,
-    _tokens_equal,
     build_company_task_confirmation_snapshot,
     compute_company_task_confirm_token,
     extract_decision_confirm_token,
@@ -565,10 +565,10 @@ def create_company_task_tools() -> list[BaseTool]:
                 or str(snap.get("tool_call_id") or "").strip() != tool_call_id
                 or str(frozen_plan.get("tool_call_id") or "").strip() != tool_call_id
                 or str(frozen_plan.get("caller_user_id") or "").strip() != caller_user_id
-                or not _tokens_equal(
+                or not verify_confirm_token(
                     snap_token, compute_company_task_confirm_token(frozen_plan)
                 )
-                or not _tokens_equal(card_payload.get("confirm_token"), snap_token)
+                or not verify_confirm_token(card_payload.get("confirm_token"), snap_token)
             ):
                 return _error_command(
                     "scope_changed",
@@ -651,8 +651,8 @@ def create_company_task_tools() -> list[BaseTool]:
             recomputed_token = compute_company_task_confirm_token(frozen_plan)
             if (
                 not returned_token
-                or not _tokens_equal(returned_token, snap_token)
-                or not _tokens_equal(returned_token, recomputed_token)
+                or not verify_confirm_token(returned_token, snap_token)
+                or not verify_confirm_token(returned_token, recomputed_token)
             ):
                 return _error_command(
                     "confirm_token_mismatch",

@@ -10,8 +10,6 @@ included) before writing. Channel details come from the channel's card sender.
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import logging
 import uuid
@@ -23,7 +21,11 @@ from langchain_core.tools import BaseTool, tool
 from src.dalton.channel_targets import parse_channel_target
 from src.dalton.channels.card_sender import card_sender_for, card_senders
 from src.dalton.channels.outbound_gate import outbound_refusal
-from src.dalton.confirm_tokens import extract_decision_confirm_token
+from src.dalton.confirm_tokens import (
+    compute_confirm_token,
+    extract_decision_confirm_token,
+    verify_confirm_token,
+)
 from src.dalton.services import report_delivery
 from src.dalton.services.card_push import (
     CheckedCardPush,
@@ -58,20 +60,6 @@ def _reply(payload: dict[str, Any]) -> str:
 
 def _refuse(code: str, error: str, **extra: Any) -> str:
     return _reply({"ok": False, "code": code, "error": error, "delivery_confirmed": False, **extra})
-
-
-def _confirm_token(push_id: str, sender_user_id: str, targets: list[str], content_sha256: str) -> str:
-    encoded = json.dumps(
-        {
-            "push_id": push_id,
-            "sender": sender_user_id,
-            "targets": sorted(targets),
-            "content_sha256": content_sha256,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _preview(checked: CheckedCardPush, card: dict[str, Any]) -> str:
@@ -215,7 +203,17 @@ def create_card_push_tools() -> list[BaseTool]:
         if isinstance(checked, dict):
             return _reply(checked)
         canonical = [t.canonical for t in checked.targets]
-        token = _confirm_token(pid, user_id, canonical, checked.content_sha256)
+        token = compute_confirm_token(
+            None,
+            {
+                "push_id": pid,
+                "sender": user_id,
+                "targets": sorted(canonical),
+                "content_sha256": checked.content_sha256,
+            },
+            scope_key=None,
+            ensure_ascii=True,
+        )
         approved, response = hitl_confirm(
             CARD_PUSH_ACTION_TYPE,
             {
@@ -229,11 +227,7 @@ def create_card_push_tools() -> list[BaseTool]:
         if not approved and not response.get("scope_changed"):
             return _refuse("cancelled", "The user cancelled; nothing was saved or sent.")
         returned = extract_decision_confirm_token(response)
-        if (
-            response.get("scope_changed")
-            or returned is None
-            or not hmac.compare_digest(returned.encode("utf-8"), token.encode("utf-8"))
-        ):
+        if response.get("scope_changed") or not verify_confirm_token(returned, token):
             return _refuse(
                 "scope_changed",
                 "Targets or cards changed before confirmation; nothing was sent. "

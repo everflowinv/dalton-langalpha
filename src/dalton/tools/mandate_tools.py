@@ -14,9 +14,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
 import logging
 from typing import Annotated, Any
 
@@ -27,7 +24,11 @@ from langgraph.types import Command
 
 from src.dalton.access_tiers import classify_owner_tier
 from src.dalton.company_identity import is_company_system_user
-from src.dalton.confirm_tokens import extract_decision_confirm_token
+from src.dalton.confirm_tokens import (
+    compute_confirm_token,
+    extract_decision_confirm_token,
+    verify_confirm_token,
+)
 from src.dalton.deployment_credentials.store import (
     DeploymentSettingConflictError,
     DeploymentSettingEncryptionUnavailableError,
@@ -78,18 +79,6 @@ def _fmt(field: str, value: Any) -> str:
     if field == "anchor_stale_days":
         return f"{int(value)} 天"
     return format_hurdle_pct(value)
-
-
-def _confirm_token(scope_key: str, revision: int, stored: dict[str, Any], shown: dict[str, Any]) -> str:
-    """Bind the answer to what the card showed: the scope, the revision read, the stored
-    override change and the effective values before and after."""
-    encoded = json.dumps(
-        {"scope": scope_key, "revision": revision, "stored": stored, "shown": shown},
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def build_mandate_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
@@ -208,11 +197,13 @@ def build_mandate_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
                 elif released:
                     text += "；将恢复沿用团队值" if tier == "external" else "；将恢复使用默认值"
                 card_args[MANDATE_FIELD_LABELS[k]] = text
-            token = _confirm_token(
+            token = compute_confirm_token(
                 scope_key,
-                saved.revision,
-                {"before": saved.overrides, "after": after},
-                {"before": before_eff, "after": after_eff},
+                {
+                    "revision": saved.revision,
+                    "stored": {"before": saved.overrides, "after": after},
+                    "shown": {"before": before_eff, "after": after_eff},
+                },
             )
             approved, response = hitl_confirm(
                 MANDATE_ACTION_TYPE,
@@ -227,9 +218,7 @@ def build_mandate_tools(*, role: str = "chief_of_staff") -> list[BaseTool]:
             if not approved:
                 return decline_command("用户取消了赔率门槛修改，没有写入。", tool_call_id)
             returned = extract_decision_confirm_token(response)
-            if returned is None or not hmac.compare_digest(
-                returned.encode("utf-8"), token.encode("utf-8")
-            ):
+            if not verify_confirm_token(returned, token):
                 return error_command(
                     _SCOPE_CHANGED_MESSAGE, tool_call_id, ok=False, code="scope_changed"
                 )

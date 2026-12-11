@@ -11,9 +11,6 @@ statement, so a config write landing meanwhile is kept.
 
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
 import logging
 from typing import Annotated, Any, Literal
 
@@ -23,7 +20,11 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.types import Command
 
 from src.dalton.capabilities import CapabilityId, has_capability
-from src.dalton.confirm_tokens import extract_decision_confirm_token
+from src.dalton.confirm_tokens import (
+    compute_confirm_token,
+    extract_decision_confirm_token,
+    verify_confirm_token,
+)
 from src.tools.secretary._commands import (
     InjectedToolCallId,
     decline_command,
@@ -52,15 +53,6 @@ def _http_error_text(exc: HTTPException) -> str:
     if isinstance(detail, dict):
         return str(detail.get("message") or detail.get("detail") or detail)
     return str(detail)
-
-
-def _confirm_token(user_id: str, action: str, scope: str, enabled: bool) -> str:
-    payload = json.dumps(
-        {"action": action, "user_id": user_id, "scope": scope, "enabled": enabled},
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _is_home_ref(workspace_id: str | None) -> bool:
@@ -285,7 +277,12 @@ def create_workspace_switch_tools() -> list[BaseTool]:
             )
 
         summary = f"{state_text}{where}的{setting_label}"
-        token = _confirm_token(user_id, action, scope, enabled)
+        token = compute_confirm_token(
+            action,
+            {"user_id": user_id, "scope": scope, "enabled": enabled},
+            scope_key="action",
+            ensure_ascii=True,
+        )
         approved, response = hitl_confirm(
             WORKSPACE_SETTING_ACTION_TYPE,
             {
@@ -300,7 +297,7 @@ def create_workspace_switch_tools() -> list[BaseTool]:
         if not approved:
             return decline_command(f"用户取消了{summary}，没有修改。", tool_call_id)
         returned = extract_decision_confirm_token(response)
-        if returned is None or not hmac.compare_digest(returned, token):
+        if not verify_confirm_token(returned, token):
             return error_command("确认校验未通过，没有修改。如需继续请重新发起。", tool_call_id)
 
         try:

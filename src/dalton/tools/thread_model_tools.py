@@ -7,9 +7,6 @@ page writes through ``PUT /users/me/preferences``.
 
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
 import logging
 from collections.abc import Sequence
 from typing import Annotated, Any, Literal, Optional
@@ -20,7 +17,11 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from langgraph.prebuilt import InjectedState
 
-from src.dalton.confirm_tokens import extract_decision_confirm_token
+from src.dalton.confirm_tokens import (
+    compute_confirm_token,
+    extract_decision_confirm_token,
+    verify_confirm_token,
+)
 from src.dalton.llm.providers import ProviderDisabledError, ensure_provider_enabled
 from src.dalton.llm.thread_model_dalton import (
     refuse_shared_workspace_thread,
@@ -362,33 +363,6 @@ def _resolve_search_engine(raw: str) -> tuple[str | None, str | None]:
     return None, f"修改失败：搜索引擎 '{raw}' 无效，可选：{options}，或 default（恢复系统默认）。"
 
 
-def _account_confirm_token(
-    user_id: str,
-    tool_call_id: str,
-    model_patch: dict,
-    other_patch: dict,
-    apply_default_to: str | None,
-    before: dict,
-) -> str:
-    """Binds the card: its call, the values it shows before and after, and
-    its answer for existing threads. A value changed elsewhere before the
-    click gives a different token, so the old card writes nothing."""
-    payload = json.dumps(
-        {
-            "action": "set_account_default",
-            "user_id": user_id,
-            "tool_call_id": tool_call_id,
-            "before": before,
-            "model_preference": model_patch,
-            "other_preference": other_patch,
-            "apply_default_to": apply_default_to,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
 async def _set_account_defaults(
     user_id: str,
     *,
@@ -521,8 +495,18 @@ async def _set_account_defaults(
         "model_preference": expected_model,
         "other_preference": {key: other.get(key) for key in other_patch},
     }
-    token = _account_confirm_token(
-        user_id, tool_call_id, model_patch, other_patch, apply_default_to, before
+    token = compute_confirm_token(
+        "set_account_default",
+        {
+            "user_id": user_id,
+            "tool_call_id": tool_call_id,
+            "before": before,
+            "model_preference": model_patch,
+            "other_preference": other_patch,
+            "apply_default_to": apply_default_to,
+        },
+        scope_key="action",
+        ensure_ascii=True,
     )
     approved, response = hitl_confirm(
         ACCOUNT_DEFAULTS_ACTION_TYPE,
@@ -538,7 +522,7 @@ async def _set_account_defaults(
     if not approved:
         return "用户取消了账户默认设置的修改，没有改动。"
     returned = extract_decision_confirm_token(response)
-    if returned is None or not hmac.compare_digest(returned, token):
+    if not verify_confirm_token(returned, token):
         return "确认校验未通过，没有修改。如需继续请重新发起。"
 
     from src.server.app.users import update_preferences
