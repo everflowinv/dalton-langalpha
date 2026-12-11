@@ -54,6 +54,7 @@ from src.dalton.database.user_integrations import (
 )
 from src.dalton.integrations.constants import (
     FEISHU_CALENDAR_SCOPES,
+    PERSONAL_INTEGRATIONS_SETTINGS_PATH,
     get_connector_spec,
 )
 from src.dalton.integrations.feishu_calendar import (
@@ -61,6 +62,7 @@ from src.dalton.integrations.feishu_calendar import (
     FeishuCalendarAPIError,
     FeishuCalendarClientProtocol,
     build_feishu_write_spec,
+    classify_feishu_write_error,
     execute_feishu_calendar_write,
     feishu_event_version_marker,
     feishu_reconcile_window_hints,
@@ -159,7 +161,6 @@ _READ_ACTIONS: frozenset[str] = frozenset(
 _WRITE_ACTIONS: frozenset[str] = frozenset(
     {"create_event", "update_event", "delete_event"}
 )
-_SETTINGS_INTEGRATIONS_PATH = "/settings?tab=integrations#dalton-personal-integrations"
 _MAX_ELICITATION_ROUNDS = 4
 _MAX_AVAILABILITY_PAGES = 20
 
@@ -180,6 +181,7 @@ class _CalendarProviderSpec:
     fetch_event_with_elicitation: Callable[..., Any] | None = None
     execute_elicited_write: Callable[..., Any] | None = None
     execute_direct_write: Callable[..., Any] | None = None
+    classify_write_error: Callable[[Exception], tuple[str, str, dict[str, Any]] | None] | None = None
 
 
 _CALENDAR_PROVIDERS: dict[str, _CalendarProviderSpec] = {
@@ -211,6 +213,7 @@ _CALENDAR_PROVIDERS: dict[str, _CalendarProviderSpec] = {
         fetch_event=fetch_feishu_event,
         list_events_for_reconcile=list_feishu_events_for_reconcile,
         execute_direct_write=execute_feishu_calendar_write,
+        classify_write_error=classify_feishu_write_error,
     ),
 }
 
@@ -270,36 +273,36 @@ def _auth_error_command(
     ):
         return _error_command(
             "needs_reauth",
-            f"你的{pname}当前授权权限不足，请前往「设置 → 集成」（{_SETTINGS_INTEGRATIONS_PATH}）"
+            f"你的{pname}当前授权权限不足，请前往「设置 → 集成」（{PERSONAL_INTEGRATIONS_SETTINGS_PATH}）"
             f"重新授权并勾选所需日历权限后再试。",
             tool_call_id,
             code="missing_required_scopes",
             provider=provider,
-            settings_path=_SETTINGS_INTEGRATIONS_PATH,
+            settings_path=PERSONAL_INTEGRATIONS_SETTINGS_PATH,
         )
     if isinstance(exc, IntegrationNeedsReauthError):
         return _error_command(
             "needs_reauth",
-            f"你的{pname}授权已失效，请前往「设置 → 集成」（{_SETTINGS_INTEGRATIONS_PATH}）重新授权后再试。",
+            f"你的{pname}授权已失效，请前往「设置 → 集成」（{PERSONAL_INTEGRATIONS_SETTINGS_PATH}）重新授权后再试。",
             tool_call_id,
             code=getattr(exc, "code", "needs_reauth"),
             provider=provider,
-            settings_path=_SETTINGS_INTEGRATIONS_PATH,
+            settings_path=PERSONAL_INTEGRATIONS_SETTINGS_PATH,
         )
     if isinstance(exc, IntegrationNotConnectedError):
         return _error_command(
             "not_connected",
-            f"你尚未连接{pname}，请前往「设置 → 集成」（{_SETTINGS_INTEGRATIONS_PATH}）完成连接。",
+            f"你尚未连接{pname}，请前往「设置 → 集成」（{PERSONAL_INTEGRATIONS_SETTINGS_PATH}）完成连接。",
             tool_call_id,
             provider=provider,
-            settings_path=_SETTINGS_INTEGRATIONS_PATH,
+            settings_path=PERSONAL_INTEGRATIONS_SETTINGS_PATH,
         )
     return _error_command(
         "calendar_auth_failed",
         str(exc),
         tool_call_id,
         provider=provider,
-        settings_path=_SETTINGS_INTEGRATIONS_PATH,
+        settings_path=PERSONAL_INTEGRATIONS_SETTINGS_PATH,
     )
 
 
@@ -1237,9 +1240,9 @@ def _write_scope_missing_reason(provider: str) -> tuple[str, str, dict[str, Any]
     pname = _provider_display_name(provider)
     return (
         "calendar_write_scope_missing",
-        f"你的{pname}目前是只读连接。请到「设置 → 外部集成」（{_SETTINGS_INTEGRATIONS_PATH}）"
+        f"你的{pname}目前是只读连接。请到「设置 → 外部集成」（{PERSONAL_INTEGRATIONS_SETTINGS_PATH}）"
         f"点击「允许新建 / 修改 / 删除日程」完成授权。",
-        {"provider": provider, "settings_path": _SETTINGS_INTEGRATIONS_PATH},
+        {"provider": provider, "settings_path": PERSONAL_INTEGRATIONS_SETTINGS_PATH},
     )
 
 
@@ -1326,6 +1329,7 @@ def create_calendar_tools(
           - `"delete_event"`：按 `event_id` 删除日程，只能删除用户本人是组织者的日程。
           - 返回 `error="write_result_unconfirmed"` 时，写入请求已发出但结果不明：转告用户先去日历核对是否已生效，不要自动重试或重复提交。
           - 返回 `error="calendar_write_scope_missing"` 时，说明这个连接目前是只读连接：把返回的 `message` 和设置页链接直接转告用户，用户在设置页点击「允许新建 / 修改 / 删除日程」完成授权后再说一次即可。
+          - 返回 `error="calendar_write_app_permission_missing"` 或 `retryable=false` 时，按用户语言把返回的 `message` / `message_en` 直接转告用户，不要重试。
         """
         act = str(action or "").strip().lower()
         if act not in _READ_ACTIONS and act not in _WRITE_ACTIONS:
@@ -1435,9 +1439,9 @@ def create_calendar_tools(
                     names = "、".join(_provider_display_name(p) for p in sorted(reauth_rows))
                     return _error_command(
                         "needs_reauth",
-                        f"你的{names}授权需要重新连接，请前往「设置 → 集成」（{_SETTINGS_INTEGRATIONS_PATH}）完成重新授权后再试。",
+                        f"你的{names}授权需要重新连接，请前往「设置 → 集成」（{PERSONAL_INTEGRATIONS_SETTINGS_PATH}）完成重新授权后再试。",
                         tool_call_id,
-                        settings_path=_SETTINGS_INTEGRATIONS_PATH,
+                        settings_path=PERSONAL_INTEGRATIONS_SETTINGS_PATH,
                         providers=sorted(reauth_rows),
                     )
                 not_ready_cmd = _provider_not_ready_command(enabled_providers, tool_call_id)
@@ -1452,9 +1456,9 @@ def create_calendar_tools(
                 avail_names = "或".join(_provider_display_name(p) for p in ready_providers)
                 return _error_command(
                     "not_connected",
-                    f"你尚未连接个人日历。前往「设置 → 集成」（{_SETTINGS_INTEGRATIONS_PATH}）连接{avail_names}后，即可在私密对话中查看日程和空闲时间。",
+                    f"你尚未连接个人日历。前往「设置 → 集成」（{PERSONAL_INTEGRATIONS_SETTINGS_PATH}）连接{avail_names}后，即可在私密对话中查看日程和空闲时间。",
                     tool_call_id,
-                    settings_path=_SETTINGS_INTEGRATIONS_PATH,
+                    settings_path=PERSONAL_INTEGRATIONS_SETTINGS_PATH,
                     available_providers=ready_providers,
                 )
             if len(connected_rows) == 1:
@@ -1479,9 +1483,9 @@ def create_calendar_tools(
                 if req_provider in reauth_rows:
                     return _error_command(
                         "needs_reauth",
-                        f"你的{_provider_display_name(req_provider)}授权需要重新连接，请前往「设置 → 集成」（{_SETTINGS_INTEGRATIONS_PATH}）完成重新授权后再试。",
+                        f"你的{_provider_display_name(req_provider)}授权需要重新连接，请前往「设置 → 集成」（{PERSONAL_INTEGRATIONS_SETTINGS_PATH}）完成重新授权后再试。",
                         tool_call_id,
-                        settings_path=_SETTINGS_INTEGRATIONS_PATH,
+                        settings_path=PERSONAL_INTEGRATIONS_SETTINGS_PATH,
                         provider=req_provider,
                     )
                 not_ready_cmd = _provider_not_ready_command([req_provider], tool_call_id)
@@ -1489,9 +1493,9 @@ def create_calendar_tools(
                     return not_ready_cmd
                 return _error_command(
                     "not_connected",
-                    f"你尚未连接{_provider_display_name(req_provider)}。前往「设置 → 集成」（{_SETTINGS_INTEGRATIONS_PATH}）完成连接后即可使用。",
+                    f"你尚未连接{_provider_display_name(req_provider)}。前往「设置 → 集成」（{PERSONAL_INTEGRATIONS_SETTINGS_PATH}）完成连接后即可使用。",
                     tool_call_id,
-                    settings_path=_SETTINGS_INTEGRATIONS_PATH,
+                    settings_path=PERSONAL_INTEGRATIONS_SETTINGS_PATH,
                     provider=req_provider,
                 )
             target_providers = [req_provider]
@@ -1662,7 +1666,7 @@ def create_calendar_tools(
                     incomplete_providers[rp] = "needs_reauth"
                     errors_by_provider[rp] = (
                         f"{_provider_display_name(rp)}授权需要重新连接，请前往「设置 → 集成」"
-                        f"（{_SETTINGS_INTEGRATIONS_PATH}）完成重新授权。"
+                        f"（{PERSONAL_INTEGRATIONS_SETTINGS_PATH}）完成重新授权。"
                     )
 
             for p in target_providers:
@@ -1840,7 +1844,7 @@ def create_calendar_tools(
                             _provider_display_name(rp) for rp in reauth_gap_providers
                         )
                         availability["reauth_providers"] = reauth_gap_providers
-                        availability["settings_path"] = _SETTINGS_INTEGRATIONS_PATH
+                        availability["settings_path"] = PERSONAL_INTEGRATIONS_SETTINGS_PATH
                         availability["unknown_reason"] = (
                             f"{reauth_names}需要重新授权（请前往「设置 → 集成」完成重新授权），"
                             f"空闲时段覆盖不完整，无法确认空闲。"
@@ -3091,8 +3095,8 @@ async def _execute_confirmed_calendar_write(
             return (
                 "not_connected",
                 f"你的{_provider_display_name(p)}连接已断开或正在重新授权，本次未写入。"
-                f"请到「设置 → 外部集成」（{_SETTINGS_INTEGRATIONS_PATH}）重新连接后再说一次。",
-                {"provider": p, "settings_path": _SETTINGS_INTEGRATIONS_PATH},
+                f"请到「设置 → 外部集成」（{PERSONAL_INTEGRATIONS_SETTINGS_PATH}）重新连接后再说一次。",
+                {"provider": p, "settings_path": PERSONAL_INTEGRATIONS_SETTINGS_PATH},
             )
         if (
             current.auth_epoch != expected_auth_epoch
@@ -3130,10 +3134,10 @@ async def _execute_confirmed_calendar_write(
             return _error_command(
                 "not_connected",
                 f"你的{_provider_display_name(p)}连接或本次确认已失效，本次未写入。"
-                f"请到「设置 → 外部集成」（{_SETTINGS_INTEGRATIONS_PATH}）检查连接状态后再说一次。",
+                f"请到「设置 → 外部集成」（{PERSONAL_INTEGRATIONS_SETTINGS_PATH}）检查连接状态后再说一次。",
                 tool_call_id,
                 provider=p,
-                settings_path=_SETTINGS_INTEGRATIONS_PATH,
+                settings_path=PERSONAL_INTEGRATIONS_SETTINGS_PATH,
             )
         return None
 
@@ -3391,6 +3395,17 @@ async def _execute_confirmed_calendar_write(
     except GraphInterrupt:
         raise
     except (GoogleCalendarAPIError, FeishuCalendarAPIError) as exc:
+        classified = (
+            prov_spec.classify_write_error(exc)
+            if prov_spec.classify_write_error is not None
+            else None
+        )
+        if classified is not None:
+            err_code, err_msg, err_extra = classified
+            await db.mark_action_approval_status(
+                approval_id, "failed", caller_user_id=caller_user_id
+            )
+            return _error_command(err_code, err_msg, tool_call_id, **err_extra)
         # Definite 4xx client error proves upstream did not apply; network/5xx keeps send_ambiguous!
         status_code = getattr(exc, "status_code", None)
         if isinstance(status_code, int) and 400 <= status_code < 500:

@@ -1868,4 +1868,34 @@ describe('PersonalIntegrationsCard', () => {
       expect(document.body.textContent).not.toContain(writeDesc);
     }
   });
+  it('shows a clear non-retry banner when Feishu app write permissions are not enabled yet', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      '/settings?tab=integrations&integration_status=error&provider=feishu&service=calendar&error_code=calendar_write_app_permission_missing',
+    );
+    h.apiGet.mockResolvedValue({
+      data: {
+        connectors: [makeConnector('feishu', 'calendar')],
+        connections: [
+          makeConnection('feishu', 'calendar', {
+            granted_scopes: [
+              'offline_access',
+              'calendar:calendar:readonly',
+              'calendar:calendar.event:read',
+            ],
+            has_calendar_write_scope: false,
+          }),
+        ],
+        active_purges: [],
+        has_personal_integrations: true,
+      },
+    });
+
+    renderCard();
+
+    expect(
+      await screen.findByText(/Feishu app does not have calendar write permissions.*Do not retry/i),
+    ).toBeInTheDocument();
+  });
 });

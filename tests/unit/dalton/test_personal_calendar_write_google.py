@@ -310,8 +310,8 @@ async def test_read_only_connection_gets_settings_link_without_card(
     res = await h.call("create_event", **_CREATE_ARGS)
 
     assert res["error"] == "calendar_write_scope_missing"
-    assert res["settings_path"] == cal_tools_mod._SETTINGS_INTEGRATIONS_PATH
-    assert cal_tools_mod._SETTINGS_INTEGRATIONS_PATH in res["message"]
+    assert res["settings_path"] == cal_tools_mod.PERSONAL_INTEGRATIONS_SETTINGS_PATH
+    assert cal_tools_mod.PERSONAL_INTEGRATIONS_SETTINGS_PATH in res["message"]
     assert "只读连接" in res["message"]
     h.hitl.assert_not_called()
     h.create_approval.assert_not_awaited()

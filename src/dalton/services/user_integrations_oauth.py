@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -83,6 +83,7 @@ from src.dalton.integrations.constants import (
     parse_oauth_scope_tokens,
     scope_satisfied,
 )
+from src.dalton.integrations.feishu_calendar import classify_feishu_calendar_oauth_error
 from src.dalton.integrations.oauth_clients import (
     FEISHU_AUTHORIZE_URL,
     GOOGLE_AUTHORIZE_URL,
@@ -2191,6 +2192,33 @@ async def _claim_feishu_oauth_state_coordinated(
             return consumed, False
 
 
+# Provider-specific OAuth callback/exchange error classifiers (keyed by provider).
+_OAUTH_CALLBACK_ERROR_CLASSIFIERS: Mapping[str, Callable[..., tuple[str, str] | None]] = {
+    "feishu": classify_feishu_calendar_oauth_error,
+}
+
+
+def _classify_oauth_callback_error(
+    *,
+    provider: str,
+    service: str,
+    calendar_write_requested: bool,
+    stage: str,
+    error_code: str | None = None,
+    upstream_error: Exception | None = None,
+) -> tuple[str, str] | None:
+    classifier = _OAUTH_CALLBACK_ERROR_CLASSIFIERS.get(provider)
+    if classifier is None:
+        return None
+    return classifier(
+        service=service,
+        calendar_write_requested=calendar_write_requested,
+        stage=stage,
+        error_code=error_code,
+        upstream_error=upstream_error,
+    )
+
+
 async def handle_oauth_callback(
     *,
     provider: str,
@@ -2295,6 +2323,23 @@ async def handle_oauth_callback(
             safe_err = "".join(
                 ch for ch in str(error).strip().lower()[:64] if ch.isalnum() or ch in ("_", "-")
             ) or "oauth_denied"
+            classified = _classify_oauth_callback_error(
+                provider=state_row.provider,
+                service=state_row.service,
+                calendar_write_requested=state_row.calendar_write_requested,
+                stage="callback",
+                error_code=safe_err,
+            )
+            if classified is not None:
+                err_code, err_msg = classified
+                return OAuthCallbackResult(
+                    status="error",
+                    provider=state_row.provider,
+                    service=state_row.service,
+                    return_to=safe_return_to,
+                    error_code=err_code,
+                    error_message=err_msg,
+                )
             return OAuthCallbackResult(
                 status="error",
                 provider=state_row.provider,
@@ -2373,6 +2418,7 @@ async def handle_oauth_callback(
         # bounded by a total timeout strictly less than the exchange protection lease.
         provider_union_id: str | None = None
         provider_email: str | None = None
+        exchange_stage = "exchange_code"
         try:
             async with asyncio.timeout(max(0.05, float(exchange_timeout_seconds))):
                 if norm_provider == "google":
@@ -2417,6 +2463,7 @@ async def handle_oauth_callback(
                         code_verifier=state_row.code_verifier or "",
                     )
                     assert_no_advisory_lock_held("feishu.get_user_info")
+                    exchange_stage = "get_user_info"
                     user_info = await f_client.get_user_info(
                         access_token=token_resp.access_token
                     )
@@ -2458,6 +2505,24 @@ async def handle_oauth_callback(
         except OAuthUpstreamError as exc:
             # Exchange itself failed -> no newly minted Google token to revoke
             exchanged_google_token = None
+            classified = _classify_oauth_callback_error(
+                provider=norm_provider,
+                service=state_row.service,
+                calendar_write_requested=state_row.calendar_write_requested,
+                stage=exchange_stage,
+                error_code=exc.error_code,
+                upstream_error=exc,
+            )
+            if classified is not None:
+                err_code, err_msg = classified
+                return OAuthCallbackResult(
+                    status="error",
+                    provider=norm_provider,
+                    service=state_row.service,
+                    return_to=safe_return_to,
+                    error_code=err_code,
+                    error_message=err_msg,
+                )
             return OAuthCallbackResult(
                 status="error",
                 provider=norm_provider,

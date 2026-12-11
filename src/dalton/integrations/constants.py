@@ -225,6 +225,9 @@ PENDING_CONFIRMATION_TTL_SECONDS = 300  # 5 minutes
 HEALTH_SWEEP_INTERVAL_SECONDS = 12 * 3600  # 12 hours
 
 DEFAULT_INTEGRATIONS_RETURN_TO = "/settings?tab=integrations"
+PERSONAL_INTEGRATIONS_SETTINGS_PATH = (
+    f"{DEFAULT_INTEGRATIONS_RETURN_TO}#dalton-personal-integrations"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,6 +386,7 @@ __all__ = [
     "OAUTH_STATE_TTL_SECONDS",
     "PENDING_CONFIRMATION_TTL_SECONDS",
     "PERSONAL_INTEGRATION_CONNECTOR_SPECS",
+    "PERSONAL_INTEGRATIONS_SETTINGS_PATH",
     "PersonalIntegrationConnectorSpec",
     "SCOPE_EQUIVALENTS",
     "build_feishu_integration_events_url",

@@ -393,8 +393,8 @@ async def test_read_only_connection_gets_settings_link_without_card(
 
     assert res["error"] == "calendar_write_scope_missing"
     assert res["provider"] == "feishu"
-    assert res["settings_path"] == cal_tools_mod._SETTINGS_INTEGRATIONS_PATH
-    assert cal_tools_mod._SETTINGS_INTEGRATIONS_PATH in res["message"]
+    assert res["settings_path"] == cal_tools_mod.PERSONAL_INTEGRATIONS_SETTINGS_PATH
+    assert cal_tools_mod.PERSONAL_INTEGRATIONS_SETTINGS_PATH in res["message"]
     assert "飞书日历" in res["message"]
     assert "只读连接" in res["message"]
     h.hitl.assert_not_called()
@@ -1083,7 +1083,7 @@ async def test_refreshed_token_missing_write_scope_returns_scope_missing_before_
     res = await h.call("create_event", **_CREATE_ARGS)
 
     assert res["error"] == "calendar_write_scope_missing"
-    assert res["settings_path"] == cal_tools_mod._SETTINGS_INTEGRATIONS_PATH
+    assert res["settings_path"] == cal_tools_mod.PERSONAL_INTEGRATIONS_SETTINGS_PATH
     assert "飞书日历" in res["message"]
     h.hitl.assert_not_called()
     h.create_approval.assert_not_awaited()
@@ -1100,7 +1100,7 @@ async def test_refreshed_token_raising_missing_scopes_returns_scope_missing_befo
     res = await h.call("create_event", **_CREATE_ARGS)
 
     assert res["error"] == "calendar_write_scope_missing"
-    assert res["settings_path"] == cal_tools_mod._SETTINGS_INTEGRATIONS_PATH
+    assert res["settings_path"] == cal_tools_mod.PERSONAL_INTEGRATIONS_SETTINGS_PATH
     assert "飞书日历" in res["message"]
     h.hitl.assert_not_called()
     assert h.write_calls() == []
@@ -1294,3 +1294,155 @@ async def test_reconcile_create_prefers_stored_created_event_id_over_list_search
     assert res["event"]["event_id"] == "f-known-88"
     f_cli.get_event.assert_awaited_once()
     f_cli.list_events_page.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_feishu_app_write_permission_missing_create_returns_bilingual_prompt_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = _Harness(monkeypatch, conn=_conn())
+    h.decide("approve")
+    h.f_cli.create_event.side_effect = FeishuCalendarAPIError(
+        "Access denied. One of the following scopes is required: [calendar:calendar.event:create]",
+        status_code=403,
+        code=99991672,
+    )
+
+    res = await h.call("create_event", **_CREATE_ARGS)
+
+    assert res["ok"] is False
+    assert res["error"] == "calendar_write_app_permission_missing"
+    assert res["retryable"] is False
+    assert res["provider"] == "feishu"
+    assert res["feishu_code"] == 99991672
+    assert res["required_scopes"] == list(FEISHU_CALENDAR_WRITE_SCOPES)
+    assert "飞书应用尚未开通或发布日历写入权限" in res["message"]
+    assert "管理员" in res["message"]
+    assert "请勿重试" in res["message"]
+    assert "Feishu app does not have calendar write permissions" in res["message_en"]
+    assert "Do not retry" in res["message_en"]
+    # Called strictly once: no automatic retry, and approval marked failed (not left ambiguous).
+    assert h.f_cli.create_event.await_count == 1
+    assert any(status == "failed" for _, status in h.statuses)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "status_code"),
+    [
+        ("update_event", 400),
+        ("delete_event", 200),
+    ],
+)
+async def test_feishu_app_write_permission_missing_update_and_delete_mark_failed_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    status_code: int,
+) -> None:
+    h = _Harness(monkeypatch, conn=_conn())
+    h.decide("approve")
+    err = FeishuCalendarAPIError(
+        "Access denied. One of the following scopes is required",
+        status_code=status_code,
+        code=99991672,
+    )
+    h.f_cli.get_event.return_value = _existing_event(organizer={"open_id": "ou_alice_1"})
+    if action == "update_event":
+        h.f_cli.update_event.side_effect = err
+        res = await h.call("update_event", event_id="f-ev-1", summary="Updated Title")
+        assert h.f_cli.update_event.await_count == 1
+    else:
+        h.f_cli.delete_event.side_effect = err
+        res = await h.call("delete_event", event_id="f-ev-1")
+        assert h.f_cli.delete_event.await_count == 1
+
+    assert res["ok"] is False
+    assert res["error"] == "calendar_write_app_permission_missing"
+    assert res["retryable"] is False
+    assert res["message"] and res["message_en"]
+    assert any(status == "failed" for _, status in h.statuses)
+
+
+@pytest.mark.asyncio
+async def test_feishu_user_scope_missing_99991679_guides_user_to_reauthorize_not_admin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = _Harness(monkeypatch, conn=_conn())
+    h.decide("approve")
+    h.f_cli.get_event.return_value = _existing_event(organizer={"open_id": "ou_alice_1"})
+    h.f_cli.update_event.side_effect = FeishuCalendarAPIError(
+        "Unauthorized. User has not authorized required scope",
+        status_code=403,
+        code=99991679,
+    )
+
+    res = await h.call("update_event", event_id="f-ev-1", summary="Updated Title")
+
+    assert res["ok"] is False
+    assert res["error"] == "calendar_write_scope_missing"
+    assert res["retryable"] is False
+    assert res["feishu_code"] == 99991679
+    assert res["settings_path"] == "/settings?tab=integrations#dalton-personal-integrations"
+    assert "设置" in res["message"]
+    assert "管理员" not in res["message"]
+    assert "Settings" in res["message_en"]
+    assert "administrator" not in res["message_en"].lower()
+    assert h.f_cli.update_event.await_count == 1
+    assert any(status == "failed" for _, status in h.statuses)
+
+
+@pytest.mark.asyncio
+async def test_feishu_bare_http_403_without_business_code_gives_generic_rejection_not_missing_permission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = _Harness(monkeypatch, conn=_conn())
+    h.decide("approve")
+    h.f_cli.create_event.side_effect = FeishuCalendarAPIError(
+        "Feishu Calendar API returned non-JSON HTTP 403.",
+        status_code=403,
+        code=None,
+    )
+
+    res = await h.call("create_event", **_CREATE_ARGS)
+
+    assert res["ok"] is False
+    assert res["error"] == "calendar_write_rejected"
+    assert res["retryable"] is False
+    assert "飞书拒绝了这次日程操作" in res["message"]
+    assert "权限" not in res["message"]
+    assert "Feishu rejected this calendar operation" in res["message_en"]
+    assert "permission" not in res["message_en"].lower()
+    assert h.f_cli.create_event.await_count == 1
+    assert any(status == "failed" for _, status in h.statuses)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "feishu_code"),
+    [
+        (401, 99991671),
+        (403, 99991677),
+        (403, 191004),
+        (401, 99991663),
+        (403, 99991668),
+        (400, 191002),
+    ],
+)
+async def test_feishu_token_and_resource_errors_are_not_classified_as_missing_permission(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    feishu_code: int,
+) -> None:
+    h = _Harness(monkeypatch, conn=_conn())
+    h.decide("approve")
+    h.f_cli.create_event.side_effect = FeishuCalendarAPIError(
+        "upstream client error",
+        status_code=status_code,
+        code=feishu_code,
+    )
+
+    res = await h.call("create_event", **_CREATE_ARGS)
+
+    assert res["ok"] is False
+    assert res["error"] == "calendar_write_failed"
+    assert h.f_cli.create_event.await_count == 1

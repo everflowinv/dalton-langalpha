@@ -38,9 +38,9 @@ const routeChunks = {
     'drive', 'filePanel', 'mcp', 'pageViewer', 'toolArtifact',
   ]),
   plugins: pluginsChunk,
-  // DALTON-HOOK(i18n): Settings reaches McpPrimitives ('mcp') in Dalton chunk graph
+  // DALTON-HOOK(i18n): Settings reaches McpPrimitives ('mcp') and Dalton-owned integrations copy ('daltonIntegrations') in Dalton chunk graph
   settings: withCopy(() => import('../../pages/Settings/Settings'), [
-    'filePanel', 'mcp', 'pageViewer', 'settings', 'setup', ...__PACK_COPY_SETTINGS__,
+    'daltonIntegrations', 'filePanel', 'mcp', 'pageViewer', 'settings', 'setup', ...__PACK_COPY_SETTINGS__,
   ]),
   // Alias so preloading /connectors (the legacy path) warms the right chunk.
   connectors: pluginsChunk,

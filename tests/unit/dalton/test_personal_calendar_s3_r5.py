@@ -232,7 +232,7 @@ async def test_r5_feishu_readonly_write_actions_refused_without_tokens_or_upstre
     assert payload["ok"] is False
     assert payload["error"] == "calendar_write_scope_missing"
     assert "飞书日历" in payload["message"]
-    assert payload["settings_path"] == cal_tools_mod._SETTINGS_INTEGRATIONS_PATH
+    assert payload["settings_path"] == cal_tools_mod.PERSONAL_INTEGRATIONS_SETTINGS_PATH
 
     assert token_fn.call_count == 0
     assert g_cli.call_mcp_tool.call_count == 0

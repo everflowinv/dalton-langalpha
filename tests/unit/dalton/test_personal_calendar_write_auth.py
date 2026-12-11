@@ -29,6 +29,8 @@ from src.dalton.database.user_integrations import (
     OAuthStateRow,
 )
 from src.dalton.deployment_credentials.catalog import (
+    FEISHU_APP_ID_KEY,
+    FEISHU_APP_SECRET_KEY,
     GOOGLE_OAUTH_CLIENT_ID_KEY,
     GOOGLE_OAUTH_CLIENT_SECRET_KEY,
 )
@@ -45,9 +47,11 @@ from src.dalton.integrations.constants import (
     GOOGLE_SCOPE_CALENDAR_EVENTS,
 )
 from src.dalton.integrations.oauth_clients import (
+    FeishuOAuthClientProtocol,
     GoogleIdTokenClaims,
     GoogleOAuthClient,
     OAuthTokenResponse,
+    OAuthUpstreamError,
 )
 from src.dalton.services import user_integrations_oauth as oauth_mod
 from src.dalton.services.integration_revoke import RemoteRevoker
@@ -686,3 +690,158 @@ async def test_same_account_reauth_keeps_personal_write_without_enabling_tracker
     )
     assert confirmed["calendar_write_authorized"] is True
     assert confirmed["tracker_calendar_write_authorized"] is False
+
+
+def _setup_feishu_callback_env(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    calendar_write_requested: bool = True,
+) -> tuple[OAuthStateRow, Any]:
+    set_active_snapshot(
+        build_snapshot(
+            revision=1,
+            rows={
+                FEISHU_APP_ID_KEY: FEISHU_APP_ID,
+                FEISHU_APP_SECRET_KEY: "f-secret",
+            },
+        )
+    )
+    monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "unit-test-encryption-key-0123456789")
+    now = datetime.now(UTC)
+    state = OAuthStateRow(
+        state_hash="f" * 64,
+        user_id="user-1",
+        auth_mode="local",
+        session_id="sess-1",
+        user_email="alice@example.com",
+        provider="feishu",
+        service="calendar",
+        oauth_client_id=FEISHU_APP_ID,
+        intent="reauth",
+        requested_scopes=FEISHU_RW if calendar_write_requested else FEISHU_RO,
+        redirect_uri="https://dalton.example.com/api/v1/dalton/integrations/feishu/callback",
+        return_to="/settings?tab=integrations",
+        expires_at=now + timedelta(minutes=5),
+        created_at=now,
+        code_verifier="verifier",
+        browser_binding_hash=oauth_mod._sha256_hex("cookie-tok"),
+        calendar_write_requested=calendar_write_requested,
+    )
+    monkeypatch.setattr(
+        oauth_mod,
+        "_claim_feishu_oauth_state_coordinated",
+        create_autospec(
+            oauth_mod._claim_feishu_oauth_state_coordinated, return_value=(state, False)
+        ),
+    )
+    monkeypatch.setattr(
+        oauth_mod,
+        "_verify_original_session_for_callback",
+        create_autospec(oauth_mod._verify_original_session_for_callback, return_value=None),
+    )
+    monkeypatch.setattr(
+        oauth_mod.db,
+        "has_running_local_purge_for_service",
+        create_autospec(db_mod.has_running_local_purge_for_service, return_value=False),
+    )
+    monkeypatch.setattr(
+        oauth_mod.db,
+        "delete_oauth_state",
+        create_autospec(db_mod.delete_oauth_state, return_value=None),
+    )
+    f_client = create_autospec(FeishuOAuthClientProtocol, instance=True)
+    return state, f_client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cb_error", "exchange_exc"),
+    [
+        ("invalid_scope", None),
+        ("99991672", None),
+        ("feishu_99991672", None),
+        (
+            None,
+            OAuthUpstreamError(
+                provider="feishu",
+                kind="client_error",
+                error_code="feishu_99991672",
+                status_code=403,
+                feishu_code=99991672,
+            ),
+        ),
+    ],
+)
+async def test_feishu_oauth_callback_maps_missing_app_write_permission(
+    monkeypatch: pytest.MonkeyPatch,
+    cb_error: str | None,
+    exchange_exc: OAuthUpstreamError | None,
+) -> None:
+    _, f_client = _setup_feishu_callback_env(monkeypatch, calendar_write_requested=True)
+    if exchange_exc is not None:
+        f_client.exchange_code.side_effect = exchange_exc
+
+    res = await oauth_mod.handle_oauth_callback(
+        provider="feishu",
+        code=None if cb_error else "code-f",
+        state="raw-state",
+        error=cb_error,
+        browser_binding_token="cookie-tok",
+        feishu_client=f_client,
+    )
+
+    assert res.status == "error"
+    assert res.error_code == "calendar_write_app_permission_missing"
+    assert "飞书应用尚未开通或发布日历写入权限" in (res.error_message or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cb_error", ["no_permission", "scope_not_authorized", "99991679", "99991671"])
+async def test_feishu_oauth_callback_keeps_user_denial_and_other_codes_generic(
+    monkeypatch: pytest.MonkeyPatch,
+    cb_error: str,
+) -> None:
+    _, f_client = _setup_feishu_callback_env(monkeypatch, calendar_write_requested=True)
+
+    res = await oauth_mod.handle_oauth_callback(
+        provider="feishu",
+        code=None,
+        state="raw-state",
+        error=cb_error,
+        browser_binding_token="cookie-tok",
+        feishu_client=f_client,
+    )
+
+    assert res.status == "error"
+    assert res.error_code == cb_error
+
+
+@pytest.mark.asyncio
+async def test_feishu_oauth_get_user_info_99991672_is_not_blamed_on_calendar_write_permissions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, f_client = _setup_feishu_callback_env(monkeypatch, calendar_write_requested=True)
+    f_client.exchange_code.return_value = OAuthTokenResponse(
+        access_token="at-feishu",
+        refresh_token="rt-feishu",
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        scope=FEISHU_RW,
+    )
+    f_client.get_user_info.side_effect = OAuthUpstreamError(
+        provider="feishu",
+        kind="client_error",
+        error_code="feishu_99991672",
+        status_code=403,
+        feishu_code=99991672,
+    )
+
+    res = await oauth_mod.handle_oauth_callback(
+        provider="feishu",
+        code="code-f",
+        state="raw-state",
+        browser_binding_token="cookie-tok",
+        feishu_client=f_client,
+    )
+
+    assert res.status == "error"
+    assert res.error_code == "feishu_99991672"
