@@ -4,4 +4,3 @@ profile: everflow
 skills:
   dalton-transcript-polish:
     requires_capabilities: [researchdata_bridge]
-    visible_with_env: DALTON_TRANSCRIPTION_ENABLED

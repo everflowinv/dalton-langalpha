@@ -835,6 +835,7 @@
       "cancelSwitchDraft": "Revert draft",
       "errOwnerDisabled": "Enable the owning capability switch or verify the model provider is active before saving this setting.",
       "errTranscriptionPrereqMissing": "Configure transcription object storage and DALTON_TRANSCRIPTION_TOKEN in server .env before enabling audio transcription.",
+      "errTranscriptionTicketSecretMissing": "Configure a DALTON_TRANSCRIPTION_TICKET_SECRET of at least 32 bytes in server .env before enabling audio transcription in local auth mode.",
       "errInvalidEmbeddingProvider": "Choose a supported embedding provider (openai or gemini).",
       "errInvalidEmbeddingTaskType": "Invalid embedding task_type value. Verify the value and retry.",
       "errInvalidEmbeddingConfig": "Invalid embedding configuration combination. Verify provider, model, and dimensions.",

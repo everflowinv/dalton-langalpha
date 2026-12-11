@@ -12,14 +12,13 @@ import time. Fields this module reads besides ``description``:
 - ``feature``: feature flag key (as upstream ``market-watch``).
 - ``hidden``: activated programmatically only, out of listings.
 - ``supersedes_upstream``: upstream skills this one replaces; they stay hidden.
-- ``visible_with_capabilities`` / ``visible_with_env``: the skill is hidden
-  unless one of these capabilities is on or this env switch is set to an on
-  value.
+- ``visible_with_capabilities``: the skill is hidden unless one of these
+  capabilities is on.
 A deployment plugin may change a skill for one profile with a
 ``plugins/<plugin>/skill_overrides.yaml`` file (``profile: <profile>`` plus
 ``skills: {<skill>: {...}}``), applied while ``src.dalton.profile`` resolves to
-that profile. Its fields are ``requires_capabilities``,
-``visible_with_capabilities`` and ``visible_with_env``; an override's
+that profile. Its fields are ``requires_capabilities`` and
+``visible_with_capabilities``; an override's
 ``requires_capabilities`` applies only when the skill's own
 ``requires_capabilities`` is non-empty. A release package that strips the
 plugin strips its overrides.
@@ -29,7 +28,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from functools import partial
-import os
 import re
 from pathlib import Path
 from types import MappingProxyType
@@ -139,9 +137,6 @@ def read_skill_description(name: str, *, skills_dir: Path = DALTON_SKILLS_DIR) -
         raise ValueError(f"Missing or empty 'description' in {skill_md}")
     return desc.strip()
 
-
-
-_SWITCH_ON_VALUES = ("1", "true", "yes", "on")
 
 
 def _str_tuple(raw: object) -> tuple[str, ...]:
@@ -264,17 +259,14 @@ def is_dalton_skill_enabled(
 
 def _resolve_hidden(name: str, meta: Mapping, default_hidden: bool) -> bool:
     declared = _for_profile(name, meta)
-    env_name = declared.get("visible_with_env")
     caps = _capabilities(declared.get("visible_with_capabilities"))
-    if not env_name and not caps:
+    if not caps:
         return default_hidden
-    if env_name and os.getenv(str(env_name), "").strip().lower() in _SWITCH_ON_VALUES:
-        return False
     return not any(has_capability(cap) for cap in caps)
 
 
 def is_dalton_skill_hidden(name: str, default_hidden: bool = False) -> bool:
-    """Resolve the dynamic ``hidden`` flag from ``visible_with_*`` declarations."""
+    """Resolve the dynamic ``hidden`` flag from ``visible_with_capabilities`` declarations."""
     return _resolve_hidden(name, _DECLARED.get(name) or {}, default_hidden)
 
 

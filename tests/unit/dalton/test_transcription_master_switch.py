@@ -3,10 +3,9 @@
 Default-off contract: with the switch off the `prepare_transcription` tool is
 not registered for either role, the `dalton-transcript-polish` skill is hidden,
 background reconciliation refuses to run, and `/api/v1/dalton/transcriptions*`
-answers 404 as if the feature did not exist. The tool additionally requires
-the transcription store (`DALTON_ASR_STORAGE_*`); the global `STORAGE_*` store
-stays out of the decision, and the skill's `hidden` flag looks at the env
-switch only.
+answers 404 as if the feature did not exist. The capability additionally
+requires the transcription store (`DALTON_ASR_STORAGE_*`); the global
+`STORAGE_*` store stays out of the decision.
 """
 
 from __future__ import annotations
@@ -180,7 +179,7 @@ def test_switch_on_storage_on_tool_registered(
 
 
 # ---------------------------------------------------------------------------
-# 3. Skill visibility (`build_dalton_skill_definitions`) — env switch only
+# 3. Skill visibility (`build_dalton_skill_definitions`) — transcription capability
 # ---------------------------------------------------------------------------
 
 
@@ -193,13 +192,27 @@ def test_switch_off_transcript_polish_skill_hidden(monkeypatch: pytest.MonkeyPat
     assert hidden_names == _HIDDEN_DALTON_SKILLS | {"dalton-transcript-polish"}
 
 
-def test_switch_on_transcript_polish_skill_visible_without_storage_check(
+@pytest.mark.parametrize("env_var", ["DALTON_CAP_TRANSCRIPTION", "DALTON_TRANSCRIPTION_ENABLED"])
+def test_switch_on_storage_off_keeps_transcript_polish_skill_hidden(
     monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
 ) -> None:
-    """The skill gate reads the env switch only: storage off must not hide it
-    (the registry builds at import time and must not probe storage config)."""
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    """Skill visibility follows the ``transcription`` capability (switch + storage)."""
+    monkeypatch.setenv(env_var, "1")
     _set_storage(monkeypatch, False)
+    defs = build_dalton_skill_definitions()
+    assert defs["dalton-transcript-polish"].hidden is True
+
+
+@pytest.mark.parametrize("env_var", ["DALTON_CAP_TRANSCRIPTION", "DALTON_TRANSCRIPTION_ENABLED"])
+def test_switch_on_storage_on_shows_transcript_polish_skill(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+) -> None:
+    """Both ``DALTON_CAP_TRANSCRIPTION=1`` (without legacy var) and the legacy alias
+    make the skill visible once transcription storage is configured."""
+    monkeypatch.setenv(env_var, "1")
+    _set_storage(monkeypatch, True)
     defs = build_dalton_skill_definitions()
     assert defs["dalton-transcript-polish"].hidden is False
 

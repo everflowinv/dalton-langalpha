@@ -298,6 +298,7 @@ def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
         "DALTON_ASR_FAKE_TEXT",
         "DALTON_ASR_FAKE_FAIL_CATEGORY",
         "DALTON_TRANSCRIPTION_TOKEN",
+        "DALTON_TRANSCRIPTION_TICKET_SECRET",
         "DALTON_ASR_STORAGE_ENDPOINT_URL",
         "DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL",
         "DALTON_ASR_STORAGE_BUCKET_NAME",
@@ -5143,8 +5144,12 @@ class TestBatch4Step4cDeploymentCredentials:
             }
         ]
 
-        # 5. Once transcription prereqs are set, valid Batch 4 save succeeds without URL keys in DB.
+        # 5. Once transcription prereqs + >=32-byte ticket secret are set, valid Batch 4 save succeeds without URL keys in DB.
         monkeypatch.setenv("DALTON_TRANSCRIPTION_TOKEN", "tr-tok-0001")
+        monkeypatch.setenv(
+            "DALTON_TRANSCRIPTION_TICKET_SECRET",
+            "ticket-secret-for-batch4-save-0123456789",
+        )
         monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://minio:9000")
         monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "asr")
         monkeypatch.setenv("DALTON_ASR_STORAGE_ACCESS_KEY_ID", "minio")
@@ -5173,6 +5178,113 @@ class TestBatch4Step4cDeploymentCredentials:
         assert "sk-ds-secret-not-real-0001" not in r_ok.text
         assert "wh-secret-not-real-0002" not in r_ok.text
         assert "sk-emb-secret-not-real-0003" not in r_ok.text
+
+    def test_transcription_enable_web_save_requires_ticket_secret_only_in_local_auth_mode(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DALTON_PROFILE", "core")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+        monkeypatch.setenv("DALTON_TRANSCRIPTION_TOKEN", "tr-tok-0001")
+        self._enable_core_asr_storage(monkeypatch)
+        monkeypatch.delenv("DALTON_TRANSCRIPTION_TICKET_SECRET", raising=False)
+        monkeypatch.setattr(setup_env, "_at_start", {})
+        key_specs.cache_clear()
+        fake_db = _FakeEncryptedStore(revision=0)
+        monkeypatch.setattr(dc_store, "get_db_connection", fake_db.make_get_db_connection())
+        _patch_local_admin(monkeypatch)
+        client = _make_client()
+
+        # 1. local mode without DALTON_TRANSCRIPTION_TICKET_SECRET -> 422
+        r_missing = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {"DALTON_CAP_TRANSCRIPTION": "true"},
+            },
+        )
+        assert r_missing.status_code == 422
+        assert r_missing.json()["errors"] == [
+            {
+                "setting_name": "DALTON_CAP_TRANSCRIPTION",
+                "reason": "transcription_ticket_secret_missing",
+            }
+        ]
+
+        # 2. local mode with <32-byte DALTON_TRANSCRIPTION_TICKET_SECRET -> 422
+        monkeypatch.setenv("DALTON_TRANSCRIPTION_TICKET_SECRET", "too-short-secret")
+        r_short = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {"DALTON_CAP_TRANSCRIPTION": "true"},
+            },
+        )
+        assert r_short.status_code == 422
+        assert r_short.json()["errors"] == [
+            {
+                "setting_name": "DALTON_CAP_TRANSCRIPTION",
+                "reason": "transcription_ticket_secret_missing",
+            }
+        ]
+
+        # 3. local mode with >=32-byte DALTON_TRANSCRIPTION_TICKET_SECRET -> 200
+        monkeypatch.setenv(
+            "DALTON_TRANSCRIPTION_TICKET_SECRET",
+            "local-transcription-ticket-secret-32-bytes!!",
+        )
+        r_ok = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer local-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {"DALTON_CAP_TRANSCRIPTION": "true"},
+            },
+        )
+        assert r_ok.status_code == 200
+        assert fake_db.rows["DALTON_CAP_TRANSCRIPTION"] == "true"
+
+        # 4. Non-local auth mode (supabase) without DALTON_TRANSCRIPTION_TICKET_SECRET -> 200
+        monkeypatch.setenv("DALTON_PROFILE", "everflow")
+        monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+        monkeypatch.delenv("DALTON_TRANSCRIPTION_TICKET_SECRET", raising=False)
+        monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-admin-1")
+        from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+        wire_db_roster_doubles(
+            monkeypatch,
+            roles_by_id={"pm-admin-1": "admin"},
+            holder_user_id="pm-admin-1",
+            patch_members_db=False,
+        )
+
+        class _SupaUser:
+            def __init__(self, uid: str) -> None:
+                self.user_id = uid
+
+        monkeypatch.setattr(
+            dc_auth,
+            "verify_dalton_bearer",
+            create_autospec(
+                dalton_auth.verify_dalton_bearer,
+                return_value=_SupaUser("pm-admin-1"),
+            ),
+        )
+        fake_db_supa = _FakeEncryptedStore(revision=0)
+        monkeypatch.setattr(
+            dc_store, "get_db_connection", fake_db_supa.make_get_db_connection()
+        )
+        r_supa = client.put(
+            ENDPOINT,
+            headers={"Authorization": "Bearer supa-jwt"},
+            json={
+                "expected_revision": 0,
+                "values": {"DALTON_CAP_TRANSCRIPTION": "true"},
+            },
+        )
+        assert r_supa.status_code == 200
+        assert fake_db_supa.rows["DALTON_CAP_TRANSCRIPTION"] == "true"
 
     def test_batch4_llm_provider_probes_verdicts_headers_and_egress(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -6184,6 +6296,10 @@ class TestStep4cPrimeOwnerGating:
         monkeypatch.setenv("DALTON_AUTH_MODE", "local")
         monkeypatch.setenv("CHANNEL_GATEWAY_URL", "https://gw.example.com")
         monkeypatch.setenv("DALTON_TRANSCRIPTION_TOKEN", "tr-token-0001")
+        monkeypatch.setenv(
+            "DALTON_TRANSCRIPTION_TICKET_SECRET",
+            "ticket-secret-for-owner-gating-0123456789",
+        )
         monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://minio:9000")
         monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "asr")
         monkeypatch.setenv("DALTON_ASR_STORAGE_ACCESS_KEY_ID", "minio")
@@ -6410,6 +6526,10 @@ class TestStep4cPrimeOwnerGating:
         # 3. Shared owner logic across profiles: Everflow exposes Whisper when TRANSCRIPTION + whisper mode are enabled.
         monkeypatch.setenv("DALTON_ASR_WORKER_MODE", "whisper")
         monkeypatch.setenv("DALTON_TRANSCRIPTION_TOKEN", "tr-token-ef-0001")
+        monkeypatch.setenv(
+            "DALTON_TRANSCRIPTION_TICKET_SECRET",
+            "ticket-secret-for-everflow-override-012345",
+        )
         monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://minio:9000")
         monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "asr")
         monkeypatch.setenv("DALTON_ASR_STORAGE_ACCESS_KEY_ID", "minio")
