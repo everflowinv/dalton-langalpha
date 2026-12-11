@@ -210,7 +210,68 @@ def test_absent_bound_tools_still_emits_all_15_default_declarations(model: str) 
 
     assert [decl["name"] for decl in declarations] == _EXPECTED_DEFAULT_TOOL_NAMES
     assert declarations == list(_ANTIGRAVITY_DEFAULT_TOOL_DECLARATIONS)
+    assert payload["request"]["toolConfig"] == {
+        "functionCallingConfig": {"mode": "NONE"},
+    }
     assert client.tools == []
+
+
+@pytest.mark.parametrize("model", ["gemini-4-neon-high", "claude-opus-5-5-high"])
+def test_text_only_request_disables_function_calling_while_bound_tools_stay_unchanged(
+    model: str,
+) -> None:
+    client = ChatAntigravity(model=model, api_key="test")
+    empty_bound = client.bind_tools([])
+
+    for text_only_client in (client, empty_bound):
+        first = text_only_client._build_payload([HumanMessage(content="Summarize this page.")])
+        req = first["request"]
+        assert [decl["name"] for decl in req["tools"][0]["functionDeclarations"]] == (
+            _EXPECTED_DEFAULT_TOOL_NAMES
+        )
+        assert req["toolConfig"] == {"functionCallingConfig": {"mode": "NONE"}}
+
+        # Mutating returned toolConfig must not leak into subsequent requests.
+        req["toolConfig"]["functionCallingConfig"]["mode"] = "AUTO"
+        second = text_only_client._build_payload([HumanMessage(content="Second call.")])
+        assert second["request"]["toolConfig"] == {"functionCallingConfig": {"mode": "NONE"}}
+
+    quote_spec = {
+        "type": "function",
+        "function": {
+            "name": "get_quote",
+            "description": "Fetch latest equity quote.",
+            "parameters": {
+                "type": "object",
+                "properties": {"symbol": {"type": "string"}},
+                "required": ["symbol"],
+            },
+        },
+    }
+    colliding_spec = {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a workspace file.",
+            "parameters": {
+                "type": "object",
+                "properties": {"file_path": {"type": "string"}},
+                "required": ["file_path"],
+            },
+        },
+    }
+
+    for spec, expected_first_name, expected_count in (
+        (quote_spec, "get_quote", 16),
+        (colliding_spec, "read_file", 15),
+    ):
+        bound = client.bind_tools([spec])
+        bound_payload = bound._build_payload([HumanMessage(content="Use the bound tool.")])
+        bound_req = bound_payload["request"]
+        decls = bound_req["tools"][0]["functionDeclarations"]
+        assert len(decls) == expected_count
+        assert decls[0]["name"] == expected_first_name
+        assert "toolConfig" not in bound_req
 
 
 def test_bound_dalton_tools_preserved_before_appended_defaults() -> None:
@@ -268,6 +329,7 @@ def test_bound_dalton_tools_preserved_before_appended_defaults() -> None:
     assert declarations[1]["parameters"]["type"] == "OBJECT"
     assert set(declarations[1]["parameters"]["properties"]) == {"numerator", "denominator"}
     assert declarations[2:] == list(_ANTIGRAVITY_DEFAULT_TOOL_DECLARATIONS)
+    assert "toolConfig" not in payload["request"]
     assert bound.tools == bound_tools_before
 
 
@@ -336,6 +398,7 @@ def test_duplicate_tool_name_collision_preserves_dalton_declaration() -> None:
         "name": "search_web",
         "description": "Dalton custom web search.",
     }
+    assert "toolConfig" not in payload["request"]
 
 
 def test_repeat_calls_do_not_mutate_client_tools_or_shared_declarations() -> None:
@@ -433,12 +496,43 @@ def test_wire_request_carries_fixed_labels_and_default_declarations(
     model = ChatAntigravity(model="gemini-4-neon-high", api_key="tok-wire")
     list(model._stream([HumanMessage(content="ping")]))
 
-    assert len(captured_bodies) == 1
-    req = captured_bodies[0]["request"]
-    assert req["labels"]["cascade_id"] == ANTIGRAVITY_DEFAULT_CASCADE_ID
-    assert req["labels"]["root_cascade_id"] == ANTIGRAVITY_DEFAULT_CASCADE_ID
-    assert req["labels"]["last_step_index"] == ANTIGRAVITY_DEFAULT_LAST_STEP_INDEX
-    assert [d["name"] for d in req["tools"][0]["functionDeclarations"]] == _EXPECTED_DEFAULT_TOOL_NAMES
+    bound = model.bind_tools(
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_quote",
+                    "description": "Fetch quote.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"symbol": {"type": "string"}},
+                        "required": ["symbol"],
+                    },
+                },
+            }
+        ]
+    )
+    list(bound._stream([HumanMessage(content="quote")]))
+
+    assert len(captured_bodies) == 2
+    unbound_req = captured_bodies[0]["request"]
+    assert unbound_req["labels"]["cascade_id"] == ANTIGRAVITY_DEFAULT_CASCADE_ID
+    assert unbound_req["labels"]["root_cascade_id"] == ANTIGRAVITY_DEFAULT_CASCADE_ID
+    assert unbound_req["labels"]["last_step_index"] == ANTIGRAVITY_DEFAULT_LAST_STEP_INDEX
+    assert [d["name"] for d in unbound_req["tools"][0]["functionDeclarations"]] == (
+        _EXPECTED_DEFAULT_TOOL_NAMES
+    )
+    assert unbound_req["toolConfig"] == {"functionCallingConfig": {"mode": "NONE"}}
+
+    bound_req = captured_bodies[1]["request"]
+    assert bound_req["labels"]["cascade_id"] == ANTIGRAVITY_DEFAULT_CASCADE_ID
+    assert bound_req["labels"]["root_cascade_id"] == ANTIGRAVITY_DEFAULT_CASCADE_ID
+    assert bound_req["labels"]["last_step_index"] == ANTIGRAVITY_DEFAULT_LAST_STEP_INDEX
+    assert [d["name"] for d in bound_req["tools"][0]["functionDeclarations"]] == [
+        "get_quote",
+        *_EXPECTED_DEFAULT_TOOL_NAMES,
+    ]
+    assert "toolConfig" not in bound_req
 
 
 def test_non_antigravity_providers_are_unaffected() -> None:
@@ -471,6 +565,7 @@ def test_non_antigravity_providers_are_unaffected() -> None:
         assert "cascade_id" not in bound_serialized
         assert "root_cascade_id" not in bound_serialized
         assert "last_step_index" not in bound_serialized
+        assert "toolConfig" not in bound_serialized
 
         unbound_payload = provider_client._get_request_payload(messages)
         assert not unbound_payload.get("tools")
@@ -479,3 +574,4 @@ def test_non_antigravity_providers_are_unaffected() -> None:
         assert "cascade_id" not in unbound_serialized
         assert "root_cascade_id" not in unbound_serialized
         assert "last_step_index" not in unbound_serialized
+        assert "toolConfig" not in unbound_serialized

@@ -1141,6 +1141,10 @@ class ChatAntigravity(BaseChatModel):
         function_declarations = _build_function_declarations(self.tools)
         if function_declarations:
             inner["tools"] = [{"functionDeclarations": function_declarations}]
+            if not self.tools:
+                inner["toolConfig"] = {
+                    "functionCallingConfig": {"mode": "NONE"},
+                }
         inner["sessionId"] = str(uuid.uuid4().int & ((1 << 63) - 1))
 
         # DALTON-HOOK(antigravity-json-nan): ensure the entire envelope is strict-JSON compliant before httpx serializes it
