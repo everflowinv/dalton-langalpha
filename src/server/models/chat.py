@@ -28,6 +28,8 @@ from src.server.models.additional_context import AdditionalContext
 from src.server.models.chart_view import ChartViews
 from src.server.models.chart_layer import PublishedLayer
 from src.server.models.command import FailureReason
+# DALTON-HOOK(company-task-channel-approval): single source of truth for HITL approval source values
+from src.dalton.approved_via import ApprovedVia
 from src.server.utils.pg_sanitize import uuid_text
 
 from src.llms.reasoning import ReasoningLevel
@@ -175,6 +177,11 @@ class HITLResponse(BaseModel):
     scope_changed: bool = Field(
         default=False,
         description="Server-only flag stamped when confirmation snapshot is missing or changed",
+    )
+    # DALTON-HOOK(company-task-channel-approval): server-stamped approval channel
+    approved_via: Optional[ApprovedVia] = Field(
+        default=None,
+        description="Server-only marker recording whether confirmation was approved via web or channel_button",
     )
 
 

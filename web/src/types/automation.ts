@@ -409,6 +409,8 @@ export interface AutomationHistoryEntry {
   actor_user_id: string | null;
   changed_at: string | null;
   action: string;
+  // DALTON-HOOK(company-task-channel-approval): server-recorded approval source ("web" or "channel_button")
+  approved_via?: 'web' | 'channel_button' | null;
   changes: Record<string, AutomationFieldChange>;
   snapshot: Record<string, unknown>;
 }

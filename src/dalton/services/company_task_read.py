@@ -25,7 +25,7 @@ from src.dalton.services.company_automations import (
     _scrub_nested_value,
     require_company_scope_read_access,
 )
-from src.dalton.services.company_automations import Principal
+from src.server.dependencies.principal import Principal
 from src.server.models.automation import (
     AutomationResponse,
     AutomationRunResponse,

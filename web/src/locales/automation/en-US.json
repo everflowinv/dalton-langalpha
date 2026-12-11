@@ -241,6 +241,8 @@
   "historyLoadFailed": "Couldn't load modification history",
   "historyVersion": "v{{version}}",
   "historyActor": "By {{actor}}",
+  "historyApprovedViaChannelButton": "Approved via channel button",
+  "channelApprovalAlreadySettled": "Already handled on another client",
   "actionCreate": "Created",
   "actionUpdate": "Updated",
   "actionRollback": "Rolled back",

@@ -404,12 +404,19 @@ def make_prestart_chat_cleanup(
     request_key: str | None,
     additional_context: Any,
     release_slot: Callable[[], Awaitable[Any]] | None = None,
+    request: Any = None,
 ) -> Callable[[], Awaitable[None]] | None:
-    """Build an ``on_initial_reject`` callback that releases provisional upload claims and burst slot."""
-    if not upload_claim_key and release_slot is None:
+    """Build an ``on_initial_reject`` callback that releases provisional upload claims, web resume claims, and burst slot."""
+    if not upload_claim_key and release_slot is None and request is None:
         return None
 
     async def _cleanup() -> None:
+        if request is not None:
+            from src.dalton.channel_action_tokens import (
+                release_unadmitted_web_resume_claim_if_needed,
+            )
+
+            await asyncio.shield(release_unadmitted_web_resume_claim_if_needed(request))
         if upload_claim_key:
             from src.dalton.services.chat_uploads import release_request_chat_uploads
 

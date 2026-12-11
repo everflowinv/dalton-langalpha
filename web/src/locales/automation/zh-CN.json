@@ -238,6 +238,8 @@
   "historyLoadFailed": "修改历史加载失败",
   "historyVersion": "v{{version}}",
   "historyActor": "操作人 {{actor}}",
+  "historyApprovedViaChannelButton": "经渠道按钮批准",
+  "channelApprovalAlreadySettled": "已在另一端处理",
   "actionCreate": "创建",
   "actionUpdate": "修改",
   "actionRollback": "回退",

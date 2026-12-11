@@ -73,6 +73,21 @@ describe('readTurnFailure', () => {
     });
   });
 
+  // DALTON-HOOK(company-task-channel-approval): verify already_settled_in_channel uses Dalton i18n key, not raw Chinese
+  it('localizes already_settled_in_channel by error code regardless of server message', () => {
+    expect(
+      failure(
+        { code: 'already_settled_in_channel', settled_via: 'channel_button', message: '已在另一端处理' },
+        { status: 409 },
+      ),
+    ).toEqual({
+      banner: { message: 'automation:channelApprovalAlreadySettled', kind: 'notice' },
+      answered: true,
+      holdsDraft: false,
+      reread: null,
+    });
+  });
+
   // DALTON-HOOK(team-model-catalog): verify an unadmitted catalog_route_changed bubble does not advance turnIndex
   it('keeps local turnIndex aligned when a refused catalog_route_changed bubble is marked unadmitted', () => {
     const projected = projectTurns([

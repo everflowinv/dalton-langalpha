@@ -1103,28 +1103,8 @@ async def build_company_task_confirmation_snapshot(
         )
 
 
-def verify_company_task_interrupt_resume(
-    action_req: Mapping[str, Any],
-    answer: Any,
-    *,
-    snapshot: Mapping[str, Any] | None,
-    principal: Any,
-    raw_request: Any,
-) -> bool:
-    """Verify a ``dalton_company_task_write`` approval resume in ``checkpoint_handler``.
-
-    Returns:
-        ``True`` when the verifiable web login session, checkpoint snapshot, and
-        ``decisions[0].confirm_token`` all match; keep the original approval answer.
-        ``False`` when the checkpoint snapshot is missing or disagrees with
-        ``action_req`` (caller rewrites the answer to ``scope_changed=True`` so
-        stale cards settle cleanly instead of stranding the interrupt).
-
-    Raises:
-        HTTPException(403, web_session_required): non-verifiable web session or passwordless OSS.
-        HTTPException(403, oss_auth_mode_unsupported): ``DALTON_AUTH_MODE == "oss"``.
-        HTTPException(403, confirm_token_mismatch): missing/mismatched/tampered ``confirm_token``.
-    """
+def verify_company_task_web_session(principal: Any, raw_request: Any) -> None:
+    """Require a verifiable first-party web login session for web company task approvals."""
     ok_session, reason = check_verifiable_web_login_session(principal, raw_request)
     if not ok_session:
         raise HTTPException(
@@ -1134,20 +1114,24 @@ def verify_company_task_interrupt_resume(
                 "message": reason or "仅允许可验证的网页登录会话批准公司公共任务写操作。",
             },
         )
-    if get_dalton_auth_mode() == "oss":
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "oss_auth_mode_unsupported",
-                "message": "无密码 OSS 模式不支持通过研究总监创建或修改公司公共任务",
-            },
-        )
 
+
+def validate_company_task_frozen_plan(
+    action_req: Mapping[str, Any],
+    *,
+    snapshot: Mapping[str, Any] | None,
+    caller_user_id: str,
+    answer: Any = None,
+    require_answer_token: bool = False,
+) -> tuple[bool, str | None]:
+    """Single source of truth validating a ``dalton_company_task_write`` snapshot,
+    ``frozen_plan``, initiator ``caller_user_id``, and ``confirm_token``.
+
+    Used at both mint classification time (``require_answer_token=False``) and
+    consume / resume verification time (``require_answer_token=True``).
+    """
     if isinstance(snapshot, Mapping) and snapshot.get("consumed") is True:
-        raise HTTPException(
-            status_code=409,
-            detail={"code": "scope_changed", "message": "情况已变化，请重新发起"},
-        )
+        return False, "consumed"
 
     req_call_id = str(action_req.get("tool_call_id") or "").strip()
     raw_req_token = action_req.get("confirm_token")
@@ -1157,7 +1141,7 @@ def verify_company_task_interrupt_resume(
         else ""
     )
     if not isinstance(snapshot, Mapping) or not req_call_id or not req_token:
-        return False
+        return False, "snapshot_mismatch"
     snap_call_id = str(snapshot.get("tool_call_id") or "").strip()
     raw_snap_token = snapshot.get("confirm_token")
     snap_token = (
@@ -1173,27 +1157,117 @@ def verify_company_task_interrupt_resume(
         or snap_call_id != req_call_id
         or not verify_confirm_token(snap_token, req_token)
     ):
-        return False
+        return False, "snapshot_mismatch"
 
-    caller_user_id = str(getattr(principal, "user_id", "") or "").strip()
-    returned_token = extract_decision_confirm_token(answer)
-    recomputed = compute_company_task_confirm_token(frozen_plan)
+    clean_caller_uid = str(caller_user_id or "").strip()
     plan_caller = str(frozen_plan.get("caller_user_id") or "").strip()
-    plan_call_id = str(frozen_plan.get("tool_call_id") or "").strip()
+    if not clean_caller_uid or plan_caller != clean_caller_uid:
+        return False, "initiator_mismatch"
 
-    if (
-        not caller_user_id
-        or not returned_token
-        or plan_caller != caller_user_id
-        or plan_call_id != snap_call_id
-        or not verify_confirm_token(returned_token, snap_token)
-        or not verify_confirm_token(snap_token, recomputed)
-    ):
+    plan_call_id = str(frozen_plan.get("tool_call_id") or "").strip()
+    recomputed = compute_company_task_confirm_token(frozen_plan)
+    if plan_call_id != snap_call_id or not verify_confirm_token(snap_token, recomputed):
+        return False, "confirm_token_mismatch"
+
+    if require_answer_token:
+        returned_token = extract_decision_confirm_token(answer)
+        if not returned_token or not verify_confirm_token(returned_token, snap_token):
+            return False, "confirm_token_mismatch"
+
+    return True, None
+
+
+def stamp_company_task_approved_via(
+    answers: Mapping[str, Any],
+    interrupt_id: str,
+    *,
+    approved_via: str,
+    rewritten: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return an updated ``hitl_response`` mapping with server-stamped ``approved_via``."""
+    out = dict(answers) if rewritten is None else rewritten
+    cur_ans = out[interrupt_id]
+    out[interrupt_id] = (
+        cur_ans.model_copy(update={"approved_via": approved_via})
+        if hasattr(cur_ans, "model_copy")
+        else {**cur_ans, "approved_via": approved_via}
+    )
+    return out
+
+
+def verify_company_task_interrupt_resume_common(
+    action_req: Mapping[str, Any],
+    answer: Any,
+    *,
+    snapshot: Mapping[str, Any] | None,
+    caller_user_id: str,
+) -> bool:
+    """Shared (channel-agnostic) verification for a ``dalton_company_task_write`` approval.
+
+    Verifies auth mode and delegates frozen plan / initiator / confirm_token checks to
+    ``validate_company_task_frozen_plan``.
+
+    Returns:
+        ``True`` when all shared invariants hold.
+        ``False`` when the checkpoint snapshot is missing or disagrees with
+        ``action_req`` (caller treats this as ``scope_changed``).
+
+    Raises:
+        HTTPException(403, oss_auth_mode_unsupported): ``DALTON_AUTH_MODE == "oss"``.
+        HTTPException(409, scope_changed): snapshot already consumed.
+        HTTPException(403, confirm_token_mismatch): missing/mismatched/tampered ``confirm_token``.
+    """
+    if get_dalton_auth_mode() == "oss":
         raise HTTPException(
             status_code=403,
             detail={
-                "code": "confirm_token_mismatch",
-                "message": "确认凭据无效或与待确认的公司公共任务变更不一致，请重新确认。",
+                "code": "oss_auth_mode_unsupported",
+                "message": "无密码 OSS 模式不支持通过研究总监创建或修改公司公共任务",
             },
         )
-    return True
+
+    ok, reason = validate_company_task_frozen_plan(
+        action_req,
+        snapshot=snapshot,
+        caller_user_id=caller_user_id,
+        answer=answer,
+        require_answer_token=True,
+    )
+    if ok:
+        return True
+    if reason == "consumed":
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "scope_changed", "message": "情况已变化，请重新发起"},
+        )
+    if reason == "snapshot_mismatch":
+        return False
+    raise HTTPException(
+        status_code=403,
+        detail={
+            "code": "confirm_token_mismatch",
+            "message": "确认凭据无效或与待确认的公司公共任务变更不一致，请重新确认。",
+        },
+    )
+
+
+def verify_company_task_interrupt_resume(
+    action_req: Mapping[str, Any],
+    answer: Any,
+    *,
+    snapshot: Mapping[str, Any] | None,
+    principal: Any,
+    raw_request: Any,
+) -> bool:
+    """Verify a ``dalton_company_task_write`` approval resume in ``checkpoint_handler``.
+
+    Runs the web login session check followed by ``verify_company_task_interrupt_resume_common``.
+    """
+    verify_company_task_web_session(principal, raw_request)
+    caller_user_id = str(getattr(principal, "user_id", "") or "").strip()
+    return verify_company_task_interrupt_resume_common(
+        action_req,
+        answer,
+        snapshot=snapshot,
+        caller_user_id=caller_user_id,
+    )

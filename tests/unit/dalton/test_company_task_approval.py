@@ -706,22 +706,77 @@ async def test_standing_approval_middleware_freezes_and_reuses_company_task_snap
 
 
 # ---------------------------------------------------------------------------
-# 5. Channel L3 classification (web-only confirmation)
+# 5. Channel classification (DM L2 with matching initiator vs group/invalid L3)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_channel_classifier_routes_company_task_write_to_l3_web_only() -> None:
+async def test_channel_classifier_routes_company_task_write_dm_l2_and_group_l3() -> None:
     snap = _sample_snapshot()
+    iv = {"action_requests": [{"type": COMPANY_TASK_WRITE_ACTION_TYPE, **snap["card_payload"]}]}
+    snaps = {TOOL_CALL_ID: snap}
+
+    # DM + matching frozen_plan.caller_user_id -> L2 (10-minute TTL)
     tier, action_type, reason = await channel_action_tokens.classify_interrupt_for_channel(
         cur=None,
         dalton_user_id=ADMIN_ID,
         pending_interrupt_count=1,
-        interrupt_value={"action_requests": [{"type": COMPANY_TASK_WRITE_ACTION_TYPE, **snap["card_payload"]}]},
+        interrupt_value=iv,
+        approval_snapshots=snaps,
+        origin_chat_type="dm",
     )
-    assert tier == "L3"
+    assert tier == "L2"
     assert action_type == COMPANY_TASK_WRITE_ACTION_TYPE
-    assert reason == "not_in_allowlist"
+    assert reason is None
+
+    # Group chat -> L3 web-only
+    tier_grp, action_type_grp, reason_grp = await channel_action_tokens.classify_interrupt_for_channel(
+        cur=None,
+        dalton_user_id=ADMIN_ID,
+        pending_interrupt_count=1,
+        interrupt_value=iv,
+        approval_snapshots=snaps,
+        origin_chat_type="group",
+    )
+    assert tier_grp == "L3"
+    assert action_type_grp == COMPANY_TASK_WRITE_ACTION_TYPE
+    assert reason_grp == "dm_only"
+
+    # DM origin but group card delivery -> L3 web-only
+    tier_card_grp, _, reason_card_grp = await channel_action_tokens.classify_interrupt_for_channel(
+        cur=None,
+        dalton_user_id=ADMIN_ID,
+        pending_interrupt_count=1,
+        interrupt_value=iv,
+        approval_snapshots=snaps,
+        origin_chat_type="dm",
+        card_chat_type="group",
+    )
+    assert tier_card_grp == "L3"
+    assert reason_card_grp == "dm_only"
+
+    # Missing origin_chat_type -> fail closed to L3
+    tier_none, _, reason_none = await channel_action_tokens.classify_interrupt_for_channel(
+        cur=None,
+        dalton_user_id=ADMIN_ID,
+        pending_interrupt_count=1,
+        interrupt_value=iv,
+        approval_snapshots=snaps,
+    )
+    assert tier_none == "L3"
+    assert reason_none == "dm_only"
+
+    # Initiator mismatch -> L3
+    tier_other, _, reason_other = await channel_action_tokens.classify_interrupt_for_channel(
+        cur=None,
+        dalton_user_id=OTHER_ID,
+        pending_interrupt_count=1,
+        interrupt_value=iv,
+        approval_snapshots=snaps,
+        origin_chat_type="dm",
+    )
+    assert tier_other == "L3"
+    assert reason_other == "initiator_mismatch"
 
 
 # ---------------------------------------------------------------------------
