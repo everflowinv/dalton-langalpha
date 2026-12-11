@@ -1744,3 +1744,34 @@ async def filter_mcp_registry_for_caller(
         ),
         True,
     )
+
+
+async def resolve_mcp_tool_view_stamp(user_id: str | None) -> str:
+    """Return a cache-key stamp binding ``WorkspaceToolView`` to current member tier.
+
+    Returns ``""`` when Dalton multi-user auth is off or ``user_id`` is empty so
+    single-user / upstream deployments keep default cache matching with zero overhead.
+    External source policy edits already bump ``workspaces.mcp_config_version`` via
+    ``_bump_workspaces_mcp_config_version``.
+    """
+    from src.dalton.sandbox_caller_identity import resolve_caller_tier
+    from src.dalton.settings import is_dalton_multiuser_auth_enabled
+    from src.server.database.shared_workspaces import is_holder
+
+    uid = str(user_id or "").strip()
+    if not uid or not is_dalton_multiuser_auth_enabled():
+        return ""
+    if is_holder(uid):
+        return "holder"
+    tier = await resolve_caller_tier(uid)
+    return f"tier:{tier}"
+
+
+async def is_mcp_tool_view_stamp_stale(user_id: str | None, view: Any) -> bool:
+    """True when a cached ``WorkspaceToolView`` access stamp no longer matches current tier."""
+    if view is None:
+        return False
+    stamp = await resolve_mcp_tool_view_stamp(user_id)
+    if not stamp:
+        return False
+    return getattr(view, "dalton_access_stamp", "") != stamp

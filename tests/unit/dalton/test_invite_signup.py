@@ -2493,37 +2493,13 @@ async def test_p2_external_member_public_sharing_blocked_while_close_and_public_
         ),
     )
 
-    # External member may enable public sharing (text-only, files forced off),
-    # while selecting organization audience is rejected with 403 external_member_forbidden.
-    ext_enabled = await threads_sharing_app.update_thread_share(
-        thread_ext_id,
-        ThreadShareRequest(is_shared=True),
-        x_user_id=external_u,
-    )
-    assert ext_enabled.is_shared is True
-    assert ext_enabled.permissions.audience == "public"
-    assert ext_enabled.permissions.allow_files is False
-    assert ext_enabled.permissions.allow_download is False
-    assert ext_enabled.audiences == ["public"]
-
-    with pytest.raises(HTTPException) as exc_thread_org:
-        await threads_sharing_app.update_thread_share(
-            thread_ext_id,
-            ThreadShareRequest(
-                is_shared=True,
-                permissions=SharePermissions(audience="organization"),
-            ),
-            x_user_id=external_u,
-        )
-    assert exc_thread_org.value.status_code == 403
-    assert exc_thread_org.value.detail["code"] == "external_member_forbidden"
-
-    ext_status = await threads_sharing_app.get_thread_share(
-        thread_ext_id, x_user_id=external_u
-    )
-    assert ext_status.is_shared is True
-    assert ext_status.permissions.allow_files is False
-    assert ext_status.audiences == ["public"]
+    # External members cannot enable sharing at all (design 已决 7): any audience is 403.
+    for perms in (None, SharePermissions(audience="organization")):
+        req = ThreadShareRequest(is_shared=True) if perms is None else ThreadShareRequest(is_shared=True, permissions=perms)
+        with pytest.raises(HTTPException) as exc_enable:
+            await threads_sharing_app.update_thread_share(thread_ext_id, req, x_user_id=external_u)
+        assert exc_enable.value.status_code == 403
+        assert exc_enable.value.detail["code"] == "external_member_forbidden"
 
     ext_closed = await threads_sharing_app.update_thread_share(
         thread_ext_id,

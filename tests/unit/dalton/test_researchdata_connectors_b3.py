@@ -49,7 +49,11 @@ from src.dalton.data_map import builder as dm_builder
 from src.dalton.profile import DeploymentProfile
 from src.dalton.provenance.declared_sources import expand_declared_sources
 from src.dalton.research_host.app import ResearchHostConfig, ResearchHostRuntime, create_app
-from src.dalton.research_host.auth import CURRENT_CALLER_IDENTITY, CallerIdentity, verify_caller_token
+from src.dalton.research_host.auth import (
+    CURRENT_CALLER_IDENTITY,
+    CallerIdentity,
+    resolve_verified_caller_identity,
+)
 from src.dalton.research_host.connector_registry import ConnectorRegistry
 from src.dalton.research_host.federated import FederatedResearchConnector
 from src.dalton.research_host.wiki_store import CompanyWikiConnector, OpenWikiStore
@@ -650,6 +654,13 @@ async def test_research_host_credential_isolation_and_wiki_ingest_idempotency(
         assert d3["existing_doc_id"] == d1["doc_id"]
 
         # Search via /mcp/company-wiki with sandbox MCP token + signed per-request caller token
+        from src.dalton import access_tiers
+
+        monkeypatch.setattr(
+            access_tiers,
+            "get_user_tier",
+            create_autospec(access_tiers.get_user_tier, return_value="internal"),
+        )
         caller_tok = sign_caller_token(
             {"user": "user-42", "workspace": "ws-1", "thread": "th-1", "tier": "internal"},
             admin_token="hmac-caller-secret-ccc",
@@ -675,22 +686,32 @@ async def test_research_host_credential_isolation_and_wiki_ingest_idempotency(
         assert any(r["document_id"] == d1["doc_id"] for r in body["results"])
 
 
-def test_caller_token_hkdf_roundtrip() -> None:
+@pytest.mark.asyncio
+async def test_caller_token_hkdf_roundtrip() -> None:
     tok = sign_caller_token(
         {"user": "user-abc", "workspace": "ws-1", "thread": "th-1"},
         admin_token="shared-secret-123",
     )
     assert tok is not None
-    ok_id = verify_caller_token(tok, admin_secrets=("shared-secret-123",))
+    ok_id = await resolve_verified_caller_identity(
+        headers={"x-dalton-caller-scope": "per-request", "x-dalton-caller-token": tok},
+        admin_secrets=("shared-secret-123",),
+    )
     assert ok_id.verified is True
     assert ok_id.user == "user-abc"
     assert ok_id.caller_key == "user:user-abc"
 
-    bad_secret = verify_caller_token(tok, admin_secrets=("wrong-secret",))
+    bad_secret = await resolve_verified_caller_identity(
+        headers={"x-dalton-caller-scope": "per-request", "x-dalton-caller-token": tok},
+        admin_secrets=("wrong-secret",),
+    )
     assert bad_secret.verified is False
     assert bad_secret.caller_key == "anonymous"
 
-    malformed = verify_caller_token("malformed", admin_secrets=("shared-secret-123",))
+    malformed = await resolve_verified_caller_identity(
+        headers={"x-dalton-caller-scope": "per-request", "x-dalton-caller-token": "malformed"},
+        admin_secrets=("shared-secret-123",),
+    )
     assert malformed.verified is False
 
 
@@ -1577,8 +1598,6 @@ async def test_sales_notes_validation_path_safety_and_db_first_rollback(tmp_path
 @pytest.mark.asyncio
 async def test_research_host_distinct_tokens_in_flight_and_non_ascii_caller(tmp_path: Path) -> None:
     """Decisions #5 & #9: distinct tokens enforced at startup, in_flight reported, non-ASCII caller handled safely."""
-    from src.dalton.research_host.auth import verify_caller_token
-
     with pytest.raises(ValueError, match="distinct"):
         ResearchHostRuntime(
             ResearchHostConfig(
@@ -1590,7 +1609,10 @@ async def test_research_host_distinct_tokens_in_flight_and_non_ascii_caller(tmp_
         )
 
     # Non-ASCII malformed caller token must return anonymous without raising UnicodeEncodeError
-    ident = verify_caller_token("非ASCII载荷.c2ln", admin_secrets=("admin-secret",))
+    ident = await resolve_verified_caller_identity(
+        headers={"x-dalton-caller-scope": "per-request", "x-dalton-caller-token": "非ASCII载荷.c2ln"},
+        admin_secrets=("admin-secret",),
+    )
     assert ident.verified is False
     assert ident.caller_key == "anonymous"
 

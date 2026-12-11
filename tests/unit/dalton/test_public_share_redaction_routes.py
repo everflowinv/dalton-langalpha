@@ -1075,6 +1075,7 @@ def test_share_permissions_post_normalization_and_conflict_combinations(
 ) -> None:
     """Severe #1: Real POST /threads/{id}/share & GET /share never elevate allow_files from False to True."""
     from src.server.app.threads import sharing as threads_sharing
+    from src.server.services import share_audience as share_audience_mod
     from src.server.services.shared_workspaces.access import Access
 
     tid = str(uuid.uuid4())
@@ -1121,14 +1122,14 @@ def test_share_permissions_post_normalization_and_conflict_combinations(
         create_autospec(threads_sharing._require_internal_for_share_files, return_value=None),
     )
     monkeypatch.setattr(
-        threads_sharing,
+        share_audience_mod,
         "require_members_audience",
-        create_autospec(threads_sharing.require_members_audience, return_value=None),
+        create_autospec(share_audience_mod.require_members_audience, return_value=None),
     )
     monkeypatch.setattr(
-        threads_sharing,
+        share_audience_mod,
         "refuse_public_link_of",
-        create_autospec(threads_sharing.refuse_public_link_of, return_value=None),
+        create_autospec(share_audience_mod.refuse_public_link_of, return_value=None),
     )
     monkeypatch.setattr(
         threads_sharing,
@@ -1665,6 +1666,7 @@ async def test_concurrent_share_permissions_partial_update_and_download_only(
     import psycopg
     from src.server.app.threads import sharing as threads_sharing
     from src.server.database import pool as db_pool
+    from src.server.services import share_audience as share_audience_mod
     from src.server.services.shared_workspaces.access import Access
 
     tid = str(uuid.uuid4())
@@ -1733,14 +1735,14 @@ async def test_concurrent_share_permissions_partial_update_and_download_only(
         create_autospec(threads_sharing._require_internal_for_share_files, return_value=None),
     )
     monkeypatch.setattr(
-        threads_sharing,
+        share_audience_mod,
         "require_members_audience",
-        create_autospec(threads_sharing.require_members_audience, return_value=None),
+        create_autospec(share_audience_mod.require_members_audience, return_value=None),
     )
     monkeypatch.setattr(
-        threads_sharing,
+        share_audience_mod,
         "refuse_public_link_of",
-        create_autospec(threads_sharing.refuse_public_link_of, return_value=None),
+        create_autospec(share_audience_mod.refuse_public_link_of, return_value=None),
     )
     monkeypatch.setattr(
         threads_sharing,

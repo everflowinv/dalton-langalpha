@@ -337,6 +337,10 @@ class McpSecretsMixin:
         # where the deployment serves none: a change to it bumps the version
         # through its notice, and the digest covers a notice this worker's
         # membership cache has not seen yet.
+        # DALTON-HOOK(research-source-access): bind cached tool view to member tier & external source policy
+        from src.dalton.research_source_access import resolve_mcp_tool_view_stamp
+
+        dalton_access_stamp = await resolve_mcp_tool_view_stamp(user_id)
         if (
             prior is not None
             and prior.mcp_config_version is not None
@@ -345,6 +349,7 @@ class McpSecretsMixin:
             and prior.mcp_tool_summary is not None
             and not prior.builtins_superseded()
             and prior.org_digest == await current_org_digest(user_id)
+            and prior.dalton_access_stamp == dalton_access_stamp
         ):
             # The relay JWT ages independently of the config version.
             relay_session = SimpleNamespace(
@@ -398,6 +403,7 @@ class McpSecretsMixin:
             user_id=user_id,
             workspace_id=workspace_id,
             egress_binding=relay_session.egress_binding,
+            dalton_access_stamp=dalton_access_stamp,  # DALTON-HOOK(research-source-access)
         )
         if egress_bind is RelayBind.SUPERSEDED:
             # Returning None skips asset sync. Keep the workspace's prior snapshot,
@@ -464,6 +470,7 @@ class McpSecretsMixin:
         workspace_id: str,
         user_id: str | None = None,
         egress_binding: Any = None,
+        dalton_access_stamp: str = "",  # DALTON-HOOK(research-source-access)
     ) -> WorkspaceToolView:
         """Codegen and per-turn prompts must share the same effective registry.
 
@@ -546,6 +553,7 @@ class McpSecretsMixin:
             mcp_settled_servers=frozenset(settled),
             turn_profile=pack_turn_profile(resolved),
             org_digest=getattr(resolved, "org_digest", ""),
+            dalton_access_stamp=dalton_access_stamp,  # DALTON-HOOK(research-source-access)
         )
         self._mirror_tool_view_on_session(session, view)
         return view

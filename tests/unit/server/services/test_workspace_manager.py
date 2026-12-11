@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager, contextmanager, ExitStack
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, create_autospec, patch  # DALTON-HOOK(research-source-access)
 
 import pytest
 
@@ -11482,6 +11482,7 @@ class TestSupersededResolve:
             user_id=None,
             workspace_id=None,
             egress_binding=None,
+            dalton_access_stamp="",  # DALTON-HOOK(research-source-access)
         ):
             sess.direct_mcp_tools = {"moomoo": object()}
             sess.mcp_tool_summary = "installed summary"
@@ -11492,7 +11493,9 @@ class TestSupersededResolve:
                 AsyncMock(return_value=SimpleNamespace(version=2, servers=[])),
             ),
             patch.object(
-                manager, "_install_session_composite", AsyncMock(side_effect=_install)
+                manager,
+                "_install_session_composite",
+                create_autospec(manager._install_session_composite, side_effect=_install),  # DALTON-HOOK(research-source-access)
             ),
             patch(
                 "src.server.services.computer_manager._mcp.sync_egress_relay",

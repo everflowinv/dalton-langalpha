@@ -80,6 +80,40 @@ from src.server.services.workspace_files import (
 
 logger = logging.getLogger(__name__)
 
+# Single-backslash PostgreSQL regex (standard_conforming_strings=on; matches computer_names.py:31).
+HTML_PATH_SQL_REGEX = r"\.html?$"
+
+
+def active_shared_document_sql_predicate(
+    *,
+    link_alias: str = "l",
+    doc_alias: str = "d",
+    monitor_alias: str = "m",
+) -> str:
+    """Canonical SQL predicate for active non-HTML shared documents.
+
+    Matches ``list_shared_documents_for_user``:
+    - Excludes HTML entry paths (single-backslash ``'\\.html?$'`` in Postgres).
+    - A ``dalton_shared_documents`` row supersedes any legacy ``dalton_monitors`` row
+      on the same ``artifact_id`` (even when narrowed to ``own``).
+    - Active rows require ``visibility <> 'own'`` and ``published_seq > 0`` (plus
+      ``source_kind = 'workspace'`` for unsuperseded legacy ``dalton_monitors`` rows).
+    """
+    non_html = f"COALESCE({link_alias}.path, '') !~* '{HTML_PATH_SQL_REGEX}'"
+    return (
+        f"({non_html} AND ("
+        f"({doc_alias}.doc_id IS NOT NULL "
+        f"AND {doc_alias}.visibility <> 'own' "
+        f"AND {doc_alias}.published_seq > 0) "
+        f"OR ({doc_alias}.doc_id IS NULL "
+        f"AND {monitor_alias}.monitor_id IS NOT NULL "
+        f"AND {monitor_alias}.source_kind = 'workspace' "
+        f"AND {monitor_alias}.visibility <> 'own' "
+        f"AND {monitor_alias}.published_seq > 0)"
+        "))"
+    )
+
+
 _SHARED_DOC_SELECT = """
     SELECT
         d.doc_id::text AS doc_id,
