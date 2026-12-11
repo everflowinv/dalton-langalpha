@@ -809,6 +809,7 @@ class ChatRequest(BaseModel):
         default=None,
         description="The computer this turn was checked to run on. Server-stamped.",
     )
+    turn_sender_token: Optional[str] = Field(default=None)  # DALTON-HOOK(account-defaults)
 
     # External thread identity (for channel integrations like Telegram, Slack)
     external_thread_id: Optional[str] = Field(

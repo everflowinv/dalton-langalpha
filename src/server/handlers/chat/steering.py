@@ -92,6 +92,7 @@ def steer_payload(
     member: str | None = None,
     written_by: MemberSender | None = None,
     checked_computer_id: str | None = None,
+    turn_sender_token: str | None = None,  # DALTON-HOOK(account-defaults)
     # DALTON-HOOK(chat-large-upload): carry lightweight chat_upload references and verified attachment metadata
     chat_uploads: list[dict[str, Any]] | None = None,
     attachments: list[dict[str, Any]] | None = None,
@@ -143,6 +144,10 @@ def steer_payload(
         payload[MEMBER_SENDER_KEY] = written_by.to_record()
     if checked_computer_id is not None:
         payload["checked_computer_id"] = checked_computer_id
+    # DALTON-HOOK(account-defaults): carry token sender on steer payload for promoted turns
+    from src.dalton.turn_origin import carry_turn_sender_token
+
+    carry_turn_sender_token(payload, turn_sender_token)
     if llm_model:
         payload["llm_model"] = llm_model
     if device:

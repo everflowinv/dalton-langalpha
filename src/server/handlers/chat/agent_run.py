@@ -465,6 +465,7 @@ async def astream_agent_workflow(
                     shared=identity.shared,
                     written_by=written_by,
                     checked_computer_id=request.checked_computer_id,
+                    turn_sender_token=request.turn_sender_token,  # DALTON-HOOK(account-defaults)
                     additional_context=(
                         None if request.hitl_response else request.additional_context
                     ),
