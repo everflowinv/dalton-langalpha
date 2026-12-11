@@ -4,7 +4,7 @@
 Reads only files inside the workspace directory (``data/models.json``,
 ``data/agenda.json``, the registered ``.xlsx`` workbook's cached cell values,
 and an optional ``--owners`` JSON snapshot saved from ``knowledge_read``).
-Outputs JSON describing:
+Outputs JSON by default, or paste-ready Markdown with ``--md`` describing:
 
 - ``owned``: current model version's ``key_outputs`` carrying ``shared_id``;
 - ``inputs``: current version's ``shared_inputs`` enriched with
@@ -20,7 +20,7 @@ returns exit code 0 with explanatory ``hints``.
 
 Usage:
     python3 .agents/skills/dalton-model/scripts/model_shared.py \
-        --workspace . [--owners data/shared/owners.json]
+        --workspace . [--owners data/shared/owners.json] [--md]
 """
 
 from __future__ import annotations
@@ -433,13 +433,34 @@ def _index_owner_entry(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# Mirrors ``wrap_external_untrusted_content`` in
+# ``src/dalton/tools/colleague_workspace_tools.py`` and
+# ``_UNTRUSTED_WRAPPER_RE`` in ``src/dalton/web_search/formatting.py``.
+_UNTRUSTED_WRAPPER_RE = re.compile(
+    r"^\s*<<<EXTERNAL_UNTRUSTED_CONTENT[^>]*>>>\s*(?:Source:[^\n]*\n---\n)?(.*?)\s*<<<END_EXTERNAL_UNTRUSTED_CONTENT[^>]*>>>\s*$",
+    re.DOTALL,
+)
+
+
+def _unwrap_owner_item(item: Any) -> Any:
+    if not isinstance(item, str):
+        return item
+    match = _UNTRUSTED_WRAPPER_RE.match(item)
+    body = match.group(1) if match else item
+    try:
+        return json.loads(body)
+    except ValueError:
+        return None
+
+
 def _parse_owners_snapshot(
     raw: Any, hints: list[str], owners_path: str | Path
 ) -> dict[str, dict[str, Any]] | None:
     """Parse a list of ``knowledge_read(doc="models")`` payloads.
 
-    Invalid items inside the list are skipped with a hint; a non-list root is
-    rejected with a hint.
+    Elements may be parsed JSON objects or strings (including cross-workspace
+    ``EXTERNAL_UNTRUSTED_CONTENT`` fenced outputs). Invalid items inside the
+    list are skipped with a hint; a non-list root is rejected with a hint.
     """
     if not isinstance(raw, list):
         hints.append(
@@ -449,11 +470,12 @@ def _parse_owners_snapshot(
     indexed: dict[str, dict[str, Any]] = {}
     skipped = 0
     for item in raw:
-        if not _is_knowledge_read_models_payload(item):
+        candidate = _unwrap_owner_item(item)
+        if not _is_knowledge_read_models_payload(candidate):
             skipped += 1
             continue
-        ws_id = str(item["workspace_id"]).strip().lower()
-        indexed[ws_id] = _index_owner_entry(item)
+        ws_id = str(candidate["workspace_id"]).strip().lower()
+        indexed[ws_id] = _index_owner_entry(candidate)
     if skipped:
         hints.append(
             f"拥有方快照文件 {owners_path} 中有 {skipped} 项不符合 knowledge_read(doc='models') 返回格式"
@@ -720,6 +742,155 @@ def build_shared_report(
     return result
 
 
+_OWNER_VER_RE = re.compile(r"^(.+?)\s+(v\d+)$", re.IGNORECASE)
+
+
+def _format_owner_ref(item: dict[str, Any]) -> str:
+    label = str(item.get("owner_label") or "").strip()
+    if label:
+        if "模型" in label:
+            return label
+        match = _OWNER_VER_RE.match(label)
+        if match:
+            return f"{match.group(1)} 模型 {match.group(2)}"
+        return f"{label} 模型"
+    name = str(item.get("name") or "").strip()
+    return name or "未命名"
+
+
+def _format_side_label(items: list[dict[str, Any]], fallback: str) -> str:
+    if not items:
+        return fallback
+    if len(items) == 1:
+        return _format_owner_ref(items[0])
+    refs: list[str] = []
+    for item in items:
+        ref = _format_owner_ref(item)
+        if ref not in refs:
+            refs.append(ref)
+    if len(refs) == 1:
+        return f"{refs[0]}（{len(items)} 项合计）"
+    return f"{'、'.join(refs)} 合计"
+
+
+def _format_val(val: Any, unit: str | None) -> str:
+    text = _fmt_num(val)
+    if text == "（无）":
+        return text
+    return f"{text} {unit}" if unit else text
+
+
+def _clean_note(raw: Any) -> str:
+    return re.sub(r"\s*[\r\n]+\s*", " ", str(raw or "")).strip()
+
+
+def _collect_notes(items: list[dict[str, Any]]) -> str:
+    notes: list[str] = []
+    for item in items:
+        note = _clean_note(item.get("note"))
+        if note and note not in notes:
+            notes.append(note)
+    return "；".join(notes)
+
+
+def _join_cn(left: str, right: str) -> str:
+    return f"{left}{right}" if left.endswith("）") else f"{left} {right}"
+
+
+def _render_pair_line(pair: dict[str, Any]) -> str:
+    pair_id = str(pair.get("pair_id") or "未命名").strip()
+    period = str(pair.get("period") or "").strip()
+    title = f"{pair_id}（{period}）" if period else pair_id
+    unit = str(pair.get("unit") or "").strip() or None
+    side_a = pair.get("side_a") if isinstance(pair.get("side_a"), list) else []
+    side_b = pair.get("side_b") if isinstance(pair.get("side_b"), list) else []
+    label_a = _format_side_label(side_a, "a 侧")
+    label_b = _format_side_label(side_b, "b 侧")
+    val_a = _format_val(pair.get("sum_a"), unit)
+    val_b = _format_val(pair.get("sum_b"), unit)
+    diff_str = _format_val(pair.get("abs_diff"), unit)
+    notes = _collect_notes(side_a + side_b)
+    status = pair.get("status")
+    seg_a = _join_cn(label_a, f"记 {val_a}")
+    seg_b = _join_cn(label_b, f"记 {val_b}")
+
+    if status == "off":
+        note_part = f"；说明：{notes}" if notes else ""
+        return f"- [对不上] {title}：{seg_a}，{seg_b}，差 {diff_str}{note_part}；原因：待核查"
+    if status == "tied":
+        suffix = f"；说明：{notes}" if notes else ""
+        return f"- [对上] {title}：{seg_a}，{seg_b}，差 {diff_str}（容许内）{suffix}"
+    if status == "stale":
+        note_part = f"；说明：{notes}" if notes else ""
+        return (
+            f"- [待复核] {title}：{seg_a}，{seg_b}，差 {diff_str}{note_part}；"
+            "原因：拥有方已出新版本待复核"
+        )
+
+    if pair.get("unit_mismatch") or pair.get("period_mismatch"):
+        return (
+            f"- [信息不全] {title}：{seg_a}，"
+            f"{seg_b}；原因：两侧单位或期间口径不一致，需换算后再比"
+        )
+    if pair.get("unassigned"):
+        return f"- [信息不全] {title}；原因：存在未标明 side（a/b）的项"
+    part_a = seg_a if side_a and pair.get("sum_a") is not None else "a 侧缺失"
+    part_b = seg_b if side_b and pair.get("sum_b") is not None else "b 侧缺失"
+    return f"- [信息不全] {title}：{part_a}，{part_b}；原因：缺一侧或数值"
+
+
+def _render_standalone_input_line(item: dict[str, Any]) -> str:
+    name = str(item.get("name") or "未命名").strip()
+    period = str(item.get("period") or "").strip()
+    title = f"{name}（{period}）" if period else name
+    owner_ref = _format_owner_ref(item)
+    unit = str(item.get("unit") or "").strip() or None
+    own_val = _format_val(item.get("own_value"), unit)
+    owner_val = _format_val(item.get("owner_value"), unit)
+    note = _clean_note(item.get("note"))
+    ref = item.get("ref") if isinstance(item.get("ref"), dict) else {}
+    relation = str(ref.get("relation") or "").strip()
+
+    if item.get("pending_review"):
+        val_part = f"（{own_val}）" if own_val != "（无）" else ""
+        return f"- [待复核] {title}：本模型仍沿用 {owner_ref}{val_part}，拥有方已更新（待复核）"
+    if item.get("adopted") is False:
+        owner_part = f"{owner_ref} 为 {owner_val}" if owner_val != "（无）" else owner_ref
+        reason = note or "待补充"
+        return f"- [独立取值] {title}：本模型取 {own_val}（{owner_part}，理由：{reason}）"
+    if relation == "derived_from":
+        src = f"{owner_ref}（{owner_val}）" if owner_val != "（无）" else owner_ref
+        tail = f"按「{note}」换算为 {own_val}" if note else f"换算为 {own_val}"
+        return f"- [换算采用] {title}：由 {_join_cn(src, tail)}"
+    val_part = f"（{own_val}）" if own_val != "（无）" else ""
+    return f"- [沿用] {title}：沿用 {owner_ref}{val_part}"
+
+
+def render_md(report: dict[str, Any]) -> str:
+    """Render a paste-ready Markdown summary with one line per reconciliation pair."""
+    lines: list[str] = []
+    version = report.get("version")
+    if version:
+        lines.append(f"共用假设与对账（当前版本 {version}）")
+    else:
+        lines.append("共用假设与对账：工作区尚未登记本方模型")
+
+    for pair in report.get("pairs") or []:
+        if isinstance(pair, dict):
+            lines.append(_render_pair_line(pair))
+
+    for item in report.get("inputs") or []:
+        if not isinstance(item, dict):
+            continue
+        pid = item.get("pair_id")
+        if isinstance(pid, str) and pid.strip():
+            continue
+        lines.append(_render_standalone_input_line(item))
+
+    lines.extend(f"> {h}" for h in (report.get("hints") or []))
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="model_shared.py",
@@ -734,6 +905,13 @@ def main(argv: list[str] | None = None) -> int:
         "--owners",
         default=None,
         help="Optional JSON file inside the workspace with knowledge_read(doc='models') snapshots",
+    )
+    fmt = parser.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="JSON output (default)")
+    fmt.add_argument(
+        "--md",
+        action="store_true",
+        help="Markdown summary ready to paste into a report",
     )
     args = parser.parse_args(argv)
 
@@ -755,9 +933,12 @@ def main(argv: list[str] | None = None) -> int:
                 f"读取共用假设时出错（{type(exc).__name__}: {exc}），本次跳过核对。"
             ],
         }
-    sys.stdout.write(
-        json.dumps(report, ensure_ascii=False, indent=2, default=str) + "\n"
-    )
+    if args.md:
+        sys.stdout.write(render_md(report))
+    else:
+        sys.stdout.write(
+            json.dumps(report, ensure_ascii=False, indent=2, default=str) + "\n"
+        )
     return 0
 
 

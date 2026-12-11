@@ -124,6 +124,38 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 报告里写一句：「本轮更新模型 v02 → v03：驱动 A 由 a1 到 a2；FY2027 EPS 由 x1 到 x2；与一致预期差异由 d1 到 d2，理由……」。任何一步没做成时，报告沿用原版本的数字，并在议程写一条模型待办（`open_questions`，问题以「【模型】」开头，写明要改的驱动、依据和期间；`knowledge_update` 必须带 `reason`，议程写法见 `.agents/skills/dalton-agenda/SKILL.md`）。
 
+### 共用假设（跨模型引用）
+
+- **拥有方（公司模型）**：登记版本时，把其他模型会用到的本公司数字在 `key_outputs`（关键输出）中加上 `shared_id`（共用输出编号，1–64 位小写字母、数字或下划线）。判断标准：该数描述本公司自身的经营或估值，且其他模型的收入、成本或投资收益依赖它（例如公司 `AAA` 的某项收入或股权总值）。`shared_id` 一经使用保持稳定；区分不同期间时，可在 `shared_id` 末尾附期间（如 `cloud_capex_fy2027`），或共用同一 `shared_id` 并通过 `period`（期间）字段区分，同一份模型内保持一致；存在情景开关时在 `basis`（口径）写明取值对应的情景。
+- **引用方（公司模型）**：模型用到另一公司模型拥有的数字（例如 `BBB` 引用 `AAA`）时，在工作簿单设输入单元格并在最右备注列写来源，登记版本时写入 `shared_inputs`（共用假设输入）。其中 `ref`（引用定位）填拥有方的 `workspace_id`（工作区 ID）、`doc_key`（文档键，固定填 `"models"`）、`version_no`（拥有方 `models` 知识文档的整数版本号，区别于文件名里的 `vNN`）、`entry_id`（拥有方的 `shared_id`）和 `relation`（引用关系，`assumes`〔直接沿用〕或 `derived_from`〔换算后采用〕）；同级填写 `cell`（本模型单元格）、`owner_label`（拥有方与模型版本，如 `AAA v02`）、`owner_value`（拥有方取值）、`own_value`（本模型取值）、`unit`（单位）、`period`（期间）、`adopted`（是否采纳）和 `note`（换算口径或理由）。
+- **工作簿「共用假设」小表**：在 `README & Changelog` 工作表中单列「共用假设」小表，由分析师按登记内容填写，各列与 `shared_inputs` 字段对应：
+
+| 名称 | 本模型单元格 | 拥有方与版本 | 拥有方取值 | 本模型取值 | 单位与期间 | 采用方式 | 换算口径或理由 | 对账字段（对账模型填） |
+|---|---|---|---|---|---|---|---|---|
+| `name` | `cell` | `owner_label`、`ref.version_no` | `owner_value` | `own_value` | `unit`、`period` | `relation`、`adopted` | `note` | `pair_id`、`side`、`tolerance` |
+
+- **收到待复核时**：拥有方改版且数值变化后，本工作区议程自动收到「【模型】共用假设待复核」（`origin`〔来源〕为 `"model"`）。采纳新值时按上文「定点修改」修改输入单元格并将 `ref` 与取值更新到新版本；保留原值时将 `adopted` 设为 `false` 并在 `note` 写明理由。采纳或保留原值后，均按 `.agents/skills/dalton-agenda/SKILL.md` 关闭该条议程待办（用两条 `set` 操作将 `/open_questions/<id>/status` 设为 `"resolved"` 并填写 `resolution`〔处理结论〕），否则 `model_shared.py` 会继续将其标为待复核。
+- **只读核对脚本**：运行 `python3 .agents/skills/dalton-model/scripts/model_shared.py --workspace .`（需可贴进报告的文字时补 `--md`）。如需对照拥有方最新登记版本，按拥有方逐个调用 `knowledge_read(doc="models", workspace_id="<拥有方工作区ID>")`，将各返回对象收进一个 JSON 数组存为 `data/shared/owners.json` 后传入 `--owners data/shared/owners.json`，比较结果看默认 JSON 输出的 `owners_latest`（拥有方最新版本对照结果）。
+- **报告写法**（以虚构代码 `AAA`、`BBB` 占位）：
+
+| 情形 | 报告写法 |
+|---|---|
+| 直接沿用（`assumes`，`adopted=true`） | 「<指标>：沿用 `AAA` 模型 v02（X）」 |
+| 换算后采用（`derived_from`，`adopted=true`） | 「<指标>：由 `AAA` 模型 v02（X）按 <换算口径> 换算为 Y」 |
+| 另取独立值（`adopted=false`） | 「<指标>：本模型取 Y（`AAA` 模型 v02 为 X，理由：……）」 |
+| 拥有方已改版、待复核 | 「<指标>：本模型仍沿用 `AAA` 模型 v02（X），`AAA` 已更新至 v03（待复核）」 |
+| 对账对不上 | 「<关系名>：`AAA` 模型 v02 记 X，`BBB` 模型 v04 记 Y，差 Z；说明：<换算或口径说明，无则省略>；原因：……」 |
+
+### 对账模型
+
+一份模型主要用于把多份模型里同一条经济关系的数字放在一起核对（如 `AAA` 卖方收入对 `BBB` 买方成本、出租容量对租入容量、持股方持股市值对被投方股权总值）时：
+
+1. **只引用、按归属保留所有权**：两侧数字各自归原公司模型拥有，本模型全部通过 `shared_inputs` 引用；仅本模型独有的汇总指标（如去重后合计）在 `key_outputs` 加 `shared_id`。
+2. **按 `pair_id` 成对**：同一条关系的各项填写相同的 `pair_id`（对账对编号，1–64 位小写字母、数字或下划线）；一侧为多项之和时用 `side`（对账侧别，`"a"` 或 `"b"`）标出归属哪一侧（仅两项时可省略，按顺序分为 `a`、`b` 两侧）；`tolerance`（容许差额，与 `own_value` 同单位）可按对设定，同一对中有多项填写 `tolerance` 时取最大值，省略时默认按较大一侧的 `0.5%` 计。
+3. **先换算再登记**：两侧期间或单位不同时先换算到同一口径，`own_value`、`unit`、`period` 均填换算后的值与口径，`note` 写一句可复算的换算式，`cell` 填本模型单元格供脚本核对缓存值。
+4. **运行脚本并逐对处理**：运行 `python3 .agents/skills/dalton-model/scripts/model_shared.py --workspace . --md`（只读本工作区文件，`--md` 逐对输出 `[对上]`、`[对不上]`、`[待复核]`、`[信息不全]` 与可贴进报告的文字，默认 JSON 输出对应 `tied`、`off`、`stale`、`incomplete`）。对 `[对不上]`（`off`）的对账对逐个处理：属口径差异的，把差异写进 `note` 并按需设 `tolerance`；属某一方模型需更新的，只在**本工作区**议程按 `.agents/skills/dalton-agenda/SKILL.md` 留一条以「【模型】」开头的模型待办，写明是哪一方、哪个工作区、哪个版本需要更新，并在报告中按上表对账句式写明；对账模型照常交付。
+5. **拥有方尚未登记时**：某一方尚无模型或尚未登记 `shared_id` 时，按来源在工作簿直接填数，先记入工作簿「共用假设」小表并注明「拥有方尚未登记」；待拥有方登记 `shared_id` 后，再补入知识层 `shared_inputs`。
+
 ## 三、收尾登记、完成核对与回复格式
 
 1. **知识层模型登记**：
@@ -133,7 +165,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - **关键输出 `key_outputs` 推荐登记内容**（其他技能通过 `python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir .` 读取这些条目作为本方数字；按公司实际取舍）：
      - 结果类（`"kind": "output"`，可省略）：本财年、下一财年、下一季度的收入、经营利润（或经营利润率）、稀释 EPS，各在 `basis` 写明口径（GAAP〔美国公认会计准则〕 / Non-GAAP〔非公认会计准则〕）；目标价或每股价值。
      - 驱动类（`"kind": "driver"`）：对下一财年 EPS 影响最大的 3–5 个驱动假设（如云收入增速、资本开支、经营利润率），与 `drivers.json` 中带 `sensitivity.model_ref` 的驱动对应。
-     - 跨公司共用项：结果类或驱动类中会被其他公司模型引用的条目，额外加 `shared_id` 字段（1–64 位小写字母、数字或下划线，如 `cloud_capex_fy2027`）。
+     - 跨公司共用项：拥有方 `shared_id`（共用输出编号）、引用方 `shared_inputs` 与对账对登记规则见上文「共用假设（跨模型引用）」与「对账模型」小节。
      - 每条必填 `name` 与 `cell`（如 `Model!F40`），并写 `period`（如 `FY2027`、`4Q26`）、`value` 和 `unit`。`unit` 从以下取值中选一个：金额 `USD`、`USD_mn`、`USD_bn`、`HKD`、`HKD_mn`、`HKD_bn`、`CNY`、`CNY_mn`、`CNY_bn`、`CNY_100mn`，每股数 `per_share`，比率 `pct`、`bp`，倍数 `x`，数量 `count`、`count_mn`，其他 `other`；数值暂缺时省略 `value`。
      - 结果类示例：`{"name": "Diluted EPS", "cell": "Model!F40", "value": 7.1, "unit": "per_share", "period": "FY2027", "kind": "output", "basis": "Non-GAAP"}`；驱动类示例：`{"name": "资本开支", "cell": "Model!F25", "value": 75.0, "unit": "USD_bn", "period": "FY2027", "kind": "driver", "shared_id": "cloud_capex_fy2027"}`。
 2. **完成契约核对（汇报完成前必做）**：
@@ -163,4 +195,4 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 - `.agents/skills/dalton-model/references/forecast-rules.md`：版面样板、公式写法、各部分预测方法与净现金公司示例。
 - `.agents/skills/dalton-model/references/format-spec.md`：基金格式手册、内置默认模板与 `apply_cell_style` 角色说明。
 - `.agents/skills/dalton-model/references/rollforward.md`：在原模型上滚动维护与受控原地编辑的详细步骤。
-- `.agents/skills/dalton-model/references/sanity-check.md`：一致预期取数、独立快照区、差异表与返工复核说明。
+- `.agents/skills/dalton-model/references/sanity-check.md`：一致预期取数、独立快照区、差异表、返工复核与跨模型对账说明。

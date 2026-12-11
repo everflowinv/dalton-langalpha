@@ -90,6 +90,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - `status`（必填）：`"open"` | `"waiting_pm"` | `"resolved"` | `"dropped"`
    - `due_date`（可选）：到期时间，填 `YYYY-MM-DD`（按标的交易所当地时间当天 00:00 起算到期）或带时区偏移的完整时刻（如 `2026-10-20T16:30:00-04:00`，按该时刻到期）；`value` 为 `high` 或 `medium` 的问题到期会触发唤醒，需要限期回答的问题务必填写
    - `linked`（可选）：`{"pillars": ["P1"], "debates": ["D1"], "drivers": ["K1"], "evidence_ids": ["E-20261023-01"]}`
+   - **模型待办写法**：记录待改驱动假设、待补实际值或跨模型对账发现的某方模型更新需求时，`question` 以「【模型】」开头并写明指标、期间与依据（如 `【模型】核对 AAA 供给收入：FY2027 与 BBB 采购成本对账差 15 亿美元`），`origin` 填 `"analyst"`（拥有方改版触发的共用假设待复核由系统以 `origin="model"` 写入）；跨模型对账需另一方更新时，只写入当前工作区议程，并在 `question` 或 `why` 中写明是哪一方、哪个工作区与哪个版本需要更新。
 3. **关闭旧验证项与新增下一项验证（`/next_validations`）**：
    - 关闭已完成的验证项：`{"op": "set", "path": "/next_validations/V-001/status", "value": "done"}`
    - 新增下一项验证：`{"op": "append_item", "path": "/next_validations", "value": {"what": "4Q26 财报核验 Capex 指引", "due": "2027-01-29T16:30:00-05:00", "expected": "FY27 Capex 指引不超过 800 亿美元", "status": "pending", "source": "analyst"}}`（知道具体时刻如财报电话会就写带时区偏移的时刻；只知道日期写 `YYYY-MM-DD`，按交易所当地时间 18:00、收盘后才算到期）
