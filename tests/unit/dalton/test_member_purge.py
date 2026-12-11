@@ -100,7 +100,6 @@ class FakePurgeDB:
 
         # Personal identity/config tables (must be deleted)
         self.personal_tables: dict[str, list[dict[str, Any]]] = {
-            "dalton_channel_weixin_context_tokens": [],
             "dalton_channel_weixin_account_tokens": [],
             **{t: [] for t, _ in purge_sql._PERSONAL_IDENTITY_AND_CONFIG_TABLES_IN_ORDER},
         }
@@ -474,28 +473,6 @@ class FakePurgeDB:
                     return cur
 
                 # --- Weixin child token deletes ---
-                if sql.startswith("DELETE FROM dalton_channel_weixin_context_tokens"):
-                    uid = str(params[0])
-                    p_ids = {
-                        row["platform_user_id"]
-                        for row in db.personal_tables["dalton_channel_identities"]
-                        if row.get("user_id") == uid and row.get("platform") == "weixin"
-                    } | {
-                        row["ilink_user_id"]
-                        for row in db.preserved_tables["dalton_channel_weixin_accounts"]
-                        if row.get("user_id") == uid and row.get("ilink_user_id")
-                    }
-                    before = len(db.personal_tables["dalton_channel_weixin_context_tokens"])
-                    db.personal_tables["dalton_channel_weixin_context_tokens"] = [
-                        row
-                        for row in db.personal_tables["dalton_channel_weixin_context_tokens"]
-                        if row.get("platform_user_id") not in p_ids
-                    ]
-                    cur.rowcount = before - len(
-                        db.personal_tables["dalton_channel_weixin_context_tokens"]
-                    )
-                    return cur
-
                 if sql.startswith("DELETE FROM dalton_channel_weixin_account_tokens"):
                     uid = str(params[0])
                     acct_ids = {
@@ -803,10 +780,7 @@ async def test_full_three_step_purge_cleans_identity_and_preserves_all_content(
     db.personal_tables["user_plugins"].append({"user_id": TARGET_ID})
     db.personal_tables["dalton_user_settings"].append({"user_id": TARGET_ID})
     db.personal_tables["dalton_channel_identities"].append(
-        {"user_id": TARGET_ID, "platform": "weixin", "platform_user_id": "wx-u1"}
-    )
-    db.personal_tables["dalton_channel_weixin_context_tokens"].append(
-        {"platform_user_id": "wx-u1", "token": "ctx-1"}
+        {"user_id": TARGET_ID, "platform": "feishu", "platform_user_id": "ou_u1"}
     )
     db.personal_tables["dalton_channel_weixin_account_tokens"].append(
         {"account_id": "acc-1", "token": "acc-tok-1"}
@@ -889,10 +863,6 @@ async def test_full_three_step_purge_cleans_identity_and_preserves_all_content(
 
     # All personal credentials / integrations / channel identities & weixin tokens / settings deleted.
     for tbl_name, rows in db.personal_tables.items():
-        if tbl_name == "dalton_channel_weixin_context_tokens":
-            # Legacy global table keyed by WeChat identity (may belong to someone else now): kept.
-            assert rows != []
-            continue
         assert rows == [], f"expected {tbl_name} to be emptied for purged user"
 
     # users row exists and is anonymized in place.

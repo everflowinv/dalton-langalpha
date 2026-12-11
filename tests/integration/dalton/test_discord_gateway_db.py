@@ -261,13 +261,6 @@ async def _cleanup_test_rows(
         async with conn.cursor() as cur:
             await cur.execute(
                 """
-                DELETE FROM dalton_channel_weixin_state
-                WHERE owner_user_id = ANY(%s) OR ilink_bot_id LIKE %s
-                """,
-                (user_ids, like_pat),
-            )
-            await cur.execute(
-                """
                 DELETE FROM dalton_channel_thread_watches
                 WHERE dalton_user_id = ANY(%s) OR target_address LIKE %s
                 """,

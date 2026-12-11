@@ -381,6 +381,7 @@ ALTER TABLE dalton_channel_deliveries
    - **新版已产生业务写入后的回退处置**：若多账号新版上线后已发生会话推进、设置变更、新线程/投递落库或原管理员重扫等业务写入，优先按标准灾备规程使用**升级前已落盘的全量备份恢复**（Everflow 执行 `pg_restore`，核心安装执行 `scripts/standalone/restore.sh`）；若评估决定保留运行期新增对话线程而仅执行 `downgrade d046` 切回旧版，当原管理员曾在多账号期间重扫过码（使冻结旧令牌在腾讯侧失效）时，在旧版管理页重新扫码一次恢复单机器人收发。
 3. **未来旧表与遗留数据清理迁移规则（D2 & D10）**：
    - 多账号方案线上稳定运行一段时间后，由后续独立的清理迁移一并执行：`DROP TABLE dalton_channel_weixin_state`（彻底移除旧表中的历史明文 `login_qrcode` 等字段）、`DROP TABLE dalton_channel_weixin_context_tokens`、清理 `dalton_channel_identities` / `dalton_channel_bind_codes` 中的历史微信旧行，并剥离历史已完成 `dalton_channel_inbound_events.raw_payload` 中的旧版微信媒体字段；**该清理迁移的 `downgrade()` 直接抛出 `RuntimeError("Legacy single-account WeChat tables and rows were permanently removed; downgrading past this revision is unsupported.")` 并说明原因**。
+   - **已由 `d082`（`src/dalton/migrations/versions/d082_drop_legacy_weixin_single_account.py`）执行**：在单事务内先设 `SET LOCAL lock_timeout = '5s'`，再清理非在途（或已写入 `encrypted_weixin_media_meta` 的）微信入站行 `raw_payload` 顶层及 `attachments[]` / `raw` 子对象中的历史敏感键（在途且 `encrypted_weixin_media_meta IS NULL` 的行整行跳过，保障在途附件可恢复），再删两张旧表、删身份表与绑定码表的微信旧行、删身份表 7 个 `weixin_context_*` 旧列。部署前/后只读核对脚本见 `scripts/dalton/ops/prod/check_d082_legacy_weixin_readonly.py`（只输出计数与时间，不打印值）。本次清理验收范围为**在线库逻辑清理**（部署前备份与 WAL 仍保留历史值，跨过 `d082` 后如需回退，使用部署前已验证的还原点）。
 
 ---
 
