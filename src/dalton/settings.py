@@ -1119,8 +1119,9 @@ def get_xai_oauth_client_id() -> str:
 DEFAULT_XAI_GROK_CLIENT_VERSION = "1.0.67"
 # The Codex backend hides models newer than the client it believes it serves:
 # at 0.164.0 a ChatGPT subscription lists no GPT-6.2 model, at 0.170.0 it lists
-# both (2026-11-18). One value for the request path and the model list.
-DEFAULT_CODEX_CLIENT_VERSION = "0.170.0"
+# both (2026-11-18); GPT-6.3 Astra needs 0.177.1 (2026-12-11). One value for
+# the request path and the model list.
+DEFAULT_CODEX_CLIENT_VERSION = "0.177.1"
 
 
 def get_codex_client_version() -> str:
