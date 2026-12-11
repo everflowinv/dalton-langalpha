@@ -692,6 +692,69 @@ async def test_home_placement_determined_once_in_tx_and_earnings_calendar_except
     assert res_daily["error"] == "forbidden_pm"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved_name", "actor", "actor_is_admin", "saved_metadata", "allowed"),
+    [
+        # Owner on their own calendar.
+        ("dalton-earnings-calendar", OWNER, False, {"dalton_kind": "calendar"}, True),
+        # Someone else (non-admin) on the owner's calendar.
+        (
+            "dalton-earnings-calendar",
+            "intruder-user",
+            False,
+            {"dalton_kind": "calendar"},
+            False,
+        ),
+        # An admin operating someone else's calendar: only the owner may change it.
+        ("dalton-earnings-calendar", PM, True, {"dalton_kind": "calendar"}, False),
+        # Non-admin owner on another Home job, even with submitted calendar metadata.
+        ("dalton-director-daily", OWNER, False, {"dalton_kind": "calendar"}, False),
+        # Admin on another Home job.
+        ("dalton-director-daily", PM, True, {"dalton_kind": "director_daily"}, True),
+    ],
+)
+async def test_in_tx_recheck_uses_locked_name_and_actual_actor(
+    monkeypatch: pytest.MonkeyPatch,
+    saved_name: str,
+    actor: str,
+    actor_is_admin: bool,
+    saved_metadata: dict[str, Any],
+    allowed: bool,
+) -> None:
+    """The in-lock recheck decides owner-manageability from the locked task name
+    and checks the effective actor, not the caller-supplied metadata."""
+    monkeypatch.setattr(
+        schedule_mod,
+        "_check_active_admin_in_tx",
+        create_autospec(
+            schedule_mod._check_active_admin_in_tx, return_value=actor_is_admin
+        ),
+    )
+    kwargs: dict[str, Any] = {
+        "effective_actor_id": actor,
+        "task_owner": OWNER,
+        "role": "chief_of_staff",
+        "saved_name": saved_name,
+        "saved_metadata": saved_metadata,
+        "locked_ws_id": None,
+        "locked_ws_row": None,
+        "locked_row": None,
+        "is_home": True,
+        "units_on": False,
+        "auth_on": True,
+    }
+    locked_conn = create_autospec(AsyncConnection, instance=True)
+    if allowed:
+        await schedule_mod._recheck_operator_authorization_in_tx(locked_conn, **kwargs)
+    else:
+        with pytest.raises(lifecycle_mod.AutomationRefusal) as exc_info:
+            await schedule_mod._recheck_operator_authorization_in_tx(
+                locked_conn, **kwargs
+            )
+        assert getattr(exc_info.value, "schedule_error_code", None) == "forbidden_pm"
+
+
 # ---------------------------------------------------------------------------
 # 5. End-to-end llm_model_system_only propagation (assertions at resolution entries)
 # ---------------------------------------------------------------------------

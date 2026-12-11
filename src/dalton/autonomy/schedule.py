@@ -55,14 +55,9 @@ def infer_dalton_kind_from_name(name: str) -> str | None:
         return "sector_watch"
     if cleaned.startswith("dalton-sector-") and cleaned.endswith("-delta"):
         return "sector_delta"
-    if cleaned == "dalton-earnings-calendar":
-        return "calendar"
-    if cleaned == "dalton-director-daily":
-        return "director_daily"
-    if cleaned == "dalton-director-weekly":
-        return "director_weekly"
-    if cleaned == "dalton-data-health":
-        return "data_health"
+    for spec in build_global_director_specs(timezone_name="UTC"):
+        if spec["name"] == cleaned:
+            return str(spec["metadata"]["dalton_kind"])
     return None
 
 DELTA_CRON_CORE = "0 11 * * 2-6"
@@ -213,6 +208,18 @@ def _format_move_pct_label(pct: float) -> str:
     return f"{val:g}"
 
 
+def price_move_instruction(ticker_upper: str, direction: str, pct_label: str) -> str:
+    """Return the instruction text for a per-ticker price-move automation (``up`` or ``down``)."""
+    if direction == "up":
+        head = f"{ticker_upper} 日内涨幅达到或超过 +{pct_label}%。"
+    else:
+        head = f"{ticker_upper} 日内跌幅达到或超过 -{pct_label}%。"
+    return (
+        f"{head}请按 `.agents/skills/dalton-stock-move/SKILL.md` 第一步先用 `WebSearch` 与 `x_search` 搜最新新闻和 X（当天与前一天）拿到“今天发生了什么”，再去查基本面、卖方预期与同行联动原因，"
+        "并追加 `knowledge_append_verdict`。"
+    )
+
+
 def build_company_watch_specs(
     *,
     ticker: str,
@@ -337,9 +344,8 @@ def build_company_watch_specs(
                             "cooldown_seconds": 86400,
                         },
                     },
-                    "instruction": (
-                        f"{t_upper} 日内涨幅达到或超过 +{move_pct_label}%。请按 `.agents/skills/dalton-stock-move/SKILL.md` 第一步先用 `WebSearch` 与 `x_search` 搜最新新闻和 X（当天与前一天）拿到“今天发生了什么”，再去查基本面、卖方预期与同行联动原因，"
-                        "并追加 `knowledge_append_verdict`。"
+                    "instruction": price_move_instruction(
+                        t_upper, "up", move_pct_label
                     ),
                     "metadata": _with_unit(
                         {
@@ -372,9 +378,8 @@ def build_company_watch_specs(
                             "cooldown_seconds": 86400,
                         },
                     },
-                    "instruction": (
-                        f"{t_upper} 日内跌幅达到或超过 -{move_pct_label}%。请按 `.agents/skills/dalton-stock-move/SKILL.md` 第一步先用 `WebSearch` 与 `x_search` 搜最新新闻和 X（当天与前一天）拿到“今天发生了什么”，再去查基本面、卖方预期与同行联动原因，"
-                        "并追加 `knowledge_append_verdict`。"
+                    "instruction": price_move_instruction(
+                        t_upper, "down", move_pct_label
                     ),
                     "metadata": _with_unit(
                         {
@@ -540,6 +545,25 @@ def build_global_director_specs(
             },
         },
     ]
+
+
+def home_job_owner_manageable(
+    name: str | None,
+    metadata: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether the task owner (not only an admin) may edit, pause/resume or run this Home job.
+
+    Reads ``dalton_kind`` from the stored row metadata; rows written before the
+    field existed fall back to the Home template of the same name (via
+    :func:`infer_dalton_kind_from_name`). Only the per-user ``calendar`` kind is
+    owner-manageable.
+    """
+    kind = (
+        str(metadata.get("dalton_kind") or "").strip()
+        if isinstance(metadata, Mapping)
+        else ""
+    )
+    return (kind or infer_dalton_kind_from_name(str(name or ""))) == "calendar"
 
 
 _OWNER_CUSTOM_MODEL_LABEL = "所有者自定义模型"
@@ -932,7 +956,7 @@ async def _recheck_operator_authorization_in_tx(
                 field="workspace_id",
                 code="forbidden_scope",
             )
-        if saved_name == "dalton-earnings-calendar":
+        if home_job_owner_manageable(saved_name):
             if effective_actor_id != task_owner:
                 raise _make_schedule_refusal(
                     "只有任务本人可以修改自己的财报日历任务。",
@@ -1327,7 +1351,7 @@ async def schedule_dalton_automation_helper(
                 "error": "forbidden_scope",
                 "message": "公司分析师只能操作当前工作区的任务，禁止操作 Home 全局任务。",
             }
-        if resolved_name != "dalton-earnings-calendar" and not caller_is_admin:
+        if not home_job_owner_manageable(resolved_name) and not caller_is_admin:
             return {
                 "ok": False,
                 "error": "forbidden_pm",
@@ -1616,7 +1640,9 @@ async def schedule_dalton_automation_helper(
                         "message": "公司分析师只能操作当前工作区的任务，禁止操作 Home 全局任务。",
                     }
                 if (
-                    str(existing.get("name") or "") != "dalton-earnings-calendar"
+                    not home_job_owner_manageable(
+                        str(existing.get("name") or ""), existing.get("metadata")
+                    )
                     and not caller_is_admin
                 ):
                     return {
