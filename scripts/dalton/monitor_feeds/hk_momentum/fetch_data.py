@@ -570,12 +570,18 @@ def is_spot_suspended(
 ) -> bool:
     """Shared credible suspension check used by both HK fetch and index computation.
 
-    A security is treated as suspended ONLY when the current-run spot quote matches
-    ``check_date`` (when provided) AND either:
-    1. The quote source explicitly reports a suspended/halted trading status, OR
-    2. Spot volume is explicitly ``0`` (NOT empty/None, with ``0`` or absent turnover) AND
-       price equals previous close.
-    Stored boolean ``suspended`` flags, missing bars, empty volumes, stale/old-date quotes,
+    Callers MUST pass spot entries fetched in the current run (never preserved/archived
+    entries from a prior run; ``spot_meta_state`` enforces this for stored files).
+    A security is treated as suspended ONLY when either:
+    1. The quote source explicitly reports a suspended/halted trading status (e.g.
+       Tencent ``f[40]='S'``) with a valid quote date on or before ``check_date``
+       (when ``check_date`` is provided) — newly suspended HK stocks keep their last
+       trading day's timestamp in Tencent spot quotes while already flagged ``S``, OR
+    2. The quote date matches ``check_date`` (when provided) AND spot volume is
+       explicitly ``0`` (NOT empty/None, with ``0`` or absent turnover) AND price
+       equals previous close.
+    Stored boolean ``suspended`` flags, missing bars, empty volumes, stale/old-date quotes
+    without an explicit suspended status, dateless quotes (when ``check_date`` is set),
     or missing quotes always return False.
     """
     if not isinstance(spot_entry, dict):
@@ -583,12 +589,14 @@ def is_spot_suspended(
     q_date = _normalize_quote_date(spot_entry.get("quote_date")) or _extract_quote_date(
         spot_entry.get("ts")
     )
-    if check_date is not None and q_date != check_date:
-        return False
     if _is_explicit_suspended_status(spot_entry.get("trading_status")) or _is_explicit_suspended_status(
         spot_entry.get("status")
     ):
-        return True
+        if check_date is None:
+            return True
+        return q_date is not None and q_date <= check_date
+    if check_date is not None and q_date != check_date:
+        return False
     px = _finite_float_or_none(spot_entry.get("price"))
     prev_close = _finite_float_or_none(spot_entry.get("prev_close"))
     vol = _finite_float_or_none(spot_entry.get("volume"))
@@ -735,10 +743,10 @@ def fetch_spot_batch(
                         "quote_date": q_date,
                         "trading_status": trading_status,
                     }
-                    if expected_date is not None and q_date != expected_date:
+                    entry["suspended"] = is_spot_suspended(entry, check_date=expected_date)
+                    if expected_date is not None and q_date != expected_date and not entry["suspended"]:
                         bad_date_codes.append(code)
                         continue
-                    entry["suspended"] = is_spot_suspended(entry, check_date=expected_date)
                     out[code] = entry
                 except (ValueError, IndexError):
                     continue
@@ -937,16 +945,20 @@ def build_universe(
     def _entry_quote_date(entry: dict[str, Any]) -> str | None:
         return _normalize_quote_date(entry.get("quote_date")) or _extract_quote_date(entry.get("ts"))
 
-    wrong_date_codes = sorted(
-        c for c, entry in spot.items() if _entry_quote_date(entry) != target_trade_date
-    )
-    fresh_spot = {
-        c: entry for c, entry in spot.items() if _entry_quote_date(entry) == target_trade_date
-    }
     suspended_spot = {
         c: entry
-        for c, entry in fresh_spot.items()
+        for c, entry in spot.items()
         if is_spot_suspended(entry, check_date=target_trade_date)
+    }
+    wrong_date_codes = sorted(
+        c
+        for c, entry in spot.items()
+        if _entry_quote_date(entry) != target_trade_date and c not in suspended_spot
+    )
+    fresh_spot = {
+        c: entry
+        for c, entry in spot.items()
+        if _entry_quote_date(entry) == target_trade_date or c in suspended_spot
     }
     uni["price"] = uni["code"].map(lambda c: fresh_spot.get(c, {}).get("price"))
     uni["prev_close"] = uni["code"].map(lambda c: fresh_spot.get(c, {}).get("prev_close"))

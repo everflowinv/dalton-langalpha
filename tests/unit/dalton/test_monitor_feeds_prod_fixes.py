@@ -1129,9 +1129,10 @@ def test_hkmom_credible_suspension_vs_missing_bar_full_daily_entry(
     assert payload_explicit["publish_ok"] is True
     assert payload_explicit["froze"] is True
 
-    # Subcase A3: Explicit status 'S' with OLD quote date (2026/11/25 != target 2026/11/26) -> MUST FAIL!
+    # Subcase A3: Newly suspended stock — explicit status 'S' with previous trading day's quote date
+    # (2026/11/25 < target 2026/11/26, e.g. 00626 on first day of halt) -> treated as suspended & succeeds!
     st_old_explicit, out_old_explicit = _build_hk_daily_entry_harness(
-        tmp_path / "old_quote_date_explicit_status_not_suspended",
+        tmp_path / "newly_suspended_prev_date_explicit_status",
         monkeypatch,
         sessions=sessions,
         codes=codes,
@@ -1154,10 +1155,15 @@ def test_hkmom_credible_suspension_vs_missing_bar_full_daily_entry(
     )
     rc_old_explicit = hkmom_run.main()
     payload_old_explicit = json.loads(capsys.readouterr().out)
-    assert rc_old_explicit == 1
-    assert payload_old_explicit["publish_ok"] is False
-    assert payload_old_explicit["froze"] is False
-    assert payload_old_explicit["sources"]["hk_spot"]["ok"] is False
+    assert rc_old_explicit == 0
+    assert payload_old_explicit["publish_ok"] is True
+    assert payload_old_explicit["froze"] is True
+    assert payload_old_explicit["sources"]["hk_spot"]["ok"] is True
+    assert payload_old_explicit["sources"]["hk_history"]["ok"] is True
+    assert payload_old_explicit["sources"]["index_compute"]["ok"] is True
+    uni_meta_old_exp = json.loads((st_old_explicit / "universe_meta.json").read_text(encoding="utf-8"))
+    assert "00001" in uni_meta_old_exp["suspended_codes"]
+    assert "停牌，沿用 2026-11-25 日收盘价" in (out_old_explicit / "index.html").read_text(encoding="utf-8")
 
     # Subcase B: Missing daily bar for a normally trading held stock WITH prior local valid close ->
     # publishes cleanly and annotates missing_price carry!
@@ -1970,8 +1976,10 @@ def test_hkmom_degraded_spot_ignores_preserved_csv_suspension_and_fails_publish(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Round 4 Item 2:
-    1) is_spot_suspended requires quote_date == target_date even for explicit status,
-       and never trusts stored boolean `suspended` flags.
+    1) is_spot_suspended accepts explicit suspended status when quote_date <= target_date
+       (newly suspended stocks keep their last trading day's quote_date in Tencent spot),
+       still rejects dateless/future-date explicit status, still requires quote_date == target_date
+       for zero-volume flat inference, and never trusts stored boolean `suspended` flags.
     2) When hk_spot degrades and preserves prior universe.csv (containing yesterday's
        suspended=True, trading_status='S', volume=0, price==prev_close), neither
        download_history nor compute_all treats the missing bar as suspended;
@@ -1984,6 +1992,9 @@ def test_hkmom_degraded_spot_ignores_preserved_csv_suspension_and_fails_publish(
     ) is False
     assert hkmom_fetch.is_spot_suspended(
         {"trading_status": "S", "quote_date": "2026-11-25"}, check_date="2026-11-26"
+    ) is True
+    assert hkmom_fetch.is_spot_suspended(
+        {"trading_status": "S", "quote_date": "2026-11-27"}, check_date="2026-11-26"
     ) is False
     assert hkmom_fetch.is_spot_suspended(
         {"trading_status": "S"}, check_date="2026-11-26"
@@ -4713,3 +4724,208 @@ def test_ashare_render_industry_copy_and_per_section_status() -> None:
     html_stale = ashare_render.render_ashare_html(stale_snap)
     assert "已过期（上次成功：2026-12-07 15:10:00）" in html_stale
     assert 'id="ind-status" class="tag watch"' in html_stale
+
+
+def test_hkmom_newly_suspended_spot_with_prev_trade_date_not_wrong_date(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lane 516: Newly suspended HK constituent (e.g. 00626 with f40='S', volume=0,
+    quote_date on previous trading day) is recognized as suspended without triggering
+    wrong_date_codes or missing_held_spot, while non-explicit old-date zero-vol quotes
+    remain rejected as stale and same-day 'S' long-term suspensions stay unchanged."""
+    target_date = "2026-12-10"
+    prev_date = "2026-12-09"
+
+    # 1) Direct is_spot_suspended checks
+    assert hkmom_fetch.is_spot_suspended(
+        {
+            "price": 2.02,
+            "prev_close": 2.02,
+            "volume": 0.0,
+            "turnover": 0.0,
+            "trading_status": "S",
+            "quote_date": prev_date,
+            "ts": "2026/12/09 16:08:00",
+        },
+        check_date=target_date,
+    ) is True
+    assert hkmom_fetch.is_spot_suspended(
+        {
+            "price": 2.02,
+            "prev_close": 2.02,
+            "volume": 0.0,
+            "turnover": 0.0,
+            "trading_status": "",
+            "quote_date": prev_date,
+            "ts": "2026/12/09 16:08:00",
+        },
+        check_date=target_date,
+    ) is False
+    assert hkmom_fetch.is_spot_suspended(
+        {
+            "price": 0.50,
+            "prev_close": 0.50,
+            "volume": 0.0,
+            "turnover": 0.0,
+            "trading_status": "S",
+            "quote_date": target_date,
+            "ts": "2026/12/10 16:08:00",
+        },
+        check_date=target_date,
+    ) is True
+
+    def _run_build(
+        sub_dir: Path,
+        *,
+        spot_map_override: dict[str, dict[str, Any]] | None = None,
+        tencent_overrides: dict[str, dict[str, str]] | None = None,
+    ) -> tuple[pd.DataFrame, dict[str, Any]]:
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        (sub_dir / "constituents.json").write_text(
+            json.dumps({"smallcap": [{"code": "00626"}, {"code": "00001"}], "nonggt": []}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        hkex_df = pd.DataFrame(
+            {
+                "code": ["00001", "00033", "00626"],
+                "name": ["CKH HOLDINGS", "CHINA ASIA", "PUBLIC FIN HOLD"],
+                "subcat": ["Equity Securities (Main Board)"] * 3,
+                "ccy": ["HKD"] * 3,
+            }
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                hkmom_fetch,
+                "fetch_hkex_universe",
+                create_autospec(hkmom_fetch.fetch_hkex_universe, return_value=hkex_df.copy()),
+            )
+            mp.setattr(
+                hkmom_fetch,
+                "fetch_ggt_list",
+                create_autospec(
+                    hkmom_fetch.fetch_ggt_list,
+                    return_value=hkmom_fetch.GGTListResult({"00001": "长和"}),
+                ),
+            )
+            if spot_map_override is not None:
+                mp.setattr(
+                    hkmom_fetch,
+                    "fetch_spot_batch",
+                    create_autospec(hkmom_fetch.fetch_spot_batch, return_value=(spot_map_override, [])),
+                )
+                return hkmom_fetch.build_universe(state_dir=sub_dir, as_of_date=target_date)
+
+            ov_map = tencent_overrides or {}
+
+            def _fake_get(url: str, **_kw: Any) -> requests.Response:
+                resp = create_autospec(requests.Response, instance=True)
+                resp.status_code = 200
+                resp.encoding = "gbk"
+                resp.raise_for_status.return_value = None
+                q_part = url.split("q=")[-1]
+                req_codes = [p.replace("r_hk", "") for p in q_part.split(",") if p]
+                lines = []
+                for c in req_codes:
+                    ov = ov_map.get(c) or {}
+                    fields = ["0"] * 60
+                    fields[1] = ov.get("name_cn", f"港股{c}")
+                    fields[3] = ov.get("price", "10.00")
+                    fields[4] = ov.get("prev_close", "10.00")
+                    fields[6] = ov.get("volume", "100000")
+                    fields[30] = ov.get("ts", "2026/12/10 16:08:00")
+                    fields[32] = ov.get("pct", "0.00")
+                    fields[36] = ov.get("volume", "100000")
+                    fields[37] = ov.get("turnover", "1000")
+                    fields[40] = ov.get("status_40", "0")
+                    fields[45] = ov.get("mktcap", "25.0")
+                    lines.append(f'v_r_hk{c}="{"~".join(fields)}"')
+                resp.text = ";".join(lines)
+                return resp
+
+            sess = create_autospec(requests.Session, instance=True)
+            sess.get.side_effect = _fake_get
+            return hkmom_fetch.build_universe(state_dir=sub_dir, session=sess, as_of_date=target_date)
+
+    # 2) Real Tencent response path (fetch_spot_batch + build_universe):
+    #    00626 newly suspended (prev date + f40='S' + vol 0), 00033 long-term suspended (today + f40='S')
+    uni_ok, meta_ok = _run_build(
+        tmp_path / "tencent_newly_suspended",
+        tencent_overrides={
+            "00626": {
+                "name_cn": "大众金融控股",
+                "price": "2.02",
+                "prev_close": "2.02",
+                "volume": "0",
+                "turnover": "0",
+                "status_40": "S",
+                "ts": "2026/12/09 16:08:00",
+            },
+            "00033": {
+                "name_cn": "中国亚洲",
+                "price": "0.50",
+                "prev_close": "0.50",
+                "volume": "0",
+                "turnover": "0",
+                "status_40": "S",
+                "ts": "2026/12/10 16:08:00",
+            },
+        },
+    )
+    assert meta_ok["stale"] is False
+    assert meta_ok["source_statuses"]["hk_spot"]["ok"] is True
+    assert meta_ok["errors"] == []
+    assert sorted(meta_ok["suspended_codes"]) == ["00033", "00626"]
+    assert "00626" in meta_ok["suspended_spot"]
+    assert "00033" in meta_ok["suspended_spot"]
+    row_626 = uni_ok.loc[uni_ok["code"] == "00626"].iloc[0]
+    assert bool(row_626["suspended"]) is True
+    assert row_626["trading_status"] == "S"
+    assert row_626["quote_date"] == prev_date
+
+    # 3) Same previous trading day & zero volume WITHOUT explicit suspended status -> still stale!
+    _, meta_stale = _run_build(
+        tmp_path / "tencent_stale_zero_vol_no_status",
+        tencent_overrides={
+            "00626": {
+                "name_cn": "大众金融控股",
+                "price": "2.02",
+                "prev_close": "2.02",
+                "volume": "0",
+                "turnover": "0",
+                "status_40": "0",
+                "ts": "2026/12/09 16:08:00",
+            },
+        },
+    )
+    assert meta_stale["stale"] is True
+    assert meta_stale["source_statuses"]["hk_spot"]["ok"] is False
+    assert "日期非目标交易日" in (meta_stale["source_statuses"]["hk_spot"]["reason"] or "")
+    assert "00626" in (meta_stale["source_statuses"]["hk_spot"]["reason"] or "")
+    assert meta_stale["suspended_codes"] == []
+
+    # 4) Direct build_universe wrong_date_codes / suspended_spot check (bypassing fetch_spot_batch filter)
+    _, meta_direct_ok = _run_build(
+        tmp_path / "direct_build_universe_ok",
+        spot_map_override={
+            "00001": {"price": 10.0, "prev_close": 10.0, "volume": 1000.0, "turnover": 10000.0, "trading_status": "", "quote_date": target_date, "ts": "2026/12/10 16:08:00", "mktcap_e8": 50.0, "name_cn": "长和"},
+            "00033": {"price": 0.5, "prev_close": 0.5, "volume": 0.0, "turnover": 0.0, "trading_status": "S", "quote_date": target_date, "ts": "2026/12/10 16:08:00", "mktcap_e8": 5.0, "name_cn": "中国亚洲"},
+            "00626": {"price": 2.02, "prev_close": 2.02, "volume": 0.0, "turnover": 0.0, "trading_status": "S", "quote_date": prev_date, "ts": "2026/12/09 16:08:00", "mktcap_e8": 22.0, "name_cn": "大众金融控股"},
+        },
+    )
+    assert meta_direct_ok["source_statuses"]["hk_spot"]["ok"] is True
+    assert meta_direct_ok["errors"] == []
+    assert sorted(meta_direct_ok["suspended_codes"]) == ["00033", "00626"]
+
+    _, meta_direct_stale = _run_build(
+        tmp_path / "direct_build_universe_stale",
+        spot_map_override={
+            "00001": {"price": 10.0, "prev_close": 10.0, "volume": 1000.0, "turnover": 10000.0, "trading_status": "", "quote_date": target_date, "ts": "2026/12/10 16:08:00", "mktcap_e8": 50.0, "name_cn": "长和"},
+            "00033": {"price": 0.5, "prev_close": 0.5, "volume": 0.0, "turnover": 0.0, "trading_status": "S", "quote_date": target_date, "ts": "2026/12/10 16:08:00", "mktcap_e8": 5.0, "name_cn": "中国亚洲"},
+            "00626": {"price": 2.02, "prev_close": 2.02, "volume": 0.0, "turnover": 0.0, "trading_status": "", "quote_date": prev_date, "ts": "2026/12/09 16:08:00", "mktcap_e8": 22.0, "name_cn": "大众金融控股"},
+        },
+    )
+    assert meta_direct_stale["source_statuses"]["hk_spot"]["ok"] is False
+    assert "日期非目标交易日" in (meta_direct_stale["source_statuses"]["hk_spot"]["reason"] or "")
+    assert "00626" in (meta_direct_stale["source_statuses"]["hk_spot"]["reason"] or "")
+    assert meta_direct_stale["suspended_codes"] == []
