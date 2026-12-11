@@ -239,9 +239,6 @@ DALTON_WEIXIN_MAX_CONCURRENT_ACCOUNTS_KEY = "DALTON_WEIXIN_MAX_CONCURRENT_ACCOUN
 DALTON_DISCORD_BOT_TOKEN_KEY = "DALTON_DISCORD_BOT_TOKEN"
 DALTON_DISCORD_APPLICATION_ID_KEY = "DALTON_DISCORD_APPLICATION_ID"
 WEB_BASE_URL_KEY = "WEB_BASE_URL"
-DALTON_FEISHU_ENABLED_KEY = "DALTON_FEISHU_ENABLED"
-DALTON_DISCORD_ENABLED_KEY = "DALTON_DISCORD_ENABLED"
-DALTON_WEIXIN_ENABLED_KEY = "DALTON_WEIXIN_ENABLED"
 DALTON_STATUS_FEEDBACK_ENABLED_KEY = "DALTON_STATUS_FEEDBACK_ENABLED"
 DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY = "DALTON_FEISHU_STATUS_FEEDBACK_ENABLED"
 DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY = "DALTON_DISCORD_STATUS_FEEDBACK_ENABLED"
@@ -1190,7 +1187,7 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         requires_restart="gateway_hint",
         test_kind="discord_bot",
     ),
-    # B5: Gateway runtime settings & status feedback switches (8 open fields)
+    # B5: Gateway runtime settings & status feedback switches (5 open fields)
     DaltonDeploymentFieldSpec(
         name=WEB_BASE_URL_KEY,
         group="channels",
@@ -1202,51 +1199,6 @@ BATCH3_FIELD_SPECS: tuple[DaltonDeploymentFieldSpec, ...] = (
         credential_group=None,
         input_kind="url",
         owner=_CHANNEL_GATEWAY_OWNER,
-        profiles=ALL_PROFILES,
-        requires_restart="gateway_hint",
-        test_kind=None,
-    ),
-    DaltonDeploymentFieldSpec(
-        name=DALTON_FEISHU_ENABLED_KEY,
-        group="channels",
-        provider="feishu",
-        section="channels",
-        label_zh="网关启用飞书机器人适配器",
-        label_en="Enable Feishu Adapter in Gateway",
-        secret=False,
-        credential_group=None,
-        input_kind="boolean",
-        owner=_CHANNEL_FEISHU_OWNER,
-        profiles=ALL_PROFILES,
-        requires_restart="gateway_hint",
-        test_kind=None,
-    ),
-    DaltonDeploymentFieldSpec(
-        name=DALTON_DISCORD_ENABLED_KEY,
-        group="channels",
-        provider="discord",
-        section="channels",
-        label_zh="网关启用 Discord 机器人适配器",
-        label_en="Enable Discord Adapter in Gateway",
-        secret=False,
-        credential_group=None,
-        input_kind="boolean",
-        owner=_CHANNEL_DISCORD_OWNER,
-        profiles=ALL_PROFILES,
-        requires_restart="gateway_hint",
-        test_kind=None,
-    ),
-    DaltonDeploymentFieldSpec(
-        name=DALTON_WEIXIN_ENABLED_KEY,
-        group="channels",
-        provider="weixin",
-        section="channels",
-        label_zh="网关启用微信机器人适配器",
-        label_en="Enable Weixin Adapter in Gateway",
-        secret=False,
-        credential_group=None,
-        input_kind="boolean",
-        owner=_CHANNEL_WEIXIN_OWNER,
         profiles=ALL_PROFILES,
         requires_restart="gateway_hint",
         test_kind=None,

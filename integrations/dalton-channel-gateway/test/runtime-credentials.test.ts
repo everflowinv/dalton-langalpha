@@ -291,7 +291,8 @@ describe("Deployment runtime credentials bootstrap (Batch 3 Step 3a)", () => {
     expect(runtime.adapters.has("discord")).toBe(true);
     expect(runtime.adapters.has("weixin")).toBe(true);
 
-    // 2. Explicit process env overrides take precedence over fetched runtime values
+    // 2. Explicit process env overrides take precedence for runtime settings,
+    //    while channel enablement in deployment mode always follows backend capabilities
     const overridden = await prepareGatewayRuntime({
       env: {
         INTERNAL_SERVICE_TOKEN: TEST_SERVICE_TOKEN,
@@ -299,6 +300,8 @@ describe("Deployment runtime credentials bootstrap (Batch 3 Step 3a)", () => {
         DALTON_FEISHU_CREDENTIAL_SOURCE: "deployment",
         WEB_BASE_URL: "https://override.example.com/",
         DALTON_FEISHU_ENABLED: "false",
+        DALTON_DISCORD_ENABLED: "false",
+        DALTON_WEIXIN_ENABLED: "false",
         DALTON_DISCORD_STATUS_FEEDBACK_ENABLED: "true",
         DALTON_COLLEAGUE_DISPATCH_ENABLED: "true",
       },
@@ -307,8 +310,9 @@ describe("Deployment runtime credentials bootstrap (Batch 3 Step 3a)", () => {
     expect(overridden.config.webBaseUrl).toBe("https://override.example.com");
     expect(overridden.config.colleagueDispatchEnabled).toBe(true);
     expect(overridden.config.statusFeedback?.platforms.discord).toBe(true);
-    expect(overridden.adapters.has("feishu")).toBe(false);
+    expect(overridden.adapters.has("feishu")).toBe(true);
     expect(overridden.adapters.has("discord")).toBe(true);
+    expect(overridden.adapters.has("weixin")).toBe(true);
 
     // 3. Outgoing mode always keeps weixin disabled even when runtime payload has weixin.enabled=true
     const outgoingBase = loadConfig({

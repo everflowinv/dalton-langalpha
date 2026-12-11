@@ -452,26 +452,12 @@ export function applyDeploymentRuntimeCredentials<
     },
   };
 
-  const feishuEnabled = hasExplicitEnvValue(
-    explicitEnv,
-    "DALTON_FEISHU_ENABLED",
-  )
-    ? config.channels.feishu.enabled
-    : runtime.feishu.enabled;
+  const feishuEnabled = runtime.feishu.enabled;
 
-  const discordEnabled = hasExplicitEnvValue(
-    explicitEnv,
-    "DALTON_DISCORD_ENABLED",
-  )
-    ? config.channels.discord.enabled
-    : runtime.discord.enabled;
+  const discordEnabled = runtime.discord.enabled;
 
   const weixinEnabled =
-    config.mode === "outgoing"
-      ? false
-      : hasExplicitEnvValue(explicitEnv, "DALTON_WEIXIN_ENABLED")
-        ? config.channels.weixin.enabled
-        : runtime.weixin.enabled;
+    config.mode === "outgoing" ? false : runtime.weixin.enabled;
 
   return {
     ...config,

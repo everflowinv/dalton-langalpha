@@ -3045,7 +3045,7 @@ def test_deployment_credentials_catalog_matches_settings_registry():
     }
     assert len(BATCH2_STATIC_FIELD_SPECS) == 18
     assert len(BATCH2_FIELD_SPECS) == 26
-    assert len(BATCH3_FIELD_SPECS) == 16
+    assert len(BATCH3_FIELD_SPECS) == 13
     assert len(BATCH4_FIELD_SPECS) == 14
     assert len(llm_specs) == 22
     all_names = {s.name for s in all_specs}
