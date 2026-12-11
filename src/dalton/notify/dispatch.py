@@ -26,6 +26,7 @@ import httpx
 from psycopg.rows import dict_row
 from psycopg.types.json import Json
 
+from src.dalton.autonomy.classification import normalize_dalton_kind
 from src.dalton.channel_targets import parse_channel_target
 from src.dalton.database.verdicts import get_verdict_for_execution
 from src.dalton.llm.model_prefs import (
@@ -228,18 +229,6 @@ async def sync_terminal_undelivered_execution(
         )
         return False
 
-_EARN_AUTO_RE = re.compile(
-    r"^dalton-(?P<ticker>[a-z0-9][a-z0-9._-]{0,19})-earn-(?P<period>[a-z0-9._-]+)-(?P<stage>t0|tp1|tm3)$",
-    re.IGNORECASE,
-)
-_MOVE_AUTO_RE = re.compile(
-    r"^dalton-(?P<ticker>[a-z0-9][a-z0-9._-]{0,19})-move-(?P<direction>up|down)$",
-    re.IGNORECASE,
-)
-_EXCLUDED_AUTO_RE = re.compile(
-    r"^dalton-(?:[a-z0-9.]+-(?:watch|delta)|director-daily|data-health)$",
-    re.IGNORECASE,
-)
 _EXCLUDED_DALTON_KINDS: frozenset[str] = frozenset(
     {
         "company_watch",
@@ -297,26 +286,26 @@ class NotifyClassification:
     requires_non_no_change_verdict: bool = False
 
 
-def _resolve_ticker_label(automation: Mapping[str, Any], fallback_slug: str) -> str:
+def _resolve_ticker_label(automation: Mapping[str, Any], fallback_slug: str = "Home") -> str:
     meta = automation.get("metadata")
     if isinstance(meta, Mapping):
         raw_ticker = str(meta.get("ticker") or "").strip().upper()
         if raw_ticker:
             return raw_ticker
+    raw_ticker = str(automation.get("ticker") or "").strip().upper()
+    if raw_ticker:
+        return raw_ticker
     return fallback_slug.strip().upper()
 
 
 def is_excluded_automation_for_notify(
-    automation: Mapping[str, Any] | str | None,
+    automation: Mapping[str, Any] | None,
 ) -> bool:
-    """Return True if ``automation`` matches the internal excluded automation pattern."""
-    if isinstance(automation, str):
-        name = automation.strip()
-    elif isinstance(automation, Mapping):
-        name = str(automation.get("name") or "").strip()
-    else:
+    """Return True if ``automation`` declares an excluded ``metadata.dalton_kind``."""
+    if not isinstance(automation, Mapping):
         return False
-    return bool(name and _EXCLUDED_AUTO_RE.match(name.lower()))
+    kind = normalize_dalton_kind(automation.get("metadata"))
+    return bool(kind and kind in _EXCLUDED_DALTON_KINDS)
 
 
 def dalton_kind_for_stored_category(category: str) -> str:
@@ -328,16 +317,6 @@ def dalton_kind_for_stored_category(category: str) -> str:
     if cleaned == "earnings_calendar":
         return "calendar"
     return cleaned
-
-
-def _resolve_ticker_fallback_from_name(lowered_name: str, default: str = "Home") -> str:
-    m_earn = _EARN_AUTO_RE.match(lowered_name)
-    if m_earn:
-        return m_earn.group("ticker")
-    m_move = _MOVE_AUTO_RE.match(lowered_name)
-    if m_move:
-        return m_move.group("ticker")
-    return default
 
 
 def _resolve_data_task_scope(
@@ -364,134 +343,54 @@ def _resolve_data_task_scope(
 def classify_automation_for_notify(
     automation: Mapping[str, Any] | None,
 ) -> NotifyClassification | None:
-    """Classify ``automation`` into one of the push categories, or ``None`` if excluded.
+    """Classify ``automation`` into one of the push categories by ``metadata.dalton_kind``.
 
-    Prefers explicit ``metadata.dalton_kind`` stamped at automation creation time;
-    retains task-name regex matching as fallback for legacy automations.
+    Returns ``None`` when ``metadata.dalton_kind`` is absent, excluded, or unrecognized.
     """
     if not isinstance(automation, Mapping):
         return None
 
-    name = str(automation.get("name") or "").strip()
-    lowered_name = name.lower()
-
     meta = automation.get("metadata")
-    route_key = str(automation.get("route_key") or "").strip()
-    lowered_route_key = route_key.lower()
-    kind = (
-        str(meta.get("dalton_kind") or "").strip().lower()
-        if isinstance(meta, Mapping)
-        else ""
-    )
-
-    # 1. Classify strictly by explicit metadata.dalton_kind when present.
-    if kind:
-        if kind in _EXCLUDED_DALTON_KINDS:
-            return None
-        # DALTON-HOOK(data-jobs): OC-1 data task classification (§5.1 item 2)
-        if kind == "data_task":
-            return NotifyClassification(
-                category="data_task",
-                label_zh="数据任务",
-                scope=_resolve_data_task_scope(
-                    automation,
-                    name=name,
-                    lowered_name=lowered_name,
-                    route_key=route_key,
-                    lowered_route_key=lowered_route_key,
-                    meta=meta,
-                ),
-                requires_non_no_change_verdict=False,
-            )
-        ticker = _resolve_ticker_label(
-            automation, _resolve_ticker_fallback_from_name(lowered_name)
-        )
-        if kind == "earnings_t0":
-            return NotifyClassification("earnings_t0", "财报 T0 快讯", ticker)
-        if kind == "earnings_tp1":
-            return NotifyClassification("earnings_tp1", "财报 T+1 深度", ticker)
-        if kind == "earnings_tm3":
-            return NotifyClassification("earnings_tm3", "财报 T-3 前瞻", ticker)
-        if kind == "price_move":
-            return NotifyClassification(
-                "price_move",
-                "重大股价异动",
-                ticker,
-                requires_non_no_change_verdict=True,
-            )
-        if kind == "director_weekly":
-            return NotifyClassification("director_weekly", "每周复盘", "Home")
-        if kind in ("calendar", "earnings_calendar"):
-            return NotifyClassification("earnings_calendar", "财报日历周报", "Home")
+    kind = normalize_dalton_kind(meta)
+    if not kind or kind in _EXCLUDED_DALTON_KINDS:
         return None
 
-    # 2. Fallback for legacy automations without metadata.dalton_kind:
-    #    apply name exclusion and name / route_key regexes only when untagged.
-    if is_excluded_automation_for_notify(lowered_name):
-        return None
-    m_earn = _EARN_AUTO_RE.match(lowered_name)
-    if m_earn:
-        ticker = _resolve_ticker_label(automation, m_earn.group("ticker"))
-        stage = m_earn.group("stage").lower()
-        if stage == "t0":
-            return NotifyClassification(
-                category="earnings_t0",
-                label_zh="财报快讯",
-                scope=ticker,
-            )
-        if stage == "tp1":
-            return NotifyClassification(
-                category="earnings_tp1",
-                label_zh="财报深度点评",
-                scope=ticker,
-            )
-        if stage == "tm3":
-            return NotifyClassification(
-                category="earnings_tm3",
-                label_zh="财报前瞻",
-                scope=ticker,
-            )
-
-    m_move = _MOVE_AUTO_RE.match(lowered_name)
-    if m_move:
-        ticker = _resolve_ticker_label(automation, m_move.group("ticker"))
-        return NotifyClassification(
-            category="price_move",
-            label_zh="股价异动",
-            scope=ticker,
-            requires_non_no_change_verdict=True,
-        )
-
-    if lowered_name == "dalton-director-weekly":
-        return NotifyClassification(
-            category="director_weekly",
-            label_zh="每周复盘",
-            scope="Home",
-        )
-
-    if lowered_name == "dalton-earnings-calendar":
-        return NotifyClassification(
-            category="earnings_calendar",
-            label_zh="财报日历周报",
-            scope="Home",
-        )
-
-    # DALTON-HOOK(data-jobs): OC-1 data task legacy name/route_key fallback (§5.1 item 2)
-    if lowered_name.startswith("data:") or lowered_route_key.startswith("data:"):
+    # DALTON-HOOK(data-jobs): OC-1 data task classification (§5.1 item 2)
+    if kind == "data_task":
+        name = str(automation.get("name") or "").strip()
+        route_key = str(automation.get("route_key") or "").strip()
         return NotifyClassification(
             category="data_task",
             label_zh="数据任务",
             scope=_resolve_data_task_scope(
                 automation,
                 name=name,
-                lowered_name=lowered_name,
+                lowered_name=name.lower(),
                 route_key=route_key,
-                lowered_route_key=lowered_route_key,
+                lowered_route_key=route_key.lower(),
                 meta=meta,
             ),
             requires_non_no_change_verdict=False,
         )
 
+    ticker = _resolve_ticker_label(automation)
+    if kind == "earnings_t0":
+        return NotifyClassification("earnings_t0", "财报 T0 快讯", ticker)
+    if kind == "earnings_tp1":
+        return NotifyClassification("earnings_tp1", "财报 T+1 深度", ticker)
+    if kind == "earnings_tm3":
+        return NotifyClassification("earnings_tm3", "财报 T-3 前瞻", ticker)
+    if kind == "price_move":
+        return NotifyClassification(
+            "price_move",
+            "重大股价异动",
+            ticker,
+            requires_non_no_change_verdict=True,
+        )
+    if kind == "director_weekly":
+        return NotifyClassification("director_weekly", "每周复盘", "Home")
+    if kind in ("calendar", "earnings_calendar"):
+        return NotifyClassification("earnings_calendar", "财报日历周报", "Home")
     return None
 
 

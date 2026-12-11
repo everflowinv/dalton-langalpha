@@ -416,7 +416,10 @@ async def test_route_write_gates_only_groups_added_to_the_route(
 
 
 def test_resolve_notify_route_targets_personal_and_chat_split() -> None:
-    automation = {"name": "dalton-googl-earn-2026q1-t0"}
+    automation = {
+        "name": "dalton-googl-earn-2026q1-t0",
+        "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+    }
     personal = ["feishu:user:ou_a_id", "feishu:user:ou_b_id"]
 
     # No routes -> None (personal targets only, groups never default).
@@ -467,7 +470,11 @@ def _route_test_fns(
 async def test_eligibility_group_rules(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    automation = {"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-1"}
+    automation = {
+        "name": "dalton-googl-earn-2026q1-t0",
+        "user_id": "u-1",
+        "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+    }
     personal = ["feishu:user:ou_a_id"]
     routes = {
         "dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g_id", "feishu:user:ou_a_id"]
@@ -589,7 +596,11 @@ async def test_on_automation_settled_delivers_route_personal_plus_group() -> Non
     post_fn = create_autospec(post_notify_spec, side_effect=_fake_post)
 
     pushed = await on_automation_settled(
-        automation={"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-pm"},
+        automation={
+            "name": "dalton-googl-earn-2026q1-t0",
+            "user_id": "u-pm",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+        },
         execution_id="exec-routed-1",
         thread_id="th-routed",
         final_text="谷歌 Q1 营收超预期。",
@@ -632,7 +643,7 @@ async def test_retry_path_applies_the_same_route_rule(
                 "automation_name": "dalton-googl-earn-2026q1-t0",
             },
             "automation_name": "dalton-googl-earn-2026q1-t0",
-            "automation_metadata": {"ticker": "GOOGL"},
+            "automation_metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
         }
     ]
 
@@ -1375,7 +1386,11 @@ async def test_notify_test_endpoint_personal_target_and_send_failure(
 async def test_admin_with_no_personal_targets_still_delivers_routed_groups() -> None:
     """r6 #1: an admin who configured only groups (no personal targets) still
     gets a group-routed task delivered; a non-admin in the same shape skips."""
-    automation = {"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-owner"}
+    automation = {
+        "name": "dalton-googl-earn-2026q1-t0",
+        "user_id": "u-owner",
+        "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+    }
     routes = {"dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g_id"]}
     admin_fn = create_autospec(resolve_dalton_notify_enabled, return_value=True)
     member_fn = create_autospec(resolve_dalton_notify_enabled, return_value=False)
@@ -1426,10 +1441,13 @@ async def test_deleting_the_only_routed_personal_target_stops_delivery() -> None
     """r6 #2 end to end: A and B configured, the task routed to A only; the
     user deletes A -> the cleanup writes an explicit [] route, and the task
     delivers nowhere (B does not suddenly receive it)."""
-    # A pushable task name, or classify_automation_for_notify treats it as
-    # unroutable and the route never applies.
+    # A pushable task with metadata.dalton_kind so classify_automation_for_notify routes it.
     task_name = "dalton-googl-earn-2026q1-t0"
-    automation = {"name": task_name, "user_id": "u-1"}
+    automation = {
+        "name": task_name,
+        "user_id": "u-1",
+        "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+    }
     effective = {
         DALTON_NOTIFY_TARGETS_KEY: ["feishu:user:ou_b_id"],
         DALTON_NOTIFY_ROUTES_KEY: {
@@ -1760,7 +1778,11 @@ async def test_dispatch_group_targets_follow_owner_tier_internal_vs_external(
     (including when get_user_tier raises)."""
     import src.dalton.access_tiers as access_tiers_mod
 
-    automation = {"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-internal"}
+    automation = {
+        "name": "dalton-googl-earn-2026q1-t0",
+        "user_id": "u-internal",
+        "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+    }
     personal = ["feishu:user:ou_a_id"]
     routes = {
         "dalton-googl-earn-2026q1-t0": ["feishu:chat:oc_g_id", "feishu:user:ou_a_id"]
@@ -1897,7 +1919,7 @@ async def test_dalton_notify_settings_list_returns_targets_groups_routes_and_swi
                     "automation_id": "auto-nvda-1",
                     "name": "dalton-nvda-earn-2026q1-t0",
                     "status": "active",
-                    "metadata": {"ticker": "NVDA"},
+                    "metadata": {"dalton_kind": "earnings_t0", "ticker": "NVDA"},
                 }
             ],
         ),
@@ -1978,7 +2000,13 @@ async def test_dalton_notify_settings_set_route_rejects_foreign_task_unconfigure
         "list_all_automations",
         create_autospec(
             auto_db.list_all_automations,
-            return_value=[{"automation_id": "a-1", "name": "dalton-nvda-earn-2026q1-t0"}],
+            return_value=[
+                {
+                    "automation_id": "a-1",
+                    "name": "dalton-nvda-earn-2026q1-t0",
+                    "metadata": {"dalton_kind": "earnings_t0", "ticker": "NVDA"},
+                }
+            ],
         ),
     )
     monkeypatch.setattr(
@@ -2080,7 +2108,13 @@ async def test_dalton_notify_settings_set_route_confirm_writes_via_shared_valida
         "list_all_automations",
         create_autospec(
             auto_db.list_all_automations,
-            return_value=[{"automation_id": "a-1", "name": "dalton-nvda-earn-2026q1-t0"}],
+            return_value=[
+                {
+                    "automation_id": "a-1",
+                    "name": "dalton-nvda-earn-2026q1-t0",
+                    "metadata": {"dalton_kind": "earnings_t0", "ticker": "NVDA"},
+                }
+            ],
         ),
     )
     stored_prefs: dict[str, Any] = {
@@ -2393,7 +2427,13 @@ async def test_dalton_notify_settings_test_sends_only_to_routed_targets(
         "list_all_automations",
         create_autospec(
             auto_db.list_all_automations,
-            return_value=[{"automation_id": "a-1", "name": "dalton-nvda-earn-2026q1-t0"}],
+            return_value=[
+                {
+                    "automation_id": "a-1",
+                    "name": "dalton-nvda-earn-2026q1-t0",
+                    "metadata": {"dalton_kind": "earnings_t0", "ticker": "NVDA"},
+                }
+            ],
         ),
     )
     # User has 2 personal targets and 2 discovered groups, but the automation route
@@ -2754,10 +2794,26 @@ async def test_set_route_rejects_excluded_automations_and_test_requires_explicit
         create_autospec(
             auto_db.list_all_automations,
             return_value=[
-                {"automation_id": "a-w", "name": "dalton-nvda-watch"},
-                {"automation_id": "a-d", "name": "dalton-nvda-delta"},
-                {"automation_id": "a-dd", "name": "dalton-director-daily"},
-                {"automation_id": "a-dh", "name": "dalton-data-health"},
+                {
+                    "automation_id": "a-w",
+                    "name": "dalton-nvda-watch",
+                    "metadata": {"dalton_kind": "company_watch", "ticker": "NVDA"},
+                },
+                {
+                    "automation_id": "a-d",
+                    "name": "dalton-nvda-delta",
+                    "metadata": {"dalton_kind": "weekly_delta", "ticker": "NVDA"},
+                },
+                {
+                    "automation_id": "a-dd",
+                    "name": "dalton-director-daily",
+                    "metadata": {"dalton_kind": "director_daily"},
+                },
+                {
+                    "automation_id": "a-dh",
+                    "name": "dalton-data-health",
+                    "metadata": {"dalton_kind": "data_health"},
+                },
                 {"automation_id": "a-c", "name": "Morning Macro Digest"},
             ],
         ),
@@ -4213,7 +4269,10 @@ async def test_weixin_notify_route_allows_own_active_account_without_global_targ
 
     ok_a, skip_a, targets_a = await evaluate_user_notify_eligibility(
         "u-alice",
-        {"name": "dalton-googl-earn-2026q1-t0"},
+        {
+            "name": "dalton-googl-earn-2026q1-t0",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+        },
         resolve_enabled_fn=enabled_fn,
         resolve_overrides_fn=overrides_fn,
         resolve_targets_fn=targets_fn,
@@ -4225,7 +4284,10 @@ async def test_weixin_notify_route_allows_own_active_account_without_global_targ
 
     ok_b, skip_b, targets_b = await evaluate_user_notify_eligibility(
         "u-alice",
-        {"name": "dalton-aapl-earn-2026q1-t0"},
+        {
+            "name": "dalton-aapl-earn-2026q1-t0",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "AAPL"},
+        },
         resolve_enabled_fn=enabled_fn,
         resolve_overrides_fn=overrides_fn,
         resolve_targets_fn=targets_fn,
@@ -4256,8 +4318,16 @@ async def test_same_name_different_id_automations_do_not_share_weixin_route() ->
         return_value={own_wx},
     )
 
-    auto_a = {"automation_id": "id-a", "name": "dalton-googl-earn-2026q1-t0"}
-    auto_b = {"automation_id": "id-b", "name": "dalton-googl-earn-2026q1-t0"}
+    auto_a = {
+        "automation_id": "id-a",
+        "name": "dalton-googl-earn-2026q1-t0",
+        "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+    }
+    auto_b = {
+        "automation_id": "id-b",
+        "name": "dalton-googl-earn-2026q1-t0",
+        "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+    }
 
     ok_a, skip_a, targets_a = await evaluate_user_notify_eligibility(
         "u-alice",
@@ -4399,12 +4469,14 @@ async def test_set_route_writes_automation_id_key_for_inherent_same_name_tasks_a
         "name": "dalton-googl-earn-2026q1-t0",
         "status": "active",
         "created_at": "2026-11-20T00:00:00+00:00",
+        "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
     }
     auto_b = {
         "automation_id": "id-b",
         "name": "dalton-googl-earn-2026q1-t0",
         "status": "active",
         "created_at": "2026-11-21T00:00:00+00:00",
+        "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
     }
     assert nt_mod._automation_route_key(auto_a) == "automation:id-a"
     assert nt_mod._automation_route_key(auto_b) == "automation:id-b"
@@ -4646,7 +4718,11 @@ async def test_dispatch_filters_weixin_targets_fail_closed_when_active_weixin_lo
 @pytest.mark.asyncio
 async def test_inherent_task_id_override_toggle_off_and_on_matches_dispatch() -> None:
     """r6 #1: Toggling automation:<id> override off yields toggle_off and toggling back on overrides False."""
-    auto = {"automation_id": "auto-earn-1", "name": "dalton-googl-earn-2026q1-t0"}
+    auto = {
+        "automation_id": "auto-earn-1",
+        "name": "dalton-googl-earn-2026q1-t0",
+        "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+    }
     enabled_fn = create_autospec(dispatch_mod.resolve_dalton_notify_enabled, return_value=True)
     targets_fn = create_autospec(
         dispatch_mod.resolve_dalton_notify_targets,

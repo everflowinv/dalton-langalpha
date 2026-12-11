@@ -24,7 +24,12 @@ def test_label_falls_back_to_given_text():
 def test_card_shows_chinese_and_keeps_header_colour():
     from src.dalton.notify.dispatch import classify_automation_for_notify
 
-    classification = classify_automation_for_notify({"name": "dalton-meta-move-down"})
+    classification = classify_automation_for_notify(
+        {
+            "name": "dalton-meta-move-down",
+            "metadata": {"dalton_kind": "price_move", "ticker": "META"},
+        }
+    )
     assert classification is not None
     card = build_feishu_notify_card(classification, verdict_word="THESIS_WEAKENED")
     text = json.dumps(card, ensure_ascii=False)

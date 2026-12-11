@@ -45,8 +45,6 @@ const NOTIFY_CHANNEL_CAPABILITIES = [
   'channel_weixin',
 ] as const;
 
-const EXCLUDED_AUTO_RE = /^dalton-(?:[a-z0-9.]+-(?:watch|delta)|director-daily|data-health)$/i;
-
 const NOTIFY_SETTINGS_PATH = '/settings?tab=integrations#dalton-notify-targets';
 const CHANNEL_BIND_PATH = '/settings?tab=integrations#dalton-channel-bindings';
 
@@ -182,8 +180,7 @@ export function AutomationNotifySection({
     automation.dalton_notify_source === 'task_row' ||
     automation.engine_kind === 'script';
   const isDeleted = Boolean(automation.deleted_at);
-  const isExcluded =
-    !automation.dalton_notify_category || EXCLUDED_AUTO_RE.test(automation.name.trim());
+  const isExcluded = !automation.dalton_notify_category;
   const isCustom = automation.dalton_notify_category === 'custom';
   const isPriceMove = automation.dalton_notify_category === 'price_move';
 
@@ -464,7 +461,7 @@ export function AutomationNotifySection({
     ? (extractReportProfile(automation.metadata)?.report_targets ?? [])
     : [];
 
-  // 1. Excluded background patrol tasks (dalton-*-watch, dalton-*-delta, dalton-director-daily, dalton-data-health)
+  // 1. Excluded background patrol tasks (server returns dalton_notify_category = null for excluded dalton_kind)
   if (isExcluded) {
     return (
       <section className="automation-inspector-section" data-testid="automation-notify-section">

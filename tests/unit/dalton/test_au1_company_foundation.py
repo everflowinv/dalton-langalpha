@@ -2257,7 +2257,7 @@ async def test_au1_notify_snapshot_parity_with_model_prefs_and_dispatch(
         "automation_id": AUTO_TRACKING_ID,
         "user_id": INTERNAL_UID,
         "name": "dalton-earnings-calendar",
-        "metadata": {},
+        "metadata": {"dalton_kind": "calendar"},
         "scope": "research_tracking",
         "notify_storage_mode": "legacy",
     }
@@ -2607,6 +2607,7 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
                         active_version=int(params[-2]),
                         created_by=params[-5],
                         updated_by=params[-4],
+                        metadata=dict(params[-7].obj),
                     ),
                     "audit_history": audit_list,
                 }
@@ -2685,6 +2686,7 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
         timezone="Asia/Shanghai",
         instruction="Check earnings calendar",
         scope="research_tracking",
+        metadata={"dalton_kind": "calendar"},
     )
     auto_id = str(created_row["automation_id"])
     assert pool_state["additional_acquisitions"] == 0

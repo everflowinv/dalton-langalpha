@@ -3912,6 +3912,7 @@ async def test_au1_batch_a_notify_snapshot_parity_and_transactional_preference_l
             timezone="Asia/Shanghai",
             instruction="Check earnings calendar",
             workspace_id=ws_id,
+            metadata={"dalton_kind": "calendar"},
         )
         create_done_evt.set()
         return res

@@ -487,7 +487,7 @@ def _retry_completion_row(execution_id: str, delivery_id: str, transport: str | 
         "updated_at": None,
         "payload_json": payload,
         "automation_name": "dalton-googl-earn-2026q1-t0",
-        "automation_metadata": {},
+        "automation_metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
     }
 
 
@@ -628,6 +628,7 @@ def _settlement_kwargs(post: Any, claim: Any, mark: Any) -> dict[str, Any]:
             "name": "dalton-googl-earn-2026q1-t0",
             "user_id": "user-1",
             "automation_id": str(uuid4()),
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
         },
         "execution_id": "exec-settle",
         "thread_id": "th-1",

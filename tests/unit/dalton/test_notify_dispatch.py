@@ -75,57 +75,112 @@ def _make_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> rb.Research
 
 @pytest.mark.asyncio
 async def test_classify_automation_four_categories_and_watch_delta_excluded() -> None:
+    from src.dalton.notify.dispatch import is_excluded_automation_for_notify
+
     c_t0 = classify_automation_for_notify(
-        {"name": "dalton-googl-earn-2026q1-t0", "metadata": {"ticker": "GOOGL"}}
+        {
+            "name": "dalton-googl-earn-2026q1-t0",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+        }
     )
     assert c_t0 is not None
     assert c_t0.category == "earnings_t0"
-    assert c_t0.label_zh == "财报快讯"
+    assert c_t0.label_zh == "财报 T0 快讯"
     assert c_t0.scope == "GOOGL"
     assert c_t0.requires_non_no_change_verdict is False
 
-    c_tp1 = classify_automation_for_notify({"name": "dalton-nvda-earn-2026q1-tp1"})
+    c_tp1 = classify_automation_for_notify(
+        {
+            "name": "dalton-nvda-earn-2026q1-tp1",
+            "metadata": {"dalton_kind": "earnings_tp1", "ticker": "NVDA"},
+        }
+    )
     assert c_tp1 is not None
     assert c_tp1.category == "earnings_tp1"
-    assert c_tp1.label_zh == "财报深度点评"
+    assert c_tp1.label_zh == "财报 T+1 深度"
     assert c_tp1.scope == "NVDA"
 
-    c_move = classify_automation_for_notify({"name": "dalton-tsla-move-down"})
+    c_move = classify_automation_for_notify(
+        {
+            "name": "dalton-tsla-move-down",
+            "metadata": {"dalton_kind": "price_move", "ticker": "TSLA"},
+        }
+    )
     assert c_move is not None
     assert c_move.category == "price_move"
-    assert c_move.label_zh == "股价异动"
+    assert c_move.label_zh == "重大股价异动"
     assert c_move.scope == "TSLA"
     assert c_move.requires_non_no_change_verdict is True
 
-    c_tm3 = classify_automation_for_notify({"name": "dalton-msft-earn-2026q2-tm3"})
+    c_tm3 = classify_automation_for_notify(
+        {
+            "name": "dalton-msft-earn-2026q2-tm3",
+            "metadata": {"dalton_kind": "earnings_tm3", "ticker": "MSFT"},
+        }
+    )
     assert c_tm3 is not None
     assert c_tm3.category == "earnings_tm3"
-    assert c_tm3.label_zh == "财报前瞻"
+    assert c_tm3.label_zh == "财报 T-3 前瞻"
     assert c_tm3.scope == "MSFT"
 
-    c_weekly = classify_automation_for_notify({"name": "dalton-director-weekly"})
+    c_weekly = classify_automation_for_notify(
+        {
+            "name": "dalton-director-weekly",
+            "metadata": {"dalton_kind": "director_weekly"},
+        }
+    )
     assert c_weekly is not None
     assert c_weekly.category == "director_weekly"
     assert c_weekly.label_zh == "每周复盘"
     assert c_weekly.scope == "Home"
 
-    c_cal = classify_automation_for_notify({"name": "dalton-earnings-calendar"})
-    assert c_cal is not None
-    assert c_cal.category == "earnings_calendar"
-    assert c_cal.label_zh == "财报日历周报"
-    assert c_cal.scope == "Home"
+    for cal_kind in ("calendar", "earnings_calendar"):
+        c_cal = classify_automation_for_notify(
+            {
+                "name": "dalton-earnings-calendar",
+                "metadata": {"dalton_kind": cal_kind},
+            }
+        )
+        assert c_cal is not None
+        assert c_cal.category == "earnings_calendar"
+        assert c_cal.label_zh == "财报日历周报"
+        assert c_cal.scope == "Home"
 
-    for excluded_name in (
+    for excluded_kind in (
+        "company_watch",
+        "weekly_delta",
+        "sector_watch",
+        "sector_delta",
+        "director_daily",
+        "data_health",
+    ):
+        excluded_row = {"name": "any-name", "metadata": {"dalton_kind": excluded_kind}}
+        assert classify_automation_for_notify(excluded_row) is None
+        assert is_excluded_automation_for_notify(excluded_row) is True
+
+    # Untagged tasks without metadata.dalton_kind are never classified or excluded by name.
+    for untagged_name in (
+        "dalton-googl-earn-2026q1-t0",
+        "dalton-nvda-earn-2026q1-tp1",
+        "dalton-tsla-move-down",
+        "dalton-msft-earn-2026q2-tm3",
+        "dalton-director-weekly",
+        "dalton-earnings-calendar",
         "dalton-googl-watch",
         "dalton-googl-delta",
         "dalton-director-daily",
         "dalton-data-health",
     ):
-        assert classify_automation_for_notify({"name": excluded_name}) is None
+        assert classify_automation_for_notify({"name": untagged_name}) is None
+        assert is_excluded_automation_for_notify({"name": untagged_name}) is False
 
     post_fn = create_autospec(post_notify_spec, return_value={"ok": True, "results": []})
     res = await on_automation_settled(
-        automation={"name": "dalton-googl-watch", "user_id": "u-1"},
+        automation={
+            "name": "dalton-googl-watch",
+            "user_id": "u-1",
+            "metadata": {"dalton_kind": "company_watch", "ticker": "GOOGL"},
+        },
         execution_id="exec-watch-1",
         post_notify_fn=post_fn,
     )
@@ -165,7 +220,11 @@ async def test_price_move_no_change_or_missing_verdict_is_not_pushed_and_verdict
     url_fn = create_autospec(get_dalton_frontend_url, return_value="https://dalton.example.com")
 
     pushed = await on_automation_settled(
-        automation={"name": "dalton-googl-move-up", "user_id": "u-1"},
+        automation={
+            "name": "dalton-googl-move-up",
+            "user_id": "u-1",
+            "metadata": {"dalton_kind": "price_move", "ticker": "GOOGL"},
+        },
         execution_id="exec-move-nochange",
         thread_id="th-1",
         final_text="今日股价波动属于大盘beta带动。基本面逻辑无变化。维持原有判断。",
@@ -183,7 +242,11 @@ async def test_price_move_no_change_or_missing_verdict_is_not_pushed_and_verdict
     post_fn.assert_not_called()
 
     pushed_missing = await on_automation_settled(
-        automation={"name": "dalton-googl-move-up", "user_id": "u-1"},
+        automation={
+            "name": "dalton-googl-move-up",
+            "user_id": "u-1",
+            "metadata": {"dalton_kind": "price_move", "ticker": "GOOGL"},
+        },
         execution_id="exec-move-missing-verdict",
         thread_id="th-1",
         final_text="今日股价波动但无结论。",
@@ -207,6 +270,7 @@ async def test_price_move_no_change_or_missing_verdict_is_not_pushed_and_verdict
         automation={
             "name": "dalton-googl-move-down",
             "user_id": "u-1",
+            "metadata": {"dalton_kind": "price_move", "ticker": "GOOGL"},
             "delivery_result": [{"method": "webhook", "success": True}],
         },
         execution_id="exec-move-changed",
@@ -244,7 +308,11 @@ async def test_unconfigured_notify_targets_does_not_push(
     post_fn = create_autospec(post_notify_spec, return_value={"ok": True, "results": []})
 
     pushed = await on_automation_settled(
-        automation={"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-no-target"},
+        automation={
+            "name": "dalton-googl-earn-2026q1-t0",
+            "user_id": "u-no-target",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+        },
         execution_id="exec-no-target",
         thread_id="th-3",
         final_text="谷歌Q1营收超预期。",
@@ -376,7 +444,11 @@ async def test_per_target_bridge_requests_and_second_claim_failure_marks_first_f
 
     # First run: target 1 is claimed as 'pending', target 2 claim raises -> target 1 MUST become 'failed'
     res_crash = await on_automation_settled(
-        automation={"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-1"},
+        automation={
+            "name": "dalton-googl-earn-2026q1-t0",
+            "user_id": "u-1",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+        },
         execution_id="exec-claim-err",
         thread_id="th-claim-err",
         final_text="第一句完整结论。第二句核心数据。第三句后续展望。",
@@ -397,7 +469,11 @@ async def test_per_target_bridge_requests_and_second_claim_failure_marks_first_f
     # Second run (retry): both claims succeed and each target is sent in its own bridge request
     fail_second_claim = False
     res_retry = await on_automation_settled(
-        automation={"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-1"},
+        automation={
+            "name": "dalton-googl-earn-2026q1-t0",
+            "user_id": "u-1",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+        },
         execution_id="exec-claim-err",
         thread_id="th-claim-err",
         final_text="第一句完整结论。第二句核心数据。第三句后续展望。",
@@ -457,7 +533,11 @@ async def test_per_target_bridge_requests_and_second_claim_failure_marks_first_f
     )
     settled_task = asyncio.create_task(
         on_automation_settled(
-            automation={"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-1"},
+            automation={
+                "name": "dalton-googl-earn-2026q1-t0",
+                "user_id": "u-1",
+                "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+            },
             execution_id="exec-claim-err-cancel",
             thread_id="th-claim-err",
             final_text="第一句完整结论。第二句核心数据。第三句后续展望。",
@@ -735,7 +815,7 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
                 "automation_name": "dalton-googl-earn-2026q1-t0",
             },
             "automation_name": "dalton-googl-earn-2026q1-t0",
-            "automation_metadata": {"ticker": "GOOGL"},
+            "automation_metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
         }
     ]
     enabled_off_fn = create_autospec(resolve_dalton_notify_enabled, return_value=False)
@@ -777,7 +857,7 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
                 "automation_name": "dalton-googl-earn-2026q1-t0",
             },
             "automation_name": "dalton-googl-earn-2026q1-t0",
-            "automation_metadata": {"ticker": "GOOGL"},
+            "automation_metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
         }
     ]
     enabled_on_fn = create_autospec(resolve_dalton_notify_enabled, return_value=True)
@@ -816,7 +896,7 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
                 "automation_name": "dalton-googl-earn-2026q1-t0",
             },
             "automation_name": "dalton-googl-earn-2026q1-t0",
-            "automation_metadata": {"ticker": "GOOGL"},
+            "automation_metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
         },
         {
             "execution_id": "exec-stale-pending-ok",
@@ -829,7 +909,7 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
                 "automation_name": "dalton-googl-earn-2026q1-t0",
             },
             "automation_name": "dalton-googl-earn-2026q1-t0",
-            "automation_metadata": {"ticker": "GOOGL"},
+            "automation_metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
         },
     ]
     sent_3 = await retry_failed_notify_deliveries(
@@ -863,7 +943,7 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
                 "automation_name": "dalton-googl-earn-2026q1-t0",
             },
             "automation_name": "dalton-googl-earn-2026q1-t0",
-            "automation_metadata": {"ticker": "GOOGL"},
+            "automation_metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
         }
     ]
     sent_4 = await retry_failed_notify_deliveries(
@@ -903,7 +983,7 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
                 "automation_name": "dalton-googl-earn-2026q1-t0",
             },
             "automation_name": "dalton-googl-earn-2026q1-t0",
-            "automation_metadata": {"ticker": "GOOGL"},
+            "automation_metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
         }
     ]
 
@@ -971,7 +1051,7 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
                 "automation_name": "dalton-googl-earn-2026q1-t0",
             },
             "automation_name": "dalton-googl-earn-2026q1-t0",
-            "automation_metadata": {"ticker": "GOOGL"},
+            "automation_metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
         }
     ]
     err_post_fn = create_autospec(
@@ -1062,7 +1142,7 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
                 "automation_name": "dalton-googl-earn-2026q1-t0",
             },
             "automation_name": "dalton-googl-earn-2026q1-t0",
-            "automation_metadata": {"ticker": "GOOGL"},
+            "automation_metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
         },
         {
             "execution_id": "exec-concurrent-sent-exhausted",
@@ -1077,7 +1157,7 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
                 "automation_name": "dalton-googl-earn-2026q1-t0",
             },
             "automation_name": "dalton-googl-earn-2026q1-t0",
-            "automation_metadata": {"ticker": "GOOGL"},
+            "automation_metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
         },
     ]
     sent_7 = await retry_failed_notify_deliveries(
@@ -1128,7 +1208,7 @@ async def test_retry_failed_notify_deliveries_rechecks_toggles_targets_and_scans
                 "automation_name": "dalton-googl-earn-2026q1-t0",
             },
             "automation_name": "dalton-googl-earn-2026q1-t0",
-            "automation_metadata": {"ticker": "GOOGL"},
+            "automation_metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
         },
     ]
     sent_8 = await retry_failed_notify_deliveries(
@@ -1185,7 +1265,10 @@ def test_format_notify_message_and_frontend_url_resolution(
     assert get_dalton_frontend_url() == "https://dalton.example.com"
 
     classification = classify_automation_for_notify(
-        {"name": "dalton-googl-earn-2026q1-t0", "metadata": {"ticker": "GOOGL"}}
+        {
+            "name": "dalton-googl-earn-2026q1-t0",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+        }
     )
     assert classification is not None
 
@@ -1222,7 +1305,7 @@ def test_format_notify_message_and_frontend_url_resolution(
         max_summary_chars=120,
     )
     lines_with_link = msg_with_link.splitlines()
-    assert lines_with_link[0] == "GOOGL · 财报快讯"
+    assert lines_with_link[0] == "GOOGL · 财报 T0 快讯"
     assert lines_with_link[1] == "结论：原看法增强"
     assert lines_with_link[-1] == "https://dalton.example.com/chat/t/thread-789"
 
@@ -1584,7 +1667,10 @@ def test_feishu_card_schema_2_0_real_sentences_truncation_and_behaviors_button()
     assert map_verdict_to_header_template("") == "indigo"
 
     c_earn = classify_automation_for_notify(
-        {"name": "dalton-googl-earn-2026q1-t0", "metadata": {"ticker": "GOOGL"}}
+        {
+            "name": "dalton-googl-earn-2026q1-t0",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+        }
     )
     assert c_earn is not None
 
@@ -1685,7 +1771,12 @@ async def test_bridge_feishu_card_and_discord_log_hygiene_never_logs_body_or_exc
     subprocess_secret = "feishu-app-secret-never-log-me-999"
     sensitive_message_body = "机密研报正文：GOOGL 核心客户未公开谈判细节绝不写进日志。"
 
-    c_earn = classify_automation_for_notify({"name": "dalton-googl-earn-2026q1-t0"})
+    c_earn = classify_automation_for_notify(
+        {
+            "name": "dalton-googl-earn-2026q1-t0",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+        }
+    )
     assert c_earn is not None
     card = build_feishu_notify_card(
         c_earn,
@@ -1838,11 +1929,29 @@ def test_notify_preview_loads_real_result_excerpt_and_fails_without_sample(
     monkeypatch.setattr(notify_preview, "open_checkpointer_pool", open_cp_spy)
     monkeypatch.setattr(notify_preview, "close_checkpointer_pool", close_cp_spy)
 
+    # 0. Omitting --kind fails argparse validation even when --sample is set
+    with pytest.raises(SystemExit) as missing_kind_exc:
+        notify_preview.main(
+            [
+                "--automation",
+                "dalton-googl-earn-2026q1-t0",
+                "--execution",
+                "exec-no-kind",
+                "--sample",
+            ]
+        )
+    assert missing_kind_exc.value.code == 2
+    capsys.readouterr()
+
     # 1. Real DB execution record
     rc_ok = notify_preview.main(
         [
             "--automation",
             "dalton-googl-earn-2026q1-t0",
+            "--kind",
+            "earnings_t0",
+            "--ticker",
+            "GOOGL",
             "--execution",
             "exec-real-db-1",
             "--frontend-url",
@@ -1863,6 +1972,10 @@ def test_notify_preview_loads_real_result_excerpt_and_fails_without_sample(
         [
             "--automation",
             "dalton-googl-earn-2026q1-t0",
+            "--kind",
+            "earnings_t0",
+            "--ticker",
+            "GOOGL",
             "--execution",
             "exec-missing-999",
         ]
@@ -1876,6 +1989,10 @@ def test_notify_preview_loads_real_result_excerpt_and_fails_without_sample(
         [
             "--automation",
             "dalton-googl-earn-2026q1-t0",
+            "--kind",
+            "earnings_t0",
+            "--ticker",
+            "GOOGL",
             "--execution",
             "exec-sample-1",
             "--sample",
@@ -1919,6 +2036,8 @@ def test_notify_preview_loads_real_result_excerpt_and_fails_without_sample(
         [
             "--automation",
             "dalton-earnings-calendar",
+            "--kind",
+            "calendar",
             "--execution",
             "657975ef-full",
             "--frontend-url",
@@ -1948,6 +2067,8 @@ def test_notify_preview_loads_real_result_excerpt_and_fails_without_sample(
         [
             "--automation",
             "dalton-earnings-calendar",
+            "--kind",
+            "calendar",
             "--execution",
             "657975ef-fallback",
             "--frontend-url",
@@ -1976,6 +2097,8 @@ def test_notify_preview_loads_real_result_excerpt_and_fails_without_sample(
         [
             "--automation",
             "dalton-earnings-calendar",
+            "--kind",
+            "calendar",
             "--execution",
             "657975ef-no-run-id",
             "--frontend-url",
@@ -2003,7 +2126,12 @@ def test_card_section_sentence_boundary_truncation_and_half_sentence_omission() 
        always keeps the last line.
     5. Link handling: converts local/relative links to plain text and preserves `http(s)` links.
     """
-    c_cal = classify_automation_for_notify({"name": "dalton-earnings-calendar"})
+    c_cal = classify_automation_for_notify(
+        {
+            "name": "dalton-earnings-calendar",
+            "metadata": {"dalton_kind": "calendar"},
+        }
+    )
     assert c_cal is not None
 
     # Regression 1: `**营收增长。**`, `- **利润率**改善。`, `**营收增长。利润率改善。**` all preserved
@@ -2316,7 +2444,12 @@ def test_calendar_excerpt_fixture_and_local_markdown_link_stripping() -> None:
       (keeping only link text), while `http(s)` links are preserved.
     - Unstructured excerpt without headings is placed in the `结论` section and respects Rule 3 & Rule 4.
     """
-    c_cal = classify_automation_for_notify({"name": "dalton-earnings-calendar"})
+    c_cal = classify_automation_for_notify(
+        {
+            "name": "dalton-earnings-calendar",
+            "metadata": {"dalton_kind": "calendar"},
+        }
+    )
     assert c_cal is not None
 
     calendar_excerpt = (
@@ -2401,7 +2534,11 @@ async def test_master_switch_default_false_and_error_log_hygiene(
     post_fn = create_autospec(post_notify_spec, return_value={"ok": True, "results": []})
 
     pushed = await on_automation_settled(
-        automation={"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-default"},
+        automation={
+            "name": "dalton-googl-earn-2026q1-t0",
+            "user_id": "u-default",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+        },
         execution_id="exec-master-off",
         thread_id="th-master-off",
         final_text="谷歌 Q1 营收超预期。",
@@ -2427,7 +2564,11 @@ async def test_master_switch_default_false_and_error_log_hygiene(
     )
     with caplog.at_level(logging.ERROR):
         res_err = await on_automation_settled(
-            automation={"name": "dalton-googl-earn-2026q1-t0", "user_id": "u-1"},
+            automation={
+                "name": "dalton-googl-earn-2026q1-t0",
+                "user_id": "u-1",
+                "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+            },
             execution_id="exec-err-log",
             thread_id="th-err",
             final_text="谷歌 Q1 营收超预期。",
@@ -2446,17 +2587,34 @@ async def test_master_switch_default_false_and_error_log_hygiene(
 
 @pytest.mark.asyncio
 async def test_per_task_overrides_and_shared_notify_state() -> None:
-    for pushable_name in (
-        "dalton-googl-earn-2026q1-t0",
-        "dalton-nvda-earn-2026q1-tp1",
-        "dalton-tsla-move-down",
-        "dalton-msft-earn-2026q2-tm3",
-        "dalton-director-weekly",
-        "dalton-earnings-calendar",
+    for pushable_name, pushable_kind in (
+        ("dalton-googl-earn-2026q1-t0", "earnings_t0"),
+        ("dalton-nvda-earn-2026q1-tp1", "earnings_tp1"),
+        ("dalton-tsla-move-down", "price_move"),
+        ("dalton-msft-earn-2026q2-tm3", "earnings_tm3"),
+        ("dalton-director-weekly", "director_weekly"),
+        ("dalton-earnings-calendar", "calendar"),
     ):
-        assert is_automation_notify_enabled({"name": pushable_name}, {}) is True
-    for non_pushable_name in ("dalton-googl-watch", "dalton-googl-delta"):
-        assert is_automation_notify_enabled({"name": non_pushable_name}, {}) is False
+        assert (
+            is_automation_notify_enabled(
+                {"name": pushable_name, "metadata": {"dalton_kind": pushable_kind}}, {}
+            )
+            is True
+        )
+    for non_pushable_name, non_pushable_kind in (
+        ("dalton-googl-watch", "company_watch"),
+        ("dalton-googl-delta", "weekly_delta"),
+    ):
+        assert (
+            is_automation_notify_enabled(
+                {
+                    "name": non_pushable_name,
+                    "metadata": {"dalton_kind": non_pushable_kind},
+                },
+                {},
+            )
+            is False
+        )
 
     overrides = {
         "dalton-googl-earn-2026q1-t0": False,
@@ -2464,13 +2622,25 @@ async def test_per_task_overrides_and_shared_notify_state() -> None:
         "dalton-tsla-move-up": True,
     }
     assert resolve_automation_notify_state(
-        {"name": "DALTON-GOOGL-EARN-2026Q1-T0"}, overrides
+        {
+            "name": "DALTON-GOOGL-EARN-2026Q1-T0",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+        },
+        overrides,
     ) == ("earnings_t0", False, "task")
     assert resolve_automation_notify_state(
-        {"name": "dalton-tsla-move-down"}, overrides
+        {
+            "name": "dalton-tsla-move-down",
+            "metadata": {"dalton_kind": "price_move", "ticker": "TSLA"},
+        },
+        overrides,
     ) == ("price_move", False, "category")
     assert resolve_automation_notify_state(
-        {"name": "dalton-tsla-move-up"}, overrides
+        {
+            "name": "dalton-tsla-move-up",
+            "metadata": {"dalton_kind": "price_move", "ticker": "TSLA"},
+        },
+        overrides,
     ) == ("price_move", True, "task")
 
     now = datetime.now(UTC)
@@ -2489,7 +2659,11 @@ async def test_per_task_overrides_and_shared_notify_state() -> None:
         "updated_at": now,
     }
     resp_pushable = AutomationResponse.model_validate(
-        {**base_fields, "name": "dalton-googl-earn-2026q1-t0"}
+        {
+            **base_fields,
+            "name": "dalton-googl-earn-2026q1-t0",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
+        }
     )
     assert resp_pushable.dalton_notify_category == "earnings_t0"
     assert resp_pushable.dalton_notify_effective is True
@@ -2506,7 +2680,11 @@ async def test_per_task_overrides_and_shared_notify_state() -> None:
     assert resp_pushable.dalton_notify_source == "task"
 
     resp_non_pushable = AutomationResponse.model_validate(
-        {**base_fields, "name": "dalton-googl-watch"}
+        {
+            **base_fields,
+            "name": "dalton-googl-watch",
+            "metadata": {"dalton_kind": "company_watch", "ticker": "GOOGL"},
+        }
     )
     assert resp_non_pushable.dalton_notify_category is None
     assert resp_non_pushable.dalton_notify_effective is None
@@ -2670,14 +2848,20 @@ async def test_unrouted_personal_custom_task_populates_custom_default_off_and_ex
         resolve_dalton_notify_routes,
     )
 
-    for patrol_name in (
-        "dalton-nvda-watch",
-        "dalton-nvda-delta",
-        "dalton-director-daily",
-        "dalton-data-health",
+    for patrol_name, patrol_kind in (
+        ("dalton-nvda-watch", "company_watch"),
+        ("dalton-nvda-delta", "weekly_delta"),
+        ("dalton-director-daily", "director_daily"),
+        ("dalton-data-health", "data_health"),
     ):
         assert resolve_automation_notify_state(
-            {"automation_id": str(uuid4()), "name": patrol_name}, {}, {}
+            {
+                "automation_id": str(uuid4()),
+                "name": patrol_name,
+                "metadata": {"dalton_kind": patrol_kind},
+            },
+            {},
+            {},
         ) == (None, False, None)
 
     now = datetime.now(UTC)
@@ -2759,6 +2943,7 @@ async def test_on_automation_settled_skips_empty_body_and_marks_skipped(
             "automation_id": str(uuid4()),
             "name": "dalton-googl-earn-2026q1-t0",
             "user_id": "u-1",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "GOOGL"},
         },
         execution_id="exec-empty-body",
         thread_id="th-empty-body",
@@ -3180,7 +3365,11 @@ async def test_completion_notify_card_strips_numeric_and_ticker_inline_code_but_
     )
 
     pushed = await on_automation_settled(
-        automation={"name": "dalton-ant-earn-2026q3-t0", "user_id": "u-inline"},
+        automation={
+            "name": "dalton-ant-earn-2026q3-t0",
+            "user_id": "u-inline",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "ANT"},
+        },
         execution_id="exec-inline-1",
         thread_id="th-inline-1",
         final_text=(
@@ -3266,7 +3455,12 @@ def test_section_parsing_preserves_original_aliases_and_only_renames_card_displa
     assert "## 接下来看什么" in sections[0][1]
     assert "继续留在结论正文中。" in sections[0][1]
 
-    c_move = classify_automation_for_notify({"name": "dalton-tme-move-up"})
+    c_move = classify_automation_for_notify(
+        {
+            "name": "dalton-tme-move-up",
+            "metadata": {"dalton_kind": "price_move", "ticker": "TME"},
+        }
+    )
     assert c_move is not None
     card = build_feishu_notify_card(c_move, verdict_word="NO_CHANGE", final_text=md)
     md_blocks = [
@@ -3278,9 +3472,10 @@ def test_section_parsing_preserves_original_aliases_and_only_renames_card_displa
     assert not any(b.startswith("**下一步验证**\n") for b in md_blocks)
 
 
-def test_classify_automation_prefers_dalton_kind_over_name_regex() -> None:
-    """metadata.dalton_kind takes precedence over task name regex; legacy name regex stays as fallback."""
+def test_classify_automation_strictly_uses_dalton_kind_and_metadata_ticker() -> None:
+    """Classification and exclusion read only metadata.dalton_kind; task names never guess categories or tickers."""
     from src.dalton.autonomy.schedule import infer_dalton_kind_from_name
+    from src.dalton.notify.dispatch import is_excluded_automation_for_notify
 
     # Renamed task with explicit metadata.dalton_kind classifies via dalton_kind (no name guess).
     c_renamed = classify_automation_for_notify(
@@ -3291,9 +3486,10 @@ def test_classify_automation_prefers_dalton_kind_over_name_regex() -> None:
     )
     assert c_renamed is not None
     assert c_renamed.category == "earnings_t0"
+    assert c_renamed.label_zh == "财报 T0 快讯"
     assert c_renamed.scope == "NVDA"
 
-    # When metadata.dalton_kind disagrees with legacy name pattern, dalton_kind wins.
+    # When metadata.dalton_kind disagrees with task name, dalton_kind wins.
     c_override = classify_automation_for_notify(
         {
             "name": "dalton-googl-earn-2026q1-t0",
@@ -3302,9 +3498,10 @@ def test_classify_automation_prefers_dalton_kind_over_name_regex() -> None:
     )
     assert c_override is not None
     assert c_override.category == "earnings_tp1"
+    assert c_override.label_zh == "财报 T+1 深度"
     assert c_override.scope == "GOOGL"
 
-    # Tagged automation is classified by dalton_kind even if its name matches legacy exclusion regex.
+    # Tagged automation is classified by dalton_kind even if its name looks like a watch task.
     c_tagged_watch_name = classify_automation_for_notify(
         {
             "name": "dalton-nvda-watch",
@@ -3314,11 +3511,31 @@ def test_classify_automation_prefers_dalton_kind_over_name_regex() -> None:
     assert c_tagged_watch_name is not None
     assert c_tagged_watch_name.category == "earnings_t0"
     assert c_tagged_watch_name.scope == "NVDA"
+    assert (
+        is_excluded_automation_for_notify(
+            {
+                "name": "dalton-nvda-watch",
+                "metadata": {"dalton_kind": "earnings_t0", "ticker": "NVDA"},
+            }
+        )
+        is False
+    )
 
-    # Legacy untagged automation still respects name exclusion.
-    assert classify_automation_for_notify({"name": "dalton-nvda-watch", "metadata": {}}) is None
+    # Untagged tasks without metadata.dalton_kind are neither classified nor excluded by name.
+    for untagged_name in (
+        "dalton-nvda-watch",
+        "dalton-nvda-delta",
+        "dalton-director-daily",
+        "dalton-data-health",
+        "dalton-director-weekly",
+        "dalton-earnings-calendar",
+        "dalton-googl-earn-2026q1-t0",
+        "dalton-tsla-move-up",
+    ):
+        assert classify_automation_for_notify({"name": untagged_name, "metadata": {}}) is None
+        assert is_excluded_automation_for_notify({"name": untagged_name, "metadata": {}}) is False
 
-    # Excluded or unrecognized dalton_kind never falls through to legacy name regexes.
+    # Excluded or unrecognized dalton_kind never falls through to task name.
     assert (
         classify_automation_for_notify(
             {
@@ -3327,6 +3544,15 @@ def test_classify_automation_prefers_dalton_kind_over_name_regex() -> None:
             }
         )
         is None
+    )
+    assert (
+        is_excluded_automation_for_notify(
+            {
+                "name": "renamed-watch-task",
+                "metadata": {"dalton_kind": "company_watch"},
+            }
+        )
+        is True
     )
     assert (
         classify_automation_for_notify(
@@ -3338,7 +3564,7 @@ def test_classify_automation_prefers_dalton_kind_over_name_regex() -> None:
         is None
     )
 
-    # Ticker falls back to name slug (including hyphenated tickers like BRK-B) when metadata.ticker is absent.
+    # Ticker is read only from metadata.ticker / task ticker field, never parsed from task name.
     c_no_ticker = classify_automation_for_notify(
         {
             "name": "dalton-tsla-move-up",
@@ -3347,12 +3573,12 @@ def test_classify_automation_prefers_dalton_kind_over_name_regex() -> None:
     )
     assert c_no_ticker is not None
     assert c_no_ticker.category == "price_move"
-    assert c_no_ticker.scope == "TSLA"
+    assert c_no_ticker.scope == "HOME"
 
     c_brk_b = classify_automation_for_notify(
         {
-            "name": "dalton-brk-b-earn-fy26q3-t0",
-            "metadata": {"dalton_kind": "earnings_t0"},
+            "name": "custom-name",
+            "metadata": {"dalton_kind": "earnings_t0", "ticker": "brk-b"},
         }
     )
     assert c_brk_b is not None

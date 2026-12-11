@@ -1250,17 +1250,23 @@ async def test_gateway_notice_failure_truthful_and_no_global_dm_expansion(
     mark_mock.assert_awaited_once()
     assert mark_mock.await_args.kwargs["status"] == "failed"
 
-    # 2. Task DM target stays isolated from global personal targets; classified name obeys automation:<id>
-    weekly_auto = {"automation_id": "aaaa1111-1111-1111-1111-111111111111", "name": "dalton-director-weekly", "metadata": {}}
+    # 2. Task DM target stays isolated from global personal targets; classified dalton_kind obeys automation:<id>
+    weekly_auto = {
+        "automation_id": "aaaa1111-1111-1111-1111-111111111111",
+        "name": "dalton-director-weekly",
+        "metadata": {"dalton_kind": "director_weekly"},
+    }
     report_auto = {
         "automation_id": _AUTO_UUID,
         "name": "dalton-msft-move-up",
         "metadata": {
+            "dalton_kind": "price_move",
+            "ticker": "MSFT",
             "report_profile": {
                 "profile": "daily-filing-alert",
                 "report_targets": [_CALLER_FEISHU_DM],
                 "failure_targets": [],
-            }
+            },
         },
     }
     routes = {f"automation:{_AUTO_UUID}": [_CALLER_FEISHU_DM]}
