@@ -9089,7 +9089,6 @@ class ResearchDataBridge(HostRunnerMixin):
                     "DALTON_RESEARCHDATA_URL",
                     "DALTON_BRIDGE_URL",
                     "CHANNEL_GATEWAY_URL",
-                    "DALTON_TRANSCRIPTION_ENABLED",
                 )
             )
         )

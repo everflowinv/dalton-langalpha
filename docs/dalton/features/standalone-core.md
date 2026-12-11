@@ -288,10 +288,10 @@ class CapabilityId(StrEnum):
 - **首阶段部署静态固定与多进程一致性**：第 ① 阶段所有能力开关随容器部署配置静态确定（修改能力需重启后端容器），`effective_capabilities()` 通过纯函数计算并产出确定性的 `capabilities_fingerprint()` 短哈希，天然保证 `--workers 2` 多进程间视图一致；后台定时循环继续复用现有的 PostgreSQL / Redis 分布式锁。第 ② 阶段引入在线插件热安装时，将另行设计跨进程配置广播、已建立的 MCP 连接撤销（`src/ptc_agent/core/mcp_registry.py:841-879`）与在线沙箱热同步。
 - **配置优先级（由高到低）**：
   1. 显式新环境变量 `DALTON_CAP_<CAPABILITY_ID>=true|false`；
-  2. 兼容既有专用环境变量（`DALTON_TRANSCRIPTION_ENABLED`、`DALTON_RESEARCHDATA_URL` 等）；
+  2. 兼容既有专用环境变量（`DALTON_RESEARCHDATA_URL`、`CHANNEL_GATEWAY_URL` 等）；
   3. 当前 `DALTON_PROFILE` 合并后的 YAML 配置（`everflow` 读 `dalton.yaml`；`core` 读 `dalton.yaml` + `dalton.core.yaml`）；
   4. 形态默认值（`src/dalton/capabilities.py` 中各 `CapabilitySpec` 的 `everflow_default` / `core_default`）。
-- **显式依赖求值**：父能力未满足时子能力自动判定为关闭——例如 `researchdata_bridge` 关闭（或桥接 URL 为空）时，`alphaengine`、`guidepoint`、`company_wiki`、`sales_notes`、`tmtb`、`funda_ai`、`feishu_docs` 与 `transcription` 全部自动关闭；`transcription` 还额外要求 `is_transcription_storage_configured()` 为真；`channel_gateway` 关闭时三个渠道子能力全部关闭。
+- **显式依赖求值**：父能力未满足时子能力自动判定为关闭——例如 `researchdata_bridge` 关闭（或桥接 URL 为空）时，`alphaengine`、`guidepoint`、`company_wiki`、`sales_notes`、`tmtb`、`funda_ai` 与 `feishu_docs` 全部自动关闭；`transcription` 不依赖研究桥，打开后还要求 `is_transcription_storage_configured()` 为真；`channel_gateway` 关闭时三个渠道子能力全部关闭。
 
 ### 3.2 一处声明、八层全入口裁剪与拦截
 

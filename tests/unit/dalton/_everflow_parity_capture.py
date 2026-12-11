@@ -3,7 +3,7 @@
 Running capture inside a fresh subprocess guarantees that:
 - Host ``.env`` files are never loaded (``dotenv.load_dotenv`` is disabled
   before any ``src.*`` / ``harness.*`` import).
-- Host shell env vars such as ``DALTON_TRANSCRIPTION_ENABLED`` or
+- Host shell env vars such as ``DALTON_CAP_TRANSCRIPTION`` or
   ``AUTH_USER_ID`` cannot leak into import-time singletons
   (``DALTON_SKILL_DEFINITIONS``, ``LOCAL_DEV_USER_ID``).
 - Host ``~/.ptc-agent/skills`` is never read (empty ``HOME`` + explicit
@@ -27,7 +27,7 @@ from typing import Any
 from unittest.mock import create_autospec
 
 # Disable .env loading BEFORE importing any application modules so developer
-# machine .env values (AUTH_USER_ID, DALTON_TRANSCRIPTION_ENABLED, etc.) never
+# machine .env values (AUTH_USER_ID, DALTON_CAP_TRANSCRIPTION, etc.) never
 # leak into the isolated parity capture.
 import dotenv
 

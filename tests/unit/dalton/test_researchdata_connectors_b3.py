@@ -2987,7 +2987,7 @@ async def test_r7_wiki_pause_writes_shared_dotenv_interpolation_host_allowlist_a
     # 2. Item #3: Same shared `.env` with `${VAR}` interpolation + process env yields IDENTICAL capabilities
     #    on both backend (`src.config.load_shared_dotenv`) and research-host (`load_shared_and_host_env`),
     #    and host-only env file ignores non-allowlisted capability keys (`CHANNEL_GATEWAY_URL`,
-    #    `DALTON_TRANSCRIPTION_ENABLED`, `DALTON_CAP_*`, `DALTON_RESEARCHDATA_URL`) with warning logs.
+    #    `DALTON_CAP_TRANSCRIPTION`, `DALTON_CAP_*`, `DALTON_RESEARCHDATA_URL`) with warning logs.
     shared_env_file = tmp_path / "shared_interp.env"
     shared_env_file.write_text(
         "\n".join(
@@ -3007,7 +3007,7 @@ async def test_r7_wiki_pause_writes_shared_dotenv_interpolation_host_allowlist_a
                 "DALTON_RESEARCH_HOST_PORT=8999",
                 "DALTON_RESEARCH_HOST_TOKEN=host-tok-allow",
                 "CHANNEL_GATEWAY_URL=http://rogue-gw:8962",
-                "DALTON_TRANSCRIPTION_ENABLED=true",
+                "DALTON_CAP_TRANSCRIPTION=true",
                 "DALTON_CAP_COMPANY_WIKI=true",
                 "DALTON_RESEARCHDATA_URL=http://rogue-bridge:8960/mcp",
             ]
@@ -3040,11 +3040,11 @@ async def test_r7_wiki_pause_writes_shared_dotenv_interpolation_host_allowlist_a
     assert rh_env["DALTON_RESEARCH_HOST_PORT"] == "8999"
     assert rh_env["DALTON_RESEARCH_HOST_TOKEN"] == "host-tok-allow"
     assert "CHANNEL_GATEWAY_URL" not in rh_env
-    assert "DALTON_TRANSCRIPTION_ENABLED" not in rh_env
+    assert "DALTON_CAP_TRANSCRIPTION" not in rh_env
     assert "DALTON_RESEARCHDATA_URL" not in rh_env
     warn_text = "\n".join(rec.getMessage() for rec in caplog.records)
     assert "CHANNEL_GATEWAY_URL" in warn_text
-    assert "DALTON_TRANSCRIPTION_ENABLED" in warn_text
+    assert "DALTON_CAP_TRANSCRIPTION" in warn_text
 
     # Also verify backend vs research-host parity in real isolated subprocesses with process env WIKI_TOGGLE=false
     sub_env = {

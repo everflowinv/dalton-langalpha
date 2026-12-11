@@ -26,14 +26,12 @@ from src.dalton.deployment_credentials.catalog import (
     APNS_PRIVATE_KEY_KEY,
     APNS_PRIVATE_KEY_PATH_KEY,
     APNS_TEAM_ID_KEY,
-    DALTON_CAP_TRANSCRIPTION_KEY,
     DALTON_COLLEAGUE_DISPATCH_ENABLED_KEY,
     DALTON_DISCORD_APPLICATION_ID_KEY,
     DALTON_DISCORD_BOT_TOKEN_KEY,
     DALTON_DISCORD_STATUS_FEEDBACK_ENABLED_KEY,
     DALTON_FEISHU_STATUS_FEEDBACK_ENABLED_KEY,
     DALTON_STATUS_FEEDBACK_ENABLED_KEY,
-    DALTON_TRANSCRIPTION_ENABLED_KEY,
     DALTON_WEIXIN_STATUS_FEEDBACK_ENABLED_KEY,
     FEISHU_APP_ID_KEY,
     FEISHU_APP_SECRET_KEY,
@@ -536,7 +534,6 @@ def read_group_raw_values_from_env(
     Precedence matches runtime SDKs and ``src/dalton/capabilities.py``:
     - ``sec_identity``: 4-key SEC compatibility chain
     - ``gemini_llm``: ``GEMINI_API_KEY`` overrides ``GOOGLE_API_KEY``
-    - ``transcription``: ``DALTON_CAP_TRANSCRIPTION`` overrides ``DALTON_TRANSCRIPTION_ENABLED``
     """
     spec = get_credential_group_spec(group_name)
     if spec is None:
@@ -555,10 +552,6 @@ def read_group_raw_values_from_env(
         google_key = _non_empty_trimmed(at_start, GOOGLE_API_KEY)
         if google_key:
             raw_vals[GEMINI_API_KEY] = google_key
-    elif group_name == "transcription" and DALTON_CAP_TRANSCRIPTION_KEY not in raw_vals:
-        legacy_tx = _non_empty_trimmed(at_start, DALTON_TRANSCRIPTION_ENABLED_KEY)
-        if legacy_tx:
-            raw_vals[DALTON_CAP_TRANSCRIPTION_KEY] = legacy_tx
 
     return raw_vals
 

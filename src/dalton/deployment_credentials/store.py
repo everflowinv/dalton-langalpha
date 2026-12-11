@@ -648,9 +648,8 @@ def _build_merged_env_for_validation(
         else:
             eff[SANDBOX_PROVIDER_KEY] = at_start.get(SANDBOX_PROVIDER_KEY) or None
     # Reuse alias-normalized env values for alias-bearing groups (e.g. GOOGLE_API_KEY ->
-    # GEMINI_API_KEY, DALTON_TRANSCRIPTION_ENABLED -> DALTON_CAP_TRANSCRIPTION) so
-    # transactional validation infers the exact same provider/flags as runtime.
-    alias_groups: tuple[str, ...] = ("gemini_llm", "transcription")
+    # GEMINI_API_KEY) so transactional validation infers the exact same provider/flags as runtime.
+    alias_groups: tuple[str, ...] = ("gemini_llm",)
     alias_env_values: dict[str, str] = {}
     for alias_group in alias_groups:
         if locked_env_key_for_group(alias_group, at_start) is not None:

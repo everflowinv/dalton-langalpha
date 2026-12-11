@@ -263,14 +263,14 @@ def test_parity_subprocess_ignores_host_transcription_env_and_home_skills(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Parent env (DALTON_TRANSCRIPTION_ENABLED=1, AUTH_USER_ID) and ~/.ptc-agent/skills cannot pollute capture."""
+    """Parent env (DALTON_CAP_TRANSCRIPTION=1, AUTH_USER_ID) and ~/.ptc-agent/skills cannot pollute capture."""
     fake_parent_home = tmp_path / "polluted_home"
     polluted_skill = fake_parent_home / ".ptc-agent" / "skills" / "dalton-conventions"
     polluted_skill.mkdir(parents=True)
     (polluted_skill / "SKILL.md").write_text("POLLUTED_HOST_SKILL", encoding="utf-8")
 
     monkeypatch.setenv("HOME", str(fake_parent_home))
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "1")
     monkeypatch.setenv("AUTH_USER_ID", "host-real-user-uuid")
 
     captured = _run_isolated_capture("dalton", tmp_path)

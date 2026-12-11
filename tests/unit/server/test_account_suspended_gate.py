@@ -797,7 +797,7 @@ def _enable_dalton_transcriptions(monkeypatch):
     from src.dalton.app import transcriptions as transcriptions_app
     from src.dalton.services import transcriptions as svc_transcriptions
 
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     monkeypatch.setenv("DALTON_TRANSCRIPTION_TICKET_SECRET", "s" * 32)
     monkeypatch.setattr(
         transcriptions_app,

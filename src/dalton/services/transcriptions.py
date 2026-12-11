@@ -2939,9 +2939,8 @@ def is_transcription_enabled() -> bool:
     """Return True only when the transcription capability is active (switch + dedicated ASR storage).
 
     Delegates to :func:`src.dalton.capabilities.effective_capabilities` so
-    ``DALTON_CAP_TRANSCRIPTION``, ``DALTON_TRANSCRIPTION_ENABLED``, and
-    dedicated ``DALTON_ASR_STORAGE_*`` storage are all evaluated consistently
-    (independent of ``researchdata_bridge``).
+    ``DALTON_CAP_TRANSCRIPTION`` and dedicated ``DALTON_ASR_STORAGE_*`` storage
+    are evaluated consistently (independent of ``researchdata_bridge``).
     """
     from src.dalton.capabilities import CapabilityId, effective_capabilities
 

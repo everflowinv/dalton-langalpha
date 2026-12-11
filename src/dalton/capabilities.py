@@ -4,8 +4,8 @@ Single source of truth for which optional Everflow / host-coupled capabilities
 are active in the current deployment:
 
 - ``DeploymentProfile.EVERFLOW``: all capabilities default on, except
-  ``transcription`` (requires ``DALTON_TRANSCRIPTION_ENABLED`` or
-  ``DALTON_CAP_TRANSCRIPTION`` plus configured ``DALTON_ASR_STORAGE_*``) and
+  ``transcription`` (requires ``DALTON_CAP_TRANSCRIPTION`` plus configured
+  ``DALTON_ASR_STORAGE_*``) and
   ``upstream_research_skills`` (hidden by default in Everflow production;
   Dalton's own research skills replace ``langalpha-research`` and upstream
   ``onboarding``).
@@ -398,15 +398,6 @@ def _legacy_env_override(
     env: Mapping[str, str],
 ) -> bool | None:
     """Evaluate backward-compatible dedicated env switches (priority 2)."""
-    if cap is CapabilityId.TRANSCRIPTION:
-        raw = env.get("DALTON_TRANSCRIPTION_ENABLED")
-        if raw is None:
-            return None
-        cleaned = raw.strip().lower()
-        if not cleaned:
-            return False
-        return parse_env_bool(cleaned)
-
     if cap is CapabilityId.RESEARCHDATA_BRIDGE:
         if _is_concrete_url_env(env.get("DALTON_RESEARCHDATA_URL")) or _is_concrete_url_env(
             env.get("DALTON_BRIDGE_URL")
@@ -436,8 +427,8 @@ def effective_capabilities(
 
     Precedence (highest to lowest):
     1. Explicit ``DALTON_CAP_<CAPABILITY_ID>=true|false``
-    2. Legacy dedicated env vars (``DALTON_TRANSCRIPTION_ENABLED``,
-       ``DALTON_RESEARCHDATA_URL`` / ``DALTON_BRIDGE_URL``, ``CHANNEL_GATEWAY_URL``)
+    2. Legacy dedicated env vars (``DALTON_RESEARCHDATA_URL`` /
+       ``DALTON_BRIDGE_URL``, ``CHANNEL_GATEWAY_URL``)
     3. Profile-merged YAML config (``dalton.yaml`` / ``dalton.core.yaml``)
     4. Profile defaults (Everflow: on except ``transcription``; Core: all off)
 

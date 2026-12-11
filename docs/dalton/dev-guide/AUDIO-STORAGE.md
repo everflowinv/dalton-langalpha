@@ -16,7 +16,7 @@
 | 沙箱（分片 PUT 的目标；`dalton_asr.py`） | `http://host.docker.internal:9000` | `DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL=http://host.docker.internal:9000` —— 预签名分片 URL 按此地址签名；未设置时回退 `DALTON_ASR_STORAGE_ENDPOINT_URL` |
 | 桥（宿主机上流式下载音频；`asr_jobs.py`） | `http://127.0.0.1:9000` | `DALTON_ASR_STORAGE_ENDPOINT_URL=http://127.0.0.1:9000`（在桥自己的环境文件里单独设置，不与后端共用） |
 
-其余变量：`DALTON_ASR_STORAGE_BUCKET_NAME`、`DALTON_ASR_STORAGE_ACCESS_KEY_ID`、`DALTON_ASR_STORAGE_SECRET_ACCESS_KEY` 必填（这四项——含端点——齐备，`is_transcription_storage_configured()` 才为真，总开关 `DALTON_TRANSCRIPTION_ENABLED` 开启还要求它）；`DALTON_ASR_STORAGE_REGION` 默认 `us-east-1`；`DALTON_ASR_STORAGE_ADDRESSING_STYLE` 默认 `path`（MinIO 必须用 path 寻址）；`DALTON_ASR_STORAGE_KEY_PREFIX` 为可选的对象键前缀。
+其余变量：`DALTON_ASR_STORAGE_BUCKET_NAME`、`DALTON_ASR_STORAGE_ACCESS_KEY_ID`、`DALTON_ASR_STORAGE_SECRET_ACCESS_KEY` 必填（这四项——含端点——齐备，`is_transcription_storage_configured()` 才为真，能力开关 `DALTON_CAP_TRANSCRIPTION` 开启还要求它）；`DALTON_ASR_STORAGE_REGION` 默认 `us-east-1`；`DALTON_ASR_STORAGE_ADDRESSING_STYLE` 默认 `path`（MinIO 必须用 path 寻址）；`DALTON_ASR_STORAGE_KEY_PREFIX` 为可选的对象键前缀。
 
 实现与一致性约束：
 
@@ -100,8 +100,8 @@
 | `MINIO_API_STALE_UPLOADS_CLEANUP_INTERVAL` | `6h` | `6h` | MinIO 扫描并清理未完成分片上传的周期 |
 | `STORAGE_PUBLIC_URL_BASE` | 无 | **留空 / 不设置** | 桶为私有，所有拉取均走短期预签名 URL |
 | `STORAGE_MAX_UPLOAD_SIZE` | `10485760`（代码默认 10 MiB，`.env.example` 30 MiB） | **保持现有值不改** | 仅控制后端内存中转接口与聊天附件上限；工作区直传有独立的 2 GiB 上限（`MAX_DIRECT_UPLOAD_BYTES`），**切勿调大 `STORAGE_MAX_UPLOAD_SIZE`** |
-| `DALTON_TRANSCRIPTION_ENABLED` | 未设置（**默认关闭**） | `1`（仅 `1`/`true`/`yes`/`on`，大小写不敏感，算开启） | 录音转写总开关（A1）：关闭时 `prepare_transcription` 工具不注册、`dalton-transcript-polish` 技能隐藏、`/api/v1/dalton/transcriptions*` 返回 404、对账循环不跑；**必须先配好第 0 节的转写独立存储（`DALTON_ASR_STORAGE_*`）与火山 ASR / TOS 凭据、并用真实凭据端到端验证后再开启**（开启还要求 `is_transcription_storage_configured()` 为真，见 `src/dalton/transcription_storage.py`；与全局 `STORAGE_*` 是否配置无关）；开启前还需在**桥所用的 Python**（launchd 里配置的那个，通常为 `/opt/homebrew/bin/python3`）安装 `boto3`——桥现在没有 boto3 也能启动，但转写任务会以不可重试的 `asr_boto3_missing` 失败 |
-| `DALTON_TRANSCRIPTION_RECONCILE_ENABLED` | `1`（默认开启） | `1` | 5 分钟后台对账循环的独立关闭开关；受 `DALTON_TRANSCRIPTION_ENABLED` 总开关约束 |
+| `DALTON_CAP_TRANSCRIPTION` | 未设置（**默认关闭**） | `true`（或 `1`/`yes`/`on`，大小写不敏感，算开启） | 录音转写能力开关（A1）：关闭时 `prepare_transcription` 工具不注册、`dalton-transcript-polish` 技能隐藏、`/api/v1/dalton/transcriptions*` 返回 404、对账循环不跑；**必须先配好第 0 节的转写独立存储（`DALTON_ASR_STORAGE_*`）与火山 ASR / TOS 凭据、并用真实凭据端到端验证后再开启**（开启还要求 `is_transcription_storage_configured()` 为真，见 `src/dalton/transcription_storage.py`；与全局 `STORAGE_*` 是否配置无关）；开启前还需在**桥所用的 Python**（launchd 里配置的那个，通常为 `/opt/homebrew/bin/python3`）安装 `boto3`——桥现在没有 boto3 也能启动，但转写任务会以不可重试的 `asr_boto3_missing` 失败 |
+| `DALTON_TRANSCRIPTION_RECONCILE_ENABLED` | `1`（默认开启） | `1` | 5 分钟后台对账循环的独立关闭开关；受 `DALTON_CAP_TRANSCRIPTION` 能力开关约束 |
 
 ---
 

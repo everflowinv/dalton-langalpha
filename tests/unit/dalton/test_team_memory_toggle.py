@@ -78,7 +78,6 @@ def _isolated_team_memory_env(monkeypatch: pytest.MonkeyPatch) -> Any:
         "DALTON_DISABLED_PROVIDERS",
         "DALTON_OPERATOR_LLM_ENDPOINTS",
         "DALTON_CAP_TRANSCRIPTION",
-        "DALTON_TRANSCRIPTION_ENABLED",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("DALTON_PROFILE", "")
