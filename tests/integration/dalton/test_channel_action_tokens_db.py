@@ -509,8 +509,7 @@ async def test_d058_real_db_upgrade_downgrade_roundtrip_and_constraints(pg_b3_en
     db_uri = pg_b3_env["db_uri"]
     tid = pg_b3_env["tid"]
     uid = pg_b3_env["uid"]
-
-    from tests.integration.dalton._isolated_migration_db import async_isolated_dalton_db
+    alembic_cfg = _build_dalton_alembic_cfg(db_uri)
 
     expected_tables = {
         "dalton_channel_interrupt_runtime_config",
@@ -539,15 +538,11 @@ async def test_d058_real_db_upgrade_downgrade_roundtrip_and_constraints(pg_b3_en
         "idx_dalton_channel_deliveries_links_recovery",
     ]
 
-    # 1) Downgrade d058 -> d055 and re-upgrade d055 -> d058 on an isolated DB
-    #    (avoids crossing irreversible d082 on the shared test DB).
-    async with async_isolated_dalton_db(db_uri, target_revision="d058", prefix="d058_mig") as (
-        iso_dsn,
-        alembic_cfg,
-    ):
+    try:
+        # 1) Downgrade d058 -> d055 and verify full rollback of 3 tables, 7 columns, 10 indexes
         await asyncio.to_thread(alembic_command.downgrade, alembic_cfg, "d055")
-        async with await psycopg.AsyncConnection.connect(iso_dsn, autocommit=True) as iso_conn:
-            async with iso_conn.cursor() as cur:
+        async with pool.connection() as conn:
+            async with conn.cursor() as cur:
                 await cur.execute(
                     """
                     SELECT table_name FROM information_schema.tables
@@ -576,18 +571,10 @@ async def test_d058_real_db_upgrade_downgrade_roundtrip_and_constraints(pg_b3_en
                     (expected_indexes,),
                 )
                 assert await cur.fetchall() == []
-
-        await asyncio.to_thread(alembic_command.upgrade, alembic_cfg, "d058")
-        async with await psycopg.AsyncConnection.connect(iso_dsn, autocommit=True) as iso_conn:
-            async with iso_conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    SELECT table_name FROM information_schema.tables
-                    WHERE table_schema = 'public' AND table_name = ANY(%s::text[])
-                    """,
-                    (list(expected_tables),),
-                )
-                assert {r[0] for r in await cur.fetchall()} == expected_tables
+    finally:
+        # 2) Re-upgrade to head (always restore head even on assertion failure): later
+        # tests in this module run on the full schema, including tables after d058.
+        await asyncio.to_thread(alembic_command.upgrade, alembic_cfg, "head")
 
     # 3) Verify schema, 7 columns, 10 indexes, CHECK constraints & Weixin FK ON DELETE SET NULL
     async with pool.connection() as conn:

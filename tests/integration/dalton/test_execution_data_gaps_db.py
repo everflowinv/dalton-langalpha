@@ -7,17 +7,26 @@ Run against a *_test database (TEST_DB_* or DALTON_TEST_PG_DSN), e.g.
 
 from __future__ import annotations
 
-import asyncio
 import uuid
+from pathlib import Path
 
 import pytest
 from alembic import command
+from alembic.config import Config
 from psycopg.rows import dict_row
 
 from src.dalton.database.execution_data_gaps import append_automation_execution_data_gaps
-from tests.integration.dalton._isolated_migration_db import async_isolated_dalton_db
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+
+def _alembic_cfg(test_db_uri: str) -> Config:
+    root = Path(__file__).resolve().parents[3]
+    cfg = Config(str(root / "src" / "dalton" / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "src" / "dalton" / "migrations"))
+    sa_url = test_db_uri.replace("postgresql://", "postgresql+psycopg://", 1)
+    cfg.set_main_option("sqlalchemy.url", sa_url.replace("%", "%%"))
+    return cfg
 
 
 async def _column_info(db_conn, table_name: str, column_name: str) -> dict | None:
@@ -39,8 +48,7 @@ async def test_d080_migration_upgrade_downgrade_and_append_gaps(
     db_conn,
     test_db_uri: str,
 ) -> None:
-    import psycopg
-
+    cfg = _alembic_cfg(test_db_uri)
     user_id = f"gaps-user-{uuid.uuid4().hex[:8]}"
     workspace_id = str(uuid.uuid4())
     thread_id = str(uuid.uuid4())
@@ -137,23 +145,19 @@ async def test_d080_migration_upgrade_downgrade_and_append_gaps(
         assert stored is not None
         assert stored["data_gaps"] == second["data_gaps"]
 
-        # Verify d080 -> d079 -> d080 round-trip on an isolated DB (avoids crossing irreversible d082).
-        async with async_isolated_dalton_db(
-            test_db_uri, target_revision="d080", prefix="d080_mig"
-        ) as (iso_dsn, iso_cfg):
-            await asyncio.to_thread(command.downgrade, iso_cfg, "d079")
-            async with await psycopg.AsyncConnection.connect(iso_dsn, autocommit=True) as iso_conn:
-                for table in ("automation_executions", "dalton_data_task_runs"):
-                    assert await _column_info(iso_conn, table, "data_gaps") is None
+        # Downgrade to d079 drops data_gaps from both tables; upgrade back to head restores them.
+        command.downgrade(cfg, "d079")
+        for table in ("automation_executions", "dalton_data_task_runs"):
+            assert await _column_info(db_conn, table, "data_gaps") is None
 
-            await asyncio.to_thread(command.upgrade, iso_cfg, "d080")
-            async with await psycopg.AsyncConnection.connect(iso_dsn, autocommit=True) as iso_conn:
-                for table in ("automation_executions", "dalton_data_task_runs"):
-                    info = await _column_info(iso_conn, table, "data_gaps")
-                    assert info is not None
-                    assert info["data_type"] == "jsonb"
-                    assert info["is_nullable"] == "YES"
+        command.upgrade(cfg, "head")
+        for table in ("automation_executions", "dalton_data_task_runs"):
+            info = await _column_info(db_conn, table, "data_gaps")
+            assert info is not None
+            assert info["data_type"] == "jsonb"
+            assert info["is_nullable"] == "YES"
     finally:
+        command.upgrade(cfg, "head")
         async with db_conn.cursor() as cur:
             await cur.execute(
                 "DELETE FROM automation_executions WHERE automation_execution_id = %s::uuid",

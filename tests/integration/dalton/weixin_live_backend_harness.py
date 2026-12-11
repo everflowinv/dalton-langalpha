@@ -421,22 +421,27 @@ class WeixinLiveBackendHarness:
                     if sess_key:
                         await cur.execute(
                             """
-                            UPDATE dalton_channel_weixin_login_sessions
-                            SET expires_at = NOW() - INTERVAL '30 seconds'
-                            WHERE session_key = %s
+                            UPDATE dalton_channel_weixin_state
+                            SET login_expires_at = NOW() - INTERVAL '30 seconds'
+                            WHERE singleton_id = 1 AND login_session_key = %s
                             """,
                             (sess_key,),
                         )
                     else:
                         await cur.execute(
                             """
-                            UPDATE dalton_channel_weixin_login_sessions
-                            SET expires_at = NOW() - INTERVAL '30 seconds'
-                            WHERE user_id = ANY(%s)
-                               OR session_key LIKE %s
-                               OR session_key = ANY(%s)
+                            UPDATE dalton_channel_weixin_state
+                            SET login_expires_at = NOW() - INTERVAL '30 seconds'
+                            WHERE singleton_id = 1
+                              AND (
+                                  login_owner_user_id = ANY(%s)
+                                  OR owner_user_id = ANY(%s)
+                                  OR login_qrcode LIKE %s
+                                  OR login_session_key = ANY(%s)
+                              )
                             """,
                             (
+                                harness.cleanup_user_ids,
                                 harness.cleanup_user_ids,
                                 like_pat,
                                 harness.cleanup_session_keys,
@@ -470,8 +475,8 @@ class WeixinLiveBackendHarness:
 
                     await cur.execute(
                         """
-                        SELECT account_id, ilink_bot_id, platform_user_id, bot_generation, seq
-                        FROM dalton_channel_weixin_account_tokens
+                        SELECT ilink_bot_id, platform_user_id, bot_generation, seq
+                        FROM dalton_channel_weixin_context_tokens
                         WHERE ilink_bot_id LIKE %s OR platform_user_id LIKE %s
                         ORDER BY ilink_bot_id, platform_user_id
                         """,
@@ -498,10 +503,16 @@ class WeixinLiveBackendHarness:
 
                     await cur.execute(
                         """
-                        SELECT user_id, platform, platform_user_id, platform_username
+                        SELECT user_id, platform, platform_user_id, platform_username,
+                               weixin_context_bot_id, weixin_context_bot_generation,
+                               weixin_context_seq,
+                               (encrypted_weixin_context_token IS NOT NULL) AS has_encrypted_ctx
                         FROM dalton_channel_identities
-                        WHERE user_id = ANY(%s)
-                           OR platform_user_id LIKE %s
+                        WHERE platform = 'weixin'
+                          AND (
+                              user_id = ANY(%s)
+                              OR platform_user_id LIKE %s
+                          )
                         ORDER BY user_id
                         """,
                         (harness.cleanup_user_ids, like_pat),
