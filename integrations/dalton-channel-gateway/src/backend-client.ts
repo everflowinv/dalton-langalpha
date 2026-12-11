@@ -14,6 +14,7 @@ import {
   type AutomationRunTargetRecord,
   type ChannelPlatform,
   type ChatContentItem,
+  formatAttachmentSizeLimit,
   MAX_ATTACHMENT_BYTES,
   type OneTimeWeixinReplyEnvelope,
   type PendingInterruptState,
@@ -1872,6 +1873,7 @@ export interface BackendClient {
     userId: string,
     workspaceId: string,
     workspacePath: string,
+    options?: { maxBytes?: number },
   ): Promise<{ content: Buffer; mimeType: string }>;
 
   lookupBotTopic?(
@@ -1888,6 +1890,7 @@ export interface BackendClient {
     deliveryAttempt?: number;
     workspaceId: string;
     path: string;
+    maxBytes?: number;
   }): Promise<{
     content: Buffer;
     mimeType: string;
@@ -3399,7 +3402,9 @@ export class HttpBackendClient implements BackendClient {
     userId: string,
     workspaceId: string,
     workspacePath: string,
+    options?: { maxBytes?: number },
   ): Promise<{ content: Buffer; mimeType: string }> {
+    const maxBytes = options?.maxBytes ?? MAX_ATTACHMENT_BYTES;
     const url = new URL(
       `${this.baseUrl}/api/v1/workspaces/${encodeURIComponent(workspaceId)}/files/download`,
     );
@@ -3416,21 +3421,21 @@ export class HttpBackendClient implements BackendClient {
     const contentLengthHeader = resp.headers.get("content-length");
     if (contentLengthHeader) {
       const parsedLen = Number.parseInt(contentLengthHeader, 10);
-      if (Number.isFinite(parsedLen) && parsedLen > MAX_ATTACHMENT_BYTES) {
+      if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
         await resp.body?.cancel().catch(() => undefined);
         throw new SafeFetchError(
           "size_exceeded",
-          `Workspace file exceeds 20 MB limit (${parsedLen} bytes)`,
+          `Workspace file exceeds ${formatAttachmentSizeLimit(maxBytes)} limit (${parsedLen} bytes)`,
         );
       }
     }
     const content = resp.body
-      ? await readStreamWithLimit(resp.body, { maxBytes: MAX_ATTACHMENT_BYTES })
+      ? await readStreamWithLimit(resp.body, { maxBytes })
       : Buffer.from(await resp.arrayBuffer());
-    if (content.byteLength > MAX_ATTACHMENT_BYTES) {
+    if (content.byteLength > maxBytes) {
       throw new SafeFetchError(
         "size_exceeded",
-        `Workspace file exceeds 20 MB limit (${content.byteLength} bytes)`,
+        `Workspace file exceeds ${formatAttachmentSizeLimit(maxBytes)} limit (${content.byteLength} bytes)`,
       );
     }
     const mimeType = resp.headers.get("content-type") ?? "application/octet-stream";
@@ -3519,12 +3524,14 @@ export class HttpBackendClient implements BackendClient {
     deliveryAttempt?: number;
     workspaceId: string;
     path: string;
+    maxBytes?: number;
   }): Promise<{
     content: Buffer;
     mimeType: string;
     filename: string;
     sha256: string | null;
   }> {
+    const maxBytes = params.maxBytes ?? MAX_ATTACHMENT_BYTES;
     const url = new URL(
       `${this.baseUrl}/api/v1/dalton/channels/internal/deliverables/download`,
     );
@@ -3559,21 +3566,21 @@ export class HttpBackendClient implements BackendClient {
     const contentLengthHeader = resp.headers.get("content-length");
     if (contentLengthHeader) {
       const parsedLen = Number.parseInt(contentLengthHeader, 10);
-      if (Number.isFinite(parsedLen) && parsedLen > MAX_ATTACHMENT_BYTES) {
+      if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
         await resp.body?.cancel().catch(() => undefined);
         throw new SafeFetchError(
           "size_exceeded",
-          `Deliverable exceeds 20 MB limit (${parsedLen} bytes)`,
+          `Deliverable exceeds ${formatAttachmentSizeLimit(maxBytes)} limit (${parsedLen} bytes)`,
         );
       }
     }
     const content = resp.body
-      ? await readStreamWithLimit(resp.body, { maxBytes: MAX_ATTACHMENT_BYTES })
+      ? await readStreamWithLimit(resp.body, { maxBytes })
       : Buffer.from(await resp.arrayBuffer());
-    if (content.byteLength > MAX_ATTACHMENT_BYTES) {
+    if (content.byteLength > maxBytes) {
       throw new SafeFetchError(
         "size_exceeded",
-        `Deliverable exceeds 20 MB limit (${content.byteLength} bytes)`,
+        `Deliverable exceeds ${formatAttachmentSizeLimit(maxBytes)} limit (${content.byteLength} bytes)`,
       );
     }
     const mimeType =

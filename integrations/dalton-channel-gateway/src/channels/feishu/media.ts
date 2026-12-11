@@ -9,7 +9,7 @@
  * Design §4.1 & §4.2 row 6 (`src/channels/feishu/media.ts`):
  * - All media payloads are buffered in memory (`Buffer`), never written to disk.
  * - Image upload cap: 10 MB (`FEISHU_MAX_IMAGE_UPLOAD_BYTES`).
- * - File upload/download cap: 20 MB (`FEISHU_MAX_FILE_UPLOAD_BYTES`).
+ * - File upload cap: 30 MB (`FEISHU_MAX_FILE_UPLOAD_BYTES`); buffered download cap: 20 MB (`MAX_ATTACHMENT_BYTES`).
  * - Excludes `ffmpeg`/`ffprobe` transcoding/probing and `withFeishuSendContext`.
  */
 

@@ -146,9 +146,9 @@ export function formatAttachmentSizeLimit(bytes: number): string {
   return `${Math.max(1, Math.round(mib * 10) / 10)} MB`;
 }
 
-export const MAX_ATTACHMENT_BYTES = 20 * ATTACHMENT_MIB; // Legacy 20 MB per-file default
+export const MAX_ATTACHMENT_BYTES = 20 * ATTACHMENT_MIB; // 20 MB per-file default for inbound and unspecified channel
 export const MAX_ATTACHMENT_COUNT = 10; // up to 10 files
-export const MAX_TOTAL_ATTACHMENT_BYTES = 50 * ATTACHMENT_MIB; // Legacy 50 MB total default
+export const MAX_TOTAL_ATTACHMENT_BYTES = 50 * ATTACHMENT_MIB; // 50 MB total default for inbound and unspecified channel
 export const MAX_INLINE_IMAGE_BYTES = 5 * ATTACHMENT_MIB; // 5 MB inline image_url limit
 export const MAX_SEND_TEXT_CHARS = 32_000;
 export const MAX_AUTOMATION_FINAL_TEXT_CHARS = 20_000; // Matches `src/server/services/automation_delivery.py:74`

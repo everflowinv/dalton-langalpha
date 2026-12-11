@@ -484,6 +484,47 @@ function formatWorkspaceFileLink(
 }
 
 /**
+ * Returns true when `workspacePath` can be represented accurately by
+ * `buildWorkspaceFileDeepLinkLine` without losing root semantics.
+ *
+ * Accepts workspace-relative paths (including single leading `../` sibling
+ * workspace folder references such as `../NVDA/results/report.pdf`, matching
+ * `normalizePathSegments` / `agentPaths.ts`) and stock sandbox-rooted paths
+ * (`/home/workspace/...`, `/home/daytona/...`) that the web `agentPaths` router
+ * still recognizes without a leading slash. Rejects custom computer root or host
+ * absolute paths (e.g. `/data/Research/...`, `/tmp/...`), `file://` URIs, and
+ * deeper climbs outside the workspace.
+ */
+export function canBuildWorkspaceFileDeepLink(workspacePath: string): boolean {
+  const trimmed = workspacePath.trim();
+  if (!trimmed) return false;
+  if (
+    /^file:/i.test(trimmed) ||
+    /^[A-Za-z]:[\\/]/.test(trimmed) ||
+    trimmed.startsWith("\\")
+  ) {
+    return false;
+  }
+  const normalizedSlashes = trimmed.replace(/\\/g, "/");
+  if (normalizedSlashes.endsWith("/")) {
+    return false;
+  }
+  if (normalizedSlashes.startsWith("/")) {
+    const rootMatch = SANDBOX_ROOT_RE.exec(normalizedSlashes);
+    if (!rootMatch) {
+      return false;
+    }
+    const rest = normalizedSlashes.slice(rootMatch[0].length);
+    return normalizePathSegments(rest) !== null;
+  }
+  return (
+    normalizePathSegments(normalizedSlashes, {
+      allowSingleLeadingClimb: true,
+    }) !== null
+  );
+}
+
+/**
  * Format a standalone sign-in-protected web deep-link line for a workspace file
  * (used when group targets or DM deliverable fallbacks link to the web UI
  * instead of uploading binary attachments).
