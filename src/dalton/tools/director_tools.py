@@ -502,9 +502,10 @@ def build_director_tools(
             Each company carries `model`: `{has_model, version, actuals_through, lagging, age_days}`,
             where `lagging` is true when the model's actuals trail the latest reported quarter and
             null when either side is unknown; `model` is null when the registry can't be read.
-            When `coverage_units.enabled` is on it ALSO carries `units`: every registered coverage
-            unit (sector and company) with `readable` / `delegatable` / `auto_tracked` flags, sector
-            members and each member's `workspace_created`; `companies` keeps its exact shape either way.
+            When `colleague_sharing` is enabled (open to internal members and admins), it ALSO
+            carries `units`: every registered coverage unit (sector and company) with `readable` /
+            `delegatable` / `auto_tracked` flags, sector members and each member's
+            `workspace_created`; `companies` keeps its exact shape either way.
         """
         from src.dalton.access_tiers import is_internal_or_admin
         from src.dalton.settings import is_coverage_units_enabled
@@ -1000,7 +1001,7 @@ def build_director_tools(
                 {
                     "ok": False,
                     "error": "coverage_units_disabled",
-                    "message": "coverage_units.enabled 未开启，覆盖单元登记表不可写。",
+                    "message": "未开启同事共享能力（colleague_sharing），覆盖单元登记表不可写。",
                 },
                 ensure_ascii=False,
             )

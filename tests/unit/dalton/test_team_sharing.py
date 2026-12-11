@@ -432,6 +432,7 @@ class TestTeamWorkspacesEndpoint:
         assert all(m["user_id"] != "u-chao" for m in members)
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("coverage_units_enabled")
     async def test_lists_colleagues_workspaces_hides_unconfigured_workspaces_by_default(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -490,11 +491,7 @@ class TestTeamWorkspacesEndpoint:
         members = resp["members"]
         assert len(members) == 1
         assert [w["workspace_id"] for w in members[0]["workspaces"]] == ["ws-shared-ro"]
-        assert "is_historical_duplicate" not in members[0]["workspaces"][0]
-
-        monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
-        resp_on = await dalton_router.list_team_workspaces_endpoint(user_id="u-chao")
-        assert resp_on["members"][0]["workspaces"][0]["is_historical_duplicate"] is False
+        assert members[0]["workspaces"][0]["is_historical_duplicate"] is False
 
 
 class TestReadEndpointsAllowColleagues:

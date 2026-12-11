@@ -12,13 +12,29 @@ import type {
 
 const h = vi.hoisted(() => ({
   userId: 'u-self',
-  unitsResponse: { enabled: false } as DaltonCoverageUnitsResponse,
+  colleagueSharing: true,
+  isInternal: true,
+  unitsResponse: { units: [], unclassified: [] } as DaltonCoverageUnitsResponse,
   unitsLoading: false,
+  unitsError: false,
+  useUnitsCalls: [] as boolean[],
   detailByUnit: {} as Record<string, CoverageUnitDetail>,
   registerUnit: vi.fn<(payload: unknown) => Promise<CoverageUnitRecord>>(),
   bindUnit: vi.fn<(unitId: string, wsId: string) => Promise<CoverageUnitRecord>>(),
   unbindUnit: vi.fn<(unitId: string) => Promise<CoverageUnitRecord>>(),
   archiveUnit: vi.fn<(unitId: string) => Promise<CoverageUnitRecord>>(),
+}));
+
+vi.mock('@/hooks/useCapabilities', () => ({
+  useCapabilities: () => ({
+    hasCapability: (cap: string) => cap === 'colleague_sharing' && h.colleagueSharing,
+  }),
+}));
+
+vi.mock('@/hooks/useCallerIdentity', () => ({
+  useCallerIdentity: () => ({
+    isInternal: h.isInternal,
+  }),
 }));
 
 vi.mock('@/hooks/useUser', () => ({
@@ -55,13 +71,16 @@ vi.mock('@/components/TimezonePicker', () => ({
 vi.mock('@/lib/dalton/coverage', async () => {
   const actual = await vi.importActual<typeof import('@/lib/dalton/coverage')>('@/lib/dalton/coverage');
   return {
-    useDaltonCoverageUnits: () => ({
-      data: h.unitsResponse,
-      isLoading: h.unitsLoading,
-      isFetching: false,
-      isError: false,
-      refetch: vi.fn(async () => ({ data: h.unitsResponse })),
-    }),
+    useDaltonCoverageUnits: (enabled = true) => {
+      h.useUnitsCalls.push(enabled);
+      return {
+        data: enabled && !h.unitsError ? h.unitsResponse : undefined,
+        isLoading: enabled && h.unitsLoading,
+        isFetching: false,
+        isError: enabled && h.unitsError,
+        refetch: vi.fn(async () => ({ data: h.unitsResponse })),
+      };
+    },
     useDaltonCoverageUnitDetail: (unitId: string | null) => ({
       data: unitId ? h.detailByUnit[unitId] : undefined,
       isLoading: false,
@@ -117,7 +136,11 @@ function renderCard(initialEntry = '/settings?tab=coverage') {
 describe('DaltonCoverageCard', () => {
   beforeEach(() => {
     h.userId = 'u-self';
+    h.colleagueSharing = true;
+    h.isInternal = true;
     h.unitsLoading = false;
+    h.unitsError = false;
+    h.useUnitsCalls = [];
     h.registerUnit.mockReset().mockResolvedValue({
       unit_id: 'u-sec-new',
       kind: 'sector',
@@ -171,7 +194,6 @@ describe('DaltonCoverageCard', () => {
       updated_at: '2026-11-16T00:00:00Z',
     });
     h.unitsResponse = {
-      enabled: true,
       units: [
         {
           unit_id: 'sec-1',
@@ -394,15 +416,32 @@ describe('DaltonCoverageCard', () => {
     };
   });
 
-  it('renders nothing before flag loads or when disabled', () => {
-    h.unitsLoading = true;
-    renderCard();
+  it('gates visibility and fetching on colleague_sharing capability and keeps card visible on list fetch error', () => {
+    h.colleagueSharing = false;
+    const off = renderCard();
     expect(screen.queryByTestId('dalton-coverage-card')).not.toBeInTheDocument();
+    expect(h.useUnitsCalls).toEqual([false]);
+    off.unmount();
+
+    h.colleagueSharing = true;
+    h.unitsLoading = true;
+    const loading = renderCard();
+    expect(screen.queryByTestId('dalton-coverage-card')).not.toBeInTheDocument();
+    loading.unmount();
 
     h.unitsLoading = false;
-    h.unitsResponse = { enabled: false };
+    h.unitsError = true;
+    renderCard();
+    expect(screen.getByTestId('dalton-coverage-card')).toBeInTheDocument();
+    expect(screen.getByText('dalton.coverage.errors.fallback')).toBeInTheDocument();
+  });
+
+  it('hides coverage card and skips fetching for external members even when colleague_sharing is enabled', () => {
+    h.colleagueSharing = true;
+    h.isInternal = false;
     renderCard();
     expect(screen.queryByTestId('dalton-coverage-card')).not.toBeInTheDocument();
+    expect(h.useUnitsCalls).toEqual([false]);
   });
 
   it('registers sector, binds unbound workspace from unclassified, shows badges & open link, and hides manage actions for colleague-owned units', async () => {
@@ -501,7 +540,6 @@ describe('DaltonCoverageCard', () => {
   it('offers colleague rw workspaces in bind dropdown and honors permission flags', async () => {
     h.userId = 'u-lead';
     h.unitsResponse = {
-      enabled: true,
       units: [
         {
           unit_id: 'co-shared',
@@ -626,7 +664,6 @@ describe('DaltonCoverageCard', () => {
 
   it('lists blocking automation names on 409 when provided and falls back to count-only when redacted', async () => {
     h.unitsResponse = {
-      enabled: true,
       units: [
         {
           unit_id: 'sec-1',

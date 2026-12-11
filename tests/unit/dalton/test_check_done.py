@@ -2273,13 +2273,13 @@ def _tool_call(workflow: str) -> dict[str, Any]:
 async def test_chief_of_staff_check_done_only_accepts_weekly_review() -> None:
     from src.dalton.tools import build_dalton_tools
 
-    tools = {t.name: t for t in build_dalton_tools("chief_of_staff", enabled=True)}
+    tools = {t.name: t for t in build_dalton_tools("chief_of_staff")}
     assert "dalton_check_done" in tools
     assert "check_language" in tools
     assert "publish_report" not in tools
     assert "check_draft" not in tools
 
-    analyst_tools = {t.name: t for t in build_dalton_tools("analyst", enabled=True)}
+    analyst_tools = {t.name: t for t in build_dalton_tools("analyst")}
     assert {"check_draft", "check_language", "publish_report"}.issubset(analyst_tools)
 
     tool = tools["dalton_check_done"]

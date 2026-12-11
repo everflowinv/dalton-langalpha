@@ -14,7 +14,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 - 开始覆盖一个**行业 / 主题 / 产业链**（同一套覆盖单元模型）时使用本技能，为一个**已绑定 sector 覆盖单元**的工作区建立行业知识层。
 - **前置条件（缺一不跑，先回 Home 补齐）**：
-  1. `coverage_units.enabled` 开启（sector 单元已登记，见 `.agents/skills/dalton-knowledge/SKILL.md` 行业一节）；
+  1. 部署启用 `colleague_sharing` 能力（向内部成员和管理员开放覆盖单元，sector 单元已登记，见 `.agents/skills/dalton-knowledge/SKILL.md` 行业一节）；
   2. 本工作区绑定的 active 覆盖单元 `kind=sector`。判断方式：`knowledge_read(doc="sector")` 能读（首次为 null 不报错），而写 `management` / `company` 被拒并返回"行业覆盖单元（sector profile）"字样，即为行业工作区；
   3. `data/sector.json` 尚不存在（`knowledge_read(doc="sector")` 的 latest_version_no 为 null 即未初始化；已有则走日常维护，不重复 create）。
 - **行业工作区不得有 ticker**：不写公司文档 `company` / `management`；成员公司的身份只登记在 `sector.members`。

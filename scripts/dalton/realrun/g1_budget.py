@@ -4,7 +4,7 @@
 Verifies against the live HTTP backend (`http://127.0.0.1:8000`) for a fresh test user:
 1. Scenario ② (Settings BYOK cash key spend counted):
    - Configures `PUT /api/v1/users/me/api-keys` with the user's `deepseek` cash API key and `PUT /api/v1/dalton/budget`
-     with `daily_cap_usd = --cap-usd` (default `$0.30`; must stay above `budget.admission_floor_usd` — default $0.25 —
+     with `daily_cap_usd = --cap-usd` (default `$0.30`; must stay above `BUDGET_ADMISSION_FLOOR_USD`
      so the run starts through the normal admission check, and below P0I's $0.50 total-spend cap).
    - Triggers `POST /api/v1/dalton/providers/deepseek/probe` and verifies `GET /api/v1/dalton/budget/today` reflects
      `spent_usd > 0`, `journal_cash_usd > 0`, and `by_provider.deepseek.cash_usd > 0`.
@@ -18,7 +18,7 @@ Verifies against the live HTTP backend (`http://127.0.0.1:8000`) for a fresh tes
    - Overrides `general-purpose` subagent to `deepseek-flash` via `PUT /api/v1/subagents/general-purpose`.
    - Sends conversation turn(s) via `POST /api/v1/threads/{thread_id}/messages` (`llm_model="claude-sonnet-5-5-low-oauth"`)
      where the lead model dispatches the `general-purpose` (`deepseek-flash`) subagent until admission would refuse
-     the next turn, i.e. `cap_usd - spent_usd < budget.admission_floor_usd` (the gate's own condition, `gate.py`).
+     the next turn, i.e. `cap_usd - spent_usd < BUDGET_ADMISSION_FLOOR_USD` (the gate's own condition, `gate.py`).
    - Sends the subsequent turn via `POST /api/v1/threads/{thread_id}/messages` and asserts HTTP `429` with
      `detail.type == "dalton_daily_budget"`.
    - Captures a screenshot of the frontend rejection banner (`var/dalton/trial-runs/realrun-<date>/g1_budget_exhausted_banner.png`).
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import sys
 import time
@@ -36,7 +37,6 @@ from pathlib import Path
 from typing import Any
 
 import psycopg
-import yaml
 from psycopg.rows import dict_row
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -292,13 +292,19 @@ def _capture_rejection_banner_screenshot(
 
 
 def _admission_floor_usd() -> Decimal:
-    """`budget.admission_floor_usd` from the committed `src/dalton/dalton.yaml`.
+    """Admission floor read from `BUDGET_ADMISSION_FLOOR_USD` in `src/dalton/budget_constants.py`.
 
-    The gate refuses a turn once `cap - spent < floor`, so spend can never reach the cap itself. Under
-    `--record` the version gate guarantees the backend runs this same commit, hence this same file.
+    The gate refuses a turn once `cap - spent < floor`, so spend can never reach the cap itself.
+    Loaded directly from the dependency-free constants file so realrun scripts stay free of
+    `src.*` package imports while sharing the exact single source of truth with the backend.
     """
-    raw = yaml.safe_load((REPO_ROOT / "src" / "dalton" / "dalton.yaml").read_text(encoding="utf-8")) or {}
-    return Decimal(str((raw.get("budget") or {}).get("admission_floor_usd") or 0.25))
+    constants_path = REPO_ROOT / "src" / "dalton" / "budget_constants.py"
+    spec = importlib.util.spec_from_file_location("_dalton_budget_constants", constants_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load budget constants from {constants_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return Decimal(str(mod.BUDGET_ADMISSION_FLOOR_USD))
 
 
 def _gate_would_refuse(today: dict[str, Any], floor_usd: Decimal) -> bool:

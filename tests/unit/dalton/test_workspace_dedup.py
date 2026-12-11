@@ -36,6 +36,8 @@ from unittest.mock import create_autospec, patch
 import psycopg
 import pytest
 from fastapi import HTTPException
+
+pytestmark = pytest.mark.usefixtures("coverage_units_enabled")
 from httpx import ASGITransport, AsyncClient
 
 import src.dalton.coverage.dedup as dedup_mod
@@ -94,12 +96,13 @@ def _enable_team_mode(
     coverage_enabled: bool = True,
     supabase_auth: bool = True,
     caller_tier: str = "internal",
+    holder_user_id: str | None = USER_RICHARD,
 ) -> None:
     import src.config.settings as app_settings
     import src.dalton.settings as dalton_settings_mod
 
     monkeypatch.setenv(
-        "DALTON_COVERAGE_UNITS_ENABLED", "true" if coverage_enabled else "false"
+        "DALTON_CAP_COLLEAGUE_SHARING", "true" if coverage_enabled else "false"
     )
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
     monkeypatch.setattr(dalton_settings_mod, "HOST_MODE", "oss")
@@ -126,7 +129,7 @@ def _enable_team_mode(
             USER_CY: "internal",
             USER_EXTERNAL: "external",
         },
-        holder_user_id=USER_RICHARD if supabase_auth else None,
+        holder_user_id=holder_user_id if supabase_auth else None,
         member_emails={EMAIL_EXTERNAL},
     )
 
@@ -1318,7 +1321,7 @@ async def test_identity_lookup_failure_or_fallback_default_allows_creation(
     from src.dalton import auth as dalton_auth
     import src.dalton.settings as dalton_settings_mod
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
     monkeypatch.setattr(dalton_settings_mod, "HOST_MODE", "oss")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
@@ -2524,23 +2527,10 @@ async def test_internal_caller_ignores_byok_base_url_and_uses_server_credentials
         create_autospec(complete_mod.complete_journal_failed, side_effect=_failed),
     )
 
-    # Case A: Team mode ON, credential sharing OFF, caller saved a custom BYOK key & base_url
+    # Case A: Team mode ON, no team credential holder configured, caller saved a custom BYOK key & base_url
     # for `deepseek`. Primary OAuth model is skipped/rejected (no team holder), fallback
     # `deepseek-flash` MUST use platform env key + official endpoint, NEVER caller's base_url!
-    settings_mod.get_dalton_config.cache_clear()
-    orig_load_cfg = settings_mod._load_base_dalton_config
-    base_dalton_cfg = orig_load_cfg()
-    off_cfg = base_dalton_cfg.model_copy(
-        update={
-            "enabled": True,
-            "credentials": settings_mod.DaltonCredentialsConfig(sharing="off"),
-        }
-    )
-    monkeypatch.setattr(
-        settings_mod,
-        "_load_base_dalton_config",
-        create_autospec(orig_load_cfg, return_value=off_cfg),
-    )
+    _enable_team_mode(monkeypatch, holder_user_id=None)
     settings_mod.get_dalton_config.cache_clear()
 
     async def _empty_prefs(_uid: str) -> dict[str, Any]:
@@ -2613,7 +2603,7 @@ async def test_internal_caller_ignores_byok_base_url_and_uses_server_credentials
 
     # Case B: Team mode ON, credential sharing ON with DALTON_PM_USER_IDS=USER_RICHARD.
     # Primary OAuth model uses HOLDER's (USER_RICHARD) OAuth token while budget/journal stay on USER_CALLER.
-    monkeypatch.setattr(settings_mod, "_load_base_dalton_config", orig_load_cfg)
+    _enable_team_mode(monkeypatch, holder_user_id=USER_RICHARD)
     monkeypatch.setenv("DALTON_PM_USER_IDS", USER_RICHARD)
     settings_mod.get_dalton_config.cache_clear()
     assert cred_mod.get_team_credential_holder_id() == USER_RICHARD
@@ -3588,13 +3578,12 @@ async def test_external_caller_follows_normal_chat_platform_fallback_when_sharin
     import src.server.services.llm.service as llm_svc_mod
     import src.server.services.user_skills as user_skills_mod
 
-    _enable_team_mode(monkeypatch)
+    _enable_team_mode(monkeypatch, holder_user_id=None)
     orig_load_cfg = settings_mod._load_base_dalton_config
     base_cfg = orig_load_cfg()
     off_cfg = base_cfg.model_copy(
         update={
             "enabled": True,
-            "credentials": settings_mod.DaltonCredentialsConfig(sharing="off"),
             "models": base_cfg.models.model_copy(
                 update={
                     "assist_model": "gemini-4-hydrogen-low-oauth",
@@ -3800,12 +3789,12 @@ async def test_glm_coding_plan_works_with_deployment_key_when_sharing_off_and_on
     )
 
     # Configure deployment assist model as glm-5.3-flash-plan (coding_plan subscription).
+    _enable_team_mode(monkeypatch, holder_user_id=None)
     orig_load_cfg = settings_mod._load_base_dalton_config
     base_cfg = orig_load_cfg()
     off_coding_cfg = base_cfg.model_copy(
         update={
             "enabled": True,
-            "credentials": settings_mod.DaltonCredentialsConfig(sharing="off"),
             "models": base_cfg.models.model_copy(
                 update={"assist_model": "glm-5.3-flash-plan", "assist_fallback_model": []}
             ),
@@ -3844,16 +3833,9 @@ async def test_glm_coding_plan_works_with_deployment_key_when_sharing_off_and_on
     )
     assert secret_val == "sk-zai-coding-deploy-key"
 
-    # 2. With sharing=team, glm-5.3-flash-plan also works via deployment key.
-    team_coding_cfg = off_coding_cfg.model_copy(
-        update={"credentials": settings_mod.DaltonCredentialsConfig(sharing="team")}
-    )
+    # 2. With a team credential holder configured, glm-5.3-flash-plan also works via deployment key.
+    _enable_team_mode(monkeypatch, holder_user_id=USER_RICHARD)
     monkeypatch.setenv("DALTON_PM_USER_IDS", USER_RICHARD)
-    monkeypatch.setattr(
-        settings_mod,
-        "_load_base_dalton_config",
-        create_autospec(orig_load_cfg, return_value=team_coding_cfg),
-    )
     settings_mod.get_dalton_config.cache_clear()
     seen_clients.clear()
 

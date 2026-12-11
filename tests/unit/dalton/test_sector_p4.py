@@ -462,7 +462,7 @@ def _install_flag(
 ) -> None:
     import src.dalton.access_tiers as access_tiers_mod
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true" if enabled else "false")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true" if enabled else "false")
     monkeypatch.setattr(
         settings_mod, "is_coverage_units_enabled", lambda f=enabled: f
     )
@@ -555,7 +555,7 @@ def _default_units_by_ws() -> dict[str, dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def test_flag_off_list_returns_enabled_false_and_queries_nothing(
+def test_flag_off_list_returns_404_and_queries_nothing(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def _forbidden_pool() -> Any:
@@ -565,9 +565,8 @@ def test_flag_off_list_returns_enabled_false_and_queries_nothing(
     monkeypatch.setattr(units_view_mod, "get_db_connection", _forbidden_pool)
 
     resp = client.get("/api/v1/dalton/coverage/units")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body == {"enabled": False}
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "coverage units disabled"
 
     resp_detail = client.get(f"/api/v1/dalton/coverage/units/{UNIT_SECTOR}")
     assert resp_detail.status_code == 404
@@ -617,7 +616,7 @@ def test_list_units_and_unclassified(client: TestClient, monkeypatch: pytest.Mon
     resp = client.get("/api/v1/dalton/coverage/units")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["enabled"] is True
+    assert "enabled" not in body
 
     units = {u["unit_id"]: u for u in body["units"]}
     assert set(units) == {UNIT_SECTOR, UNIT_COMPANY}
@@ -1792,7 +1791,7 @@ async def test_board_savepoint_isolates_coverage_unit_failure_inside_repeatable_
     import src.dalton.autonomy.board as board_mod
     from tests.unit.dalton.test_sector_p2 import _board_cursor, _install_board as _p2_install_board
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     ws_comp = "12121212-1212-4212-8212-121212121212"
     ws_rows = [
         {

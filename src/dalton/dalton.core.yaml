@@ -23,16 +23,7 @@ computer_cli_tokens:
 artifact_publishing:
   enabled: true
 
-problem_reports:
-  enabled: false
-
 widget_render:
-  enabled: false
-
-coverage_units:
-  enabled: true
-
-data_jobs:
   enabled: false
 
 network:
@@ -61,12 +52,8 @@ publish:
   audit_fallback_models: []
 
 autonomy:
-  enabled: true
   unattended_cash_fallback_enabled: false
   unattended_cash_fallback_models: []
-
-conversations:
-  enabled: false
 
 internal_llm:
   allowed_models: []

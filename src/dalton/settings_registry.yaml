@@ -1214,7 +1214,7 @@ settings:
     cos: tool:dalton_coverage_unit
     profiles: [everflow]
     capability: colleague_sharing
-    note: 仅内部成员及管理员在 coverage_units.enabled 开启时可写
+    note: 仅内部成员及管理员在 colleague_sharing 能力开启时可写
 
   - key: dalton.system_jobs
     stored_in: dalton_data_task_defs（公司公共数据任务定时排期与启停开关）

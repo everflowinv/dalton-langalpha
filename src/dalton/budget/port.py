@@ -20,7 +20,7 @@ from src.dalton.database.budget import (
     release_reservation,
     resolve_effective_task_cap,
 )
-from src.dalton.settings import get_dalton_settings
+from src.dalton.budget_constants import BUDGET_LEASE_TTL_SECONDS, BUDGET_RESERVE_CHUNK_USD
 from harness.agent.middleware.credit_gate import LeaseVerdict
 from src.server.database.pool import get_db_connection
 from src.server.database.runs import credit_ledger
@@ -95,8 +95,7 @@ class LocalBudgetPort:
         lock, summarize, and write on the existing reservation's original
         ``budget_day``; ordinary leases keep the main-branch current-day behavior.
         """
-        settings = get_dalton_settings().budget
-        lease_ttl = int(settings.lease_ttl_seconds or 300)
+        lease_ttl = BUDGET_LEASE_TTL_SECONDS
         rate = Decimal(str(USD_TO_CREDITS_RATE))
 
         async def _probe_unattended_budget_day(db_conn: Any) -> date | None:
@@ -302,7 +301,7 @@ class LocalBudgetPort:
             else:
                 effective_available = available
 
-            chunk_usd = Decimal(str(settings.reserve_chunk_usd or 1.00))
+            chunk_usd = Decimal(str(BUDGET_RESERVE_CHUNK_USD))
             if task_cap_usd is not None:
                 task_left = task_cap_usd - this_floor
                 grant = min(chunk_usd, effective_available, task_left)
@@ -564,10 +563,9 @@ class LocalBudgetPort:
         return 0.0
 
     async def capability(self) -> Optional[dict]:
-        settings = get_dalton_settings().budget
         return {
             "enabled": True,
-            "lease_ttl_seconds": int(settings.lease_ttl_seconds or 300),
+            "lease_ttl_seconds": BUDGET_LEASE_TTL_SECONDS,
             "mode": "dalton-local",
         }
 

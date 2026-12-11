@@ -9,8 +9,8 @@ Hard resolution order (`resolve_workspace_coverage_identity`):
 
 1. The owner's Home → `home`. Never a company, whatever its name looks like
    and whatever is registered against it.
-2. While `coverage_units.enabled` is on, the active `dalton_coverage_units`
-   row bound to the workspace → `registered_unit`:
+2. When `colleague_sharing` is enabled (open to internal members and admins),
+   the active `dalton_coverage_units` row bound to the workspace → `registered_unit`:
    - `sector` → never a company and never a ticker, unconditionally — neither
      a legacy company doc nor a ticker-shaped name can override it;
    - `company` → company; the ticker is the unit's ticker, falling back to the
@@ -67,7 +67,7 @@ TICKER_SOURCE_AUTOMATION = "automation"
 
 # Ticker shapes accepted everywhere (tracking's historical convention):
 # 1-10 alnum chars plus an optional 1-4 letter market suffix (.HK, .SS, ...)
-# or (only when coverage_units.enabled is on) a single-character share class (-B, -A).
+# or (when colleague_sharing / coverage units are active) a single-character share class (-B, -A).
 _BASE_CLEAN_TICKER_RE = re.compile(r"^[A-Za-z0-9]{1,10}(?:\.[A-Za-z]{1,4})?$")
 _CLEAN_TICKER_RE = re.compile(r"^[A-Za-z0-9]{1,10}(?:\.[A-Za-z]{1,4}|-[A-Za-z])?$")
 _US_SHARE_CLASS_RE = re.compile(r"^([A-Z0-9]{1,10})-([A-Z])$")

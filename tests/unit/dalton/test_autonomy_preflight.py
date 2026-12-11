@@ -303,7 +303,14 @@ async def test_automation_naming_templates_and_schedule_helper(monkeypatch):
     monkeypatch.setattr(auto_db, "create_automation", mock_create)
     monkeypatch.setattr(auto_db, "update_automation", mock_update)
     from src.dalton.database import coverage as cov_db_mod
+    from src.dalton.database import coverage_units as cu_db_mod
     from src.dalton.watchlist import policies as wl_policies_mod
+
+    monkeypatch.setattr(
+        cu_db_mod,
+        "get_active_unit_by_workspace",
+        create_autospec(cu_db_mod.get_active_unit_by_workspace, return_value=None),
+    )
 
     monkeypatch.setattr(
         cov_db_mod,
@@ -2767,8 +2774,8 @@ def test_director_tools_role_gating_analyst_excludes_watch_event_and_resolve_sig
     assert "dalton_watch_event" not in analyst_director_names
     assert "dalton_resolve_signals" not in analyst_director_names
 
-    cos_all_names = {t.name for t in build_dalton_tools("chief_of_staff", enabled=True)}
-    analyst_all_names = {t.name for t in build_dalton_tools("analyst", enabled=True)}
+    cos_all_names = {t.name for t in build_dalton_tools("chief_of_staff")}
+    analyst_all_names = {t.name for t in build_dalton_tools("analyst")}
     assert "dalton_watch_event" in cos_all_names
     assert "dalton_resolve_signals" in cos_all_names
     assert "dalton_watch_event" not in analyst_all_names

@@ -1881,13 +1881,12 @@ async def get_team_credentials_status_endpoint(
     )
     from src.dalton.invites import get_user_tier
     from src.dalton.settings import (
+        TEAM_CREDENTIAL_SHARING,
         get_dalton_auth_mode,
-        get_dalton_config,
         is_dalton_sharing_auth_enabled,
         is_dalton_single_user_oss_mode,
     )
 
-    cfg = get_dalton_config()
     enabled = is_team_credential_sharing_enabled()
     can_disconnect = is_credential_admin(user_id)
     auth_mode = get_dalton_auth_mode()
@@ -1898,7 +1897,7 @@ async def get_team_credentials_status_endpoint(
         caller_tier = await get_user_tier(user_id)
         can_invite = caller_tier in ("admin", "internal")
     return {
-        "sharing": cfg.credentials.sharing,
+        "sharing": TEAM_CREDENTIAL_SHARING,
         "enabled": enabled,
         "holder_user_id": get_team_credential_holder_id(),
         "credential_user_id": credential_user_id(user_id),
@@ -2227,7 +2226,7 @@ async def get_coverage_board_endpoint(
 
 
 # ---------------------------------------------------------------------------
-# 行业层 P4：覆盖单元视图（只读）。列表响应同时是开关状态的下发通道。
+# 行业层 P4：覆盖单元视图（只读）。启用 `colleague_sharing` 的部署向内部成员和管理员开放（关闭时返回 404）。
 # ---------------------------------------------------------------------------
 
 
@@ -2252,17 +2251,7 @@ async def _require_coverage_team_member(user_id: str | None) -> str:
 async def list_coverage_units_endpoint(
     user_id: CurrentUserId,
 ) -> dict[str, Any]:
-    from src.dalton.settings import is_coverage_units_enabled
-
-    # 开关关闭返回 200 + {"enabled": false} 而不是 404：列表接口兼任前端
-    # 获知开关状态的通道，404 会让"未启用"与"Dalton 未开启/路由不存在"
-    # 在查询层无法区分，正常状态被迫走错误处理路径。外部用户也据此看到功能关闭，
-    # 不会撞上 403。
-    _require_dalton_enabled()
-    if not is_coverage_units_enabled():
-        if not str(user_id or "").strip():
-            raise HTTPException(status_code=401, detail="Authentication required")
-        return {"enabled": False}
+    _require_coverage_units_enabled()
     uid = await _require_coverage_team_member(user_id)
     from src.dalton.autonomy.units_view import build_units_listing
 
@@ -2290,8 +2279,8 @@ async def get_coverage_unit_detail_endpoint(
 # ---------------------------------------------------------------------------
 # 行业层 P5：覆盖单元的登记 / 绑定 / 解绑 / 归档（写路径）。只调用 P0 的
 # 服务函数（`src/dalton/coverage/units.py`），校验与事务都在服务层；这里
-# 只做开关门控与 ValueError → 4xx 的映射。开关关闭时与详情同一语义：
-# 一律 404（开关状态本身只由列表接口下发），且不触任何服务函数。
+# 只做能力门控与 ValueError → 4xx 的映射。未启用 `colleague_sharing` 时与列表、
+# 详情同一语义：一律 404，不执行登记、绑定、解绑或归档。
 # ---------------------------------------------------------------------------
 
 

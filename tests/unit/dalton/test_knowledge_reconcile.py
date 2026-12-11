@@ -123,6 +123,9 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     async def written_valid_impl(workspace_id: str, doc_key: str):
         return copy.deepcopy(_latest(doc_key, valid_only=True, written=True))
 
+    async def written_impl(workspace_id: str, doc_key: str):
+        return copy.deepcopy(_latest(doc_key, valid_only=False, written=True))
+
     async def mark_written_impl(knowledge_version_id: str) -> None:
         for r in rows:
             if r["knowledge_version_id"] == knowledge_version_id:
@@ -152,6 +155,18 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         db_knowledge,
         "latest_written_valid_version",
         create_autospec(db_knowledge.latest_written_valid_version, side_effect=written_valid_impl),
+    )
+    monkeypatch.setattr(
+        db_knowledge,
+        "latest_written_version",
+        create_autospec(db_knowledge.latest_written_version, side_effect=written_impl),
+    )
+    from src.dalton.database import coverage_units as cu_db
+
+    monkeypatch.setattr(
+        cu_db,
+        "get_active_unit_by_workspace",
+        create_autospec(cu_db.get_active_unit_by_workspace, return_value=None),
     )
     monkeypatch.setattr(
         db_knowledge,

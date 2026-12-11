@@ -33,19 +33,15 @@
     },
     "autonomy": {
       "data_health_timeout_s": 600.0,
-      "enabled": true,
       "preflight_timeout_s": 45.0,
       "preflight_timeout_streak": 3,
       "unattended_cash_fallback_enabled": false,
       "unattended_cash_fallback_models": []
     },
     "budget": {
-      "admission_floor_usd": 0.25,
       "company_unattended_cash_daily_cap_usd": 10.0,
       "default_daily_cap_usd": 100.0,
       "default_task_cap_usd": null,
-      "lease_ttl_seconds": 300,
-      "reserve_chunk_usd": 1.0,
       "unattended_cash_daily_cap_usd": 2.0
     },
     "chat_uploads": {
@@ -63,18 +59,10 @@
       "embedding_dimensions": 3072,
       "embedding_model": "gemini-embedding-2-preview",
       "embedding_model_preferred": "gemini-embedding-2-preview",
-      "enabled": true,
       "recency_floor": 0.7,
       "recency_half_life_days": 180.0
     },
-    "coverage_units": {
-      "enabled": true
-    },
-    "credentials": {
-      "sharing": "team"
-    },
     "data_jobs": {
-      "enabled": true,
       "min_free_mem_mb": 1280
     },
     "enabled": true,
@@ -89,7 +77,6 @@
       ]
     },
     "knowledge": {
-      "enabled": true,
       "max_doc_bytes": 1048576
     },
     "mandate": {
@@ -134,9 +121,6 @@
     "pm_user_ids": [
       "local-dev-user"
     ],
-    "problem_reports": {
-      "enabled": false
-    },
     "publish": {
       "approval_ttl_hours": 168,
       "audit_concurrency": 8,
@@ -149,7 +133,6 @@
       "audit_prompt_version": "audit_v1",
       "audit_timeout_s": 300.0,
       "audit_total_timeout_s": 1800.0,
-      "enabled": true,
       "language_model": "",
       "max_file_bytes": 20971520,
       "prompt_version": "audit_v1",

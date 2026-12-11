@@ -24,7 +24,7 @@ from uuid import UUID, uuid5
 
 from pydantic import BaseModel, Field
 
-from src.config.settings import PLATFORM_SERVICE_URL, HOST_MODE
+from src.config.settings import PLATFORM_SERVICE_URL  # DALTON-HOOK(problem-reports-off): HOST_MODE unused while disabled
 from src.server.telemetry.langsmith_feedback import trace_url
 from src.server.utils.secret_redactor import redact_capability_paths
 from src.server.models.report import (
@@ -46,10 +46,8 @@ _ERROR_MAX = 2000
 
 
 def reports_enabled() -> bool:
-    # DALTON-HOOK(problem-reports-off): disable problem reporting endpoints & thumb-down auto-forward unless explicitly enabled.
-    from src.dalton.settings import is_problem_reports_enabled
-
-    return is_problem_reports_enabled() and HOST_MODE != "oss" and bool(PLATFORM_SERVICE_URL)
+    # DALTON-HOOK(problem-reports-off): upstream platform report forwarding is permanently off in Dalton.
+    return False
 
 
 @dataclass(frozen=True)

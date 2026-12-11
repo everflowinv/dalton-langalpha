@@ -35,6 +35,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("coverage_units_enabled")
+
 from src.dalton.tools.director_tools import build_director_tools
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -461,7 +463,7 @@ async def test_sector_watch_preflight_runs_only_agenda_and_persists_sector_state
     from src.dalton.database import watch as watch_db
     from src.dalton.autonomy.probes import ProbeSignal
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     _install_bound_unit_row(monkeypatch)
 
     async def _tz(workspace_id: str, *, user_id: str, sector_content: Any = None, conn: Any = None):
@@ -556,7 +558,7 @@ async def test_sector_delta_preflight_is_pure_schedule_wake(monkeypatch: pytest.
     from src.dalton.autonomy.preflight import _VerifiedAutomationOwnership
     from src.dalton.database import watch as watch_db
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     _install_bound_unit_row(monkeypatch)
     mock_agenda = create_autospec(preflight_mod.probe_agenda, return_value=([], {}))
     monkeypatch.setattr(preflight_mod, "probe_agenda", mock_agenda)
@@ -792,7 +794,7 @@ def _install_bound_unit_row(
 
 @pytest.mark.asyncio
 async def test_sector_tracking_status_enable_disable(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     _install_sector_unit(monkeypatch)
     fixtures = _install_sector_store(monkeypatch)
     from src.dalton.autonomy.tracking import (
@@ -838,7 +840,7 @@ async def test_sector_tracking_status_enable_disable(monkeypatch: pytest.MonkeyP
 async def test_pausing_sector_never_touches_member_company_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     _install_sector_unit(monkeypatch)
     company_rows = [
         {
@@ -878,7 +880,7 @@ async def test_pausing_sector_never_touches_member_company_rows(
 async def test_sector_tracking_flag_off_never_queries_registry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "0")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     _install_sector_store(monkeypatch)
 
     from src.dalton.database import coverage_units as cu_db
@@ -896,7 +898,7 @@ async def test_sector_tracking_flag_off_never_queries_registry(
 
 @pytest.mark.asyncio
 async def test_sector_tracking_refuses_overlong_slug_upfront(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     _install_sector_unit(monkeypatch, _sector_unit_row(slug="a" * 60, display_name="超长 slug 行业"))
     _install_sector_store(monkeypatch)
     from src.dalton.autonomy.tracking import enable_tracking
@@ -957,13 +959,13 @@ async def test_list_system_jobs_sector_group_flag_gated(monkeypatch: pytest.Monk
     monkeypatch.setattr(sj, "get_tracking_status", create_autospec(sj.get_tracking_status, return_value=sector_status))
 
     # 开关关闭：不查单元表，无 sector 组
-    monkeypatch.delenv("DALTON_COVERAGE_UNITS_ENABLED", raising=False)
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     out_off = await sj.list_system_jobs(USER_ID)
     assert "sector" not in out_off["groups"]
     assert all(j.get("scope") != "sector" for j in out_off["jobs"])
 
     # 开关打开：bound sector 单元进入 sector 组，key/主体身份正确
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setenv("DALTON_PM_USER_IDS", USER_ID)
     from src.dalton import sharing as sharing_mod
     from src.dalton.database import coverage_units as cu_db
@@ -999,7 +1001,7 @@ async def test_list_system_jobs_sector_group_flag_gated(monkeypatch: pytest.Monk
 async def test_run_publish_rejects_sector_subject_before_pseudo_ticker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     import src.dalton.publish.service as pub_mod
     from src.dalton.database import coverage_units as cu_db
     from src.dalton.database import knowledge as db_knowledge
@@ -1045,7 +1047,7 @@ async def test_run_publish_rejects_sector_subject_before_pseudo_ticker(
 async def test_run_publish_flag_off_keeps_company_path_and_skips_registry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "0")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     import src.dalton.publish.service as pub_mod
     from src.dalton.database import coverage_units as cu_db
     from src.dalton.database import knowledge as db_knowledge
@@ -1305,7 +1307,7 @@ async def test_sector_pause_after_rebind_reaches_old_workspace_rows(
     归属键是 unit_id：同一用户另一个行业（unit_id 不同、名字同为
     dalton-sector- 前缀）的任务一个都不许碰。
     """
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     unit_mock = _install_sector_unit(monkeypatch)
     other_sector_rows = [
         {
@@ -1368,7 +1370,7 @@ async def test_sector_enable_after_rebind_pauses_stale_and_lands_on_current(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """换绑后在 B 开启：A 的旧任务被暂停（stale 标记），套件落在 B。"""
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     unit_mock = _install_sector_unit(monkeypatch)
     fixtures = _install_sector_store(monkeypatch, workspace_ids=(WS_ID, WS_ID_B))
     from src.dalton.autonomy.tracking import enable_tracking
@@ -1443,7 +1445,7 @@ async def test_preflight_rebound_skip_has_no_side_effects(
     from src.server.database import automation as auto_db
     from src.dalton.database import watch as watch_db
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     _install_bound_unit_row(monkeypatch, _sector_unit_row(workspace_id=WS_ID_B))
     mock_agenda = create_autospec(preflight_mod.probe_agenda, return_value=([], {}))
     monkeypatch.setattr(preflight_mod, "probe_agenda", mock_agenda)
@@ -1501,7 +1503,7 @@ async def test_preflight_lookup_failure_skips_without_side_effects(
     from src.dalton.database import coverage_units as cu_db
     from src.dalton.database import watch as watch_db
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(
         cu_db, "get_coverage_unit",
         create_autospec(cu_db.get_coverage_unit, side_effect=RuntimeError("connection refused")),
@@ -1712,7 +1714,7 @@ def _install_router_doubles(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     from src.dalton.database import coverage_units as cu_db
 
     monkeypatch.setenv("DALTON_ENABLED", "1")
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setenv("DALTON_PM_USER_IDS", USER_ID)
     observed: dict[str, Any] = {"company_resolve": 0}
 
@@ -1809,7 +1811,7 @@ def test_system_jobs_toggle_endpoint_sector(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def _install_sector_tool_doubles(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.delenv("DALTON_PM_USER_IDS", raising=False)
     _install_sector_unit(monkeypatch)
     _install_sector_store(monkeypatch)
@@ -1932,7 +1934,7 @@ async def test_system_jobs_tool_analyst_company_workspace_rejects_sector_key(
             return {"workspace_id": "ws-nvda", "user_id": "user-1", "name": "NVDA", "status": "running"}
         return None
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "0")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     monkeypatch.setattr(ws_db, "get_workspace", create_autospec(ws_db.get_workspace, side_effect=_get_nvda))
     tool = {t.name: t for t in build_director_tools(role="analyst")}["dalton_system_jobs"]
     res = json.loads(
@@ -2105,7 +2107,7 @@ async def test_preflight_flag_off_skips_sector_task_with_zero_state_access(
     import src.dalton.autonomy.preflight as preflight_mod
     from src.dalton.database import coverage_units as cu_db
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "0")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     doubles = _install_outer_preflight_doubles(monkeypatch)
 
     async def _forbidden(uid: str, *, conn: Any = None):
@@ -2137,7 +2139,7 @@ async def test_preflight_timeout_sector_task_skips_via_outer_function(
     import src.dalton.autonomy.preflight as preflight_mod
     import src.dalton.autonomy.sector as sector_mod
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     doubles = _install_outer_preflight_doubles(monkeypatch)
 
     async def _hang(automation: Any) -> tuple[str, Any]:
@@ -2169,7 +2171,7 @@ async def test_preflight_timeout_company_task_skips_without_wake(
     import src.dalton.autonomy.preflight as preflight_mod
     from src.dalton.database import watch as watch_db
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     doubles = _install_outer_preflight_doubles(monkeypatch)
 
     async def _hang_probe(**kwargs: Any):
@@ -2259,7 +2261,7 @@ async def test_tool_company_path_flag_off_makes_no_extra_queries(
     from src.server.database import automation as auto_db
     from src.server.database import workspace as ws_db
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "0")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
 
     async def _forbidden(ws_id: str, *, conn: Any = None):
         raise AssertionError("flag off must not resolve sector identity")
@@ -2320,74 +2322,6 @@ async def test_tool_company_path_flag_off_makes_no_extra_queries(
 
 
 @pytest.mark.asyncio
-async def test_preflight_autonomy_disabled_still_gates_sector_task(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """codex r3（P3）：``autonomy.enabled=false`` 的外层直通不得绕过行业门控——
-    开关关闭时遗留 sector 任务仍 skip；公司任务照旧 passthrough。"""
-    import src.dalton.autonomy.preflight as preflight_mod
-
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "0")
-    doubles = _install_outer_preflight_doubles(monkeypatch)
-    real_settings = preflight_mod.get_dalton_settings()
-    off = real_settings.model_copy(
-        update={"autonomy": real_settings.autonomy.model_copy(update={"enabled": False})}
-    )
-    monkeypatch.setattr(
-        preflight_mod,
-        "get_dalton_settings",
-        create_autospec(preflight_mod.get_dalton_settings, return_value=off),
-    )
-
-    res = await preflight_mod.preflight_check(dict(_SECTOR_AUTOMATION), "exec-r4-autonomy-off", persist=True)
-    assert res.decision == "skip"
-    assert res.reason == "coverage_units_disabled"
-    assert res.should_wake is False
-    assert doubles["insert_preflight_log"].await_args.kwargs["reason"] == "coverage_units_disabled"
-
-
-@pytest.mark.asyncio
-async def test_preflight_autonomy_disabled_sector_gate_honours_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """codex r4（P3）：autonomy 关闭时外层门控也在超时保护内——绑定查询卡住
-    按 preflight_timeout_sector 跳过，不无限等待。"""
-    import src.dalton.autonomy.preflight as preflight_mod
-    import src.dalton.autonomy.sector as sector_mod
-
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
-    doubles = _install_outer_preflight_doubles(monkeypatch)
-    real_settings = preflight_mod.get_dalton_settings()
-    off = real_settings.model_copy(
-        update={"autonomy": real_settings.autonomy.model_copy(update={"enabled": False})}
-    )
-    monkeypatch.setattr(
-        preflight_mod,
-        "get_dalton_settings",
-        create_autospec(preflight_mod.get_dalton_settings, return_value=off),
-    )
-
-    async def _hang(automation: Any) -> tuple[str, Any]:
-        await asyncio.sleep(5)
-        raise AssertionError("should have been cancelled")
-
-    monkeypatch.setattr(
-        sector_mod,
-        "check_sector_automation_binding",
-        create_autospec(sector_mod.check_sector_automation_binding, side_effect=_hang),
-    )
-    res = await asyncio.wait_for(
-        preflight_mod.preflight_check(
-            dict(_SECTOR_AUTOMATION), "exec-r5-timeout", persist=True, timeout_s=0.05
-        ),
-        timeout=2,
-    )
-    assert res.decision == "skip"
-    assert res.reason == "preflight_timeout_sector"
-    assert doubles["insert_preflight_log"].await_args.kwargs["reason"] == "preflight_timeout_sector"
-
-
-@pytest.mark.asyncio
 async def test_list_system_jobs_hides_unreadable_transferred_and_external_sector_units(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2403,7 +2337,7 @@ async def test_list_system_jobs_hides_unreadable_transferred_and_external_sector
     # user as 'admin' per external-member-permissions Decision 8).
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(
         sj,
         "list_all_user_automations",
@@ -2493,7 +2427,7 @@ async def test_registry_unavailable_marks_system_jobs_and_refuses_tracking_and_p
     from src.dalton.database import coverage_units as cu_db
     from src.server.database import workspace as ws_db
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setenv("DALTON_PM_USER_IDS", USER_ID)
 
     async def _db_down(*args: Any, **kwargs: Any) -> Any:
@@ -2638,7 +2572,7 @@ async def test_rebind_and_transfer_hides_stale_hidden_workspace_and_checks_direc
     from src.dalton.database import coverage_units as cu_db
     from src.server.database import workspace as ws_db
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setenv("DALTON_PM_USER_IDS", USER_ID)
 
     colleague_id = "colleague-1"
@@ -2810,7 +2744,7 @@ async def test_sector_tracking_enable_disable_and_director_status_respect_web_re
     from src.server.utils.api import get_current_user_id
 
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-viewer")
     from tests.unit.dalton.conftest import wire_db_roster_doubles
 
@@ -2937,7 +2871,7 @@ async def test_analyst_sector_run_now_surfaces_coverage_identity_unavailable_on_
     from src.dalton.tools.director_tools import build_director_tools
     from src.server.database import workspace as ws_db
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(
         sharing_mod,
         "require_workspace_access",
@@ -3025,7 +2959,7 @@ async def test_toggle_sector_system_job_three_entrypoints_filter_hidden_stale_ta
     from src.server.utils.api import get_current_user_id
 
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-viewer")
     from tests.unit.dalton.conftest import wire_db_roster_doubles
 
@@ -3169,7 +3103,7 @@ async def test_analyst_tools_check_web_read_before_resolving_sector_identity(
     import src.dalton.sharing as sharing_mod
     from src.dalton.tools.director_tools import build_director_tools
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     hidden_sector_ws = "99999999-9999-4999-8999-999999999991"
     secret_slug = "secret-semi-slug"
 
@@ -3236,7 +3170,7 @@ async def test_round11_renamed_sector_task_visible_across_status_disable_and_ena
     """
     import src.dalton.autonomy.tracking as tr
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     unit = _sector_unit_row(workspace_id=WS_ID, owner_user_id=USER_ID, lead_analyst_user_id=USER_ID)
     _install_sector_unit(monkeypatch, unit)
     fx = _install_sector_store(

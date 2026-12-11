@@ -54,9 +54,9 @@
 
 ---
 
-## 5. 团队共用凭据（`credentials.sharing: team | "off"`）
+## 5. 团队共用凭据
 
-- **配置开关**：`src/dalton/dalton.yaml` 中的 `credentials.sharing: team | "off"`（例如关闭时写 `sharing: "off"`，解析器也兼容未加引号被 YAML 1.1 解析为布尔 `false` 的 `sharing: off`；默认 `team`）。在 **Dalton 多用户登录开启**（`DALTON_AUTH_MODE=supabase` 或 `local`）且数据库 **`dalton_credential_holder` 已指定持有人**时生效；关闭多用户登录或未配置持有人时按本人 `user_id` 隔离。
+- **生效条件**：在 **Dalton 多用户登录开启**（`DALTON_AUTH_MODE=supabase` 或 `local`）且数据库 **`dalton_credential_holder` 已指定持有人**时自动生效；关闭多用户登录或未配置持有人时按本人 `user_id` 隔离。
 - **单一凭据持有人**：启用 `team` 共享后，`src/dalton/credentials.py:credential_user_id(user_id)` 从数据库 `dalton_credential_holder` 读取团队凭据持有人，将所有团队成员的模型凭据读写透明解析到该持有人名下。管理员连接模型 OAuth 或填写 BYOK API Key 后，写入持有人名下并立即对全队生效；OAuth 活跃缓存、BYOK 缓存与 Redis OAuth 刷新锁（`oauth:refresh:{holder_id}:{provider}`）均按持有人 ID 计算。
 - **共享范围与隔离边界**：
   - **共享（仅限模型凭据）**：`user_oauth_tokens`（模型 OAuth：Codex / Claude / Antigravity / Grok / Muse 等）、`user_api_keys`（BYOK 密钥、`base_url`，含走 Coding Plan API 密钥订阅计费的智谱 GLM）以及 `users.byok_enabled`（用户资料表中的 `has_api_key` / `has_oauth_token` 统一只看解析后的持有人）。

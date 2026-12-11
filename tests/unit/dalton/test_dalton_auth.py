@@ -1930,9 +1930,16 @@ class TestDaltonAuthRound6WriteIsolation:
         import src.dalton.autonomy.schedule as schedule_mod
         from src.dalton.app import router as dalton_router
         from src.dalton.autonomy.probes import director as director_probe
+        from src.dalton.database import coverage_units as cu_db
         from src.dalton.database import watch as watch_db
         from src.server.database import automation as auto_db
         from src.server.database import workspace as ws_db
+
+        monkeypatch.setattr(
+            cu_db,
+            "get_active_unit_by_workspace",
+            create_autospec(cu_db.get_active_unit_by_workspace, return_value=None),
+        )
 
         lock_conn = create_autospec(AsyncConnection, instance=True)
         # The in-memory automation store has no SQL cursor; keep schedule on its non-SQL path.
@@ -2076,7 +2083,7 @@ class TestDaltonAuthRound6WriteIsolation:
     ) -> None:
         import asyncio
         from src.dalton.autonomy import preflight as preflight_mod
-        from src.dalton.settings import DaltonAutonomyConfig, DaltonConfig
+        from src.dalton.settings import DaltonConfig
         from src.server.database import conversation as conv_db
         from src.server.database import workspace as ws_db
         from src.server.services import automation_executor as exec_mod
@@ -2096,24 +2103,21 @@ class TestDaltonAuthRound6WriteIsolation:
         )
         monkeypatch.setattr(ws_db, "get_workspace", mock_get_ws)
 
-        # 1. Even when autonomy.enabled is False, ownership check runs FIRST and rejects foreign workspace
-        disabled_settings = DaltonConfig(
-            enabled=True,
-            autonomy=DaltonAutonomyConfig(enabled=False),
-        )
+        # 1. Ownership check runs FIRST and rejects foreign workspace
+        default_settings = DaltonConfig(enabled=True)
         monkeypatch.setattr(
             preflight_mod,
             "get_dalton_settings",
-            create_autospec(preflight_mod.get_dalton_settings, return_value=disabled_settings),
+            create_autospec(preflight_mod.get_dalton_settings, return_value=default_settings),
         )
-        with pytest.raises(HTTPException) as exc_disabled:
-            await preflight_mod.preflight_check(foreign_auto, "exec-disabled")
-        assert exc_disabled.value.status_code == 403
+        with pytest.raises(HTTPException) as exc_foreign:
+            await preflight_mod.preflight_check(foreign_auto, "exec-foreign")
+        assert exc_foreign.value.status_code == 403
 
-        dec_disabled = await preflight_mod.decide(foreign_auto, "exec-disabled")
-        assert dec_disabled is not None
-        assert dec_disabled.should_wake is False
-        assert dec_disabled.reason == "workspace_access_denied"
+        dec_foreign = await preflight_mod.decide(foreign_auto, "exec-foreign")
+        assert dec_foreign is not None
+        assert dec_foreign.should_wake is False
+        assert dec_foreign.reason == "workspace_access_denied"
 
         # 2. Missing/None workspace_id is rejected before any probe or global maintenance
         no_ws_auto = {**foreign_auto, "workspace_id": None}
@@ -2173,6 +2177,7 @@ class TestDaltonAuthRound6WriteIsolation:
         import json
         from contextlib import asynccontextmanager
         from psycopg import AsyncConnection, AsyncCursor
+        from src.dalton.database import coverage_units as cu_db
         from src.dalton.database import knowledge as db_knowledge
         from src.dalton.database import publications as db_publications
         from src.dalton.database import verdicts as db_verdicts
@@ -2183,6 +2188,12 @@ class TestDaltonAuthRound6WriteIsolation:
         from src.server.database import conversation as conv_db
         from src.server.database import workspace as ws_db
         from src.server.services import automation_executor as exec_mod
+
+        monkeypatch.setattr(
+            cu_db,
+            "get_active_unit_by_workspace",
+            create_autospec(cu_db.get_active_unit_by_workspace, return_value=None),
+        )
 
         ws_alice = "11111111-1111-1111-1111-111111111111"
         sig_alice = "cccccccc-cccc-cccc-cccc-cccccccccccc"

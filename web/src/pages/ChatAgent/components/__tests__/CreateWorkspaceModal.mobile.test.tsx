@@ -32,9 +32,9 @@ vi.mock('@/components/ui/use-toast', () => ({
   toast: vi.fn(),
 }));
 
-vi.mock('@/lib/dalton/coverage', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/lib/dalton/coverage')>()),
-  useDaltonCoverageUnits: () => ({ data: { enabled: false, units: [] }, isError: false }),
+vi.mock('@/hooks/useCapabilities', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/hooks/useCapabilities')>()),
+  useCapabilities: () => ({ hasCapability: () => false }),
 }));
 
 import CreateWorkspaceModal from '../CreateWorkspaceModal';

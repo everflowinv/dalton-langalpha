@@ -50,10 +50,6 @@ services:
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     environment:
       REDIS_URL: "redis://:${REDIS_PASSWORD:-redis}@redis:6379/0"
-      # Sector layer (coverage units, P0–P5); on by default here and in
-      # src/dalton/dalton.yaml. Set to 0 in the shell or .env and recreate the
-      # backend to turn it off.
-      DALTON_COVERAGE_UNITS_ENABLED: "${DALTON_COVERAGE_UNITS_ENABLED:-1}"
       DALTON_HOST_VAR_DIR: "${DALTON_HOST_VAR_DIR:-${PWD}/var/dalton}"
       # Trust reverse-proxy chain (Tailscale Funnel -> Caddy edge container -> backend)
       # so per-IP rate limiting keys on real client IPs instead of the edge container IP.

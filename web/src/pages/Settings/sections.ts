@@ -50,8 +50,6 @@ export interface SectionMeta {
   minTier?: SettingsTierRequirement;
   /** Rendered only when Dalton team auth is active (hidden in OSS single-user mode). */
   daltonAuthOnly?: boolean;
-  /** Rendered only when the coverage units feature flag is enabled. */
-  coverageUnitsOnly?: boolean;
   /** Optional capability gate (DALTON-HOOK(standalone-core)). */
   capability?: CapabilityRequirement;
   /** What a hosted server's operator decides, so only a self-hosted build shows it. */
@@ -220,7 +218,7 @@ export function sectionShown(
   const offered = isOfferedPacks(ctxOrOffered) ? ctxOrOffered : (offeredArg ?? BUILD_PACKS);
   // DALTON-HOOK(hide-trading): Dalton does not expose live brokerage trading in Settings
   // DALTON-HOOK(hide-experiments): Dalton does not expose experimental labs in Settings
-  // DALTON-HOOK(settings-reorg): hide Computers and self-hosted Server sections in Dalton builds; enforce minTier & coverageUnitsOnly across rail, search, and palette
+  // DALTON-HOOK(settings-reorg): hide Computers and self-hosted Server sections in Dalton builds; enforce minTier across rail, search, and palette
   // DALTON-HOOK(standalone-core): enforce capability gating and hide empty Integrations section in Core
   if (section === 'trading' || section === 'experiments') return false;
   if ((section === 'computers' || section === 'server') && isDaltonBuild) return false;
@@ -238,7 +236,6 @@ export function sectionShown(
   if (meta.platformOnly && !isPlatformMode) return false;
   if (meta.daltonAuthOnly && !isDaltonAuth) return false;
   if (meta.minTier && !tierSatisfies(ctx?.callerTier, meta.minTier)) return false;
-  if (meta.coverageUnitsOnly && ctx?.coverageUnitsEnabled !== true) return false;
   if (meta.capability && !hasRequiredCapability(ctx?.capabilities, meta.capability)) return false;
   // DALTON-HOOK(personal-integrations): also show Integrations when any personal calendar/mail capability is enabled or historical connections exist
   if (
@@ -429,7 +426,8 @@ const BASE_SETTINGS = {
   daltonTierPolicies: { section: 'coverage', anchor: 'dalton-tier-policies', labelKey: 'settings:dalton.tierPoliciesLabel', descKey: 'settings:dalton.tierPoliciesDesc', keywords: '各档监控策略 关注列表 核心 跟踪 雷达 盘中盯盘 论点增量 涨跌异动 加入财报日历 财报日历 财报写稿 tier policy watchlist core watch radar earnings calendar cron' },
   // DALTON-HOOK(mandate): odds hurdles card (#dalton-mandate) beside the tier policies
   daltonMandate: { section: 'coverage', anchor: 'dalton-mandate', labelKey: 'settings:dalton.mandateLabel', descKey: 'settings:dalton.mandateDesc', keywords: '赔率门槛 年化要求回报 不利波动 买点偏离 锚价过期 沿用团队值 odds hurdle mandate' },
-  daltonCoverage: { section: 'coverage', anchor: 'dalton-coverage', labelKey: 'settings:dalton.coverageLabel', descKey: 'settings:dalton.coverageDesc', keywords: '覆盖结构 行业 独立公司 绑定工作区 未归类工作区 coverage sector company', capability: 'colleague_sharing', visibleWhen: (ctx) => ctx?.coverageUnitsEnabled === true },
+  // DALTON-HOOK(coverage-units): team coverage units require colleague_sharing capability and internal/admin member tier
+  daltonCoverage: { section: 'coverage', anchor: 'dalton-coverage', labelKey: 'settings:dalton.coverageLabel', descKey: 'settings:dalton.coverageDesc', keywords: '覆盖结构 行业 独立公司 绑定工作区 未归类工作区 coverage sector company', capability: 'colleague_sharing', visibleWhen: (ctx) => tierSatisfies(ctx?.callerTier, 'internal') },
 
   // DALTON-HOOK(team-model-catalog): register team model catalog card in Team Management -> Models & Providers
   daltonTeamModelCatalog: { section: 'teamModels', anchor: 'dalton-team-model-catalog', labelKey: 'settings:dalton.teamCatalogLabel', descKey: 'settings:dalton.teamCatalogDesc', keywords: '团队模型目录 新增模型 模型价格 评分 退役 回滚 供应商变体 team model catalog pricing ratings retire rollback provider variant' },

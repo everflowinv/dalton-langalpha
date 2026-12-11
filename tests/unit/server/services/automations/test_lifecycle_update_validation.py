@@ -73,9 +73,11 @@ class TestPlacement:
 
         await update_automation(AUTOMATION_ID, OWNER, {"name": "renamed"})
 
-        assert mock_auto_db.update_automation.call_args.kwargs == {
-            "conn": None, "name": "renamed",
+        # DALTON-HOOK(coverage-units): Everflow outer-tx lock supplies conn when workspace_id is set
+        written = {
+            k: v for k, v in mock_auto_db.update_automation.call_args.kwargs.items() if k != "conn"
         }
+        assert written == {"name": "renamed"}
 
 
 class TestTriggerKindIsFixed:

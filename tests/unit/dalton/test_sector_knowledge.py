@@ -320,7 +320,7 @@ async def test_profile_resolution_follows_registry_and_flag(
     real_lookup = cu_db.get_active_unit_by_workspace
 
     # 开关关闭：公司 profile，注册表绝不被读。
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "0")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     def _fail_read(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("flag off must never read dalton_coverage_units")
 
@@ -721,7 +721,7 @@ async def test_company_workspace_unchanged_and_sector_refused(
     # 开关关闭：公司 profile 全链路不变，sector 被明确拒绝。
     from src.dalton.database import coverage_units as cu_db
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "0")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     def _fail_read(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("flag off must never read dalton_coverage_units")
 
@@ -842,7 +842,7 @@ async def test_company_rendering_unchanged_with_residual_sector_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """codex r1 #3：开关关闭（公司 profile）时，库里残留的 sector 行不得改变公司渲染。"""
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "0")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     # 残留 sector 行：行业单元曾绑定此工作区后归档/开关关闭。
     knowledge_store["sector"] = [
         {

@@ -257,8 +257,12 @@ class TestCoreAndEverflowOverlayParity:
         dc = core["dalton_cfg"]
         assert dc["enabled"] is True
         assert dc["timezone"] == "UTC"
-        assert dc["data_jobs"]["enabled"] is False
-        assert dc["conversations"]["enabled"] is False
+        assert "enabled" not in dc["data_jobs"]
+        assert "enabled" not in dc["conversations"]
+        assert "problem_reports" not in dc
+        from src.dalton.capabilities import CapabilityId, has_capability
+        assert has_capability(CapabilityId.DATA_JOBS) is False
+        assert has_capability(CapabilityId.CONVERSATION_ARCHIVE) is False
         assert dc["network"]["fake_ip_cidrs"] == []
         assert dc["network"]["fake_ip_real_resolver"] == []
         assert core["fake_ip_resolvers"] == []
@@ -330,8 +334,6 @@ class TestCoreAndEverflowOverlayParity:
         ]
         assert agent_dalton["search_api"] == "serper"
         assert agent_dalton["llm"]["name"] == "claude-opus-5-5-oauth"
-        assert dalton_cfg_dalton.data_jobs.enabled is True
-        assert dalton_cfg_dalton.conversations.enabled is True
         assert dalton_cfg_dalton.artifact_publishing.enabled is False
         assert dalton_cfg_dalton.network.fake_ip_cidrs == ["198.18.0.0/15"]
         assert dalton_cfg_dalton.timezone == "Asia/Shanghai"

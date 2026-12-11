@@ -157,7 +157,7 @@ def client() -> TestClient:
 
 
 def _install_flag(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true" if enabled else "false")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true" if enabled else "false")
     monkeypatch.setattr(
         settings_mod, "is_coverage_units_enabled", lambda f=enabled: f
     )
@@ -455,7 +455,7 @@ def test_archive_happy_and_not_found(
 
 
 def _tool_map(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setattr(dt_mod, "is_coverage_units_enabled", lambda: True)
     return {t.name: t for t in dt_mod.build_director_tools(role="chief_of_staff")}
 
@@ -875,8 +875,8 @@ async def test_external_user_flag_off_rest_and_board_tool_match_baseline(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Item 6: when coverage_units.enabled is off, external users get their own board,
-    200 {enabled: false} on /coverage/units, 404 on detail/writes, and dalton_coverage_board works."""
+    """Item 6: when colleague_sharing capability is off, external users get their own board,
+    404 on /coverage/units and detail/writes, and dalton_coverage_board works."""
     import src.dalton.autonomy.board as board_mod
 
     _install_flag(monkeypatch, False)
@@ -905,8 +905,7 @@ async def test_external_user_flag_off_rest_and_board_tool_match_baseline(
     )
 
     units_resp = client.get("/api/v1/dalton/coverage/units")
-    assert units_resp.status_code == 200
-    assert units_resp.json() == {"enabled": False}
+    assert units_resp.status_code == 404
 
     detail_resp = client.get(f"/api/v1/dalton/coverage/units/{UNIT_ID}")
     assert detail_resp.status_code == 404

@@ -1848,9 +1848,16 @@ def _setup_verdict_agenda_mocks(
 ) -> list[dict[str, Any]]:
     from unittest.mock import create_autospec
 
+    from src.dalton.database import coverage_units as cu_db
     from src.dalton.database import knowledge as db_knowledge
     from src.dalton.database import verdicts as db_verdicts
     from src.server.database import workspace as ws_db
+
+    monkeypatch.setattr(
+        cu_db,
+        "get_active_unit_by_workspace",
+        create_autospec(cu_db.get_active_unit_by_workspace, return_value=None),
+    )
 
     monkeypatch.setattr(
         ws_db,
@@ -2351,9 +2358,16 @@ async def test_knowledge_update_dry_run_previews_diff_without_saving(
     """dry_run=True validates and previews diff/expected structure without writing DB versions or sandbox files."""
     from unittest.mock import create_autospec
 
+    from src.dalton.database import coverage_units as cu_db
     from src.dalton.database import knowledge as db_knowledge
     from src.dalton.knowledge import service
     from src.dalton.tools.knowledge_tools import create_knowledge_tools
+
+    monkeypatch.setattr(
+        cu_db,
+        "get_active_unit_by_workspace",
+        create_autospec(cu_db.get_active_unit_by_workspace, return_value=None),
+    )
 
     monkeypatch.setattr(
         service,
@@ -2906,9 +2920,16 @@ def _sample_thesis_v2_with_underwriting() -> dict[str, Any]:
 def _setup_in_memory_knowledge_db(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, list[dict[str, Any]]], Any]:
     from unittest.mock import create_autospec
 
+    from src.dalton.database import coverage_units as cu_db
     from src.dalton.database import knowledge as db_knowledge
     from src.dalton.database import verdicts as db_verdicts
     from src.server.database import workspace as ws_db
+
+    monkeypatch.setattr(
+        cu_db,
+        "get_active_unit_by_workspace",
+        create_autospec(cu_db.get_active_unit_by_workspace, return_value=None),
+    )
 
     monkeypatch.setattr(
         ws_db,
@@ -3684,11 +3705,11 @@ def test_b4b_skill_prompts_field_paths_and_enums_match_schemas() -> None:
         "prev_key": "collect.py consensus delta field",
         "delta_note": "dalton_check_done parameter for dalton-thesis-delta",
         "researchdata_transport_unconfigured": "collect.py transport error status token",
+        "colleague_sharing": "deployment capability ID (CapabilityId.COLLEAGUE_SHARING)",
     }
 
     # Dotted prefixes that belong to config.yaml, MCP tool calls, or external script JSON (not knowledge schemas)
     non_schema_dotted_prefixes = (
-        "coverage_units.enabled",
         "companies[].model",
         "model.lagging",
         "workflow.enabled",

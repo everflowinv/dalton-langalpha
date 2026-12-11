@@ -23,8 +23,6 @@ export interface DaltonSettingVisibilityContext {
   isPm?: boolean;
   colleagueDispatchEnabled?: boolean;
   cosSharingLoaded?: boolean;
-  coverageUnitsEnabled?: boolean;
-  coverageUnitsPending?: boolean;
   discordChannelsAdmin?: boolean;
   weixinAllowExternal?: boolean;
   hasPersonalIntegrations?: boolean;

@@ -835,6 +835,7 @@ def test_tracking_router_permissions_owner_pm_and_intruder(
 ) -> None:
     """Only workspace owner (and PM) may POST to `/api/v1/dalton/tracking/{workspace_id}`."""
     monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "false")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "local-dev-user")
     _install_fake_automation_store(
         monkeypatch,
@@ -1634,6 +1635,7 @@ async def test_round10_resume_once_automation_never_readds_removed_paused_by_use
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("coverage_units_enabled")
 async def test_round11_pause_resume_by_automation_id_enforces_workspace_and_uses_task_unit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1647,7 +1649,7 @@ async def test_round11_pause_resume_by_automation_id_enforces_workspace_and_uses
     auto_b_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
     home_ws = "99999999-9999-4999-8999-999999999999"
 
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "1")
+    monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     fx = _install_fake_automation_store(
         monkeypatch,
         workspace_id=ws_a,

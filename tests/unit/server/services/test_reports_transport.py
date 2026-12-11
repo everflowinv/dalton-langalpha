@@ -62,21 +62,17 @@ def test_a_capability_in_a_failed_turns_error_does_not_leave():
 
 
 @pytest.mark.asyncio
-async def test_problem_reports_default_off_even_with_platform_and_auth_url(monkeypatch):
-    """DALTON-HOOK(problem-reports-off): reports stay off by default unless DALTON_PROBLEM_REPORTS_ENABLED is set."""
+async def test_problem_reports_permanently_off_even_with_platform_and_auth_url(monkeypatch):
+    """DALTON-HOOK(problem-reports-off): upstream platform report forwarding is always off in Dalton."""
     from uuid import uuid4
 
     from fastapi import BackgroundTasks, HTTPException
 
-    from src.dalton import settings as dalton_settings
     from src.server.app import reports as reports_app
     from src.server.models.report import ReportClient, ReportCreate, ReportError
     from src.server.services import feedback as feedback_svc
 
-    monkeypatch.delenv("DALTON_PROBLEM_REPORTS_ENABLED", raising=False)
-    monkeypatch.setattr(reports, "HOST_MODE", "platform")
     monkeypatch.setattr(reports, "PLATFORM_SERVICE_URL", "https://auth.example.test")
-    dalton_settings.get_dalton_config.cache_clear()
 
     assert reports.reports_enabled() is False
     cfg = await reports_app.get_reports_config("u1")
@@ -129,30 +125,3 @@ async def test_problem_reports_default_off_even_with_platform_and_auth_url(monke
     assert row["rating"] == "thumbs_down"
     assert report_status is None
     mock_send_off.assert_not_called()
-
-    monkeypatch.setenv("DALTON_PROBLEM_REPORTS_ENABLED", "1")
-    dalton_settings.get_dalton_config.cache_clear()
-    assert reports.reports_enabled() is True
-    assert (await reports_app.get_reports_config("u1")).enabled is True
-
-    mock_send_on = create_autospec(
-        feedback_svc._send_report,
-        return_value=(reports.PlatformResult("accepted"), fb_row),
-    )
-    with patch.object(feedback_svc, "get_feedback_for_turn", mock_get_fb), \
-         patch.object(feedback_svc, "upsert_feedback", mock_upsert_fb), \
-         patch.object(feedback_svc, "_send_report", mock_send_on), \
-         patch.object(feedback_svc, "_withdraw_report", mock_withdraw):
-        row_on, report_status_on = await feedback_svc.submit(
-            thread_id="t-1",
-            turn_index=0,
-            user_id="u1",
-            rating="thumbs_down",
-            issue_categories=["inaccurate"],
-            comment="bad",
-            consent_human_review=False,
-            client=None,
-        )
-    assert row_on["report_id"] == str(report_id)
-    assert report_status_on == "accepted"
-    mock_send_on.assert_awaited_once()

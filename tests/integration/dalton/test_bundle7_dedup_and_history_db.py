@@ -100,7 +100,6 @@ def _enable_everflow_env(
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "true")
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
     monkeypatch.setattr(dalton_settings_mod, "HOST_MODE", "oss")
 

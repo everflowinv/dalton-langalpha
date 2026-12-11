@@ -83,10 +83,7 @@ function renderRow(wsId: string, coverageChip?: string) {
 }
 
 function fixtureUnits() {
-  return (buildUnitsResponse() as Extract<
-    ReturnType<typeof buildUnitsResponse>,
-    { enabled: true }
-  >).units;
+  return buildUnitsResponse().units;
 }
 
 describe('deriveCoverageWorkspaceRoles / splitCoverageUnits', () => {

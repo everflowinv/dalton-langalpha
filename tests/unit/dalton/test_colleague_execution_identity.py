@@ -205,6 +205,13 @@ async def test_knowledge_three_tuple_identity_and_admitted_workspace_bypass(
         "verify_workspace_access",
         create_autospec(knowledge_service.verify_workspace_access, side_effect=_fake_verify),
     )
+    from src.dalton.database import coverage_units as cu_db
+
+    monkeypatch.setattr(
+        cu_db,
+        "get_active_unit_by_workspace",
+        create_autospec(cu_db.get_active_unit_by_workspace, return_value=None),
+    )
 
     # 1. When skip_access_check=True (admitted workspace), apply_update skips inner verify_workspace_access
     res_skip = await knowledge_service.apply_update(

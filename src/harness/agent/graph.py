@@ -98,8 +98,8 @@ async def build_agent_graph(
 
     # DALTON-HOOK(team-memory-toggle): resolve per-turn Team Memory switch from Postgres; data map follows deployment/tier availability only
     from src.dalton.access_tiers import is_internal_tier
+    from src.dalton.capabilities import CapabilityId, has_capability
     from src.dalton.data_map import warm_turn_data_map
-    from src.dalton.settings import get_dalton_settings
     from src.dalton.sharing import resolve_turn_team_memory_enabled
 
     caller_tier: str | None = None
@@ -115,7 +115,7 @@ async def build_agent_graph(
         user_tier=caller_tier,
     )
     conversations_available = bool(
-        get_dalton_settings().conversations.enabled
+        has_capability(CapabilityId.CONVERSATION_ARCHIVE)
         and (caller_tier is None or is_internal_tier(caller_tier))
     )
 

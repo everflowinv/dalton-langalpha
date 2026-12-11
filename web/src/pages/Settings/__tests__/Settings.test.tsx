@@ -118,8 +118,9 @@ vi.mock('@/hooks/useCallerIdentity', () => ({
   },
 }));
 
+// DALTON-HOOK(coverage-units): stub coverage units query response without legacy enabled flag
 vi.mock('@/lib/dalton/coverage', () => ({
-  useDaltonCoverageUnits: () => ({ data: { enabled: false }, isLoading: false }),
+  useDaltonCoverageUnits: () => ({ data: { units: [], unclassified: [] }, isLoading: false }),
 }));
 
 vi.mock('@/pages/Settings/panels/dalton/DaltonCosSharingCard', async (importOriginal) => {

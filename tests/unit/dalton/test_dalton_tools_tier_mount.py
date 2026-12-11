@@ -37,17 +37,7 @@ def test_personal_toggle_off_still_mounts_conversation_search(role: str):
 def test_deployment_conversations_disabled_omits_conversation_search(
     role: str, monkeypatch: pytest.MonkeyPatch
 ):
-    from src.dalton import settings as dalton_settings_mod
-    from src.dalton import tools as dalton_tools_mod
-
-    cfg = dalton_settings_mod.get_dalton_settings().model_copy(
-        update={
-            "conversations": dalton_settings_mod.get_dalton_settings().conversations.model_copy(
-                update={"enabled": False}
-            )
-        }
-    )
-    monkeypatch.setattr(dalton_tools_mod, "get_dalton_settings", lambda: cfg)
+    monkeypatch.setenv("DALTON_CAP_CONVERSATION_ARCHIVE", "false")
     assert "conversation_search" not in {
         t.name for t in build_dalton_tools(role, None, user_tier="internal")
     }

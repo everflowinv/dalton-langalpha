@@ -20708,7 +20708,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 - 开始覆盖一个**行业 / 主题 / 产业链**（同一套覆盖单元模型）时使用本技能，为一个**已绑定 sector 覆盖单元**的工作区建立行业知识层。
 - **前置条件（缺一不跑，先回 Home 补齐）**：
-  1. `coverage_units.enabled` 开启（sector 单元已登记，见 `.agents/skills/dalton-knowledge/SKILL.md` 行业一节）；
+  1. 部署启用 `colleague_sharing` 能力（向内部成员和管理员开放覆盖单元，sector 单元已登记，见 `.agents/skills/dalton-knowledge/SKILL.md` 行业一节）；
   2. 本工作区绑定的 active 覆盖单元 `kind=sector`。判断方式：`knowledge_read(doc="sector")` 能读（首次为 null 不报错），而写 `management` / `company` 被拒并返回"行业覆盖单元（sector profile）"字样，即为行业工作区；
   3. `data/sector.json` 尚不存在（`knowledge_read(doc="sector")` 的 latest_version_no 为 null 即未初始化；已有则走日常维护，不重复 create）。
 - **行业工作区不得有 ticker**：不写公司文档 `company` / `management`；成员公司的身份只登记在 `sector.members`。
@@ -21326,7 +21326,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ## 1b. 行业工作区（sector profile，P1）
 
-工作区绑定了 **active 的 sector 覆盖单元**（`coverage_units.enabled` 开启且已登记）时，知识层切换为**行业 profile**；开关关闭或未登记一律按公司处理（§1 的公司文件地图）。判定特征：`knowledge_read(doc="sector")` 可读，写 `management`/`company` 会被工具拒绝并说明"行业覆盖单元（sector profile）"。
+启用 `colleague_sharing` 的部署向内部成员和管理员开放覆盖单元；工作区绑定了 **active 的 sector 覆盖单元**时，知识层切换为**行业 profile**，否则一律按公司处理（§1 的公司文件地图）。判定特征：`knowledge_read(doc="sector")` 可读，写 `management`/`company` 会被工具拒绝并说明"行业覆盖单元（sector profile）"。
 
 | 路径 | 角色 | 与公司的差异 |
 |---|---|---|
@@ -24519,7 +24519,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
   - **最近投资重估（`last_revaluation_at`）**：最近一次 `thesis` 的 `underwriting.scenario_version` 递增的时间，或者最近一次五词结论不是 `NO_CHANGE`（`NEW_THESIS`、`THESIS_STRENGTHENED`、`THESIS_WEAKENED`、`THESIS_BROKEN`）的时间，取两者较晚的；不含 `underwriting` 块的旧版 `thesis` 只看五词结论。
   - **仅扫描而长期未投资重估（`scan_only_stale`）**：看板和排期都分别使用最近扫描（`last_scan_at`）与最近投资重估（`last_revaluation_at`），不再用一个混在一起的“最近更新”；只做扫描（连续 `NO_CHANGE`）、长期未投资重估的公司（`scan_only_stale=true`）会被单独标出并抬高最近投资重估权重（`revaluation_staleness`）。
 - `candidates`：服务端已按紧迫度与两种新鲜度权重算好并排好序的候选任务列表，每项包含 `rank`、`workspace_id`、`ticker`、`task`、`kind`（候选任务来源类型，仅允许 `"open_question"`、`"validation_check"`、`"event_note"` 三种）、`score`、`est_usd`、`decision_impact`（这个问题解决后会改变哪个决定）、`last_scan_at`、`last_revaluation_at`、`scan_staleness`、`revaluation_staleness`、`scan_only_stale`、`why`。
-- `units`（`coverage_units.enabled` 开启时才有此键）：已登记覆盖单元视图，行业与公司各一条，每项 `{unit_id, kind(company|sector), slug, display_name, owner_user_id, workspace_id, readable, delegatable, auto_tracked}`；行业单元另有 `members`：每项 `{member_id, name, ticker, company_unit_id, workspace_created, workspace_id, scope, reason, valid_until}`。三态含义：`readable`=可读（按共享权限可见）；`delegatable`=可派发（本人工作区，或部署已启用同事派发且共享权限为 `rw`〔读写〕的同事工作区，以工具返回的当前状态为准）；`auto_tracked`=纳入本人自动调度（本人有 `dalton-*` 自动化挂在该工作区）。**同事共享的行业/公司可以是资料来源（readable），但不会因为可见就成为本人调度对象**；`workspace_created=false` 的成员表示尚未建公司工作区，是否建由用户决定，不要擅自初始化。
+- `units`（启用 `colleague_sharing` 能力的部署向内部成员和管理员返回此键）：已登记覆盖单元视图，行业与公司各一条，每项 `{unit_id, kind(company|sector), slug, display_name, owner_user_id, workspace_id, readable, delegatable, auto_tracked}`；行业单元另有 `members`：每项 `{member_id, name, ticker, company_unit_id, workspace_created, workspace_id, scope, reason, valid_until}`。三态含义：`readable`=可读（按共享权限可见）；`delegatable`=可派发（本人工作区，或部署已启用同事派发且共享权限为 `rw`〔读写〕的同事工作区，以工具返回的当前状态为准）；`auto_tracked`=纳入本人自动调度（本人有 `dalton-*` 自动化挂在该工作区）。**同事共享的行业/公司可以是资料来源（readable），但不会因为可见就成为本人调度对象**；`workspace_created=false` 的成员表示尚未建公司工作区，是否建由用户决定，不要擅自初始化。
 - `budget`：今日额度与剩余可分配预算（`cap_usd`、`spent_usd`、`open_reserved_usd`、`remaining_usd`、`reserve_for_events_usd`、`allocatable_usd`）。
 - `est_cost_by_kind`、`pending_approvals`（每项 `{request_id, publish_request_id, workspace_id, thread_id, kind, title, draft_path, review, created_at}`，通过 `workspace_id` 去 `companies` 里对应到公司）、`pm_handoffs`（每项 `{ticker, workspace_id, id, what, since}`）。
 
@@ -24601,7 +24601,7 @@ python3 .agents/skills/dalton-research-director/scripts/render_coverage.py \
 
 ## 3b. 行业层跨层研究协调（Cross-Layer Coordination）
 
-本节依赖 `coverage_units.enabled`（未开启时没有 `units` 与 `dalton_cross_unit_request`，跳过本节）。行业工作区（绑定 sector 覆盖单元）已有自己的知识层与分析师；它**不能直接指挥公司分析师**——取证缺口统一由你在 Home 中转。当行业回报结构化取证请求（或你在 `units[].members` 里看到证据缺口）时，按固定五步走，全程用 `dalton_cross_unit_request` 持久化依赖：
+启用 `colleague_sharing` 的部署向内部成员和管理员开放覆盖单元（提供 `units` 与 `dalton_cross_unit_request`）。行业工作区（绑定 sector 覆盖单元）已有自己的知识层与分析师；它**不能直接指挥公司分析师**——取证缺口统一由你在 Home 中转。当行业回报结构化取证请求（或你在 `units[].members` 里看到证据缺口）时，按固定五步走，全程用 `dalton_cross_unit_request` 持久化依赖：
 
 1. **受理请求**：`dalton_cross_unit_request(action="create", question=..., sector_workspace_id=..., sector_unit_id=..., evidence_needed=[...], completion_condition=...)` 落一条 `open` 请求（目标公司未定时 `target_workspace_id` 可先空着）。
 2. **委派**：选定目标公司工作区（`units` 里 `delegatable=true` 的公司单元；成员 `workspace_created=false` 的先请用户决定是否建工作区，不要擅自初始化），调用 `delegate_to_analyst(question=..., workspace_id=..., report_back=True)`，拿到派单线程后回写 `action="update", status="dispatched", dispatch_thread_id=..., target_workspace_id=...`。
@@ -24613,7 +24613,7 @@ python3 .agents/skills/dalton-research-director/scripts/render_coverage.py \
 
 ## 3c. 覆盖单元的登记与绑定（Coverage Unit Registry）
 
-本节同样依赖 `coverage_units.enabled`。用户要新覆盖一个行业/公司、或整理覆盖关系时，用 `dalton_coverage_unit` 在 Home 完成登记与绑定（一切只针对**本人**的单元与工作区）：
+启用 `colleague_sharing` 的部署向内部成员和管理员开放覆盖单元。用户要新覆盖一个行业/公司、或整理覆盖关系时，用 `dalton_coverage_unit` 在 Home 完成登记与绑定（一切只针对**本人**的单元与工作区）：
 
 1. **先查再登**：拿不准时先 `dalton_coverage_unit(action="list")` 看本人已有单元（`include_archived=true` 含归档），slug 同类型下唯一且登记后不可改写，不要重复登记。
 2. **登记**：`action="register", kind="sector", slug=..., display_name=..., research_tz=...`。行业单元**不传 `ticker`**（传了会被拒）；公司单元（`kind` 传 `"company"`）可传 `ticker`，服务端自动规范化。

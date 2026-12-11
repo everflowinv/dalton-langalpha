@@ -243,7 +243,6 @@ class PromptLoader:
         )
         from src.dalton.settings import (
             get_brand_name,
-            get_dalton_settings,
             is_computer_cli_tokens_enabled,  # DALTON-HOOK(computer-cli-tokens-off)
         )
 
@@ -256,11 +255,6 @@ class PromptLoader:
         )
         # DALTON-HOOK(hide-trading): omit brokerage/trading prompt wording
         context.setdefault("trading_enabled", False)
-        # DALTON-HOOK(cos-settings-tools): gate managed automation tool guidance on autonomy.enabled
-        context.setdefault(
-            "autonomy_enabled",
-            bool(get_dalton_settings().autonomy.enabled),
-        )
         context.setdefault(
             "researchdata_bridge_enabled",
             CapabilityId.RESEARCHDATA_BRIDGE in active_caps,

@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/api/client';
+import { useCapabilities } from '@/hooks/useCapabilities';
 import { queryKeys } from '@/lib/queryKeys';
 
 // 行业层 P4 覆盖视图的数据层。类型与后端 `/api/v1/dalton/coverage/units*`
@@ -61,15 +62,11 @@ export interface BindableWorkspace extends UnclassifiedWorkspace {
   is_own: boolean;
 }
 
-/** 开关关闭时后端只返回 `{enabled: false}`，不带其余键。 */
-export type DaltonCoverageUnitsResponse =
-  | { enabled: false }
-  | {
-      enabled: true;
-      units: CoverageUnitEntry[];
-      unclassified: UnclassifiedWorkspace[];
-      bindable_workspaces?: BindableWorkspace[];
-    };
+export interface DaltonCoverageUnitsResponse {
+  units: CoverageUnitEntry[];
+  unclassified: UnclassifiedWorkspace[];
+  bindable_workspaces?: BindableWorkspace[];
+}
 
 export interface SectorDocSummary {
   version_no: number | null;
@@ -239,11 +236,7 @@ export async function fetchDaltonCoverageUnitDetail(
   return data;
 }
 
-/**
- * The coverage listing doubles as the flag channel: `enabled === false` is the
- * backend saying the sector layer is off, and every sector-related surface
- * (coverage card, sector scope in the system-jobs card) hides on it.
- */
+/** Fetch coverage units listing (callers gate via `useCapabilities().hasCapability('colleague_sharing')`). */
 export function useDaltonCoverageUnits(enabled = true) {
   return useQuery({
     queryKey: queryKeys.dalton.coverageUnits(),
@@ -356,17 +349,17 @@ export function deriveCoverageWorkspaceRoles(
 /**
  * workspace_id → coverage role, built once per listing for every consumer
  * (sidebar tree chips, gallery affiliation bar). Sharing one query through
- * React Query means one request; the map itself is a single useMemo, never
- * per-row. Gated exactly like DaltonCoverageCard — no auth-mode gate, the
- * listing's `enabled:false` (or its failure) is what hides every surface —
- * so an empty map (no chips, no bar) is also what a non-Dalton deploy sees.
+ * React Query means one request; gated on `colleague_sharing` capability so no
+ * request is sent when the capability is off.
  * A failed refresh keeps no stale roles: `isError` collapses to EMPTY_ROLES.
  */
 export function useCoverageRoleByWorkspace(): ReadonlyMap<string, CoverageWorkspaceRole> {
-  const { data, isError } = useDaltonCoverageUnits();
+  const { hasCapability } = useCapabilities();
+  const hasColleagueSharing = hasCapability('colleague_sharing');
+  const { data, isError } = useDaltonCoverageUnits(hasColleagueSharing);
   return useMemo(
-    () => (isError ? EMPTY_ROLES : deriveCoverageWorkspaceRoles(data?.enabled ? data.units : [])),
-    [data, isError],
+    () => (!hasColleagueSharing || isError ? EMPTY_ROLES : deriveCoverageWorkspaceRoles(data?.units ?? [])),
+    [hasColleagueSharing, data, isError],
   );
 }
 

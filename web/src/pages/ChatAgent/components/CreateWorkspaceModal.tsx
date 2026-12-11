@@ -20,7 +20,8 @@ import { ComputerRefusal, type ComputerRefusalKind } from './ComputerRefusal';
 import { createWorkspaceDenialMessage, denialMessage } from '../utils/denialMessage';
 import { clampWorkspaceName } from '../utils/workspaceName';
 // DALTON-HOOK(workspace-dedup): duplicate company workspace check helper, coverage fields & notice cards
-import { useDaltonCoverageUnits } from '@/lib/dalton/coverage';
+import { useCallerIdentity } from '@/hooks/useCallerIdentity';
+import { useCapabilities } from '@/hooks/useCapabilities';
 import { CoverageSuggestionNotice } from './dalton/CoverageSuggestionNotice';
 import { CoverageUnitFields } from './dalton/CoverageUnitFields';
 import { formatCoverageUnitWarning } from './dalton/coverageWarningMessage';
@@ -86,9 +87,10 @@ function CreateWorkspaceModal({ isOpen, onClose, onCreate, onComplete, returnFoc
 
   // Form state
   const [name, setName] = useState('');
-  // DALTON-HOOK(workspace-dedup): track latest typed name & coverage unit fields / prefill state (gated by coverage_units & internal tier)
-  const { data: coverageUnitsData, isError: coverageUnitsError } = useDaltonCoverageUnits(isOpen);
-  const coverageUnitsEnabled = !coverageUnitsError && coverageUnitsData?.enabled === true;
+  // DALTON-HOOK(workspace-dedup): gate coverage unit fields on colleague_sharing capability and internal/admin member tier
+  const { hasCapability } = useCapabilities();
+  const { isInternal } = useCallerIdentity({ enabled: isOpen });
+  const coverageUnitsEnabled = hasCapability('colleague_sharing') && isInternal;
   const coverageUnitsEnabledRef = useRef(coverageUnitsEnabled);
   coverageUnitsEnabledRef.current = coverageUnitsEnabled;
   const latestNameRef = useRef('');

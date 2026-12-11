@@ -373,7 +373,7 @@ CREATE INDEX IF NOT EXISTS idx_dalton_watchlist_custom_cols_user
 
 1. **设置页「覆盖结构」分组与能力门控改造**：
    - 修改 `web/src/pages/Settings/sections.ts:97, 136, 300`、`Settings.tsx:77, 117, 125-129` 与 `components/SettingsRail.tsx:28-45`（均附 `// DALTON-HOOK(watchlist)`）：移除 `SECTIONS.coverage` 整节的 `coverageUnitsOnly: true` 门控，使 Everflow 与 Standalone Core 全部用户均可打开「设置 → 覆盖结构」；
-   - 在 `web/src/pages/Settings/panels/dalton/DaltonCoveragePanel.tsx` 内，顶部渲染个人 **「各档监控策略」卡片（`DaltonTierPolicyCard`，锚点 `id="dalton-tier-policies"`）**；下方仅当 `hasCapability('colleague_sharing') && daltonVisibility.coverageUnitsEnabled` 为真时渲染团队覆盖单元卡片 `<DaltonCoverageCard />`。
+   - 在 `web/src/pages/Settings/panels/dalton/DaltonCoveragePanel.tsx` 内，顶部渲染个人 **「各档监控策略」卡片（`DaltonTierPolicyCard`，锚点 `id="dalton-tier-policies"`）**；下方在 `hasCapability('colleague_sharing')` 为真且当前成员是内部成员或管理员时渲染团队覆盖单元卡片 `<DaltonCoverageCard />`。
 2. **网页预览凭据与行情中心入口**：
    - 点击「保存更改」或「恢复默认」时，前端先调用共享预览接口 `POST /api/v1/dalton/watchlist/tier-policies/preview`，获取受影响工作区列表、任务变化统计及服务端计算的 `expected_policy_version` 与 `expected_roster_hash`；确认提交时携带该组摘要进入写事务复核，若期间名单或版本已变则返回 `409 Conflict (code="scope_changed")` 提示刷新确认；
    - 行情中心完整页（`/market`）顶部工具栏右侧提供 **「各档策略」** 按钮，点击跳转 `/settings?tab=coverage#dalton-tier-policies`。

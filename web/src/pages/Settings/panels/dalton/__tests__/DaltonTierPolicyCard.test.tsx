@@ -4,7 +4,11 @@ import { renderWithProviders } from '@/test/utils';
 import type { CapabilityId } from '@/hooks/useCapabilities';
 
 let mockCapabilities: ReadonlySet<CapabilityId> = new Set<CapabilityId>();
-let mockCoverageUnitsEnabled = false;
+let mockIsInternal = true;
+
+vi.mock('@/hooks/useCallerIdentity', () => ({
+  useCallerIdentity: () => ({ isInternal: mockIsInternal }),
+}));
 
 vi.mock('@/hooks/useCapabilities', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/hooks/useCapabilities')>();
@@ -25,13 +29,6 @@ vi.mock('@/hooks/useCapabilities', async (importOriginal) => {
     }),
   };
 });
-
-vi.mock('@/lib/dalton/coverage', () => ({
-  useDaltonCoverageUnits: (enabled: boolean) => ({
-    data: enabled ? { enabled: mockCoverageUnitsEnabled } : undefined,
-    isLoading: false,
-  }),
-}));
 
 vi.mock('../DaltonCoverageCard', () => ({
   DaltonCoverageCard: () => <div data-testid="mock-team-coverage-units-card">Team Coverage Units</div>,
@@ -120,7 +117,7 @@ const DEFAULT_API_POLICIES: WatchlistTierPoliciesResponse = {
 
 beforeEach(() => {
   mockCapabilities = new Set<CapabilityId>();
-  mockCoverageUnitsEnabled = false;
+  mockIsInternal = true;
   mockFetchPolicies.mockReset().mockResolvedValue(DEFAULT_API_POLICIES);
   mockPreviewPolicy.mockReset();
   mockUpdatePolicy.mockReset();
@@ -135,7 +132,6 @@ afterEach(() => {
 describe('DaltonCoveragePanel & DaltonTierPolicyCard', () => {
   it('shows DaltonTierPolicyCard (#dalton-tier-policies) and hides team coverage units in Core mode', async () => {
     mockCapabilities = new Set<CapabilityId>(); // no colleague_sharing
-    mockCoverageUnitsEnabled = true;
 
     renderWithProviders(<DaltonCoveragePanel />);
     const card = await screen.findByTestId('dalton-tier-policy-card');
@@ -144,13 +140,21 @@ describe('DaltonCoveragePanel & DaltonTierPolicyCard', () => {
     expect(screen.queryByTestId('mock-team-coverage-units-card')).toBeNull();
   });
 
-  it('shows both DaltonTierPolicyCard and DaltonCoverageCard when colleague_sharing and coverageUnitsEnabled are true', async () => {
+  it('shows both DaltonTierPolicyCard and DaltonCoverageCard when colleague_sharing capability is enabled', async () => {
     mockCapabilities = new Set<CapabilityId>(['colleague_sharing']);
-    mockCoverageUnitsEnabled = true;
 
     renderWithProviders(<DaltonCoveragePanel />);
     expect(await screen.findByTestId('dalton-tier-policy-card')).toBeInTheDocument();
     expect(screen.getByTestId('mock-team-coverage-units-card')).toBeInTheDocument();
+  });
+
+  it('hides DaltonCoverageCard for external members even when colleague_sharing capability is enabled', async () => {
+    mockCapabilities = new Set<CapabilityId>(['colleague_sharing']);
+    mockIsInternal = false;
+
+    renderWithProviders(<DaltonCoveragePanel />);
+    expect(await screen.findByTestId('dalton-tier-policy-card')).toBeInTheDocument();
+    expect(screen.queryByTestId('mock-team-coverage-units-card')).toBeNull();
   });
 
   it('previews, confirms, and commits a tier policy change with server snapshot', async () => {

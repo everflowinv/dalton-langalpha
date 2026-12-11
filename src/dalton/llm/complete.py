@@ -45,7 +45,7 @@ from src.dalton.credentials import (  # DALTON-HOOK(team-credentials): record cr
 )
 from src.dalton.database.provider_events import record_provider_event, sanitize_error_text
 from src.dalton.llm.overlay import load_dalton_meta
-from src.dalton.settings import get_dalton_settings
+from src.dalton.budget_constants import BUDGET_ADMISSION_FLOOR_USD
 from src.server.database.pool import get_db_connection
 
 logger = logging.getLogger(__name__)
@@ -1181,8 +1181,7 @@ async def _check_cash_budget_admission(
     workspace_id: str | None = None,
 ) -> tuple[bool, str | None, str | None]:
     """Verify daily cash budget (and optional scoped task cap) before sending a cash LLM call."""
-    settings = get_dalton_settings().budget
-    floor_usd = Decimal(str(settings.admission_floor_usd or 0.25))
+    floor_usd = Decimal(str(BUDGET_ADMISSION_FLOOR_USD))
 
     async with get_db_connection() as conn:
         async with conn.transaction():

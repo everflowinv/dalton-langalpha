@@ -1262,10 +1262,10 @@ async def test_watchlist_chat_tools_validation_range52w_and_mounting_gate(
     # Mounting gate: withheld when allow_personal_watchlist=False
     for role in ("chief_of_staff", "analyst"):
         allowed_names = {
-            t.name for t in build_dalton_tools(role, enabled=True, allow_personal_watchlist=True)
+            t.name for t in build_dalton_tools(role, allow_personal_watchlist=True)
         }
         blocked_names = {
-            t.name for t in build_dalton_tools(role, enabled=True, allow_personal_watchlist=False)
+            t.name for t in build_dalton_tools(role, allow_personal_watchlist=False)
         }
         for tname in (
             "watchlist_query_metrics",

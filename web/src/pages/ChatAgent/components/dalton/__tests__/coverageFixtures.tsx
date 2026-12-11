@@ -23,10 +23,9 @@ export const DELEG_MEMBER_CO_UNIT_ID = '99999999-9999-9999-9999-999999999999';
 export const INERT_SECTOR_UNIT_ID = 'aaaaaaa2-2222-2222-2222-222222222222';
 
 export function buildUnitsResponse(
-  overrides: Partial<Extract<DaltonCoverageUnitsResponse, { enabled: true }>> = {},
+  overrides: Partial<DaltonCoverageUnitsResponse> = {},
 ): DaltonCoverageUnitsResponse {
   return {
-    enabled: true,
     units: [
       {
         unit_id: SECTOR_UNIT_ID,

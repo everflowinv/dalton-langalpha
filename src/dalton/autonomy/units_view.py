@@ -954,7 +954,6 @@ async def build_units_listing(user_id: str) -> dict[str, Any]:
     unclassified = await list_unclassified_workspaces(uid)
     bindable_workspaces = await list_bindable_workspaces(uid)
     return {
-        "enabled": True,
         "units": units,
         "unclassified": unclassified,
         "bindable_workspaces": bindable_workspaces,

@@ -131,22 +131,6 @@ def _no_claude_plan_rows(monkeypatch):
     monkeypatch.setattr(claude_code_plan, "get_plans", _no_rows)
 
 
-# DALTON-HOOK(coverage-units): keep the Dalton coverage-units registry off by default in unit tests
-@pytest.fixture(autouse=True)
-def _coverage_units_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep ``coverage_units.enabled`` off by default in unit tests.
-
-    ``src/dalton/dalton.yaml`` enables ``coverage_units`` (``true``) in
-    production, which causes publish, tracking, knowledge, and system-job paths
-    to query ``dalton_coverage_units`` through the Postgres pool. Existing
-    pool-less unit tests were written assuming the switch starts off; tests
-    that exercise the enabled registry opt in explicitly via
-    ``DALTON_COVERAGE_UNITS_ENABLED=true`` (or patching
-    ``is_coverage_units_enabled``).
-    """
-    monkeypatch.setenv("DALTON_COVERAGE_UNITS_ENABLED", "false")
-
-
 @pytest.fixture(scope="session")
 def shipped_skill_md():
     """Locate a shipped skill's SKILL.md on disk, by name.
@@ -236,3 +220,34 @@ def deployment_feature_gate(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(gate, "reader_feature_gate", stand_in)
     monkeypatch.setattr(skills_app, "reader_feature_gate", stand_in)
     return stand_in
+
+
+def _coverage_units_false_code() -> bool:
+    return False
+
+
+# DALTON-HOOK(coverage-units): opt-in fixture for unit tests that exercise coverage-unit
+# registry paths against the real capability-backed `is_coverage_units_enabled()`.
+@pytest.fixture
+def coverage_units_enabled():
+    return None
+
+
+# DALTON-HOOK(coverage-units): keep coverage-unit registry lookups off by default in unit
+# tests so DB-less tests do not hit `coverage_units` without a pool, while leaving
+# `CapabilityId.COLLEAGUE_SHARING` active for team-sharing/dispatch/parity tests. Swapping
+# `__code__` in place on the single function object covers every import-time and mid-test
+# alias without scanning `sys.modules`, and monkeypatch restores it cleanly on teardown.
+@pytest.fixture(autouse=True)
+def _coverage_units_disabled_by_default(request, monkeypatch: pytest.MonkeyPatch):
+    if "coverage_units_enabled" in request.fixturenames:
+        return
+    try:
+        from src.dalton import settings as dalton_settings
+    except Exception:
+        return
+    monkeypatch.setattr(
+        dalton_settings.is_coverage_units_enabled,
+        "__code__",
+        _coverage_units_false_code.__code__,
+    )

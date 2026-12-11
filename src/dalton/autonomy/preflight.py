@@ -594,9 +594,9 @@ async def _sector_preflight_gate(
 ) -> Optional[PreflightResult]:
     """The sector branch's gate: a skip result, or None to go on.
 
-    Called before any early return that would otherwise wake the task
-    (``autonomy.enabled=false`` passes everything through), so a leftover
-    sector task never runs with the flag off or on a stale binding.
+    Called before any early return that would otherwise wake the task, so a
+    leftover sector task never runs with coverage units disabled or on a stale
+    binding.
     """
     # 行业分支整体门控（r3 lead 决定）：开关关闭时，遗留的 sector_* 任务
     # 直接跳过——不查注册表、不读不写任何 watch state，原因只记预检
@@ -1904,9 +1904,6 @@ async def _preflight_check_inner(
             automation=automation,
         )
 
-    if not settings.autonomy.enabled:
-        return PreflightResult(should_wake=True, decision="passthrough", reason="autonomy_disabled")
-
     try:
         tz = ZoneInfo(settings.timezone)
     except Exception:
@@ -2539,7 +2536,7 @@ async def preflight_check(
     else:
         eff_timeout = float(settings.autonomy.preflight_timeout_s or 45)
 
-    # Workspace ownership check MUST complete BEFORE `autonomy.enabled` and BEFORE "timeout -> conservative wake":
+    # Workspace ownership check MUST complete BEFORE "timeout -> conservative wake":
     # if ownership verification times out or fails, refuse execution and never wake.
     try:
         verified_ownership = await asyncio.wait_for(
@@ -2601,38 +2598,6 @@ async def preflight_check(
             automation=automation,
         )
         home_synced_in_outer = True
-
-    if kind != "data_health" and not settings.autonomy.enabled:
-        # The passthrough below would wake a sector task without its gate;
-        # apply the gate first (company tasks pass through exactly as before).
-        if str(kind).startswith("sector_"):
-            sector_name = str(automation.get("name") or "dalton-task")
-            sector_automation_id = str(automation.get("automation_id") or "") or None
-            try:
-                gated = await asyncio.wait_for(
-                    _sector_preflight_gate(
-                        automation,
-                        automation_id=sector_automation_id,
-                        execution_id=execution_id,
-                        workspace_id=verified_ownership.workspace_id,
-                        name=sector_name,
-                        persist=persist,
-                    ),
-                    timeout=eff_timeout,
-                )
-            except asyncio.TimeoutError:
-                return await _skip_sector_run(
-                    automation_id=sector_automation_id,
-                    execution_id=execution_id,
-                    workspace_id=verified_ownership.workspace_id,
-                    name=sector_name,
-                    reason="preflight_timeout_sector",
-                    persist=persist,
-                )
-            if gated is not None:
-                return gated
-        # Disabled mode does not run probes, so the timeout streak stays as it is.
-        return PreflightResult(should_wake=True, decision="passthrough", reason="autonomy_disabled")
 
     probe_progress: dict[str, Any] = {
         "pending": list(_COMPANY_PROBE_ORDER) if kind == "company_watch" else [],

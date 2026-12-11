@@ -47,7 +47,7 @@ _SECTOR_ONLY_DOCS = ("sector",)
 _COMPANY_ONLY_DOCS = ("company", "management")
 
 _COMPANY_REFUSAL = (
-    "本工作区按公司覆盖处理（未绑定行业覆盖单元，或 coverage_units.enabled 关闭），"
+    "本工作区按公司覆盖处理（未绑定行业覆盖单元，或未开启同事共享能力），"
     "不接受行业文档 sector。公司工作区可用文档：{docs}。"
 )
 _SECTOR_REFUSAL = (

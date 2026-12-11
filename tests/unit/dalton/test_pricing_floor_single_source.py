@@ -3,28 +3,16 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from types import SimpleNamespace
-
-import pytest
 
 import src.dalton.budget.service as budget_svc
 import src.dalton.database.budget as budget_db
 import src.dalton.llm.complete as complete_mod
 from src.dalton.publish.review import family_of as review_family_of
+from src.dalton.budget_constants import BUDGET_ADMISSION_FLOOR_USD
 
 
-@pytest.mark.parametrize(
-    ("configured", "expected"),
-    [
-        (0.5, Decimal("0.500000")),
-        (None, Decimal("0.250000")),
-        (0, Decimal("0.250000")),
-        ("bad", Decimal("0.250000")),
-    ],
-)
-def test_floor_same_at_all_call_sites(monkeypatch: pytest.MonkeyPatch, configured, expected) -> None:
-    settings = SimpleNamespace(budget=SimpleNamespace(admission_floor_usd=configured))
-    monkeypatch.setattr(budget_db, "get_dalton_settings", lambda: settings)
+def test_floor_same_at_all_call_sites() -> None:
+    expected = Decimal(str(BUDGET_ADMISSION_FLOOR_USD)).quantize(Decimal("0.000001"))
 
     results = [
         budget_db._conservative_pricing_floor_usd(),
