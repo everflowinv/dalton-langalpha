@@ -806,6 +806,86 @@ async def test_dalton_schedule_automation_rejects_analyst_and_non_pm_on_home_tas
 
 
 @pytest.mark.asyncio
+async def test_pause_by_automation_id_hitting_home_row_reads_owner_manageable_kind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pausing by ``automation_id`` from a company workspace onto an existing Home row:
+    a non-admin owner may pause their own calendar-kind row (legacy row without
+    ``dalton_kind`` falls back to the template name), but not another Home job."""
+    from tests.unit.dalton.conftest import wire_db_roster_doubles
+
+    monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
+    wire_db_roster_doubles(
+        monkeypatch,
+        roles_by_id={"pm-user": "admin"},
+        holder_user_id="pm-user",
+        patch_members_db=False,
+    )
+    home_rows = [
+        {
+            "automation_id": "auto-daily",
+            "user_id": "owner-user",
+            "name": "dalton-director-daily",
+            "trigger_type": "cron",
+            "cron_expression": "30 7 * * 1-5",
+            "instruction": "daily",
+            "workspace_id": None,
+            "status": "active",
+            "metadata": {"dalton_managed": True, "dalton_kind": "director_daily"},
+        },
+        {
+            "automation_id": "auto-cal",
+            "user_id": "owner-user",
+            "name": "dalton-earnings-calendar",
+            "trigger_type": "cron",
+            "cron_expression": "0 9 * * 6",
+            "instruction": "calendar",
+            "workspace_id": None,
+            "status": "active",
+            # Legacy row written before ``dalton_kind`` existed.
+            "metadata": {"dalton_managed": True},
+        },
+    ]
+    ctx = _install_fake_automation_store(
+        monkeypatch,
+        workspace_id="ws-nvda",
+        user_id="owner-user",
+        ticker="NVDA",
+        initial_rows=home_rows,
+    )
+    store = ctx["store"]
+
+    res_daily = await schedule_dalton_automation_helper(
+        "dalton-nvda-watch",
+        {"automation_id": "auto-daily"},
+        user_id="owner-user",
+        workspace_id="ws-nvda",
+        role="chief_of_staff",
+        action="pause",
+    )
+    assert res_daily["ok"] is False
+    assert res_daily["error"] == "forbidden_pm"
+    assert (
+        next(r for r in store if r["automation_id"] == "auto-daily")["status"]
+        == "active"
+    )
+
+    res_cal = await schedule_dalton_automation_helper(
+        "dalton-nvda-watch",
+        {"automation_id": "auto-cal"},
+        user_id="owner-user",
+        workspace_id="ws-nvda",
+        role="chief_of_staff",
+        action="pause",
+    )
+    assert res_cal.get("error") != "forbidden_pm"
+    assert res_cal["ok"] is True
+    assert (
+        next(r for r in store if r["automation_id"] == "auto-cal")["status"] == "paused"
+    )
+
+
+@pytest.mark.asyncio
 async def test_disable_before_tasks_exist_creates_paused_suite_with_paused_by_user(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

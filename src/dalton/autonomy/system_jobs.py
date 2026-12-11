@@ -29,6 +29,7 @@ from src.dalton.services.company_automations import (
 )
 from src.dalton.autonomy.schedule import (
     build_global_director_specs,
+    home_job_owner_manageable,
     list_all_user_automations,
     schedule_dalton_automation_helper,
     user_automations_lock,
@@ -80,11 +81,12 @@ from src.server.services.automations import lifecycle as auto_lifecycle
 
 logger = logging.getLogger(__name__)
 
+# Keyed by the Home template's ``metadata.dalton_kind``.
 HOME_JOB_TITLES: dict[str, str] = {
-    "dalton-earnings-calendar": "财报日历扫描",
-    "dalton-director-daily": "研究总监每日晨会",
-    "dalton-director-weekly": "研究总监每周复盘",
-    "dalton-data-health": "数据地图每日体检",
+    "calendar": "财报日历扫描",
+    "director_daily": "研究总监每日晨会",
+    "director_weekly": "研究总监每周复盘",
+    "data_health": "数据地图每日体检",
 }
 
 DEFAULT_OPS_JOBS: list[dict[str, Any]] = [
@@ -602,7 +604,7 @@ def _build_home_job_entry(
     name = str(spec["name"])
     meta = spec.get("metadata") if isinstance(spec.get("metadata"), dict) else {}
     kind = str(meta.get("dalton_kind") or name.removeprefix("dalton-").replace("-", "_"))
-    title = HOME_JOB_TITLES.get(name, str(spec.get("description") or name))
+    title = HOME_JOB_TITLES.get(kind, str(spec.get("description") or name))
 
     row_status = str(row.get("status") or "").strip().lower() if row else "missing"
     if row and row_status == "active":
@@ -2170,11 +2172,10 @@ def classify_system_job_key(key: str) -> tuple[str, str]:
 
 def _apply_caller_visibility(job: dict[str, Any], *, is_pm: bool) -> dict[str, Any]:
     """Adjust ``can_toggle``, ``can_run_now``, and ``log_tail`` visibility for non-PM callers."""
-    is_self_earnings_cal = (
-        job.get("scope") == "home"
-        and str(job.get("key") or "").strip().lower() == "dalton-earnings-calendar"
+    owner_manageable = job.get("scope") == "home" and home_job_owner_manageable(
+        str(job.get("key") or "")
     )
-    if not is_pm and job.get("scope") in ("home", "host") and not is_self_earnings_cal:
+    if not is_pm and job.get("scope") in ("home", "host") and not owner_manageable:
         job["can_toggle"] = False
         job["can_run_now"] = False
     if not is_pm and job.get("scope") == "host":
@@ -3042,7 +3043,7 @@ async def toggle_system_job(
     if enabled is None:
         raise ValueError("enabled 不能为空")
 
-    if scope == "home" and target != "dalton-earnings-calendar":
+    if scope == "home" and not home_job_owner_manageable(target):
         require_pm_user(uid)
 
     outer_ctx = get_current_history_context()
@@ -3339,7 +3340,7 @@ async def run_system_job_now(
             "message": f"已将「{title}」加入执行队列（run_id={run_id}），将由后台调度器异步执行，可在「{where_hint}」查看结果。",
         }
 
-    if scope == "home" and target != "dalton-earnings-calendar":
+    if scope == "home" and not home_job_owner_manageable(target):
         require_pm_user(uid)
 
     if scope == "home":
@@ -3380,7 +3381,9 @@ async def run_system_job_now(
             raise RuntimeError(f"无法准备全局任务实例: {target}")
 
         trig = await _trigger_automation_row_async(uid, row)
-        title = HOME_JOB_TITLES.get(target, target)
+        title = HOME_JOB_TITLES.get(
+            str(spec["metadata"].get("dalton_kind") or ""), target
+        )
         where_hint = (
             "设置 → 自动任务 / 数据源地图面板"
             if target == "dalton-data-health"

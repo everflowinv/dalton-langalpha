@@ -12,6 +12,7 @@ from src.dalton.autonomy.schedule import (
     _user_automations_lock_for_write,
     build_company_watch_specs,
     list_all_user_automations,
+    price_move_instruction,
     schedule_dalton_automation_helper,
 )
 from src.dalton.autonomy.tracking import (
@@ -514,22 +515,12 @@ def _apply_price_threshold_to_row(
     }
     if direction == "up":
         description = f"{t_upper} 单日涨幅 ≥ {pct_label}% 异动归因"
-        instruction = (
-            f"{t_upper} 日内涨幅达到或超过 +{pct_label}%。请按 `.agents/skills/dalton-stock-move/SKILL.md` "
-            "第一步先用 `WebSearch` 与 `x_search` 搜最新新闻和 X（当天与前一天）拿到“今天发生了什么”，"
-            "再去查基本面、卖方预期与同行联动原因，并追加 `knowledge_append_verdict`。"
-        )
     else:
         description = f"{t_upper} 单日跌幅 ≥ {pct_label}% 异动归因"
-        instruction = (
-            f"{t_upper} 日内跌幅达到或超过 -{pct_label}%。请按 `.agents/skills/dalton-stock-move/SKILL.md` "
-            "第一步先用 `WebSearch` 与 `x_search` 搜最新新闻和 X（当天与前一天）拿到“今天发生了什么”，"
-            "再去查基本面、卖方预期与同行联动原因，并追加 `knowledge_append_verdict`。"
-        )
     return {
         "trigger_config": new_cfg,
         "description": description,
-        "instruction": instruction,
+        "instruction": price_move_instruction(t_upper, direction, pct_label),
     }
 
 

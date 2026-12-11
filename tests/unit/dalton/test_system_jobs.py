@@ -3787,3 +3787,258 @@ async def test_toggle_system_job_propagates_home_schedule_refusal(
     assert res == refusal
     assert schedule_mock.await_count == 1
     assert list_mock.await_count == 1
+
+
+_REAL_BUILD_GLOBAL_DIRECTOR_SPECS = schedule_mod.build_global_director_specs
+
+
+def _specs_with_calendar_kind_on_daily(**kwargs: Any) -> list[dict[str, Any]]:
+    """Home templates with the ``calendar`` kind declared on the daily job instead."""
+    swapped = {"calendar": "director_daily", "director_daily": "calendar"}
+    out = []
+    for spec in _REAL_BUILD_GLOBAL_DIRECTOR_SPECS(**kwargs):
+        meta = dict(spec["metadata"])
+        meta["dalton_kind"] = swapped.get(meta["dalton_kind"], meta["dalton_kind"])
+        out.append({**spec, "metadata": meta})
+    return out
+
+
+def test_home_job_owner_manageable_reads_row_kind_then_template() -> None:
+    helper = schedule_mod.home_job_owner_manageable
+    # Template fallback by name (legacy rows without ``dalton_kind``).
+    assert helper("dalton-earnings-calendar") is True
+    assert helper("dalton-earnings-calendar", {"dalton_managed": True}) is True
+    assert helper("dalton-director-daily") is False
+    assert helper("dalton-custom-home-job") is False
+    assert helper("") is False
+    # Stored row kind wins over the name.
+    assert (
+        helper("dalton-earnings-calendar", {"dalton_kind": "director_daily"}) is False
+    )
+    assert helper("dalton-director-daily", {"dalton_kind": "calendar"}) is True
+
+
+@pytest.mark.asyncio
+async def test_owner_manageable_follows_calendar_kind_to_another_template(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Moving ``dalton_kind: calendar`` onto another Home template moves the owner permission with it."""
+    patched = create_autospec(
+        _REAL_BUILD_GLOBAL_DIRECTOR_SPECS,
+        side_effect=_specs_with_calendar_kind_on_daily,
+    )
+    monkeypatch.setattr(schedule_mod, "build_global_director_specs", patched)
+    monkeypatch.setattr(system_jobs_mod, "build_global_director_specs", patched)
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "is_pm_user",
+        create_autospec(system_jobs_mod.is_pm_user, return_value=False),
+    )
+
+    assert schedule_mod.home_job_owner_manageable("dalton-director-daily") is True
+    assert schedule_mod.home_job_owner_manageable("dalton-earnings-calendar") is False
+
+    daily = system_jobs_mod._apply_caller_visibility(
+        {
+            "key": "dalton-director-daily",
+            "scope": "home",
+            "can_toggle": True,
+            "can_run_now": True,
+        },
+        is_pm=False,
+    )
+    assert daily["can_toggle"] is True and daily["can_run_now"] is True
+    cal = system_jobs_mod._apply_caller_visibility(
+        {
+            "key": "dalton-earnings-calendar",
+            "scope": "home",
+            "can_toggle": True,
+            "can_run_now": True,
+        },
+        is_pm=False,
+    )
+    assert cal["can_toggle"] is False and cal["can_run_now"] is False
+
+    with pytest.raises(PermissionError):
+        await system_jobs_mod.toggle_system_job(
+            "owner-user", "dalton-earnings-calendar", enabled=True
+        )
+    with pytest.raises(PermissionError):
+        await system_jobs_mod.run_system_job_now(
+            "owner-user", "dalton-earnings-calendar"
+        )
+
+    # The daily job passes the admin gate and reaches the scheduler.
+    @asynccontextmanager
+    async def _fake_lock(_uid: str):
+        yield None
+
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "user_automations_lock",
+        create_autospec(system_jobs_mod.user_automations_lock, side_effect=_fake_lock),
+    )
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "list_all_user_automations",
+        create_autospec(system_jobs_mod.list_all_user_automations, return_value=[]),
+    )
+    refusal = {"ok": False, "error": "stop_here"}
+    schedule_mock = create_autospec(
+        system_jobs_mod.schedule_dalton_automation_helper,
+        return_value=refusal,
+    )
+    monkeypatch.setattr(
+        system_jobs_mod, "schedule_dalton_automation_helper", schedule_mock
+    )
+    res = await system_jobs_mod.toggle_system_job(
+        "owner-user", "dalton-director-daily", enabled=True
+    )
+    assert res == refusal
+    assert schedule_mock.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "allowed"),
+    [("dalton-earnings-calendar", True), ("dalton-director-daily", False)],
+)
+async def test_toggle_home_job_non_admin_owner_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    allowed: bool,
+) -> None:
+    """A non-admin owner may toggle their own earnings calendar but no other Home job."""
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "is_pm_user",
+        create_autospec(system_jobs_mod.is_pm_user, return_value=False),
+    )
+
+    @asynccontextmanager
+    async def _fake_lock(_uid: str):
+        yield None
+
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "user_automations_lock",
+        create_autospec(system_jobs_mod.user_automations_lock, side_effect=_fake_lock),
+    )
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "list_all_user_automations",
+        create_autospec(system_jobs_mod.list_all_user_automations, return_value=[]),
+    )
+    sentinel = {"ok": False, "error": "stop_here"}
+    schedule_mock = create_autospec(
+        system_jobs_mod.schedule_dalton_automation_helper,
+        return_value=sentinel,
+    )
+    monkeypatch.setattr(
+        system_jobs_mod, "schedule_dalton_automation_helper", schedule_mock
+    )
+
+    if allowed:
+        assert (
+            await system_jobs_mod.toggle_system_job("owner-user", key, enabled=False)
+            == sentinel
+        )
+        assert schedule_mock.await_count == 1
+    else:
+        with pytest.raises(PermissionError):
+            await system_jobs_mod.toggle_system_job("owner-user", key, enabled=False)
+        assert schedule_mock.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_run_now_missing_calendar_row_creates_with_actual_actor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run-now on a missing calendar row: the paused row is created under the
+    actual operator (``actor_user_id``), which the scheduler's in-lock owner
+    check then sees; other Home jobs stay admin-only for a non-admin owner."""
+    from src.dalton.services.company_automations import get_current_history_context
+
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "is_pm_user",
+        create_autospec(system_jobs_mod.is_pm_user, return_value=False),
+    )
+
+    @asynccontextmanager
+    async def _fake_lock(_uid: str):
+        yield None
+
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "user_automations_lock",
+        create_autospec(system_jobs_mod.user_automations_lock, side_effect=_fake_lock),
+    )
+    rows: list[dict[str, Any]] = []
+
+    async def _list_rows(*_a: Any, **_kw: Any) -> list[dict[str, Any]]:
+        return [dict(r) for r in rows]
+
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "list_all_user_automations",
+        create_autospec(
+            system_jobs_mod.list_all_user_automations,
+            side_effect=_list_rows,
+        ),
+    )
+    seen: list[dict[str, Any]] = []
+
+    async def _fake_schedule(
+        name: str | None = None, spec: dict[str, Any] | None = None, **kwargs: Any
+    ):
+        ctx = get_current_history_context()
+        seen.append(
+            {
+                "name": name,
+                "user_id": kwargs.get("user_id"),
+                "actor": ctx.actor_user_id if ctx is not None else None,
+                "status": (spec or {}).get("status"),
+            }
+        )
+        rows.append({"automation_id": "auto-cal", "name": name, "status": "paused"})
+        return {"ok": True, "action": "created", "automation_id": "auto-cal"}
+
+    monkeypatch.setattr(
+        system_jobs_mod,
+        "schedule_dalton_automation_helper",
+        create_autospec(
+            system_jobs_mod.schedule_dalton_automation_helper,
+            side_effect=_fake_schedule,
+        ),
+    )
+    trigger_mock = create_autospec(
+        system_jobs_mod._trigger_automation_row_async,
+        return_value={"automation_id": "auto-cal", "execution_id": "exec-1"},
+    )
+    monkeypatch.setattr(system_jobs_mod, "_trigger_automation_row_async", trigger_mock)
+
+    res = await system_jobs_mod.run_system_job_now(
+        "owner-user",
+        "dalton-earnings-calendar",
+        actor_user_id="other-user",
+    )
+    assert res["ok"] is True
+    assert seen == [
+        {
+            "name": "dalton-earnings-calendar",
+            "user_id": "owner-user",
+            "actor": "other-user",
+            "status": "paused",
+        }
+    ]
+    assert trigger_mock.await_count == 1
+    assert "财报日历扫描" in res["message"]
+
+    with pytest.raises(PermissionError):
+        await system_jobs_mod.run_system_job_now(
+            "owner-user",
+            "dalton-director-daily",
+            actor_user_id="owner-user",
+        )
+    assert len(seen) == 1

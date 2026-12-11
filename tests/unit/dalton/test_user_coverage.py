@@ -3419,3 +3419,32 @@ async def test_owner_tier_unavailable_is_still_a_plain_404_to_http_clients() -> 
 
     exc = sharing_mod.OwnerTierUnavailable()
     assert exc.status_code == 404 and exc.detail == "Workspace not found"
+
+
+def test_price_move_instruction_text_shared_and_unchanged() -> None:
+    """Both price-move instruction builders reuse one text, verbatim as before."""
+    from src.dalton.autonomy.schedule import build_company_watch_specs
+
+    expected = {
+        "up": (
+            "NVDA 日内涨幅达到或超过 +7.5%。请按 `.agents/skills/dalton-stock-move/SKILL.md` "
+            "第一步先用 `WebSearch` 与 `x_search` 搜最新新闻和 X（当天与前一天）拿到“今天发生了什么”，"
+            "再去查基本面、卖方预期与同行联动原因，并追加 `knowledge_append_verdict`。"
+        ),
+        "down": (
+            "NVDA 日内跌幅达到或超过 -7.5%。请按 `.agents/skills/dalton-stock-move/SKILL.md` "
+            "第一步先用 `WebSearch` 与 `x_search` 搜最新新闻和 X（当天与前一天）拿到“今天发生了什么”，"
+            "再去查基本面、卖方预期与同行联动原因，并追加 `knowledge_append_verdict`。"
+        ),
+    }
+    policy = {"move_enabled": True, "move_threshold_pct": 7.5}
+    specs = build_company_watch_specs(
+        ticker="NVDA", workspace_id="ws-nvda", tier="core", policy=policy
+    )
+    for direction, text in expected.items():
+        spec = next(s for s in specs if s["name"] == f"dalton-nvda-move-{direction}")
+        assert spec["instruction"] == text
+        updated = _wl_reconciler_orig_mod._apply_price_threshold_to_row(
+            spec, ticker="NVDA", direction=direction, threshold_pct=7.5
+        )
+        assert updated["instruction"] == text
