@@ -17,11 +17,13 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from src.dalton.integrations.constants import (
+    FEISHU_CALENDAR_WRITE_SCOPES,
     FEISHU_SCOPE_CALENDAR_EVENT_CREATE,
     FEISHU_SCOPE_CALENDAR_EVENT_DELETE,
     FEISHU_SCOPE_CALENDAR_EVENT_READ,
     FEISHU_SCOPE_CALENDAR_EVENT_UPDATE,
     FEISHU_SCOPE_CALENDAR_RO,
+    PERSONAL_INTEGRATIONS_SETTINGS_PATH,
 )
 from src.dalton.integrations.lock_guard import assert_no_advisory_lock_held
 
@@ -29,6 +31,60 @@ logger = logging.getLogger(__name__)
 
 FEISHU_CALENDAR_DISPLAY_NAME = "飞书日历"
 FEISHU_CALENDAR_V4_BASE = "https://open.feishu.cn/open-apis/calendar/v4"
+# Authoritative Feishu Open Platform business codes for calendar write authorization:
+# - 99991672: app does not have the required API scope enabled/published in Open Platform.
+# - 99991679: user_access_token lacks the user authorization scope (user needs to re-authorize).
+# Other business codes (e.g. 99991671 invalid token format, 99991677 expired user token,
+# 99991661/99991663/99991668 invalid token, 191004 unsupported calendar type) are NOT
+# classified as missing permissions and keep their existing error path.
+FEISHU_APP_PERMISSION_MISSING_CODES: frozenset[int] = frozenset({99991672})
+FEISHU_USER_SCOPE_MISSING_CODES: frozenset[int] = frozenset({99991679})
+_FEISHU_OAUTH_APP_PERMISSION_STRING_ERRORS: frozenset[str] = frozenset({"invalid_scope"})
+
+
+def _derive_feishu_oauth_error_tokens(codes: frozenset[int]) -> frozenset[str]:
+    """Derive plain numeric and ``feishu_<code>`` OAuth error tokens from integer codes."""
+    return frozenset(token for code in codes for token in (str(code), f"feishu_{code}"))
+
+
+FEISHU_OAUTH_APP_PERMISSION_ERRORS: frozenset[str] = (
+    _FEISHU_OAUTH_APP_PERMISSION_STRING_ERRORS
+    | _derive_feishu_oauth_error_tokens(FEISHU_APP_PERMISSION_MISSING_CODES)
+)
+FEISHU_APP_WRITE_PERMISSION_MISSING_CODE = "calendar_write_app_permission_missing"
+FEISHU_APP_WRITE_PERMISSION_MISSING_MESSAGE_ZH = (
+    "飞书应用尚未开通或发布日历写入权限（calendar:calendar.event:create / update / delete），"
+    "本次日程操作未执行。请勿重试，请联系管理员在飞书开放平台开通并发布这 3 项权限后再试。"
+)
+FEISHU_APP_WRITE_PERMISSION_MISSING_MESSAGE_EN = (
+    "The Feishu app does not have calendar write permissions "
+    "(calendar:calendar.event:create / update / delete) enabled and published yet, "
+    "so no calendar change was made. Do not retry; ask an administrator to enable and "
+    "publish these 3 permissions in the Feishu Open Platform before trying again."
+)
+FEISHU_APP_WRITE_PERMISSION_MISSING_OAUTH_MESSAGE_ZH = (
+    "飞书应用尚未开通或发布日历写入权限（calendar:calendar.event:create / update / delete）。"
+    "请勿重试，请联系管理员在飞书开放平台开通并发布这 3 项权限后再试。"
+)
+FEISHU_USER_WRITE_SCOPE_MISSING_MESSAGE_ZH = (
+    "你的飞书日历授权缺少所需的日程写入权限，本次日程操作未执行。"
+    f"请到「设置 → 外部集成」（{PERSONAL_INTEGRATIONS_SETTINGS_PATH}）"
+    "点击「允许新建 / 修改 / 删除日程」重新授权后再试，请勿直接重试。"
+)
+FEISHU_USER_WRITE_SCOPE_MISSING_MESSAGE_EN = (
+    "Your Feishu Calendar authorization is missing the required event write scope, "
+    "so no calendar change was made. Do not retry directly; go to Settings -> External "
+    f"Integrations ({PERSONAL_INTEGRATIONS_SETTINGS_PATH}), click "
+    '"Allow creating, editing, and deleting events" to re-authorize, and then try again.'
+)
+FEISHU_WRITE_REJECTED_CODE = "calendar_write_rejected"
+FEISHU_WRITE_REJECTED_MESSAGE_ZH = (
+    "飞书拒绝了这次日程操作，本次未做任何改动，请勿重试。请稍后在飞书日历核对日程或账号状态。"
+)
+FEISHU_WRITE_REJECTED_MESSAGE_EN = (
+    "Feishu rejected this calendar operation, so no change was made. "
+    "Do not retry; check the event or your account status in Feishu Calendar."
+)
 _DEFAULT_TIMEOUT = httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0)
 _MAX_ATTENDEE_PAGES = 20
 
@@ -1087,6 +1143,88 @@ async def execute_feishu_calendar_write(
     return {"ok": True, "action": "delete_event", **del_res}
 
 
+def classify_feishu_calendar_oauth_error(
+    *,
+    service: str,
+    calendar_write_requested: bool,
+    stage: str,
+    error_code: str | None = None,
+    upstream_error: Exception | None = None,
+) -> tuple[str, str] | None:
+    """Classify Feishu OAuth callback/token-exchange errors for calendar write authorization.
+
+    ``upstream_error`` is the token-exchange exception; its Feishu business code is read here.
+
+    Only applies to ``callback`` (browser redirect error) and ``exchange_code`` (token
+    exchange); identity lookup errors (``get_user_info``) are never attributed to calendar
+    app write permissions.
+    """
+    if (
+        service != "calendar"
+        or not calendar_write_requested
+        or stage not in ("callback", "exchange_code")
+    ):
+        return None
+    provider_code = getattr(upstream_error, "feishu_code", None)
+    if provider_code in FEISHU_APP_PERMISSION_MISSING_CODES:
+        return (
+            FEISHU_APP_WRITE_PERMISSION_MISSING_CODE,
+            FEISHU_APP_WRITE_PERMISSION_MISSING_OAUTH_MESSAGE_ZH,
+        )
+    cleaned = str(error_code or "").strip().lower()
+    if cleaned in FEISHU_OAUTH_APP_PERMISSION_ERRORS:
+        return (
+            FEISHU_APP_WRITE_PERMISSION_MISSING_CODE,
+            FEISHU_APP_WRITE_PERMISSION_MISSING_OAUTH_MESSAGE_ZH,
+        )
+    return None
+
+
+def classify_feishu_write_error(
+    exc: Exception,
+) -> tuple[str, str, dict[str, Any]] | None:
+    """Classify Feishu write API errors by business code first, then bare HTTP 403."""
+    if not isinstance(exc, FeishuCalendarAPIError):
+        return None
+    if exc.code is not None:
+        if exc.code in FEISHU_APP_PERMISSION_MISSING_CODES:
+            return (
+                FEISHU_APP_WRITE_PERMISSION_MISSING_CODE,
+                FEISHU_APP_WRITE_PERMISSION_MISSING_MESSAGE_ZH,
+                {
+                    "provider": "feishu",
+                    "retryable": False,
+                    "message_en": FEISHU_APP_WRITE_PERMISSION_MISSING_MESSAGE_EN,
+                    "required_scopes": list(FEISHU_CALENDAR_WRITE_SCOPES),
+                    "feishu_code": exc.code,
+                },
+            )
+        if exc.code in FEISHU_USER_SCOPE_MISSING_CODES:
+            return (
+                "calendar_write_scope_missing",
+                FEISHU_USER_WRITE_SCOPE_MISSING_MESSAGE_ZH,
+                {
+                    "provider": "feishu",
+                    "retryable": False,
+                    "settings_path": PERSONAL_INTEGRATIONS_SETTINGS_PATH,
+                    "message_en": FEISHU_USER_WRITE_SCOPE_MISSING_MESSAGE_EN,
+                    "feishu_code": exc.code,
+                },
+            )
+        return None
+    if exc.status_code == 403:
+        return (
+            FEISHU_WRITE_REJECTED_CODE,
+            FEISHU_WRITE_REJECTED_MESSAGE_ZH,
+            {
+                "provider": "feishu",
+                "retryable": False,
+                "message_en": FEISHU_WRITE_REJECTED_MESSAGE_EN,
+            },
+        )
+    return None
+
+
 _default_feishu_calendar_client: FeishuCalendarClientProtocol | None = None
 
 
@@ -1098,13 +1236,27 @@ def get_feishu_calendar_client() -> FeishuCalendarClientProtocol:
 
 
 __all__ = [
+    "FEISHU_APP_PERMISSION_MISSING_CODES",
+    "FEISHU_APP_WRITE_PERMISSION_MISSING_CODE",
+    "FEISHU_APP_WRITE_PERMISSION_MISSING_MESSAGE_EN",
+    "FEISHU_APP_WRITE_PERMISSION_MISSING_MESSAGE_ZH",
+    "FEISHU_APP_WRITE_PERMISSION_MISSING_OAUTH_MESSAGE_ZH",
     "FEISHU_CALENDAR_DISPLAY_NAME",
     "FEISHU_CALENDAR_V4_BASE",
+    "FEISHU_OAUTH_APP_PERMISSION_ERRORS",
+    "FEISHU_USER_SCOPE_MISSING_CODES",
+    "FEISHU_USER_WRITE_SCOPE_MISSING_MESSAGE_EN",
+    "FEISHU_USER_WRITE_SCOPE_MISSING_MESSAGE_ZH",
+    "FEISHU_WRITE_REJECTED_CODE",
+    "FEISHU_WRITE_REJECTED_MESSAGE_EN",
+    "FEISHU_WRITE_REJECTED_MESSAGE_ZH",
     "FeishuCalendarAPIError",
     "FeishuCalendarClient",
     "FeishuCalendarClientProtocol",
     "build_feishu_event_body",
     "build_feishu_write_spec",
+    "classify_feishu_calendar_oauth_error",
+    "classify_feishu_write_error",
     "execute_feishu_calendar_write",
     "feishu_event_version_marker",
     "feishu_reconcile_window_hints",

@@ -324,7 +324,7 @@ const REDIRECT_LEAVE_GRACE_MS = 5_000;
 export function PersonalIntegrationsCard() {
   const queryClient = useQueryClient();
   const locale = useLocale();
-  const { t } = useTranslation('settings');
+  const { t } = useTranslation(['settings', 'daltonIntegrations']);
   const { hasCapability, profile } = useCapabilities();
   const anyCapEnabled = hasCapability(PERSONAL_INTEGRATION_CAPABILITIES);
   const { data, isLoading, isFetching, error, refetch } = usePersonalIntegrationsQuery(true);
@@ -428,6 +428,11 @@ export function PersonalIntegrationsCard() {
         setBanner({
           tone: 'warning',
           text: '换账号时需重新授予离线访问权限，已保持原账号连接，请重试换账号。',
+        });
+      } else if (errorCode === 'calendar_write_app_permission_missing') {
+        setBanner({
+          tone: 'warning',
+          text: t('daltonIntegrations:personalCalendarWrite.appPermissionMissingBanner'),
         });
       } else {
         setBanner({

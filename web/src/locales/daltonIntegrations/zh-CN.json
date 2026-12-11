@@ -1,0 +1,5 @@
+{
+  "personalCalendarWrite": {
+    "appPermissionMissingBanner": "飞书应用尚未开通或发布日历写入权限（calendar:calendar.event:create / update / delete）。请勿重试，请联系管理员在飞书开放平台开通并发布这 3 项权限后再试。"
+  }
+}

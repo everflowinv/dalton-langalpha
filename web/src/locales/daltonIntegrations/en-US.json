@@ -1,0 +1,5 @@
+{
+  "personalCalendarWrite": {
+    "appPermissionMissingBanner": "The Feishu app does not have calendar write permissions (calendar:calendar.event:create / update / delete) enabled and published yet. Do not retry; ask an administrator to enable and publish these 3 permissions in the Feishu Open Platform before trying again."
+  }
+}
