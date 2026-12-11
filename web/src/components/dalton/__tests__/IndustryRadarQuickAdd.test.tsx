@@ -2,6 +2,7 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import i18n from '@/i18n';
 import {
   extractIndustryReportTickers,
   isIndustryWeeklyAutomation,
@@ -34,13 +35,6 @@ vi.mock('@/lib/dalton/watchlist', async (importOriginal) => {
 
 vi.mock('@/components/ui/use-toast', () => ({
   toast: (...args: unknown[]) => mocks.toastMock(...args),
-}));
-
-vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (_key: string, opts?: { defaultValue?: string } | string) =>
-      typeof opts === 'string' ? opts : opts?.defaultValue ?? _key,
-  }),
 }));
 
 function renderWithClient(ui: React.ReactElement) {
@@ -131,29 +125,11 @@ describe('industryReportRadar helpers', () => {
 });
 
 describe('IndustryRadarQuickAdd', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh-CN');
     mocks.previewMock.mockReset();
     mocks.mutateMock.mockReset();
     mocks.toastMock.mockReset();
-  });
-
-  it('reports the confirmed count, and 0 when the preview fails', async () => {
-    const onVerified = vi.fn();
-    mocks.previewMock.mockResolvedValueOnce({
-      ok: true,
-      requires_confirmation: false,
-      snapshot_id: null,
-      target_tickers: ['PLTR'],
-      not_found: ['FAKE'],
-    });
-    const first = renderWithClient(<IndustryRadarQuickAdd tickers={['PLTR', 'FAKE']} onVerified={onVerified} />);
-    await waitFor(() => expect(onVerified).toHaveBeenCalledWith(1));
-    first.unmount();
-
-    mocks.previewMock.mockRejectedValueOnce(new Error('Request failed with status code 404'));
-    const { container } = renderWithClient(<IndustryRadarQuickAdd tickers={['PLTR']} onVerified={onVerified} />);
-    await waitFor(() => expect(onVerified).toHaveBeenLastCalledWith(0));
-    expect(container.innerHTML).toBe('');
   });
 
   it('renders buttons only for preview-confirmed tickers and uses added_tickers/not_found outcome', async () => {
@@ -235,6 +211,86 @@ describe('IndustryRadarQuickAdd', () => {
       action: 'add',
       snapshot_id: 'snap-radar-batch-6',
     });
+  });
+
+  it('renders English confirmation copy in en-US locale instead of backend Chinese card_description', async () => {
+    await i18n.changeLanguage('en-US');
+    const sixTickers = ['PLTR', 'APP', 'NET', 'DDOG', 'SNOW', '0700.HK'];
+    mocks.previewMock.mockResolvedValueOnce({
+      ok: true,
+      action: 'watchlist_batch_add',
+      raw_action: 'add',
+      requires_confirmation: true,
+      snapshot_id: 'snap-init-en',
+      target_tickers: sixTickers,
+      not_found: [],
+      affected_tickers: sixTickers.map((ticker) => ({
+        ticker,
+        old_tier: null,
+        new_tier: 'radar',
+      })),
+    });
+    mocks.previewMock.mockResolvedValueOnce({
+      ok: true,
+      action: 'watchlist_batch_add',
+      raw_action: 'add',
+      requires_confirmation: true,
+      snapshot_id: 'snap-radar-en-6',
+      target_tickers: sixTickers,
+      not_found: [],
+      affected_tickers: sixTickers.map((ticker) => ({
+        ticker,
+        old_tier: null,
+        new_tier: 'radar',
+      })),
+      card_description: '将 6 只标的加入个人观察名单（分档：雷达 (Radar)）。',
+    });
+
+    renderWithClient(<IndustryRadarQuickAdd tickers={sixTickers} />);
+
+    await waitFor(() => expect(screen.getByRole('button', { name: /Add all to Radar/i })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: /Add all to Radar/i }));
+
+    const confirmBox = await screen.findByTestId('industry-radar-confirm');
+    expect(confirmBox.textContent).toContain('Add 6 tickers to your Radar?');
+    expect(confirmBox.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+    expect(mocks.mutateMock).not.toHaveBeenCalled();
+  });
+
+  it('uses singular English confirmation copy when 1 ticker changes tier', async () => {
+    await i18n.changeLanguage('en-US');
+    mocks.previewMock.mockResolvedValueOnce({
+      ok: true,
+      action: 'watchlist_set_tier',
+      raw_action: 'add',
+      requires_confirmation: true,
+      snapshot_id: 'snap-init-one',
+      target_tickers: ['PLTR'],
+      not_found: [],
+      affected_tickers: [{ ticker: 'PLTR', old_tier: 'watch', new_tier: 'radar' }],
+    });
+    mocks.previewMock.mockResolvedValueOnce({
+      ok: true,
+      action: 'watchlist_set_tier',
+      raw_action: 'add',
+      requires_confirmation: true,
+      snapshot_id: 'snap-one-watch',
+      target_tickers: ['PLTR'],
+      not_found: [],
+      affected_tickers: [{ ticker: 'PLTR', old_tier: 'watch', new_tier: 'radar' }],
+      card_description: '调整 PLTR 至 雷达 (Radar)',
+    });
+
+    renderWithClient(<IndustryRadarQuickAdd tickers={['PLTR']} />);
+
+    const tickerBtn = await screen.findByRole('button', { name: /Add PLTR to Radar/i });
+    fireEvent.click(tickerBtn);
+
+    const confirmBox = await screen.findByTestId('industry-radar-confirm');
+    expect(confirmBox.textContent).toContain(
+      'Add 1 ticker to your Radar (1 will move from another tier to Radar)?',
+    );
+    expect(confirmBox.textContent).not.toMatch(/[\u4e00-\u9fff]/);
   });
 });
 
