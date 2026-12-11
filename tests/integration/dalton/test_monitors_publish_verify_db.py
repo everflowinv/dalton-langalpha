@@ -1632,12 +1632,9 @@ async def test_db_fault_injection_first_pass_vs_scanner_race_takeover_and_comple
 
 
 def test_db_d06y_alembic_upgrade_downgrade_roundtrip(migrated_monitor_dsn: str) -> None:
-    """Real PG Alembic round-trip: downgrade d061 -> d060 and re-upgrade d060 -> d061."""
-    from tests.integration.dalton._isolated_migration_db import isolated_dalton_db
-
-    with isolated_dalton_db(migrated_monitor_dsn, target_revision="d061", prefix="d061_mig") as (
-        _iso_dsn,
-        cfg,
-    ):
+    """Real PG Alembic round-trip: downgrade d061 -> d060 and re-upgrade d060 -> head (d061)."""
+    cfg = _dalton_alembic_cfg(migrated_monitor_dsn)
+    try:
         alembic_command.downgrade(cfg, "d060")
-        alembic_command.upgrade(cfg, "d061")
+    finally:
+        alembic_command.upgrade(cfg, "head")

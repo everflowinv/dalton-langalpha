@@ -915,31 +915,111 @@ async def test_d050_migration_upgrade_backfills_existing_executions_and_downgrad
     automation_executions rows from their earliest run's metadata (when runs exist) or from
     current automations config (when no runs exist yet), and d050 -> d046 downgrade drops
     all three snapshot columns cleanly."""
+    from pathlib import Path
+
     from alembic import command
+    from alembic.config import Config
     from psycopg.types.json import Json
 
-    from tests.integration.dalton._isolated_migration_db import async_isolated_dalton_db
+    from src.server.database.conversation import threads_write
+
+    project_root = Path(__file__).resolve().parents[3]
+    # Omit config_file_name so env.py does not call fileConfig() and disable existing pytest loggers.
+    alembic_cfg = Config()
+    alembic_cfg.set_main_option(
+        "script_location", str(project_root / "src" / "dalton" / "migrations")
+    )
+    sa_url = test_db_uri.replace("postgresql://", "postgresql+psycopg://", 1)
+    alembic_cfg.set_main_option("sqlalchemy.url", sa_url.replace("%", "%%"))
 
     _stub_catalog(monkeypatch)
     user_id = f"b1-d050-mig-{uuid.uuid4().hex[:10]}"
-    ws_id = str(uuid.uuid4())
+    _c1_id, _c2_id, ws_id = await _setup_user_and_two_computers(user_id)
     thread_id = str(uuid.uuid4())
+    await threads_write.ensure_thread_exists(ws_id, thread_id, user_id, "d050 migration test")
 
-    auto_specs = [
-        ("d050-sys-ran", "0 9 * * 1-5", "Check NVDA.", "owner-custom-later", "low", {"dalton_managed": True}),
-        ("d050-norm-ran", "0 10 * * 1-5", "Check AAPL.", "gpt-6.2-sol", "high", {"dalton_managed": True, "llm_model_system_only": True}),
-        ("d050-sys-pending", "0 11 * * 1-5", "Check MSFT.", "gpt-6.2-sol", "medium", {"dalton_managed": True, "llm_model_system_only": True}),
-        ("d050-norm-pending", "0 12 * * 1-5", "Check GOOG.", "claude-sonnet-5-5", None, {"dalton_managed": True}),
-        ("d050-src-only", "0 13 * * 1-5", "Check META.", "owner-custom-later", "low", {"dalton_managed": True}),
-        ("d050-delivery-only", "0 14 * * 1-5", "Check AMZN.", "owner-custom-later", "low", {"dalton_managed": True}),
-    ]
-    auto_ids = {name: str(uuid.uuid4()) for name, *_ in auto_specs}
-    auto_sys_ran = {"automation_id": auto_ids["d050-sys-ran"]}
-    auto_norm_ran = {"automation_id": auto_ids["d050-norm-ran"]}
-    auto_sys_pending = {"automation_id": auto_ids["d050-sys-pending"]}
-    auto_norm_pending = {"automation_id": auto_ids["d050-norm-pending"]}
-    auto_src_only = {"automation_id": auto_ids["d050-src-only"]}
-    auto_delivery_only = {"automation_id": auto_ids["d050-delivery-only"]}
+    # 1. Automation whose earlier system-only execution already has runs, but whose config
+    #    was later edited to non-system-only + different model/effort.
+    auto_sys_ran = await auto_db.create_automation(
+        user_id=user_id,
+        name="d050-sys-ran",
+        trigger_type="cron",
+        cron_expression="0 9 * * 1-5",
+        timezone="Asia/Shanghai",
+        instruction="Check NVDA.",
+        workspace_id=ws_id,
+        llm_model="owner-custom-later",
+        reasoning_effort="low",
+        metadata={"dalton_managed": True},
+    )
+    # 2. Automation whose earlier normal execution already has a run (explicit None effort,
+    #    llm_model_system_only=False), but whose config was later edited to system-only=True.
+    auto_norm_ran = await auto_db.create_automation(
+        user_id=user_id,
+        name="d050-norm-ran",
+        trigger_type="cron",
+        cron_expression="0 10 * * 1-5",
+        timezone="Asia/Shanghai",
+        instruction="Check AAPL.",
+        workspace_id=ws_id,
+        llm_model="gpt-6.2-sol",
+        reasoning_effort="high",
+        metadata={"dalton_managed": True, "llm_model_system_only": True},
+    )
+    # 3. System-only automation with a pending execution (no runs yet).
+    auto_sys_pending = await auto_db.create_automation(
+        user_id=user_id,
+        name="d050-sys-pending",
+        trigger_type="cron",
+        cron_expression="0 11 * * 1-5",
+        timezone="Asia/Shanghai",
+        instruction="Check MSFT.",
+        workspace_id=ws_id,
+        llm_model="gpt-6.2-sol",
+        reasoning_effort="medium",
+        metadata={"dalton_managed": True, "llm_model_system_only": True},
+    )
+    # 4. Normal automation with a pending execution (no runs yet).
+    auto_norm_pending = await auto_db.create_automation(
+        user_id=user_id,
+        name="d050-norm-pending",
+        trigger_type="cron",
+        cron_expression="0 12 * * 1-5",
+        timezone="Asia/Shanghai",
+        instruction="Check GOOG.",
+        workspace_id=ws_id,
+        llm_model="claude-sonnet-5-5",
+        reasoning_effort=None,
+        metadata={"dalton_managed": True},
+    )
+
+    # 5. Execution whose earliest run is linked ONLY via automation_source_execution_id while
+    #    e.conversation_response_id was advanced to a later run with different metadata.
+    auto_src_only = await auto_db.create_automation(
+        user_id=user_id,
+        name="d050-src-only",
+        trigger_type="cron",
+        cron_expression="0 13 * * 1-5",
+        timezone="Asia/Shanghai",
+        instruction="Check META.",
+        workspace_id=ws_id,
+        llm_model="owner-custom-later",
+        reasoning_effort="low",
+        metadata={"dalton_managed": True},
+    )
+    # 6. Execution whose earliest run is linked ONLY via metadata.automation_delivery.id.
+    auto_delivery_only = await auto_db.create_automation(
+        user_id=user_id,
+        name="d050-delivery-only",
+        trigger_type="cron",
+        cron_expression="0 14 * * 1-5",
+        timezone="Asia/Shanghai",
+        instruction="Check AMZN.",
+        workspace_id=ws_id,
+        llm_model="owner-custom-later",
+        reasoning_effort="low",
+        metadata={"dalton_managed": True},
+    )
 
     exec_sys_ran_id = str(uuid.uuid4())
     exec_norm_ran_id = str(uuid.uuid4())
@@ -955,12 +1035,11 @@ async def test_d050_migration_upgrade_backfills_existing_executions_and_downgrad
     run_delivery_earliest_id = str(uuid.uuid4())
     now = datetime.now(UTC)
 
-    # Run on an isolated *_test DB provisioned at d046 (avoids crossing irreversible d082).
-    async with async_isolated_dalton_db(test_db_uri, target_revision="d046", prefix="d050_mig") as (
-        iso_dsn,
-        alembic_cfg,
-    ):
-        async with await psycopg.AsyncConnection.connect(iso_dsn, autocommit=False) as conn:
+    try:
+        # Downgrade to d046 (pre-d050 schema without the 4 snapshot columns).
+        await asyncio.to_thread(command.downgrade, alembic_cfg, "d046")
+
+        async with await psycopg.AsyncConnection.connect(test_db_uri, autocommit=False) as conn:
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     """
@@ -972,56 +1051,6 @@ async def test_d050_migration_upgrade_backfills_existing_executions_and_downgrad
                     """
                 )
                 assert await cur.fetchall() == []
-
-                await cur.execute(
-                    """
-                    INSERT INTO users (user_id, email, name, created_at, updated_at)
-                    VALUES (%s, %s, 'Analyst', NOW(), NOW())
-                    """,
-                    (user_id, f"{user_id}@test.local"),
-                )
-                await cur.execute(
-                    """
-                    INSERT INTO workspaces (workspace_id, user_id, name, status, created_at, updated_at)
-                    VALUES (%s::uuid, %s, 'NVDA', 'running', NOW(), NOW())
-                    """,
-                    (ws_id, user_id),
-                )
-                await cur.execute(
-                    """
-                    INSERT INTO conversation_threads (
-                        conversation_thread_id, workspace_id, current_status, thread_index, title
-                    )
-                    VALUES (%s::uuid, %s::uuid, 'completed', 1, 'd050 migration test')
-                    """,
-                    (thread_id, ws_id),
-                )
-                for a_name, cron_expr, instruction, llm_model, effort, meta in auto_specs:
-                    await cur.execute(
-                        """
-                        INSERT INTO automations (
-                            automation_id, user_id, name, trigger_type, cron_expression,
-                            timezone, instruction, workspace_id, thread_strategy, status,
-                            llm_model, reasoning_effort, metadata
-                        )
-                        VALUES (
-                            %s::uuid, %s, %s, 'cron', %s,
-                            'Asia/Shanghai', %s, %s::uuid, 'new', 'active',
-                            %s, %s, %s
-                        )
-                        """,
-                        (
-                            auto_ids[a_name],
-                            user_id,
-                            a_name,
-                            cron_expr,
-                            instruction,
-                            ws_id,
-                            llm_model,
-                            effort,
-                            Json(meta),
-                        ),
-                    )
 
                 # Insert pre-d050 executions (4 with runs, 2 pending without runs).
                 await cur.execute(
@@ -1203,7 +1232,7 @@ async def test_d050_migration_upgrade_backfills_existing_executions_and_downgrad
         # Upgrade d046 -> d050: adds the 4 columns and backfills existing rows.
         await asyncio.to_thread(command.upgrade, alembic_cfg, "d050")
 
-        async with await psycopg.AsyncConnection.connect(iso_dsn, autocommit=True) as conn:
+        async with await psycopg.AsyncConnection.connect(test_db_uri, autocommit=True) as conn:
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     """
@@ -1260,7 +1289,7 @@ async def test_d050_migration_upgrade_backfills_existing_executions_and_downgrad
 
         # Downgrade d050 -> d046 drops all 4 columns cleanly.
         await asyncio.to_thread(command.downgrade, alembic_cfg, "d046")
-        async with await psycopg.AsyncConnection.connect(iso_dsn, autocommit=True) as conn:
+        async with await psycopg.AsyncConnection.connect(test_db_uri, autocommit=True) as conn:
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     """
@@ -1272,6 +1301,9 @@ async def test_d050_migration_upgrade_backfills_existing_executions_and_downgrad
                     """
                 )
                 assert await cur.fetchall() == []
+    finally:
+        # Always restore Dalton schema to head (d050) for subsequent tests.
+        await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
 
 
 async def test_rolling_upgrade_snapshot_taken_false_lazily_backfills_once_under_row_lock_on_real_db(

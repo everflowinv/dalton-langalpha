@@ -7,21 +7,28 @@ Run against a *_test database (TEST_DB_* or DALTON_TEST_PG_DSN), e.g.
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from decimal import Decimal
+from pathlib import Path
 
-import psycopg
 import pytest
 from alembic import command
+from alembic.config import Config
 from psycopg.rows import dict_row
 
 import src.dalton.budget.service as budget_service
 import src.dalton.budget.team_defaults as team_defaults
-from src.config.encryption import get_encryption_key
-from tests.integration.dalton._isolated_migration_db import async_isolated_dalton_db
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+
+def _alembic_cfg(test_db_uri: str) -> Config:
+    root = Path(__file__).resolve().parents[3]
+    cfg = Config(str(root / "src" / "dalton" / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "src" / "dalton" / "migrations"))
+    sa_url = test_db_uri.replace("postgresql://", "postgresql+psycopg://", 1)
+    cfg.set_main_option("sqlalchemy.url", sa_url.replace("%", "%%"))
+    return cfg
 
 
 async def _stored_row(get_conn, user_id: str) -> dict | None:
@@ -91,67 +98,33 @@ async def test_member_without_daily_cap_follows_team_default_and_downgrade_fills
         assert settings["daily_cap_usd"] == 55.0
         assert settings["configured"] is True
 
-        # Verify d079 -> d078 -> d079 downgrade fills empty caps with the team default in effect
-        # and restores NOT NULL on an isolated DB (avoids crossing irreversible d082).
-        async with async_isolated_dalton_db(
-            test_db_uri, target_revision="d079", prefix="d079_mig"
-        ) as (iso_dsn, iso_cfg):
-            async with await psycopg.AsyncConnection.connect(iso_dsn, autocommit=False) as iso_conn:
-                async with iso_conn.cursor() as cur:
-                    await cur.execute(
-                        """
-                        INSERT INTO deployment_settings (name, value, updated_at)
-                        VALUES (%s, pgp_sym_encrypt(%s, %s), NOW())
-                        ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-                        """,
-                        (
-                            team_defaults.NEW_MEMBER_DAILY_CAP_SETTING_KEY,
-                            "55",
-                            get_encryption_key(),
-                        ),
-                    )
-                    await cur.execute(
-                        """
-                        INSERT INTO dalton_budget_config (user_id, daily_cap_usd, default_task_cap_usd)
-                        VALUES (%s, NULL, 3), (%s, 25, 2)
-                        """,
-                        (inherits, pinned),
-                    )
-                await iso_conn.commit()
-
-            await asyncio.to_thread(command.downgrade, iso_cfg, "d078")
-            async with await psycopg.AsyncConnection.connect(
-                iso_dsn, autocommit=True, row_factory=dict_row
-            ) as iso_conn:
-                async with iso_conn.cursor() as cur:
-                    await cur.execute(
-                        "SELECT user_id, daily_cap_usd FROM dalton_budget_config WHERE user_id = ANY(%s)",
-                        ([inherits, pinned],),
-                    )
-                    caps = {r["user_id"]: Decimal(str(r["daily_cap_usd"])) for r in await cur.fetchall()}
-                    assert caps[inherits] == Decimal("55")
-                    assert caps[pinned] == Decimal("25")
-                    await cur.execute(
-                        """
-                        SELECT is_nullable FROM information_schema.columns
-                        WHERE table_name = 'dalton_budget_config' AND column_name = 'daily_cap_usd'
-                        """
-                    )
-                    assert (await cur.fetchone())["is_nullable"] == "NO"
-
-            await asyncio.to_thread(command.upgrade, iso_cfg, "d079")
-            async with await psycopg.AsyncConnection.connect(
-                iso_dsn, autocommit=True, row_factory=dict_row
-            ) as iso_conn:
-                async with iso_conn.cursor() as cur:
-                    await cur.execute(
-                        """
-                        SELECT is_nullable FROM information_schema.columns
-                        WHERE table_name = 'dalton_budget_config' AND column_name = 'daily_cap_usd'
-                        """
-                    )
-                    assert (await cur.fetchone())["is_nullable"] == "YES"
+        # Downgrade fills empty caps with the team default in effect, then restores NOT NULL.
+        cfg = _alembic_cfg(test_db_uri)
+        command.downgrade(cfg, "d078")
+        row = await _stored_row(get_conn, inherits)
+        assert Decimal(str(row["daily_cap_usd"])) == Decimal("55")
+        assert Decimal(str((await _stored_row(get_conn, pinned))["daily_cap_usd"])) == Decimal("25")
+        async with get_conn() as conn:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT is_nullable FROM information_schema.columns
+                    WHERE table_name = 'dalton_budget_config' AND column_name = 'daily_cap_usd'
+                    """
+                )
+                assert (await cur.fetchone())["is_nullable"] == "NO"
+        command.upgrade(cfg, "head")
+        async with get_conn() as conn:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT is_nullable FROM information_schema.columns
+                    WHERE table_name = 'dalton_budget_config' AND column_name = 'daily_cap_usd'
+                    """
+                )
+                assert (await cur.fetchone())["is_nullable"] == "YES"
     finally:
+        command.upgrade(_alembic_cfg(test_db_uri), "head")
         async with get_conn() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(

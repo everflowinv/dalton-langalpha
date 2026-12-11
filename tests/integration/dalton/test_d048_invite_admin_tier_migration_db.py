@@ -131,61 +131,62 @@ def _alembic_env_for_dsn(dsn: str) -> dict[str, str]:
 
 def test_d048_upgrade_downgrade_reupgrade_real_postgres() -> None:
     """Verify d047 -> d048 -> downgrade d047 -> re-upgrade d048 preserves audit & revokes pending admin invites."""
-    from tests.integration.dalton._isolated_migration_db import isolated_dalton_db
-
     try:
         extract_effective_test_db_name(PG_DSN, source="DALTON_TEST_PG_DSN")
     except ValueError as exc:
         pytest.fail(str(exc))
+    env = _alembic_env_for_dsn(PG_DSN)
 
-    with isolated_dalton_db(PG_DSN, target_revision="d047", prefix="d048_mig") as (iso_dsn, _cfg):
-        env = _alembic_env_for_dsn(iso_dsn)
-        _run_alembic(["upgrade", "d048"], env=env, dalton=True)
+    # Ensure upstream schema + Dalton up to d047 exist, then upgrade to d048.
+    _run_alembic(["upgrade", "head"], env=env, dalton=False)
+    _run_alembic(["upgrade", "d047"], env=env, dalton=True)
+    _run_alembic(["upgrade", "d048"], env=env, dalton=True)
 
-        pending_admin_id = str(uuid.uuid4())
-        redeemed_admin_id = str(uuid.uuid4())
-        pending_internal_id = str(uuid.uuid4())
-        pending_external_id = str(uuid.uuid4())
-        creator_uid = f"d048-test-creator-{uuid.uuid4().hex[:8]}"
+    pending_admin_id = str(uuid.uuid4())
+    redeemed_admin_id = str(uuid.uuid4())
+    pending_internal_id = str(uuid.uuid4())
+    pending_external_id = str(uuid.uuid4())
+    creator_uid = f"d048-test-creator-{uuid.uuid4().hex[:8]}"
 
-        with psycopg.connect(iso_dsn, autocommit=False) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO dalton_invites (invite_id, token_sha256, created_by_user_id, expires_at, tier)
-                    VALUES (%s, %s, %s, NOW() + INTERVAL '7 days', 'admin')
-                    """,
-                    (pending_admin_id, f"sha-pending-admin-{uuid.uuid4().hex}", creator_uid),
+    with psycopg.connect(PG_DSN, autocommit=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO dalton_invites (invite_id, token_sha256, created_by_user_id, expires_at, tier)
+                VALUES (%s, %s, %s, NOW() + INTERVAL '7 days', 'admin')
+                """,
+                (pending_admin_id, f"sha-pending-admin-{uuid.uuid4().hex}", creator_uid),
+            )
+            cur.execute(
+                """
+                INSERT INTO dalton_invites (
+                    invite_id, token_sha256, created_by_user_id, expires_at, used_at, used_by_email, tier
                 )
-                cur.execute(
-                    """
-                    INSERT INTO dalton_invites (
-                        invite_id, token_sha256, created_by_user_id, expires_at, used_at, used_by_email, tier
-                    )
-                    VALUES (%s, %s, %s, NOW() + INTERVAL '7 days', NOW(), 'redeemed-admin@example.com', 'admin')
-                    """,
-                    (redeemed_admin_id, f"sha-redeemed-admin-{uuid.uuid4().hex}", creator_uid),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO dalton_invites (invite_id, token_sha256, created_by_user_id, expires_at, tier)
-                    VALUES (%s, %s, %s, NOW() + INTERVAL '7 days', 'internal')
-                    """,
-                    (pending_internal_id, f"sha-pending-internal-{uuid.uuid4().hex}", creator_uid),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO dalton_invites (invite_id, token_sha256, created_by_user_id, expires_at, tier)
-                    VALUES (%s, %s, %s, NOW() + INTERVAL '7 days', 'external')
-                    """,
-                    (pending_external_id, f"sha-pending-external-{uuid.uuid4().hex}", creator_uid),
-                )
-            conn.commit()
+                VALUES (%s, %s, %s, NOW() + INTERVAL '7 days', NOW(), 'redeemed-admin@example.com', 'admin')
+                """,
+                (redeemed_admin_id, f"sha-redeemed-admin-{uuid.uuid4().hex}", creator_uid),
+            )
+            cur.execute(
+                """
+                INSERT INTO dalton_invites (invite_id, token_sha256, created_by_user_id, expires_at, tier)
+                VALUES (%s, %s, %s, NOW() + INTERVAL '7 days', 'internal')
+                """,
+                (pending_internal_id, f"sha-pending-internal-{uuid.uuid4().hex}", creator_uid),
+            )
+            cur.execute(
+                """
+                INSERT INTO dalton_invites (invite_id, token_sha256, created_by_user_id, expires_at, tier)
+                VALUES (%s, %s, %s, NOW() + INTERVAL '7 days', 'external')
+                """,
+                (pending_external_id, f"sha-pending-external-{uuid.uuid4().hex}", creator_uid),
+            )
+        conn.commit()
 
+    try:
         # Downgrade d048 -> d047
         _run_alembic(["downgrade", "d047"], env=env, dalton=True)
 
-        with psycopg.connect(iso_dsn, autocommit=False) as conn:
+        with psycopg.connect(PG_DSN, autocommit=False) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT tier, used_at, revoked_at FROM dalton_invites WHERE invite_id = %s",
@@ -226,7 +227,7 @@ def test_d048_upgrade_downgrade_reupgrade_real_postgres() -> None:
         _run_alembic(["upgrade", "d048"], env=env, dalton=True)
 
         reupgraded_admin_id = str(uuid.uuid4())
-        with psycopg.connect(iso_dsn, autocommit=False) as conn:
+        with psycopg.connect(PG_DSN, autocommit=False) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -240,4 +241,21 @@ def test_d048_upgrade_downgrade_reupgrade_real_postgres() -> None:
                     (reupgraded_admin_id,),
                 )
                 assert cur.fetchone() == ("admin", None)
+                # Clean up test rows
+                cur.execute(
+                    "DELETE FROM dalton_invites WHERE created_by_user_id = %s",
+                    (creator_uid,),
+                )
             conn.commit()
+    finally:
+        # Leave DB at head and clean up test rows even on failure
+        try:
+            _run_alembic(["upgrade", "head"], env=env, dalton=True)
+        except AssertionError:
+            pass
+        with psycopg.connect(PG_DSN, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM dalton_invites WHERE created_by_user_id = %s",
+                    (creator_uid,),
+                )

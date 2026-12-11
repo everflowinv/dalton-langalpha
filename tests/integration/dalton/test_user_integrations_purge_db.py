@@ -525,38 +525,30 @@ async def _seed_real_turn_checkpoints(
 
 
 def test_d064_migration_upgrade_head_and_downgrade_roundtrip(dalton_schema, test_db_uri: str):
-    from tests.integration.dalton._isolated_migration_db import isolated_dalton_db
-
     cfg = _dalton_alembic_cfg(test_db_uri)
     expected_head = ScriptDirectory.from_config(cfg).get_current_head()
     assert expected_head is not None
+    command.downgrade(cfg, "d063")
+    try:
+        with psycopg.connect(test_db_uri) as conn:
+            row = conn.execute("SELECT to_regclass('public.dalton_user_integrations')").fetchone()
+            assert row is not None and row[0] is None
+    finally:
+        command.upgrade(cfg, "head")
     with psycopg.connect(test_db_uri) as conn:
         ver = conn.execute("SELECT version_num FROM alembic_version_dalton").fetchone()
         assert ver is not None and ver[0] == expected_head
-
-    with isolated_dalton_db(test_db_uri, target_revision="d064", prefix="d064_mig") as (
-        iso_dsn,
-        iso_cfg,
-    ):
-        command.downgrade(iso_cfg, "d063")
-        with psycopg.connect(iso_dsn) as conn:
-            row = conn.execute("SELECT to_regclass('public.dalton_user_integrations')").fetchone()
-            assert row is not None and row[0] is None
-        command.upgrade(iso_cfg, "d064")
-        with psycopg.connect(iso_dsn) as conn:
-            ver = conn.execute("SELECT version_num FROM alembic_version_dalton").fetchone()
-            assert ver is not None and ver[0] == "d064"
-            for tbl in (
-                "dalton_user_integrations",
-                "dalton_user_integration_oauth_states",
-                "dalton_user_integration_pending_confirmations",
-                "dalton_integration_action_approvals",
-                "dalton_thread_integration_touches",
-                "dalton_integration_purge_ledger",
-                "dalton_integration_webhook_events",
-            ):
-                r = conn.execute("SELECT to_regclass(%s)", (f"public.{tbl}",)).fetchone()
-                assert r is not None and r[0] is not None
+        for tbl in (
+            "dalton_user_integrations",
+            "dalton_user_integration_oauth_states",
+            "dalton_user_integration_pending_confirmations",
+            "dalton_integration_action_approvals",
+            "dalton_thread_integration_touches",
+            "dalton_integration_purge_ledger",
+            "dalton_integration_webhook_events",
+        ):
+            r = conn.execute("SELECT to_regclass(%s)", (f"public.{tbl}",)).fetchone()
+            assert r is not None and r[0] is not None
 
 
 # ---------------------------------------------------------------------------

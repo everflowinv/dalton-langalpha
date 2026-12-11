@@ -24,6 +24,7 @@ from tests.integration.dalton.test_channel_gateway_db import (
     _get_test_dsn,
 )
 from tests.integration.dalton.weixin_live_backend_harness import (
+    DEFAULT_SYNTHETIC_ENCRYPTION_KEY,
     WeixinLiveBackendHarness,
 )
 
@@ -73,7 +74,12 @@ async def test_weixin_real_http_backend_gateway_and_postgres_full_stack() -> Non
     ctrl_bot = f"{ctrl_prefix}_bot@im.wechat"
     ctrl_user = f"{ctrl_prefix}_user@im.wechat"
     ctrl_msg_id = f"{ctrl_bot}:ctrl_msg_1"
+    ctrl_sess_key = f"{ctrl_prefix}_sess"
     ctrl_req_key = str(uuid4())
+    enc_key = (
+        os.environ.get("BYOK_ENCRYPTION_KEY", "").strip()
+        or DEFAULT_SYNTHETIC_ENCRYPTION_KEY
+    )
 
     ctrl_pool = AsyncConnectionPool(
         conninfo=dsn,
@@ -90,9 +96,19 @@ async def test_weixin_real_http_backend_gateway_and_postgres_full_stack() -> Non
     await ctrl_pool.wait()
 
     try:
-        # Pre-save an unowned/unlinked control row to verify harness start/run/stop preserves unrelated rows
+        # Pre-save unowned/unlinked control rows to verify harness start/run/stop preserves unrelated rows
         async with ctrl_pool.connection() as conn:
             async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_channel_weixin_context_tokens (
+                        ilink_bot_id, bot_generation, platform_user_id,
+                        encrypted_context_token, seq, updated_at
+                    )
+                    VALUES (%s, 1, %s, pgp_sym_encrypt('ctrl-token', %s), 9, NOW())
+                    """,
+                    (ctrl_bot, ctrl_user, enc_key),
+                )
                 await cur.execute(
                     """
                     INSERT INTO dalton_channel_inbound_events (
@@ -147,24 +163,24 @@ async def test_weixin_real_http_backend_gateway_and_postgres_full_stack() -> Non
             await harness.stop()
 
         # Verify zero synthetic rows for this test remain in Postgres after harness.stop(),
-        # while the pre-saved control row from ctrl_prefix still exists.
+        # while the pre-saved control rows from ctrl_prefix still exist.
         like_pat = f"%{prefix}%"
         async with ctrl_pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
-                    SELECT COUNT(*) AS cnt FROM dalton_channel_weixin_accounts
-                    WHERE user_id = ANY(%s)
+                    SELECT COUNT(*) AS cnt FROM dalton_channel_weixin_state
+                    WHERE owner_user_id = ANY(%s)
+                       OR login_owner_user_id = ANY(%s)
                        OR ilink_bot_id LIKE %s
-                       OR ilink_user_id LIKE %s
                     """,
-                    (user_ids, like_pat, like_pat),
+                    (user_ids, user_ids, like_pat),
                 )
                 assert (await cur.fetchone())["cnt"] == 0
 
                 await cur.execute(
                     """
-                    SELECT COUNT(*) AS cnt FROM dalton_channel_weixin_account_tokens
+                    SELECT COUNT(*) AS cnt FROM dalton_channel_weixin_context_tokens
                     WHERE ilink_bot_id LIKE %s OR platform_user_id LIKE %s
                     """,
                     (like_pat, like_pat),
@@ -177,12 +193,35 @@ async def test_weixin_real_http_backend_gateway_and_postgres_full_stack() -> Non
                 )
                 assert (await cur.fetchone())["cnt"] == 0
 
-                # Pre-saved control row from ctrl_prefix must still exist
+                # Pre-saved control rows from ctrl_prefix must still exist
+                await cur.execute(
+                    "SELECT COUNT(*) AS cnt FROM dalton_channel_weixin_context_tokens WHERE ilink_bot_id = %s",
+                    (ctrl_bot,),
+                )
+                assert (await cur.fetchone())["cnt"] == 1
+
                 await cur.execute(
                     "SELECT COUNT(*) AS cnt FROM dalton_channel_inbound_events WHERE message_id = %s",
                     (ctrl_msg_id,),
                 )
                 assert (await cur.fetchone())["cnt"] == 1
+
+                # Seed an unowned control row in dalton_channel_weixin_state and verify scoped cleanup preserves it
+                await cur.execute(
+                    """
+                    INSERT INTO dalton_channel_weixin_state (
+                        singleton_id, ilink_bot_id, owner_user_id, encrypted_bot_token,
+                        base_url, get_updates_buf, status, bot_generation,
+                        login_session_key, login_owner_user_id, login_version, updated_at
+                    )
+                    VALUES (
+                        1, NULL, NULL, NULL,
+                        'https://ilinkai.weixin.qq.com', '', 'unconfigured', 1,
+                        %s, NULL, 1, NOW()
+                    )
+                    """,
+                    (ctrl_sess_key,),
+                )
 
         await _cleanup_test_rows(
             ctrl_pool,
@@ -195,8 +234,8 @@ async def test_weixin_real_http_backend_gateway_and_postgres_full_stack() -> Non
         async with ctrl_pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "SELECT COUNT(*) AS cnt FROM dalton_channel_inbound_events WHERE message_id = %s",
-                    (ctrl_msg_id,),
+                    "SELECT COUNT(*) AS cnt FROM dalton_channel_weixin_state WHERE login_session_key = %s AND owner_user_id IS NULL",
+                    (ctrl_sess_key,),
                 )
                 assert (await cur.fetchone())["cnt"] == 1
     finally:
@@ -207,6 +246,7 @@ async def test_weixin_real_http_backend_gateway_and_postgres_full_stack() -> Non
                 user_ids=[],
                 workspace_ids=[],
                 thread_ids=[],
+                session_keys=[ctrl_sess_key],
             )
         finally:
             await ctrl_pool.close()

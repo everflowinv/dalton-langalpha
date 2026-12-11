@@ -801,26 +801,24 @@ async def test_concurrent_weixin_failure_notice_retry_and_unbind_zero_deadlock(
 
 def test_real_pg_alembic_d061_d062_round_trip(migrated_dsn: str) -> None:
     """Real PG Alembic round-trip: downgrade d062 -> d061 and re-upgrade d061 -> d062."""
-    from tests.integration.dalton._isolated_migration_db import isolated_dalton_db
+    d_cfg = AlembicConfig(str(REPO_ROOT / "src" / "dalton" / "alembic.ini"))
+    d_cfg.set_main_option("script_location", str(REPO_ROOT / "src" / "dalton" / "migrations"))
+    d_cfg.set_main_option("sqlalchemy.url", _to_sa_url(migrated_dsn))
 
-    with isolated_dalton_db(migrated_dsn, target_revision="d062", prefix="d062_mig") as (
-        iso_dsn,
-        d_cfg,
-    ):
-        alembic_command.downgrade(d_cfg, "d061")
-        with psycopg.connect(iso_dsn, autocommit=True) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT to_regclass('public.dalton_failure_notices')")
-                assert cur.fetchone()[0] is None
-                cur.execute("SELECT to_regclass('public.dalton_failure_notice_targets')")
-                assert cur.fetchone()[0] is None
+    alembic_command.downgrade(d_cfg, "d061")
+    with psycopg.connect(migrated_dsn, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.dalton_failure_notices')")
+            assert cur.fetchone()[0] is None
+            cur.execute("SELECT to_regclass('public.dalton_failure_notice_targets')")
+            assert cur.fetchone()[0] is None
 
-        alembic_command.upgrade(d_cfg, "d062")
-        with psycopg.connect(iso_dsn, autocommit=True) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT to_regclass('public.dalton_failure_notices')")
-                assert cur.fetchone()[0] == "dalton_failure_notices"
-                cur.execute("SELECT to_regclass('public.dalton_failure_notice_streaks')")
-                assert cur.fetchone()[0] == "dalton_failure_notice_streaks"
-                cur.execute("SELECT to_regclass('public.dalton_failure_notice_targets')")
-                assert cur.fetchone()[0] == "dalton_failure_notice_targets"
+    alembic_command.upgrade(d_cfg, "head")
+    with psycopg.connect(migrated_dsn, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.dalton_failure_notices')")
+            assert cur.fetchone()[0] == "dalton_failure_notices"
+            cur.execute("SELECT to_regclass('public.dalton_failure_notice_streaks')")
+            assert cur.fetchone()[0] == "dalton_failure_notice_streaks"
+            cur.execute("SELECT to_regclass('public.dalton_failure_notice_targets')")
+            assert cur.fetchone()[0] == "dalton_failure_notice_targets"
