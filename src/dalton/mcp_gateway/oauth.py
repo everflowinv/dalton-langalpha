@@ -131,6 +131,9 @@ DCR_GLOBAL_RATE_LIMIT_PER_HOUR = 100
 DCR_RATE_LIMIT_WINDOW_SECONDS = 3600
 
 _LEEWAY_SECONDS = 30
+# Extra 300s covers access tokens minted by an in-flight refresh rotation waiting on
+# the grant lock after the revocation key is written and before the lock is released.
+AUTHZ_REVOKED_TTL_SECONDS = ACCESS_TOKEN_TTL_SECONDS + _LEEWAY_SECONDS + 300
 _NO_STORE_HEADERS: dict[str, str] = {
     "Cache-Control": "no-store",
     "Pragma": "no-cache",
@@ -782,6 +785,10 @@ def _grant_revoked_cache_key(grant_id: str) -> str:
     return f"dalton:mcp:grant_revoked:{grant_id}"
 
 
+def _authz_revoked_cache_key(authorization_id: str) -> str:
+    return f"dalton:mcp:authz_revoked:{authorization_id}"
+
+
 def _authreq_cache_key(req_id: str) -> str:
     return f"dalton:mcp:authreq:{req_id}"
 
@@ -1333,6 +1340,119 @@ async def revoke_mcp_grant(
     return True
 
 
+async def _db_revoke_authorization_refresh_tokens(
+    grant_id: str,
+    authorization_id: str,
+) -> bool:
+    """Lock the parent grant row then revoke all refresh tokens for ``(grant_id, authorization_id)``."""
+    async with get_db_connection() as conn:
+        async with conn.transaction():
+            async with conn.cursor(row_factory=dict_row) as cur:
+                # Lock order matches rotation and grant revocation: grant row first, then refresh tokens.
+                await cur.execute(
+                    "SELECT id FROM dalton_mcp_oauth_grants WHERE id = %s FOR UPDATE",
+                    (grant_id,),
+                )
+                grant_row = await cur.fetchone()
+                if grant_row is None:
+                    return False
+                await cur.execute(
+                    """
+                    UPDATE dalton_mcp_oauth_refresh_tokens
+                    SET revoked_at = COALESCE(revoked_at, NOW())
+                    WHERE grant_id = %s AND authorization_id = %s
+                    """,
+                    (grant_id, authorization_id),
+                )
+    return True
+
+
+async def revoke_mcp_authorization(
+    grant_id: str,
+    authorization_id: str,
+    *,
+    reason: str = "auth_code_reuse",
+) -> bool:
+    """Revoke tokens minted by one authorization flow (``authorization_id``) without revoking sibling sessions.
+
+    Writes the Redis revocation marker ``dalton:mcp:authz_revoked:{aid}`` first
+    (TTL = ``AUTHZ_REVOKED_TTL_SECONDS``), then locks the grant row
+    and revokes all refresh tokens tagged with ``authorization_id``, then writes the
+    marker again so it outlives any access token a concurrent rotation signed. Falls back
+    to ``revoke_mcp_grant`` on any Redis/DB failure or malformed ``authorization_id``.
+    """
+    try:
+        parsed_grant_id = str(UUID(str(grant_id)))
+    except (ValueError, TypeError):
+        return False
+
+    try:
+        parsed_authz_id = str(UUID(str(authorization_id)))
+    except (ValueError, TypeError):
+        logger.warning(
+            "Invalid authorization_id on MCP authz revoke for grant_id=%s; falling back to grant revoke",
+            parsed_grant_id,
+        )
+        return await revoke_mcp_grant(parsed_grant_id, reason=reason)
+
+    try:
+        client = _require_redis_client()
+        await client.setex(
+            _authz_revoked_cache_key(parsed_authz_id),
+            AUTHZ_REVOKED_TTL_SECONDS,
+            "1",
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to write MCP authz revocation key for grant_id=%s authorization_id=%s (%s); "
+            "falling back to full grant revoke",
+            parsed_grant_id,
+            parsed_authz_id,
+            type(exc).__name__,
+        )
+        return await revoke_mcp_grant(parsed_grant_id, reason=reason)
+
+    try:
+        revoked = await _db_revoke_authorization_refresh_tokens(
+            parsed_grant_id, parsed_authz_id
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to revoke MCP refresh tokens for grant_id=%s authorization_id=%s (%s); "
+            "falling back to full grant revoke",
+            parsed_grant_id,
+            parsed_authz_id,
+            type(exc).__name__,
+        )
+        return await revoke_mcp_grant(parsed_grant_id, reason=reason)
+
+    # A rotation that held the grant lock signed its access token before this commit,
+    # so writing the key again now covers that token's whole lifetime.
+    try:
+        await client.setex(
+            _authz_revoked_cache_key(parsed_authz_id),
+            AUTHZ_REVOKED_TTL_SECONDS,
+            "1",
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to refresh MCP authz revocation key for grant_id=%s authorization_id=%s (%s); "
+            "falling back to full grant revoke",
+            parsed_grant_id,
+            parsed_authz_id,
+            type(exc).__name__,
+        )
+        return await revoke_mcp_grant(parsed_grant_id, reason=reason)
+
+    logger.info(
+        "Revoked MCP OAuth authorization grant_id=%s authorization_id=%s reason=%s",
+        parsed_grant_id,
+        parsed_authz_id,
+        reason,
+    )
+    return revoked
+
+
 async def _db_create_refresh_token(
     *,
     grant_id: str,
@@ -1341,6 +1461,7 @@ async def _db_create_refresh_token(
     scopes: list[str],
     resource: str,
     expected_grant_version: int | None = None,
+    authorization_id: str | None = None,
 ) -> tuple[str, str]:
     """Mint and persist a new opaque refresh token serialized against grant updates via ``SELECT FOR UPDATE``.
 
@@ -1381,9 +1502,9 @@ async def _db_create_refresh_token(
                     """
                     INSERT INTO dalton_mcp_oauth_refresh_tokens (
                         id, grant_id, user_id, client_id, token_hash,
-                        scopes, resource, expires_at
+                        scopes, resource, expires_at, authorization_id
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         rt_id,
@@ -1394,6 +1515,7 @@ async def _db_create_refresh_token(
                         scopes,
                         resource,
                         expires_at,
+                        authorization_id or None,
                     ),
                 )
                 await cur.execute(
@@ -1412,7 +1534,7 @@ async def _db_rotate_refresh_token(
     raw_token: str,
     client_id: str,
     expected_resource: str,
-    pre_commit_check: Callable[[str, str, list[str], str, Any], Awaitable[str]],
+    pre_commit_check: Callable[[str, str, list[str], str, Any, str | None], Awaitable[str]],
 ) -> tuple[str, dict[str, Any]]:
     """Atomically validate & rotate a refresh token inside an explicit PostgreSQL transaction.
 
@@ -1420,8 +1542,8 @@ async def _db_rotate_refresh_token(
     ``autocommit=True``) so the grant row lock, then ``SELECT ... FOR UPDATE OF rt``, hold across
     the entire read-check-rotate cycle and concurrent redemptions serialize cleanly.
 
-    ``pre_commit_check(user_id, grant_id, scopes, resource, conn)`` runs BEFORE consuming
-    the old refresh token or committing, using the SAME transaction connection ``conn``
+    ``pre_commit_check(user_id, grant_id, scopes, resource, conn, authorization_id)`` runs BEFORE
+    consuming the old refresh token or committing, using the SAME transaction connection ``conn``
     for live member status checks. If it raises (e.g. 503 ``GrantCheckUnavailableError``
     or signing error), ``conn.transaction()`` rolls back automatically so the old refresh
     token stays unused and a client retry is NOT treated as replay.
@@ -1453,7 +1575,7 @@ async def _db_rotate_refresh_token(
                     """
                     SELECT rt.id, rt.grant_id, rt.user_id, rt.client_id, rt.scopes,
                            rt.resource, rt.expires_at, rt.used_at, rt.replaced_by_id,
-                           rt.revoked_at,
+                           rt.revoked_at, rt.authorization_id,
                            g.revoked_at AS grant_revoked_at,
                            g.scopes AS grant_scopes,
                            g.version AS grant_version
@@ -1515,6 +1637,8 @@ async def _db_rotate_refresh_token(
 
                     resource = str(row["resource"])
                     user_id = str(row["user_id"])
+                    raw_aid = row.get("authorization_id")
+                    authorization_id = str(raw_aid) if raw_aid is not None else None
 
                     # Run removal ledger + member check (on the SAME transaction conn)
                     # + access token minting BEFORE mutating/consuming the old refresh token.
@@ -1534,7 +1658,7 @@ async def _db_rotate_refresh_token(
                         if ledger_revoked:
                             raise PermissionError("member_removed")
                         access_token = await pre_commit_check(
-                            user_id, grant_id, rt_scopes, resource, conn
+                            user_id, grant_id, rt_scopes, resource, conn, authorization_id
                         )
                     except PermissionError:
                         # Member confirmed removed -> revoke grant cleanly in same transaction.
@@ -1572,9 +1696,9 @@ async def _db_rotate_refresh_token(
                             """
                             INSERT INTO dalton_mcp_oauth_refresh_tokens (
                                 id, grant_id, user_id, client_id, token_hash,
-                                scopes, resource, expires_at
+                                scopes, resource, expires_at, authorization_id
                             )
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                             """,
                             (
                                 new_rt_id,
@@ -1585,6 +1709,7 @@ async def _db_rotate_refresh_token(
                                 rt_scopes,
                                 resource,
                                 new_expires,
+                                authorization_id,
                             ),
                         )
                         await cur.execute(
@@ -1662,6 +1787,7 @@ def mint_access_token(
     scopes: list[str],
     resource: str | None = None,
     issuer: str | None = None,
+    authorization_id: str | None = None,
 ) -> str:
     """Mint a signed RS256 OAuth 2.1 access token (`typ=at+jwt`, TTL 3600s)."""
     private_key, kid, _ = load_signing_key()
@@ -1671,7 +1797,7 @@ def mint_access_token(
         raise RuntimeError("HTTPS DALTON_PUBLIC_URL must be configured to mint MCP access tokens")
     now = int(time.time())
     resource_scopes = [s for s in scopes if s in _RESOURCE_SCOPE_SET]
-    payload = {
+    payload: dict[str, Any] = {
         "iss": iss,
         "aud": aud,
         "sub": user_id,
@@ -1682,6 +1808,8 @@ def mint_access_token(
         "iat": now,
         "exp": now + ACCESS_TOKEN_TTL_SECONDS,
     }
+    if authorization_id:
+        payload["aid"] = str(authorization_id)
     return jwt.encode(
         payload,
         private_key,
@@ -1879,6 +2007,25 @@ async def verify_mcp_grant_active(
     return True, None, eff_scopes
 
 
+async def _is_authorization_revoked(authorization_id: str) -> bool:
+    """Return True if Redis holds an authorization-level revocation marker for ``authorization_id``.
+
+    Treats Redis unavailability / read errors as not revoked (with a warning log),
+    matching the fail-through behavior of grant tombstone reads.
+    """
+    try:
+        client = _require_redis_client()
+        revoked = await client.get(_authz_revoked_cache_key(authorization_id))
+        return revoked is not None
+    except Exception as exc:
+        logger.warning(
+            "MCP authz revocation check failed for authorization_id=%s (%s); treating as not revoked",
+            authorization_id,
+            type(exc).__name__,
+        )
+        return False
+
+
 async def verify_mcp_access_token(token: str) -> OAuthPrincipal:
     """Verify an access token exclusively for ``/mcp`` using local gateway keys and grant checks.
 
@@ -1947,6 +2094,13 @@ async def verify_mcp_access_token(token: str) -> OAuthPrincipal:
     if not isinstance(sid, str) or not sid:
         raise _unauth("Token missing sid claim")
     client_id_str = client_id if isinstance(client_id, str) and client_id else None
+
+    raw_aid = claims.get("aid")
+    if raw_aid is not None:
+        if not isinstance(raw_aid, str) or not raw_aid:
+            raise _unauth("Invalid token")
+        if await _is_authorization_revoked(raw_aid):
+            raise _unauth("authorization_revoked")
 
     raw_scope = claims.get("scope")
     token_scopes = tuple(raw_scope.split()) if isinstance(raw_scope, str) else ()
@@ -2671,10 +2825,12 @@ def build_oauth_router() -> APIRouter:
                 ) from exc
 
         code = f"dl_ac_{secrets.token_urlsafe(32)}"
+        authorization_id = str(uuid4())
         code_record = {
             "user_id": user_id,
             "grant_id": grant_id,
             "grant_version": grant_version,
+            "authorization_id": authorization_id,
             "client_id": str(auth_req["client_id"]),
             "redirect_uri": redirect_uri,
             "code_challenge": str(auth_req["code_challenge"]),
@@ -2757,7 +2913,7 @@ def build_oauth_router() -> APIRouter:
                 )
 
             async def _replay_response(marker: dict[str, Any] | None) -> JSONResponse:
-                # RFC 6749 §4.1.2: revoke the grant only after the replay binding verifies.
+                # RFC 6749 §4.1.2: revoke only after the replay binding verifies.
                 if isinstance(marker, dict) and _replay_marker_matches_request(
                     marker,
                     client_id=client_id,
@@ -2766,11 +2922,19 @@ def build_oauth_router() -> APIRouter:
                 ):
                     replayed_grant_id = marker.get("grant_id")
                     if isinstance(replayed_grant_id, str) and replayed_grant_id:
+                        replayed_authz_id = marker.get("authorization_id")
                         try:
-                            await revoke_mcp_grant(replayed_grant_id, reason="auth_code_reuse")
+                            if isinstance(replayed_authz_id, str) and replayed_authz_id:
+                                await revoke_mcp_authorization(
+                                    replayed_grant_id, replayed_authz_id
+                                )
+                            else:
+                                await revoke_mcp_grant(
+                                    replayed_grant_id, reason="auth_code_reuse"
+                                )
                         except Exception:
                             logger.warning(
-                                "Failed to revoke grant on auth code replay grant_id=%s",
+                                "Failed to revoke on auth code replay grant_id=%s",
                                 replayed_grant_id,
                             )
                 return _oauth_error_response(
@@ -2835,7 +2999,10 @@ def build_oauth_router() -> APIRouter:
             if not member_ok:
                 return _oauth_error_response("invalid_grant", "Account is no longer active")
 
-            # Mint access token before consuming code so signing errors do not eat the code.
+            raw_aid = code_record.get("authorization_id")
+            authorization_id = raw_aid if isinstance(raw_aid, str) and raw_aid else None
+
+            # Mint access token before DB write / code consume so signing errors do not eat the code.
             access_token = mint_access_token(
                 user_id=user_id,
                 client_id=client_id,
@@ -2843,10 +3010,45 @@ def build_oauth_router() -> APIRouter:
                 scopes=scopes,
                 resource=expected_resource,
                 issuer=base,
+                authorization_id=authorization_id,
             )
 
+            async def _grant_changed_response() -> JSONResponse:
+                # A concurrent exchange may already have consumed this code: treat it as a replay.
+                used_marker = await _redis_get_json(_code_used_cache_key(code))
+                if used_marker is not None:
+                    return await _replay_response(used_marker)
+                return _oauth_error_response(
+                    "invalid_grant",
+                    "Grant permissions changed before token issuance",
+                )
+
+            # Persist refresh token (or touch grant) BEFORE consuming the code and writing the
+            # replay marker so any replay seeing the marker is guaranteed to find and revoke it.
+            raw_rt: str | None = None
+            if "offline_access" in scopes:
+                try:
+                    _, raw_rt = await _db_create_refresh_token(
+                        grant_id=grant_id,
+                        user_id=user_id,
+                        client_id=client_id,
+                        scopes=scopes,
+                        resource=expected_resource,
+                        expected_grant_version=expected_grant_version,
+                        authorization_id=authorization_id,
+                    )
+                except GrantVersionMismatchError:
+                    return await _grant_changed_response()
+            else:
+                touched = await _db_touch_grant_last_used(
+                    grant_id,
+                    expected_version=expected_grant_version,
+                )
+                if not touched:
+                    return await _grant_changed_response()
+
             # Atomically consume authorization code AND set bound replay marker (tri-state, no non-atomic fallback).
-            marker_payload = {
+            marker_payload: dict[str, Any] = {
                 "grant_id": grant_id,
                 "client_id": str(code_record["client_id"]),
                 "redirect_uri": str(code_record["redirect_uri"]),
@@ -2854,6 +3056,8 @@ def build_oauth_router() -> APIRouter:
                 "code_challenge_method": "S256",
                 "used_at": int(time.time()),
             }
+            if authorization_id is not None:
+                marker_payload["authorization_id"] = authorization_id
             try:
                 consume_status, consume_payload = await _redis_consume_code_and_mark_used(
                     _code_cache_key(code),
@@ -2872,6 +3076,7 @@ def build_oauth_router() -> APIRouter:
                 return await _replay_response(consume_payload)
             if consume_status != "consumed":
                 # Code expired between peek and consume -> reject cleanly WITHOUT revoking grant.
+                # Any refresh token created above was never returned to any caller and expires naturally.
                 return _oauth_error_response(
                     "invalid_grant",
                     "Authorization code is invalid or expired",
@@ -2883,32 +3088,8 @@ def build_oauth_router() -> APIRouter:
                 "expires_in": ACCESS_TOKEN_TTL_SECONDS,
                 "scope": " ".join(scopes),
             }
-            if "offline_access" in scopes:
-                try:
-                    _, raw_rt = await _db_create_refresh_token(
-                        grant_id=grant_id,
-                        user_id=user_id,
-                        client_id=client_id,
-                        scopes=scopes,
-                        resource=expected_resource,
-                        expected_grant_version=expected_grant_version,
-                    )
-                except GrantVersionMismatchError:
-                    return _oauth_error_response(
-                        "invalid_grant",
-                        "Grant permissions changed before token issuance",
-                    )
+            if raw_rt is not None:
                 response_body["refresh_token"] = raw_rt
-            else:
-                touched = await _db_touch_grant_last_used(
-                    grant_id,
-                    expected_version=expected_grant_version,
-                )
-                if not touched:
-                    return _oauth_error_response(
-                        "invalid_grant",
-                        "Grant permissions changed before token issuance",
-                    )
 
             return JSONResponse(content=response_body, headers=_NO_STORE_HEADERS)
 
@@ -2923,6 +3104,7 @@ def build_oauth_router() -> APIRouter:
                 rt_scopes: list[str],
                 rt_resource: str,
                 txn_conn: Any,
+                aid: str | None,
             ) -> str:
                 member_ok, _ = await _check_member_active(uid, conn=txn_conn)
                 if not member_ok:
@@ -2934,6 +3116,7 @@ def build_oauth_router() -> APIRouter:
                     scopes=rt_scopes,
                     resource=rt_resource,
                     issuer=base,
+                    authorization_id=aid,
                 )
 
             try:
@@ -3164,6 +3347,7 @@ __all__ = [
     "AUTH_CODE_TTL_SECONDS",
     "AUTH_CODE_USED_MARKER_TTL_SECONDS",
     "AUTH_REQUEST_TTL_SECONDS",
+    "AUTHZ_REVOKED_TTL_SECONDS",
     "CIMD_FETCH_TIMEOUT_SECONDS",
     "CIMD_MAX_CONCURRENCY",
     "CIMD_MAX_RESPONSE_BYTES",
@@ -3193,6 +3377,7 @@ __all__ = [
     "load_signing_key",
     "mint_access_token",
     "redirect_uri_matches_registered",
+    "revoke_mcp_authorization",
     "revoke_mcp_grant",
     "validate_cimd_url_syntax",
     "validate_mcp_public_base_url",

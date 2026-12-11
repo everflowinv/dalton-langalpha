@@ -54,8 +54,13 @@ _REAL_CHECK_MEMBER_STATUS_LIVE = mcp_oauth.check_team_member_status_live
 _REAL_DB_GET_GRANT = mcp_oauth._db_get_grant
 _REAL_DB_UPSERT_ACTIVE_GRANT = mcp_oauth._db_upsert_active_grant
 _REAL_REVOKE_MCP_GRANT = mcp_oauth.revoke_mcp_grant
+_REAL_DB_REVOKE_AUTHORIZATION_REFRESH_TOKENS = (
+    mcp_oauth._db_revoke_authorization_refresh_tokens
+)
 _REAL_DB_CREATE_REFRESH_TOKEN = mcp_oauth._db_create_refresh_token
 _REAL_DB_ROTATE_REFRESH_TOKEN = mcp_oauth._db_rotate_refresh_token
+_REAL_GET_DB_CONNECTION = mcp_oauth.get_db_connection
+_REAL_REDIS_GET_JSON = mcp_oauth._redis_get_json
 _REAL_FETCH_CIMD_METADATA = mcp_oauth.fetch_cimd_metadata
 _REAL_EXTRACT_CLIENT_IP = mcp_oauth.extract_client_ip
 _REAL_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
@@ -345,6 +350,23 @@ class _InMemoryOAuthDB:
         )
         return True
 
+    async def revoke_authorization_refresh_tokens(
+        self,
+        grant_id: str,
+        authorization_id: str,
+    ) -> bool:
+        row = self.grants.get(str(grant_id))
+        if row is None:
+            return False
+        now = datetime.now(timezone.utc)
+        for rt in self.refresh_tokens.values():
+            if (
+                rt["grant_id"] == str(grant_id)
+                and rt.get("authorization_id") == str(authorization_id)
+            ):
+                rt["revoked_at"] = rt["revoked_at"] or now
+        return True
+
     async def create_refresh_token(
         self,
         *,
@@ -354,6 +376,7 @@ class _InMemoryOAuthDB:
         scopes: list[str],
         resource: str,
         expected_grant_version: int | None = None,
+        authorization_id: str | None = None,
     ) -> tuple[str, str]:
         grant = self.grants.get(str(grant_id))
         if grant is None or grant["revoked_at"] is not None:
@@ -379,6 +402,7 @@ class _InMemoryOAuthDB:
             "replaced_by_id": None,
             "revoked_at": None,
             "created_at": now,
+            "authorization_id": authorization_id or None,
         }
         grant["last_used_at"] = now
         return rt_id, raw_token
@@ -416,10 +440,17 @@ class _InMemoryOAuthDB:
         if not set(row["scopes"]).issubset(set(grant["scopes"])):
             return "invalid", {}
 
+        authorization_id = row.get("authorization_id")
+
         # Run pre_commit_check BEFORE marking old refresh token used (Item 5).
         try:
             access_token = await pre_commit_check(
-                row["user_id"], grant_id, list(row["scopes"]), row["resource"], None
+                row["user_id"],
+                grant_id,
+                list(row["scopes"]),
+                row["resource"],
+                None,
+                authorization_id,
             )
         except PermissionError:
             await self.revoke_grant(grant_id, reason="member_removed")
@@ -431,6 +462,7 @@ class _InMemoryOAuthDB:
             client_id=client_id,
             scopes=row["scopes"],
             resource=row["resource"],
+            authorization_id=authorization_id,
         )
         row["used_at"] = now
         row["replaced_by_id"] = new_rt_id
@@ -484,6 +516,14 @@ def _wire_gateway_test_env(
     monkeypatch.setattr(mcp_oauth, "_db_list_active_grants_for_user", create_autospec(mcp_oauth._db_list_active_grants_for_user, side_effect=db.list_active_grants_for_user))
     monkeypatch.setattr(mcp_oauth, "_db_touch_grant_last_used", create_autospec(mcp_oauth._db_touch_grant_last_used, side_effect=db.touch_grant_last_used))
     monkeypatch.setattr(mcp_oauth, "revoke_mcp_grant", create_autospec(mcp_oauth.revoke_mcp_grant, side_effect=db.revoke_grant))
+    monkeypatch.setattr(
+        mcp_oauth,
+        "_db_revoke_authorization_refresh_tokens",
+        create_autospec(
+            mcp_oauth._db_revoke_authorization_refresh_tokens,
+            side_effect=db.revoke_authorization_refresh_tokens,
+        ),
+    )
     monkeypatch.setattr(mcp_oauth, "_db_create_refresh_token", create_autospec(mcp_oauth._db_create_refresh_token, side_effect=db.create_refresh_token))
     monkeypatch.setattr(mcp_oauth, "_db_rotate_refresh_token", create_autospec(mcp_oauth._db_rotate_refresh_token, side_effect=db.rotate_refresh_token))
     monkeypatch.setattr(mcp_oauth, "_db_find_refresh_token_owner", create_autospec(mcp_oauth._db_find_refresh_token_owner, side_effect=db.find_refresh_token_owner))
@@ -1258,11 +1298,11 @@ class TestRefreshOrderCodeReplayTombstoneAndRevoke:
         logs = "\n".join(r.getMessage() for r in caplog.records)
         assert rt1 not in logs and rt2 not in logs and at2 not in logs
 
-    def test_auth_code_not_consumed_on_wrong_pkce_and_replay_revokes_grant(
+    def test_auth_code_not_consumed_on_wrong_pkce_and_replay_revokes_authorization(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        client, db, _, _, _ = _wire_gateway_test_env(monkeypatch)
+        client, db, store, _, _ = _wire_gateway_test_env(monkeypatch)
         reg = _register_dcr_client(client)
         verifier = secrets.token_urlsafe(48)
         challenge = mcp_oauth.compute_pkce_s256_challenge(verifier)
@@ -1310,7 +1350,10 @@ class TestRefreshOrderCodeReplayTombstoneAndRevoke:
         )
         assert good_exch.status_code == 200
         at = good_exch.json()["access_token"]
-        grant_id = jwt.decode(at, options={"verify_signature": False})["sid"]
+        rt = good_exch.json().get("refresh_token")
+        claims = jwt.decode(at, options={"verify_signature": False})
+        grant_id = claims["sid"]
+        aid = claims["aid"]
         assert (
             _mcp_post(
                 client,
@@ -1320,7 +1363,7 @@ class TestRefreshOrderCodeReplayTombstoneAndRevoke:
             == 200
         )
 
-        # 3) Replaying the already-redeemed code hits replay marker -> revokes entire grant!
+        # 3) Replaying the already-redeemed code hits replay marker -> revokes ONLY this authorization!
         replay = client.post(
             "/api/v1/oauth/mcp/token",
             data={
@@ -1332,7 +1375,8 @@ class TestRefreshOrderCodeReplayTombstoneAndRevoke:
             },
         )
         assert replay.status_code == 400
-        assert db.grants[grant_id]["revoked_reason"] == "auth_code_reuse"
+        assert db.grants[grant_id]["revoked_at"] is None
+        assert mcp_oauth._authz_revoked_cache_key(aid) in store.data
         assert (
             _mcp_post(
                 client,
@@ -1341,13 +1385,25 @@ class TestRefreshOrderCodeReplayTombstoneAndRevoke:
             ).status_code
             == 401
         )
+        if rt:
+            assert (
+                client.post(
+                    "/api/v1/oauth/mcp/token",
+                    data={
+                        "grant_type": "refresh_token",
+                        "refresh_token": rt,
+                        "client_id": reg["client_id"],
+                    },
+                ).status_code
+                == 400
+            )
 
     def test_concurrent_redemption_window_still_takes_replay_revoke_path(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """First read sees no replay marker, then the code is gone: the re-read marker revokes."""
-        client, db, _, _, _ = _wire_gateway_test_env(monkeypatch)
+        """First read sees no replay marker, then the code is gone: the re-read marker revokes this authorization."""
+        client, db, store, _, _ = _wire_gateway_test_env(monkeypatch)
         reg = _register_dcr_client(client)
         verifier = secrets.token_urlsafe(48)
         challenge = mcp_oauth.compute_pkce_s256_challenge(verifier)
@@ -1374,7 +1430,11 @@ class TestRefreshOrderCodeReplayTombstoneAndRevoke:
         }
         first = client.post("/api/v1/oauth/mcp/token", data=form)
         assert first.status_code == 200
-        grant_id = jwt.decode(first.json()["access_token"], options={"verify_signature": False})["sid"]
+        first_at = first.json()["access_token"]
+        first_rt = first.json().get("refresh_token")
+        claims = jwt.decode(first_at, options={"verify_signature": False})
+        grant_id = claims["sid"]
+        aid = claims["aid"]
 
         # Interleave: the legitimate request's first marker read happened before the
         # attacker's redemption, so it saw nothing; by the code read the code is gone.
@@ -1392,7 +1452,28 @@ class TestRefreshOrderCodeReplayTombstoneAndRevoke:
         second = client.post("/api/v1/oauth/mcp/token", data=form)
         assert second.status_code == 400
         assert hidden["done"] is True
-        assert db.grants[grant_id]["revoked_reason"] == "auth_code_reuse"
+        assert db.grants[grant_id]["revoked_at"] is None
+        assert mcp_oauth._authz_revoked_cache_key(aid) in store.data
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                access_token=first_at,
+            ).status_code
+            == 401
+        )
+        if first_rt:
+            assert (
+                client.post(
+                    "/api/v1/oauth/mcp/token",
+                    data={
+                        "grant_type": "refresh_token",
+                        "refresh_token": first_rt,
+                        "client_id": reg["client_id"],
+                    },
+                ).status_code
+                == 400
+            )
 
     def test_non_ascii_redirect_uri_compares_without_error(self) -> None:
         verifier = secrets.token_urlsafe(48)
@@ -2126,6 +2207,36 @@ class TestRound3SecurityHardening:
         assert asyncio.run(_REAL_REVOKE_MCP_GRANT(grant_id, reason="user_revoked")) is True
         assert "revoke" in txn_entries
 
+        # 2b) _db_revoke_authorization_refresh_tokens uses conn.transaction() and locks grant BEFORE updating RTs.
+        authz_id = str(uuid4())
+        executed_sql.clear()
+        fetch_queue[:] = [{"id": grant_id}]
+        conn_revoke_authz = _make_conn("revoke_authz")
+
+        @asynccontextmanager
+        async def _get_revoke_authz(conn: Any = None):
+            yield conn_revoke_authz
+
+        monkeypatch.setattr(
+            mcp_oauth,
+            "get_db_connection",
+            create_autospec(_REAL_GET_DB_CONNECTION, side_effect=_get_revoke_authz),
+        )
+        assert asyncio.run(
+            _REAL_DB_REVOKE_AUTHORIZATION_REFRESH_TOKENS(grant_id, authz_id)
+        ) is True
+        assert "revoke_authz" in txn_entries
+        authz_grant_lock = next(
+            i for i, q in enumerate(executed_sql)
+            if "FROM dalton_mcp_oauth_grants" in q and "FOR UPDATE" in q
+        )
+        authz_rt_update = next(
+            i for i, q in enumerate(executed_sql)
+            if "UPDATE dalton_mcp_oauth_refresh_tokens" in q
+            and "authorization_id = %s" in q
+        )
+        assert authz_grant_lock < authz_rt_update
+
         # 3) _db_create_refresh_token locks grant inside conn.transaction() and refuses version mismatch.
         fetch_queue[:] = [
             {"id": grant_id, "scopes": ["agent:read", "offline_access"], "resource": MCP_RESOURCE_URL, "version": 5, "revoked_at": None},
@@ -2150,9 +2261,10 @@ class TestRound3SecurityHardening:
             )
         assert "create_rt" in txn_entries
 
-        # 4) _db_rotate_refresh_token runs inside conn.transaction() and passes txn_conn to pre_commit_check.
+        # 4) _db_rotate_refresh_token runs inside conn.transaction() and passes txn_conn + authorization_id to pre_commit_check.
         now = datetime.now(timezone.utc)
         executed_sql.clear()
+        rot_authz_id = str(uuid4())
         fetch_queue[:] = [
             {"grant_id": grant_id},
             {
@@ -2166,6 +2278,7 @@ class TestRound3SecurityHardening:
                 "used_at": None,
                 "replaced_by_id": None,
                 "revoked_at": None,
+                "authorization_id": rot_authz_id,
                 "grant_revoked_at": None,
                 "grant_scopes": ["agent:read", "offline_access"],
                 "grant_version": 5,
@@ -2179,9 +2292,13 @@ class TestRound3SecurityHardening:
 
         monkeypatch.setattr(mcp_oauth, "get_db_connection", _get_rot)
         seen_conn: list[Any] = []
+        seen_aid: list[str | None] = []
 
-        async def _pre(uid: str, gid: str, scopes: list[str], res: str, c: Any) -> str:
+        async def _pre(
+            uid: str, gid: str, scopes: list[str], res: str, c: Any, aid: str | None
+        ) -> str:
             seen_conn.append(c)
+            seen_aid.append(aid)
             return "at-jwt"
 
         status, info = asyncio.run(
@@ -2195,6 +2312,7 @@ class TestRound3SecurityHardening:
         assert status == "ok" and info["access_token"] == "at-jwt"
         assert "rotate" in txn_entries
         assert seen_conn == [conn_rot]
+        assert seen_aid == [rot_authz_id]
         # Lock order matches revoke / scope narrowing: grant row first, then the refresh token row.
         grant_lock = next(
             i for i, q in enumerate(executed_sql)
@@ -2203,6 +2321,10 @@ class TestRound3SecurityHardening:
         rt_lock = next(i for i, q in enumerate(executed_sql) if "FOR UPDATE OF rt" in q)
         assert grant_lock < rt_lock
         assert not any("FOR UPDATE OF rt, g" in q for q in executed_sql)
+        assert any(
+            "INSERT INTO dalton_mcp_oauth_refresh_tokens" in q and "authorization_id" in q
+            for q in executed_sql
+        )
 
     @pytest.mark.skipif(
         _resolve_safe_test_pg_dsn() is None,
@@ -2260,7 +2382,8 @@ class TestRound3SecurityHardening:
                             used_at TIMESTAMPTZ NULL,
                             replaced_by_id UUID NULL,
                             revoked_at TIMESTAMPTZ NULL,
-                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                            authorization_id UUID NULL
                         );
                         """
                     )
@@ -2304,7 +2427,9 @@ class TestRound3SecurityHardening:
                     expected_grant_version=ver,
                 )
 
-                async def _pre(uid: str, g: str, s: list[str], r: str, c: Any) -> str:
+                async def _pre(
+                    uid: str, g: str, s: list[str], r: str, c: Any, aid: str | None
+                ) -> str:
                     await asyncio.sleep(0.05)
                     return "at-jwt"
 
@@ -2577,9 +2702,13 @@ class TestRound3SecurityHardening:
             },
         )
         assert r200.status_code == 200
-        grant_id = jwt.decode(r200.json()["access_token"], options={"verify_signature": False})["sid"]
+        at = r200.json()["access_token"]
+        rt = r200.json().get("refresh_token")
+        claims = jwt.decode(at, options={"verify_signature": False})
+        grant_id = claims["sid"]
+        aid = claims["aid"]
 
-        # 3) Replay with WRONG code_verifier (unbound attacker) -> 400 invalid_grant, grant stays ACTIVE!
+        # 3) Replay with WRONG code_verifier (unbound attacker) -> 400 invalid_grant, grant and authz stay ACTIVE!
         bad_replay = client.post(
             "/api/v1/oauth/mcp/token",
             data={
@@ -2592,8 +2721,9 @@ class TestRound3SecurityHardening:
         )
         assert bad_replay.status_code == 400
         assert db.grants[grant_id]["revoked_at"] is None
+        assert mcp_oauth._authz_revoked_cache_key(aid) not in store.data
 
-        # 4) Replay with MATCHING client_id + redirect_uri + code_verifier -> revokes entire grant!
+        # 4) Replay with MATCHING client_id + redirect_uri + code_verifier -> revokes ONLY this authorization!
         bound_replay = client.post(
             "/api/v1/oauth/mcp/token",
             data={
@@ -2605,8 +2735,28 @@ class TestRound3SecurityHardening:
             },
         )
         assert bound_replay.status_code == 400
-        assert db.grants[grant_id]["revoked_at"] is not None
-        assert db.grants[grant_id]["revoked_reason"] == "auth_code_reuse"
+        assert db.grants[grant_id]["revoked_at"] is None
+        assert mcp_oauth._authz_revoked_cache_key(aid) in store.data
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                access_token=at,
+            ).status_code
+            == 401
+        )
+        if rt:
+            assert (
+                client.post(
+                    "/api/v1/oauth/mcp/token",
+                    data={
+                        "grant_type": "refresh_token",
+                        "refresh_token": rt,
+                        "client_id": reg["client_id"],
+                    },
+                ).status_code
+                == 400
+            )
 
         # 5) Missing/expired code returns 400 without touching any grant.
         expired = client.post(
@@ -2818,3 +2968,869 @@ class TestLane266Hardening:
                     uri_re.sub(lambda m: f"{m.group(1) or ''}{m.group(2) or ''}REDACTED", benign)
                     == benign
                 )
+
+
+class TestAuthorizationScopedCodeReplayRevocation:
+    """Design 1.4 tests: auth-code replay revokes only tokens from that authorization."""
+
+    def test_replay_a_revokes_only_a_leaves_b_and_grant_active(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, db, store, _, _ = _wire_gateway_test_env(monkeypatch)
+        reg = _register_dcr_client(client)
+        scope = "agent:read data:read offline_access"
+
+        flow_a = _run_pkce_flow(client, registered_client=reg, scope=scope, state="state-a")
+        flow_b = _run_pkce_flow(client, registered_client=reg, scope=scope, state="state-b")
+
+        at_a = flow_a["token_data"]["access_token"]
+        rt_a = flow_a["token_data"]["refresh_token"]
+        at_b = flow_b["token_data"]["access_token"]
+        rt_b = flow_b["token_data"]["refresh_token"]
+
+        claims_a = jwt.decode(at_a, options={"verify_signature": False})
+        claims_b = jwt.decode(at_b, options={"verify_signature": False})
+        grant_id = claims_a["sid"]
+        assert claims_b["sid"] == grant_id
+        aid_a = claims_a["aid"]
+        aid_b = claims_b["aid"]
+        assert aid_a != aid_b
+
+        # Replay A's authorization code.
+        replay = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": flow_a["code"],
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": flow_a["code_verifier"],
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert replay.status_code == 400
+        assert replay.json()["error"] == "invalid_grant"
+
+        # Grant stays active; A's revocation marker exists with TTL = ACCESS_TOKEN_TTL + leeway.
+        assert db.grants[grant_id]["revoked_at"] is None
+        rev_key_a = mcp_oauth._authz_revoked_cache_key(aid_a)
+        assert rev_key_a in store.data
+        _, expires_mono = store.data[rev_key_a]
+        assert expires_mono is not None
+        remaining = expires_mono - time.monotonic()
+        assert mcp_oauth.AUTHZ_REVOKED_TTL_SECONDS - 10 <= remaining <= mcp_oauth.AUTHZ_REVOKED_TTL_SECONDS + 1
+        assert mcp_oauth._authz_revoked_cache_key(aid_b) not in store.data
+
+        # A's access token and refresh token are both rejected.
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                access_token=at_a,
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/v1/oauth/mcp/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": rt_a,
+                    "client_id": reg["client_id"],
+                    "resource": MCP_RESOURCE_URL,
+                },
+            ).status_code
+            == 400
+        )
+
+        # B's access token still works and B's refresh token rotates cleanly.
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                access_token=at_b,
+            ).status_code
+            == 200
+        )
+        rot_b = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": rt_b,
+                "client_id": reg["client_id"],
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert rot_b.status_code == 200
+        at_b2 = rot_b.json()["access_token"]
+        assert jwt.decode(at_b2, options={"verify_signature": False})["aid"] == aid_b
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                access_token=at_b2,
+            ).status_code
+            == 200
+        )
+
+    def test_immediate_replay_revokes_tokens_and_refresh_created_before_consume(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, db, store, _, _ = _wire_gateway_test_env(monkeypatch)
+        order: list[str] = []
+        orig_create_rt = db.create_refresh_token
+        orig_consume = mcp_oauth._redis_consume_code_and_mark_used
+
+        async def _tracked_create_rt(**kwargs: Any) -> tuple[str, str]:
+            order.append("create_refresh_token")
+            return await orig_create_rt(**kwargs)
+
+        async def _tracked_consume(*args: Any, **kwargs: Any) -> Any:
+            order.append("consume_code_and_mark_used")
+            return await orig_consume(*args, **kwargs)
+
+        monkeypatch.setattr(
+            mcp_oauth,
+            "_db_create_refresh_token",
+            create_autospec(_REAL_DB_CREATE_REFRESH_TOKEN, side_effect=_tracked_create_rt),
+        )
+        monkeypatch.setattr(
+            mcp_oauth,
+            "_redis_consume_code_and_mark_used",
+            create_autospec(orig_consume, side_effect=_tracked_consume),
+        )
+
+        flow = _run_pkce_flow(client, scope="agent:read data:read offline_access")
+        assert order == ["create_refresh_token", "consume_code_and_mark_used"]
+
+        at = flow["token_data"]["access_token"]
+        rt = flow["token_data"]["refresh_token"]
+        grant_id = jwt.decode(at, options={"verify_signature": False})["sid"]
+
+        # Immediate replay right after exchange succeeds revokes both AT and RT.
+        replay = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": flow["code"],
+                "client_id": flow["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": flow["code_verifier"],
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert replay.status_code == 400
+        assert db.grants[grant_id]["revoked_at"] is None
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                access_token=at,
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/v1/oauth/mcp/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": rt,
+                    "client_id": flow["client_id"],
+                    "resource": MCP_RESOURCE_URL,
+                },
+            ).status_code
+            == 400
+        )
+
+        # If consume returns "missing" (expired between peek and consume), reject cleanly without revoking.
+        reg = flow["client"]
+        verifier = secrets.token_urlsafe(48)
+        challenge = mcp_oauth.compute_pkce_s256_challenge(verifier)
+        auth_resp = client.get(
+            "/api/v1/oauth/mcp/authorize",
+            params={
+                "response_type": "code",
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "scope": "agent:read offline_access",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "resource": MCP_RESOURCE_URL,
+            },
+            follow_redirects=False,
+        )
+        req_id = parse_qs(urlsplit(auth_resp.headers["location"]).query)["req_id"][0]
+        app_resp = client.post(f"/api/v1/oauth/mcp/consent/{req_id}", json={"decision": "approve"})
+        exp_code = parse_qs(urlsplit(app_resp.json()["redirect_url"]).query)["code"][0]
+
+        async def _consume_missing(*args: Any, **kwargs: Any) -> Any:
+            return ("missing", None)
+
+        monkeypatch.setattr(
+            mcp_oauth,
+            "_redis_consume_code_and_mark_used",
+            create_autospec(orig_consume, side_effect=_consume_missing),
+        )
+        missing_resp = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": exp_code,
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": verifier,
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert missing_resp.status_code == 400
+        assert missing_resp.json()["error"] == "invalid_grant"
+        assert db.grants[grant_id]["revoked_at"] is None
+
+    def test_refresh_rotation_propagates_aid_and_replay_revokes_rotated_tokens(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, db, _, _, _ = _wire_gateway_test_env(monkeypatch)
+        reg = _register_dcr_client(client)
+        scope = "agent:read data:read offline_access"
+
+        flow_a = _run_pkce_flow(client, registered_client=reg, scope=scope, state="rot-a")
+        flow_b = _run_pkce_flow(client, registered_client=reg, scope=scope, state="rot-b")
+
+        at_a1 = flow_a["token_data"]["access_token"]
+        rt_a1 = flow_a["token_data"]["refresh_token"]
+        aid_a = jwt.decode(at_a1, options={"verify_signature": False})["aid"]
+        grant_id = jwt.decode(at_a1, options={"verify_signature": False})["sid"]
+
+        # Rotate A's refresh token before replay happens.
+        rot_a = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": rt_a1,
+                "client_id": reg["client_id"],
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert rot_a.status_code == 200
+        at_a2 = rot_a.json()["access_token"]
+        rt_a2 = rot_a.json()["refresh_token"]
+        assert jwt.decode(at_a2, options={"verify_signature": False})["aid"] == aid_a
+        rt_a2_hash = hashlib.sha256(rt_a2.encode("utf-8")).hexdigest()
+        assert db.refresh_tokens[rt_a2_hash]["authorization_id"] == aid_a
+
+        # Replay A's authorization code -> rotated AT and RT both become invalid!
+        replay = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": flow_a["code"],
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": flow_a["code_verifier"],
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert replay.status_code == 400
+        assert db.grants[grant_id]["revoked_at"] is None
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                access_token=at_a2,
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/v1/oauth/mcp/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": rt_a2,
+                    "client_id": reg["client_id"],
+                    "resource": MCP_RESOURCE_URL,
+                },
+            ).status_code
+            == 400
+        )
+
+        # B's tokens remain valid.
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                access_token=flow_b["token_data"]["access_token"],
+            ).status_code
+            == 200
+        )
+
+    def test_legacy_replay_marker_without_authorization_id_falls_back_to_revoke_grant(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, db, store, _, _ = _wire_gateway_test_env(monkeypatch)
+        reg = _register_dcr_client(client)
+        scope = "agent:read data:read offline_access"
+
+        flow_a = _run_pkce_flow(client, registered_client=reg, scope=scope, state="leg-a")
+        flow_b = _run_pkce_flow(client, registered_client=reg, scope=scope, state="leg-b")
+        grant_id = jwt.decode(
+            flow_a["token_data"]["access_token"], options={"verify_signature": False}
+        )["sid"]
+
+        # Simulate a pre-deploy replay marker that has no authorization_id field.
+        used_key = mcp_oauth._code_used_cache_key(flow_a["code"])
+        raw_marker, exp = store.data[used_key]
+        marker = json.loads(raw_marker.decode("utf-8"))
+        marker.pop("authorization_id", None)
+        store.data[used_key] = (json.dumps(marker).encode("utf-8"), exp)
+
+        replay = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": flow_a["code"],
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": flow_a["code_verifier"],
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert replay.status_code == 400
+        assert db.grants[grant_id]["revoked_at"] is not None
+        assert db.grants[grant_id]["revoked_reason"] == "auth_code_reuse"
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                access_token=flow_b["token_data"]["access_token"],
+            ).status_code
+            == 401
+        )
+
+    def test_revoke_authorization_writes_the_key_again_after_the_refresh_tokens_are_revoked(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, db, store, _, _ = _wire_gateway_test_env(monkeypatch)
+        reg = _register_dcr_client(client)
+        flow_a = _run_pkce_flow(
+            client, registered_client=reg, scope="agent:read data:read offline_access", state="rewrite-a"
+        )
+        events: list[str] = []
+        orig_setex = store.setex
+
+        async def _record_setex(key: str, ttl: int, value: str | bytes) -> bool:
+            if key.startswith("dalton:mcp:authz_revoked:"):
+                events.append("setex")
+            return await orig_setex(key, ttl, value)
+
+        cache = mcp_oauth.get_cache_client()
+        assert cache is not None and cache.client is not None
+        cache.client.setex.side_effect = _record_setex
+        async def _record_db(grant_id: str, authorization_id: str) -> bool:
+            events.append("db")
+            return await db.revoke_authorization_refresh_tokens(grant_id, authorization_id)
+
+        monkeypatch.setattr(
+            mcp_oauth,
+            "_db_revoke_authorization_refresh_tokens",
+            create_autospec(_record_db, side_effect=_record_db),
+        )
+
+        replay = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": flow_a["code"],
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": flow_a["code_verifier"],
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert replay.status_code == 400
+        assert events == ["setex", "db", "setex"]
+
+    def test_revoke_authorization_redis_write_failure_falls_back_to_revoke_grant(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, db, store, _, _ = _wire_gateway_test_env(monkeypatch)
+        reg = _register_dcr_client(client)
+        scope = "agent:read data:read offline_access"
+
+        flow_a = _run_pkce_flow(client, registered_client=reg, scope=scope, state="rfail-a")
+        flow_b = _run_pkce_flow(client, registered_client=reg, scope=scope, state="rfail-b")
+        grant_id = jwt.decode(
+            flow_a["token_data"]["access_token"], options={"verify_signature": False}
+        )["sid"]
+
+        # Fail only the authz_revoked Redis write so fallback revoke_mcp_grant runs end-to-end.
+        orig_setex = store.setex
+
+        async def _fail_authz_setex(key: str, ttl: int, value: str | bytes) -> bool:
+            if key.startswith("dalton:mcp:authz_revoked:"):
+                raise RuntimeError("redis authz_revoked write failed")
+            return await orig_setex(key, ttl, value)
+
+        cache = mcp_oauth.get_cache_client()
+        assert cache is not None and cache.client is not None
+        cache.client.setex.side_effect = _fail_authz_setex
+
+        replay = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": flow_a["code"],
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": flow_a["code_verifier"],
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert replay.status_code == 400
+        assert db.grants[grant_id]["revoked_at"] is not None
+        assert db.grants[grant_id]["revoked_reason"] == "auth_code_reuse"
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                access_token=flow_b["token_data"]["access_token"],
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/v1/oauth/mcp/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": flow_b["token_data"]["refresh_token"],
+                    "client_id": reg["client_id"],
+                    "resource": MCP_RESOURCE_URL,
+                },
+            ).status_code
+            == 400
+        )
+
+    def test_revoke_authorization_db_failure_falls_back_to_revoke_grant(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, db, _, _, _ = _wire_gateway_test_env(monkeypatch)
+        reg = _register_dcr_client(client)
+        scope = "agent:read data:read offline_access"
+        flow_a = _run_pkce_flow(client, registered_client=reg, scope=scope, state="dbfail-a")
+        flow_b = _run_pkce_flow(client, registered_client=reg, scope=scope, state="dbfail-b")
+        grant_id = jwt.decode(
+            flow_a["token_data"]["access_token"], options={"verify_signature": False}
+        )["sid"]
+        monkeypatch.setattr(
+            mcp_oauth,
+            "_db_revoke_authorization_refresh_tokens",
+            create_autospec(
+                _REAL_DB_REVOKE_AUTHORIZATION_REFRESH_TOKENS,
+                side_effect=RuntimeError("db failure"),
+            ),
+        )
+        replay = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": flow_a["code"],
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": flow_a["code_verifier"],
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert replay.status_code == 400
+        assert db.grants[grant_id]["revoked_at"] is not None
+        assert db.grants[grant_id]["revoked_reason"] == "auth_code_reuse"
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                access_token=flow_b["token_data"]["access_token"],
+            ).status_code
+            == 401
+        )
+
+    def test_revoke_authorization_invalid_aid_falls_back_to_revoke_grant(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, db, store, _, _ = _wire_gateway_test_env(monkeypatch)
+        reg = _register_dcr_client(client)
+        scope = "agent:read data:read offline_access"
+        flow_c = _run_pkce_flow(client, registered_client=reg, scope=scope, state="badaid-c")
+        grant_id = jwt.decode(
+            flow_c["token_data"]["access_token"], options={"verify_signature": False}
+        )["sid"]
+        used_key = mcp_oauth._code_used_cache_key(flow_c["code"])
+        raw_marker, exp = store.data[used_key]
+        marker = json.loads(raw_marker.decode("utf-8"))
+        marker["authorization_id"] = "not-a-valid-uuid"
+        store.data[used_key] = (json.dumps(marker).encode("utf-8"), exp)
+
+        replay = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": flow_c["code"],
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": flow_c["code_verifier"],
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert replay.status_code == 400
+        assert db.grants[grant_id]["revoked_at"] is not None
+        assert db.grants[grant_id]["revoked_reason"] == "auth_code_reuse"
+
+    def test_legacy_access_token_without_aid_passes_and_redis_read_failure_logs_and_passes(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.WARNING)
+        client, _, store, _, _ = _wire_gateway_test_env(monkeypatch)
+        flow = _run_pkce_flow(client, scope="agent:read data:read offline_access")
+        at_with_aid = flow["token_data"]["access_token"]
+        claims = jwt.decode(at_with_aid, options={"verify_signature": False})
+        grant_id = claims["sid"]
+
+        # 1) Legacy access token minted without authorization_id has no "aid" claim and verifies cleanly.
+        legacy_at = mcp_oauth.mint_access_token(
+            user_id="ext-user-001",
+            client_id=flow["client_id"],
+            grant_id=grant_id,
+            scopes=["agent:read", "data:read"],
+            resource=MCP_RESOURCE_URL,
+            issuer=PUBLIC_ORIGIN,
+        )
+        assert "aid" not in jwt.decode(legacy_at, options={"verify_signature": False})
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                access_token=legacy_at,
+            ).status_code
+            == 200
+        )
+
+        # 2) Token WITH aid when Redis read fails -> treated as not revoked, logs warning, passes via live DB check.
+        orig_get = store.get
+
+        async def _fail_authz_get(key: str) -> bytes | None:
+            if key.startswith("dalton:mcp:authz_revoked:"):
+                raise RuntimeError("redis read timeout")
+            return await orig_get(key)
+
+        cache = mcp_oauth.get_cache_client()
+        assert cache is not None and cache.client is not None
+        cache.client.get.side_effect = _fail_authz_get
+
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                access_token=at_with_aid,
+            ).status_code
+            == 200
+        )
+        assert any(
+            "MCP authz revocation check failed" in r.getMessage() for r in caplog.records
+        )
+
+    def test_authz_revoked_ttl_exceeds_access_token_lifetime_plus_leeway(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        min_ttl = mcp_oauth.ACCESS_TOKEN_TTL_SECONDS + mcp_oauth._LEEWAY_SECONDS
+        assert mcp_oauth.AUTHZ_REVOKED_TTL_SECONDS > min_ttl
+
+        client, _, store, _, _ = _wire_gateway_test_env(monkeypatch)
+        flow = _run_pkce_flow(client, scope="agent:read offline_access")
+        aid = jwt.decode(
+            flow["token_data"]["access_token"], options={"verify_signature": False}
+        )["aid"]
+
+        seen_ttls: list[int] = []
+        orig_setex = store.setex
+
+        async def _record_setex(key: str, ttl: int, value: str | bytes) -> bool:
+            if key == mcp_oauth._authz_revoked_cache_key(aid):
+                seen_ttls.append(ttl)
+            return await orig_setex(key, ttl, value)
+
+        cache = mcp_oauth.get_cache_client()
+        assert cache is not None and cache.client is not None
+        cache.client.setex.side_effect = _record_setex
+
+        replay = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": flow["code"],
+                "client_id": flow["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": flow["code_verifier"],
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert replay.status_code == 400
+        assert seen_ttls == [mcp_oauth.AUTHZ_REVOKED_TTL_SECONDS] * 2
+        assert seen_ttls[0] > min_ttl
+
+    def test_grant_version_mismatch_rechecks_used_marker_and_revokes_replay(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, db, store, _, _ = _wire_gateway_test_env(monkeypatch)
+        reg = _register_dcr_client(client)
+
+        # Issue code for flow A (grant version 1, scope agent:read + offline_access).
+        verifier = secrets.token_urlsafe(48)
+        challenge = mcp_oauth.compute_pkce_s256_challenge(verifier)
+        auth_resp = client.get(
+            "/api/v1/oauth/mcp/authorize",
+            params={
+                "response_type": "code",
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "scope": "agent:read offline_access",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "resource": MCP_RESOURCE_URL,
+            },
+            follow_redirects=False,
+        )
+        req_id = parse_qs(urlsplit(auth_resp.headers["location"]).query)["req_id"][0]
+        approve = client.post(f"/api/v1/oauth/mcp/consent/{req_id}", json={"decision": "approve"})
+        code = parse_qs(urlsplit(approve.json()["redirect_url"]).query)["code"][0]
+
+        # Snapshot code_record and v1 grant as seen by concurrent racer B before A redeems.
+        code_key = mcp_oauth._code_cache_key(code)
+        used_key = mcp_oauth._code_used_cache_key(code)
+        code_record_snapshot = json.loads(store.data[code_key][0].decode("utf-8"))
+        grant_id = code_record_snapshot["grant_id"]
+        grant_v1_snapshot = dict(db.grants[grant_id])
+        assert grant_v1_snapshot["version"] == 1
+
+        # 1) Request A exchanges the code successfully.
+        exch_a = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": verifier,
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert exch_a.status_code == 200
+        at_a = exch_a.json()["access_token"]
+        aid_a = jwt.decode(at_a, options={"verify_signature": False})["aid"]
+
+        # 2) Grant version advances to 2 (widened scopes so at_a remains valid under the grant).
+        flow_c = _run_pkce_flow(
+            client,
+            registered_client=reg,
+            scope="agent:read data:read offline_access",
+            state="widen-v2",
+        )
+        assert db.grants[grant_id]["version"] == 2
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                access_token=at_a,
+            ).status_code
+            == 200
+        )
+
+        # 3) Concurrent request B peeks before A's consume and reads v1 grant, then hits
+        # GrantVersionMismatchError in _db_create_refresh_token -> re-reads used_marker -> revokes A!
+        used_reads = 0
+        grant_reads = 0
+
+        async def _racing_redis_get_json(key: str) -> dict[str, Any] | None:
+            nonlocal used_reads
+            if key == used_key:
+                used_reads += 1
+                if used_reads == 1:
+                    return None
+            if key == code_key:
+                return dict(code_record_snapshot)
+            return await _REAL_REDIS_GET_JSON(key)
+
+        async def _racing_db_get_grant(gid: str) -> dict[str, Any] | None:
+            nonlocal grant_reads
+            if gid == grant_id:
+                grant_reads += 1
+                if grant_reads == 1:
+                    return dict(grant_v1_snapshot)
+            return await db.get_grant(gid)
+
+        monkeypatch.setattr(
+            mcp_oauth,
+            "_redis_get_json",
+            create_autospec(_REAL_REDIS_GET_JSON, side_effect=_racing_redis_get_json),
+        )
+        monkeypatch.setattr(
+            mcp_oauth,
+            "_db_get_grant",
+            create_autospec(_REAL_DB_GET_GRANT, side_effect=_racing_db_get_grant),
+        )
+
+        exch_b = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": verifier,
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert exch_b.status_code == 400
+        assert exch_b.json()["error"] == "invalid_grant"
+        assert used_reads == 2
+        assert mcp_oauth._authz_revoked_cache_key(aid_a) in store.data
+        assert db.grants[grant_id]["revoked_at"] is None
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                access_token=at_a,
+            ).status_code
+            == 401
+        )
+        # Newer authorization on the same grant stays valid.
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                access_token=flow_c["token_data"]["access_token"],
+            ).status_code
+            == 200
+        )
+
+    def test_touch_grant_version_mismatch_rechecks_used_marker_and_revokes_replay(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, db, store, _, _ = _wire_gateway_test_env(monkeypatch)
+        reg = _register_dcr_client(client)
+
+        verifier = secrets.token_urlsafe(48)
+        challenge = mcp_oauth.compute_pkce_s256_challenge(verifier)
+        auth_resp = client.get(
+            "/api/v1/oauth/mcp/authorize",
+            params={
+                "response_type": "code",
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "scope": "agent:read",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "resource": MCP_RESOURCE_URL,
+            },
+            follow_redirects=False,
+        )
+        req_id = parse_qs(urlsplit(auth_resp.headers["location"]).query)["req_id"][0]
+        approve = client.post(f"/api/v1/oauth/mcp/consent/{req_id}", json={"decision": "approve"})
+        code = parse_qs(urlsplit(approve.json()["redirect_url"]).query)["code"][0]
+
+        code_key = mcp_oauth._code_cache_key(code)
+        used_key = mcp_oauth._code_used_cache_key(code)
+        code_record_snapshot = json.loads(store.data[code_key][0].decode("utf-8"))
+        grant_id = code_record_snapshot["grant_id"]
+        grant_v1_snapshot = dict(db.grants[grant_id])
+
+        # 1) Request A (without offline_access) exchanges the code successfully.
+        exch_a = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": verifier,
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert exch_a.status_code == 200
+        at_a = exch_a.json()["access_token"]
+        aid_a = jwt.decode(at_a, options={"verify_signature": False})["aid"]
+
+        # 2) Grant version advances to 2 (widened scopes).
+        _run_pkce_flow(
+            client,
+            registered_client=reg,
+            scope="agent:read data:read",
+            state="widen-no-offline-v2",
+        )
+        assert db.grants[grant_id]["version"] == 2
+
+        # 3) Concurrent request B hits _db_touch_grant_last_used -> False -> re-reads used_marker -> revokes A.
+        used_reads = 0
+        grant_reads = 0
+
+        async def _racing_redis_get_json(key: str) -> dict[str, Any] | None:
+            nonlocal used_reads
+            if key == used_key:
+                used_reads += 1
+                if used_reads == 1:
+                    return None
+            if key == code_key:
+                return dict(code_record_snapshot)
+            return await _REAL_REDIS_GET_JSON(key)
+
+        async def _racing_db_get_grant(gid: str) -> dict[str, Any] | None:
+            nonlocal grant_reads
+            if gid == grant_id:
+                grant_reads += 1
+                if grant_reads == 1:
+                    return dict(grant_v1_snapshot)
+            return await db.get_grant(gid)
+
+        monkeypatch.setattr(
+            mcp_oauth,
+            "_redis_get_json",
+            create_autospec(_REAL_REDIS_GET_JSON, side_effect=_racing_redis_get_json),
+        )
+        monkeypatch.setattr(
+            mcp_oauth,
+            "_db_get_grant",
+            create_autospec(_REAL_DB_GET_GRANT, side_effect=_racing_db_get_grant),
+        )
+
+        exch_b = client.post(
+            "/api/v1/oauth/mcp/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": reg["client_id"],
+                "redirect_uri": CLAUDE_REDIRECT,
+                "code_verifier": verifier,
+                "resource": MCP_RESOURCE_URL,
+            },
+        )
+        assert exch_b.status_code == 400
+        assert exch_b.json()["error"] == "invalid_grant"
+        assert used_reads == 2
+        assert mcp_oauth._authz_revoked_cache_key(aid_a) in store.data
+        assert (
+            _mcp_post(
+                client,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                access_token=at_a,
+            ).status_code
+            == 401
+        )
