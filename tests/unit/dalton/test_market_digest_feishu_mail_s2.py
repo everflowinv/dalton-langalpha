@@ -6603,7 +6603,6 @@ async def test_r2_shadow_modes_owner_disconnect_and_scan_failures_never_block_pr
             assert prep_out["usable"] is True
             assert prep_out["preparation_status"] == "ready"
             assert prep_out["emails_count"] == 1
-            await md_tools.wait_for_background_shadow_tasks()
             assert disconnected_mock.call_count == 1
 
             read_out = json.loads(
@@ -8100,7 +8099,6 @@ async def test_r3_shadow_modes_gmail_first_deadline_and_persisted_failure_state(
         ):
             res_raw = await tool_fn.ainvoke({"period": "AM", "action": "prepare"}, config={"configurable": {}})
         assert json.loads(res_raw)["ok"] is True
-        await md_tools.wait_for_background_shadow_tasks()
         # Strict order: Gmail prepare FIRST -> Feishu token acquisition SECOND -> isolated shadow-compare THIRD!
         assert call_order == [
             "post:/internal/market-digest/prepare",
@@ -9012,7 +9010,6 @@ async def test_r4_shadow_separate_process_no_new_emails_tmtb_unaffected_and_toke
             patch.object(md_tools, "_post_json", create_autospec(md_tools._post_json, side_effect=_post_bridge)),
         ):
             res = json.loads(await tool_obj.ainvoke({"period": "AM", "action": "prepare"}, config={"configurable": {}}))
-            await md_tools.wait_for_background_shadow_tasks()
 
         # Formal Gmail (`no_new_emails`) + TMTB SUCCEEDED completely despite shadow subprocess timeout!
         assert res["ok"] is True
@@ -10294,15 +10291,16 @@ def test_r5_legacy_gws_byte_for_byte_parity_across_digest_funda_and_images(
 
 
 @pytest.mark.asyncio
-async def test_r5_shadow_tool_returns_immediately_and_never_holds_formal_locks(
+async def test_r5_shadow_tool_completes_before_return_and_never_holds_formal_locks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R5 Item 2A (Codex line 7):
-    1. In both ``shadow_compare`` and ``shadow_compare_user_only``, after Gmail + TMTB
-       finish persisting, ``market_digest_inputs(action='prepare')`` returns the formal
-       response IMMEDIATELY without waiting for Feishu token acquisition or shadow compare.
-    2. Formal ``action='read'`` works immediately while Feishu token acquisition is still blocked.
+    """Shadow compare completes before ``prepare`` returns (while execution is running) and never holds formal locks:
+    1. In both ``shadow_compare`` and ``shadow_compare_user_only``, Gmail + TMTB finish persisting
+       FIRST, then ``market_digest_inputs(action='prepare')`` waits for Feishu token acquisition
+       and isolated shadow compare to finish BEFORE returning so the execution cannot complete
+       before shadow epoch checks run.
+    2. Formal ``action='read'`` works immediately while shadow token acquisition is blocked.
     3. While the isolated shadow subprocess runs on the host, ``run_shadow_compare_inputs``
        NEVER holds formal ``_execution_lock`` or ``_period_lock`` (only its own ``_shadow_lock``),
        so concurrent formal ``prepare_execution_inputs`` proceeds unblocked and the formal
@@ -10529,39 +10527,35 @@ async def test_r5_shadow_tool_returns_immediately_and_never_holds_formal_locks(
             patch.object(md_tools, "build_market_digest_mail_bundle", create_autospec(md_tools.build_market_digest_mail_bundle, side_effect=_slow_token)),
             patch.object(md_tools, "_post_json", create_autospec(md_tools._post_json, side_effect=_post_bridge)),
         ):
-            # 1. Tool returns formal_response IMMEDIATELY even while Feishu token fetch is blocked indefinitely!
-            prep_res = json.loads(
-                await asyncio.wait_for(
-                    tool_obj.ainvoke({"period": "AM", "action": "prepare"}, config={"configurable": {}}),
-                    timeout=5.0,
-                )
+            # 1. Formal prepare completes first, then prepare awaits Feishu shadow compare before returning
+            #    so shadow token exchange & epoch check finish while the execution is still running.
+            prep_task = asyncio.create_task(
+                tool_obj.ainvoke({"period": "AM", "action": "prepare"}, config={"configurable": {}})
             )
-            assert prep_res["ok"] is True
-            assert prep_res["usable"] is True
-            assert prep_res["preparation_status"] == "ready"
-            assert not release_token.is_set()
-
-            # 2. Automation can immediately read the prepared batch while shadow token is still blocked!
-            read_res = json.loads(
-                await asyncio.wait_for(
-                    tool_obj.ainvoke({"period": "AM", "action": "read", "offset": 0, "max_chars": 16000}, config={"configurable": {}}),
-                    timeout=5.0,
-                )
-            )
-            assert read_res["ok"] is True
-            assert "IMMEDIATE_FORMAL_BODY" in read_res["text"]
-
-            # Snapshot formal attempt bytes before shadow runs
-            att_files = list((prep_cfg.state_root / "attempts" / "AM").glob("*.json"))
-            assert len(att_files) == 1
-            att_before_bytes = att_files[0].read_bytes()
-
-            # 3. Release token -> shadow subprocess starts on host -> verify formal locks are FREE while shadow runs!
             try:
                 await asyncio.wait_for(token_started.wait(), timeout=5.0)
+                assert not prep_task.done()
+
+                # 2. Automation can read the already-persisted formal batch while shadow token is still blocked!
+                read_res = json.loads(
+                    await asyncio.wait_for(
+                        tool_obj.ainvoke({"period": "AM", "action": "read", "offset": 0, "max_chars": 16000}, config={"configurable": {}}),
+                        timeout=5.0,
+                    )
+                )
+                assert read_res["ok"] is True
+                assert "IMMEDIATE_FORMAL_BODY" in read_res["text"]
+
+                # Snapshot formal attempt bytes before shadow runs
+                att_files = list((prep_cfg.state_root / "attempts" / "AM").glob("*.json"))
+                assert len(att_files) == 1
+                att_before_bytes = att_files[0].read_bytes()
+
+                # 3. Release token -> shadow subprocess starts on host -> verify formal locks are FREE while shadow runs!
                 release_token.set()
                 entered = await asyncio.to_thread(shadow_entered.wait, 5.0)
                 assert entered, "Expected isolated shadow subprocess to start"
+                assert not prep_task.done()
 
                 # Verify formal execution lock & period lock are completely UNCONTENDED (acquire via non-blocking flock)
                 exec_lock_p = prep_cfg.state_root / "locks" / f"execution_{exec_id}.lock"
@@ -10600,7 +10594,11 @@ async def test_r5_shadow_tool_returns_immediately_and_never_holds_formal_locks(
             finally:
                 release_token.set()
                 release_shadow.set()
-                await md_tools.wait_for_background_shadow_tasks(timeout=5.0)
+                prep_res = json.loads(await asyncio.wait_for(prep_task, timeout=5.0))
+
+            assert prep_res["ok"] is True
+            assert prep_res["usable"] is True
+            assert prep_res["preparation_status"] == "ready"
 
         assert formal_locks_verified_free is True
         assert shadow_lock_verified_held is True

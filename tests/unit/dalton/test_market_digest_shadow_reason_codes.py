@@ -1085,3 +1085,764 @@ def test_gmail_dedupe_lookup_failure_keeps_all_mail(
     emails = [{"id": "g-1", "body": "B"}]
     assert cli._drop_feishu_ingested_gmail(emails) == (emails, [])
     assert "WARNING: Feishu dedupe lookup failed (OperationalError)" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Lane 513: shadow compare completes while execution is still running (before 403)
+# ---------------------------------------------------------------------------
+
+
+def _lane513_identity(owner_id: str, exec_id: str) -> dict[str, str]:
+    import uuid
+
+    return {
+        "user_id": owner_id,
+        "workspace_id": str(uuid.uuid4()),
+        "thread_id": str(uuid.uuid4()),
+        "run_id": str(uuid.uuid4()),
+        "turn_origin_automation_id": str(uuid.uuid4()),
+        "automation_execution_id": exec_id,
+        "trigger_source": "automation",
+    }
+
+
+def _lane513_signed_bundle(
+    md_mail: Any,
+    *,
+    identity: dict[str, str],
+    backend: str,
+    period: str,
+    now_ts: int,
+) -> dict[str, Any]:
+    spec = md_mail.MAIL_INGEST_BACKEND_SPECS[backend]
+    handle = md_mail.sign_mail_exchange_handle(
+        {
+            "mode": spec.mode,
+            "run_mode": spec.run_mode,
+            "ingest_backend": spec.ingest_backend,
+            "user_id": identity["user_id"],
+            "workspace_id": identity["workspace_id"],
+            "thread_id": identity["thread_id"],
+            "run_id": identity["run_id"],
+            "automation_id": identity["turn_origin_automation_id"],
+            "execution_id": identity["automation_execution_id"],
+            "period": period,
+            "bound_provider_account_id": "ou_owner_513",
+            "bound_auth_epoch": 1,
+            "iat": now_ts,
+            "exp": now_ts + 3600,
+        }
+    )
+    return {
+        "mode": spec.mode,
+        "run_mode": spec.run_mode,
+        "production_source": spec.production_source,
+        "shadow_source": spec.shadow_source,
+        "ingest_backend": spec.ingest_backend,
+        "mail_exchange_handle": handle,
+        "user_mailbox": {
+            "access_token": "user-tok-513",
+            "expires_at": now_ts + 3600,
+            "mailbox_id": "me",
+            "auth_epoch": 1,
+            "token_generation": 1,
+            "provider_account_id": "ou_owner_513",
+        },
+        "public_mailbox": (
+            {
+                "tenant_access_token": "tenant-tok-513",
+                "expires_at": now_ts + 3600,
+                "mailbox_id": "pub@everflow.test",
+            }
+            if spec.uses_public_mailbox
+            else None
+        ),
+    }
+
+
+def _lane513_execution_row(
+    identity: dict[str, str],
+    *,
+    period: str = "AM",
+    status: str = "running",
+) -> dict[str, Any]:
+    return {
+        "automation_execution_id": identity["automation_execution_id"],
+        "automation_id": identity["turn_origin_automation_id"],
+        "status": status,
+        "conversation_thread_id": identity["thread_id"],
+        "conversation_response_id": identity["run_id"],
+        "user_id": identity["user_id"],
+        "workspace_id": identity["workspace_id"],
+        "name": f"Market Digest {period}",
+        "metadata": {
+            "report_profile": {
+                "profile": f"market-digest-{period.lower()}",
+                "report_targets": ["feishu:chat:oc_lane513"],
+            }
+        },
+        "delivery_config": None,
+    }
+
+
+def _lane513_fake_db_connection() -> Any:
+    from contextlib import asynccontextmanager
+
+    class _FakeCursor:
+        async def __aenter__(self) -> _FakeCursor:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> bool:
+            return False
+
+    class _FakeTx:
+        async def __aenter__(self) -> _FakeTx:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> bool:
+            return False
+
+    class _FakeConn:
+        def transaction(self) -> _FakeTx:
+            return _FakeTx()
+
+        def cursor(self, *, row_factory: Any) -> _FakeCursor:
+            _ = row_factory
+            return _FakeCursor()
+
+    @asynccontextmanager
+    async def _get_db_connection(conn: Any = None):
+        _ = conn
+        yield _FakeConn()
+
+    return _get_db_connection
+
+
+@pytest.mark.asyncio
+async def test_mail_token_exchange_still_rejects_completed_execution_with_403(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real-time mail-token authorization is NOT relaxed: calling check_epoch after execution
+    completion returns 403 execution_not_running and fails the shadow verdict."""
+    import asyncio
+    import time
+    import uuid
+    from collections.abc import Mapping
+    from unittest.mock import patch
+
+    import httpx
+    from fastapi import FastAPI
+
+    from src.dalton.app import market_digest_mail_router as md_mail_router
+    from src.dalton.database import market_digest as md_db
+    from src.dalton.integrations import market_digest_mail as md_mail
+
+    monkeypatch.delenv("DALTON_RESEARCH_ADMIN_TOKEN", raising=False)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "adm-513-secret")
+    monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", "shadow_compare_user_only")
+    owner_id = str(uuid.uuid4())
+    exec_id = str(uuid.uuid4())
+    monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
+    now_ts = int(time.time())
+    ident = _lane513_identity(owner_id, exec_id)
+    bundle = _lane513_signed_bundle(
+        md_mail, identity=ident, backend="shadow_compare_user_only", period="AM", now_ts=now_ts
+    )
+    exec_row = _lane513_execution_row(ident, period="AM", status="running")
+
+    async def _load_exec_row(cur: Any, execution_id: str, *, for_update: bool) -> dict[str, Any] | None:
+        _ = (cur, for_update)
+        if execution_id != exec_id:
+            return None
+        return dict(exec_row)
+
+    async def _verify_epoch(**_kwargs: Any) -> dict[str, Any]:
+        return {"auth_epoch": 1, "provider_account_id": "ou_owner_513"}
+
+    app = FastAPI()
+    app.include_router(md_mail_router.router)
+    transport = httpx.ASGITransport(app=app)
+    loop = asyncio.get_running_loop()
+
+    async def _call_mail_token_route(
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: Mapping[str, Any] | None,
+    ) -> tuple[int, dict[str, Any]]:
+        async with httpx.AsyncClient(transport=transport, base_url="http://backend.local") as client:
+            resp = await client.request(
+                method,
+                url,
+                headers=dict(headers),
+                json=dict(body) if body is not None else None,
+            )
+            return resp.status_code, resp.json()
+
+    def _proxy_http_json(
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        body: Mapping[str, Any] | None = None,
+        timeout: float = 25.0,
+    ) -> tuple[int, dict[str, Any]]:
+        _ = timeout
+        fut = asyncio.run_coroutine_threadsafe(
+            _call_mail_token_route(method, url, headers, body),
+            loop,
+        )
+        return fut.result(timeout=5.0)
+
+    proxy_mod = _load_module("test_uds_proxy_l513_403", SCRIPTS_DIR / "feishu_mail_uds_proxy.py")
+    fmi = _load_module("test_fmi_l513_403", RUNTIME_SCRIPTS_DIR / "feishu_mail_ingest.py")
+    cli = _setup_cli(tmp_path, monkeypatch, "test_cli_l513_403")
+    http_json = create_autospec(proxy_mod._default_http_json, side_effect=_proxy_http_json)
+    proxy_srv = proxy_mod.FeishuMailReadOnlyUdsProxy(
+        bundle,
+        execution_id=exec_id,
+        backend_base_url="http://backend.local",
+        admin_token="adm-513-secret",
+        http_json_fn=http_json,
+        clock_fn=create_autospec(time.time, return_value=float(now_ts)),
+    )
+
+    with (
+        patch("src.dalton.capabilities.has_capability", autospec=True, return_value=True),
+        patch.object(
+            md_db,
+            "get_db_connection",
+            create_autospec(md_db.get_db_connection, side_effect=_lane513_fake_db_connection()),
+        ),
+        patch.object(
+            md_db,
+            "lock_report_execution",
+            create_autospec(md_db.lock_report_execution, side_effect=_load_exec_row),
+        ),
+        patch.object(
+            md_mail,
+            "verify_bound_feishu_mail_epoch",
+            create_autospec(md_mail.verify_bound_feishu_mail_epoch, side_effect=_verify_epoch),
+        ),
+    ):
+        ok_resp = await md_mail.exchange_market_digest_mail_token(
+            mail_exchange_handle=bundle["mail_exchange_handle"],
+            check_only=True,
+            seen_auth_epoch=1,
+            now_ts=float(now_ts),
+        )
+        assert ok_resp["ok"] is True
+        assert ok_resp["epoch_valid"] is True
+
+        running_proxy_resp = await asyncio.to_thread(
+            proxy_srv.handle_request,
+            {"session_secret": proxy_srv.session_secret, "action": "check_epoch"},
+        )
+        assert running_proxy_resp == {"ok": True, "status": 200, "epoch_valid": True}
+
+        # Transition execution to completed -> real authorization MUST reject with 403 execution_not_running
+        exec_row["status"] = "completed"
+        with pytest.raises(md_mail.MailExchangeError) as exc_info:
+            await md_mail.exchange_market_digest_mail_token(
+                mail_exchange_handle=bundle["mail_exchange_handle"],
+                check_only=True,
+                seen_auth_epoch=1,
+                now_ts=float(now_ts),
+            )
+        assert exc_info.value.code == "execution_not_running"
+        assert exc_info.value.status_code == 403
+
+        # Proxy receives that real 403 from /mail-token -> real authorization (no injected 403)
+        proxy_resp = await asyncio.to_thread(
+            proxy_srv.handle_request,
+            {"session_secret": proxy_srv.session_secret, "action": "check_epoch"},
+        )
+        assert proxy_resp == {"ok": False, "status": 403, "code": "execution_not_running"}
+
+    msg_ts = int(datetime(2026, 12, 11, 1, 2, tzinfo=UTC).timestamp() * 1000)
+    cli_proxy = _scan_proxy(fmi, msg_ts)
+    cli_proxy.check_epoch.side_effect = fmi.ProxyCallError.from_response(
+        "check_epoch", proxy_resp, default_code="epoch_check_failed"
+    )
+    summary = cli._finalize_shadow_compare_after_gmail(
+        fmi=fmi,
+        proxy=cli_proxy,
+        shadow_source="user_only",
+        ingest_backend="shadow_compare_user_only",
+        shadow_failure_reason=None,
+        config=_CFG,
+        date_str="2026-12-11",
+        period="AM",
+        prod_compare_items=_prod_items(fmi, msg_ts),
+        prod_coverage=_good_cov(),
+        execution_id=exec_id,
+    )
+    assert summary["all_green"] is False
+    assert summary["shadow_error"] == "shadow_epoch_check_failed:ProxyCallError:execution_not_running(status=403)"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shadow_backend", ["shadow_compare_user_only", "shadow_compare"])
+async def test_shadow_compare_completes_before_execution_finishes_in_new_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shadow_backend: str,
+) -> None:
+    """In the new order, market_digest_inputs(action='prepare') finishes Feishu token acquisition,
+    shadow scan, real-time check_epoch mail-token exchange, report write, and verdict write BEFORE
+    returning — so even if the execution transitions to 'completed' immediately after prepare,
+    the verdict is already green and never hits 403 execution_not_running."""
+    import asyncio
+    import time
+    import uuid
+    from collections.abc import Mapping
+    from datetime import timedelta, timezone
+    from unittest.mock import patch
+
+    from scripts.dalton.bridge_subprocess_env import build_nonarchive_subprocess_env
+    from src.dalton.database import market_digest as md_db
+    from src.dalton.integrations import market_digest_mail as md_mail
+    from src.dalton.tools import market_digest_tools as md_tools
+
+    owner_id = str(uuid.uuid4())
+    exec_id = str(uuid.uuid4())
+    monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "adm-513-secret")
+    monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", shadow_backend)
+    monkeypatch.setenv("DALTON_FEISHU_PUBLIC_MAILBOX_ID", "pub@everflow.test")
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(REPO_ROOT / "scripts" / "dalton" / "research_runtime"))
+    if str(RUNTIME_SCRIPTS_DIR) not in sys.path:
+        monkeypatch.syspath_prepend(str(RUNTIME_SCRIPTS_DIR))
+
+    root = tmp_path / f"l513_{shadow_backend}"
+    skill_dir = root / "skills" / "market-digest"
+    (skill_dir / "scripts").mkdir(parents=True)
+    (skill_dir / "scripts" / "market_digest_cli.py").write_text("# stub\n", encoding="utf-8")
+    digest_out = skill_dir / "output"
+    digest_out.mkdir(parents=True)
+    tmtb_out = root / "tmtb_out"
+    tmtb_out.mkdir(parents=True)
+    tmtb_script = root / "tmtb.py"
+    tmtb_script.write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(root))
+
+    mdi = _load_module(f"test_mdi_l513_{shadow_backend}", SCRIPTS_DIR / "market_digest_inputs.py")
+    bridge_mod = _load_module(f"test_bridge_l513_{shadow_backend}", SCRIPTS_DIR / "researchdata_bridge.py")
+    proxy_mod = _load_module(f"test_proxy_l513_{shadow_backend}", SCRIPTS_DIR / "feishu_mail_uds_proxy.py")
+    cli = _setup_cli(root, monkeypatch, f"test_cli_l513_{shadow_backend}")
+    fmi = cli.feishu_ingest_helpers()
+
+    hkt = timezone(timedelta(hours=8))
+    now_hkt = datetime(2026, 12, 11, 9, 5, tzinfo=hkt)
+    today_hkt = now_hkt.strftime("%Y-%m-%d")
+    now_ts = int(now_hkt.timestamp())
+    msg_ts_ms = int((now_hkt - timedelta(minutes=2)).timestamp() * 1000)
+
+    ident = _lane513_identity(owner_id, exec_id)
+    signed_bundle = _lane513_signed_bundle(
+        md_mail, identity=ident, backend=shadow_backend, period="AM", now_ts=now_ts
+    )
+
+    exec_row = _lane513_execution_row(ident, period="AM", status="running")
+    timeline: list[str] = []
+    mail_token_statuses: list[int] = []
+    loop = asyncio.get_running_loop()
+
+    async def _load_exec_row(cur: Any, execution_id: str, *, for_update: bool) -> dict[str, Any] | None:
+        _ = (cur, for_update)
+        if execution_id != exec_id:
+            return None
+        return dict(exec_row)
+
+    async def _verify_epoch(**_kwargs: Any) -> dict[str, Any]:
+        return {"auth_epoch": 1, "provider_account_id": "ou_owner_513"}
+
+    eml_bytes = (
+        b"From: analyst@gs.com\r\nSubject: AM Note\r\nMessage-ID: <l513-1@gs.com>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nLANE513_BODY"
+    )
+    raw_eml_b64 = base64.urlsafe_b64encode(eml_bytes).decode("ascii")
+
+    def _proxy_http_json(
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        body: Mapping[str, Any] | None = None,
+        timeout: float = 25.0,
+    ) -> tuple[int, dict[str, Any]]:
+        _ = (method, headers, timeout)
+        if url.endswith("/api/v1/dalton/internal/market-digest/mail-token"):
+            assert body is not None
+            timeline.append(f"mail_token_exchange:{exec_row['status']}")
+            fut = asyncio.run_coroutine_threadsafe(
+                md_mail.exchange_market_digest_mail_token(
+                    mail_exchange_handle=str(body["mail_exchange_handle"]),
+                    refresh_user=bool(body.get("refresh_user", False)),
+                    refresh_tenant=bool(body.get("refresh_tenant", False)),
+                    check_only=bool(body.get("check_only", False)),
+                    seen_auth_epoch=body.get("seen_auth_epoch"),
+                    seen_token_generation=body.get("seen_token_generation"),
+                    now_ts=float(now_ts),
+                ),
+                loop,
+            )
+            try:
+                res = fut.result(timeout=5.0)
+            except md_mail.MailExchangeError as exc:
+                mail_token_statuses.append(exc.status_code)
+                return exc.status_code, {"detail": {"code": exc.code, "message": exc.message}}
+            mail_token_statuses.append(200)
+            return 200, res
+        if "/messages?" in url:
+            # Public mailbox has no funda-ai email; user mailbox has the single sales-note email.
+            if "/user_mailboxes/me/" in url:
+                return 200, {"code": 0, "data": {"items": ["fm-l513-1"], "has_more": False, "page_token": ""}}
+            return 200, {"code": 0, "data": {"items": [], "has_more": False, "page_token": ""}}
+        if "/messages/fm-l513-1" in url:
+            return 200, {
+                "code": 0,
+                "data": {
+                    "message": {
+                        "message_id": "fm-l513-1",
+                        "internal_date": str(msg_ts_ms),
+                        "raw": raw_eml_b64,
+                    }
+                },
+            }
+        return 404, {"code": -1, "error": "unexpected_url"}
+
+    prep_cfg = mdi.PrepareConfig(
+        state_root=root / "state",
+        skill_dir=skill_dir,
+        tmtb_script=tmtb_script,
+        digest_output_dir=digest_out,
+        tmtb_output_dir=tmtb_out,
+        python_executable=Path(sys.executable),
+        repo_root=REPO_ROOT,
+    )
+
+    active_proxy: list[Any] = []
+
+    def _runner(
+        argv: list[str],
+        *,
+        env: Mapping[str, str],
+        timeout_seconds: float,
+        stdout_limit_bytes: int,
+        stderr_limit_bytes: int,
+        on_spawn: Any = None,
+        input_bytes: bytes | None = None,
+    ) -> Any:
+        _ = (env, timeout_seconds, stdout_limit_bytes, stderr_limit_bytes)
+        if "market_digest_cli.py" in argv[1] and "shadow-compare" in argv:
+            timeline.append(f"shadow_cli:{exec_row['status']}")
+            assert input_bytes is not None
+            proxy_desc = json.loads(input_bytes.decode("utf-8"))
+            client = fmi.FeishuMailProxyClient(proxy_desc)
+            uds_srv = active_proxy[-1]
+
+            def _in_process_call(
+                *,
+                action: str,
+                mailbox: str = "",
+                params: Mapping[str, Any] | None = None,
+                timeout: float = 35.0,
+            ) -> dict[str, Any]:
+                _ = timeout
+                return uds_srv.handle_request(
+                    {
+                        "session_secret": uds_srv.session_secret,
+                        "action": action,
+                        "mailbox": mailbox,
+                        "params": dict(params) if params is not None else {},
+                    }
+                )
+
+            client.call = create_autospec(client.call, side_effect=_in_process_call)
+            shadow_src = "user_only" if shadow_backend == "shadow_compare_user_only" else "dual_feishu"
+            prod_items = [
+                {
+                    "id": "g-l513-1",
+                    "source_type": "sales-notes",
+                    "rfc_message_id": "l513-1@gs.com",
+                    "body_sha256": fmi.canonical_body_sha256("LANE513_BODY"),
+                    "image_count": 0,
+                    "internal_date_ms": msg_ts_ms,
+                }
+            ]
+            summary = cli._finalize_shadow_compare_after_gmail(
+                fmi=fmi,
+                proxy=client,
+                shadow_source=shadow_src,
+                ingest_backend=shadow_backend,
+                shadow_failure_reason=None,
+                config={
+                    "email_sources": {"domains": ["gs.com"], "priority_senders": []},
+                    "feishu_mail": {"user_folders": ["INBOX"], "public_folders": ["INBOX"]},
+                },
+                date_str=today_hkt,
+                period="AM",
+                prod_compare_items=prod_items,
+                prod_coverage=_good_cov(),
+                execution_id=exec_id,
+                inputs_state_root=str(prep_cfg.state_root),
+            )
+            return mdi.ChildResult(
+                returncode=0,
+                stdout=json.dumps({"ok": True, "date": today_hkt, "period": "AM", "shadow_compare": summary}),
+                stdout_truncated=False,
+                stderr_byte_count=0,
+                stderr_truncated=False,
+                timed_out=False,
+                pid=81003,
+                still_running=False,
+            )
+        if "market_digest_cli.py" in argv[1]:
+            timeline.append(f"gmail_formal:{exec_row['status']}")
+            if on_spawn:
+                on_spawn(81001)
+            snap = digest_out / f"digest_{today_hkt}_AM.json"
+            snap.write_text(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "status": "emails_fetched",
+                        "date": today_hkt,
+                        "period": "AM",
+                        "mail_fetch": _good_cov(),
+                        "emails": [
+                            {
+                                "id": "g-l513-1",
+                                "from": "analyst@gs.com",
+                                "subject": "AM Note",
+                                "date": today_hkt,
+                                "body": "LANE513_BODY",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return mdi.ChildResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {"ok": True, "status": "emails_fetched", "date": today_hkt, "period": "AM", "count": 1, "output_file": str(snap)}
+                ),
+                stdout_truncated=False,
+                stderr_byte_count=0,
+                stderr_truncated=False,
+                timed_out=False,
+                pid=81001,
+                still_running=False,
+            )
+        if on_spawn:
+            on_spawn(81002)
+        t_snap = tmtb_out / f"tmtb_{today_hkt}_AM.json"
+        t_snap.write_text(
+            json.dumps({"ok": True, "status": "no_new_docs", "date": today_hkt, "period": "AM", "docs": [], "pending_snippets": []}),
+            encoding="utf-8",
+        )
+        return mdi.ChildResult(
+            returncode=0,
+            stdout=json.dumps({"ok": True, "status": "no_new_docs", "date": today_hkt, "period": "AM", "output_file": str(t_snap)}),
+            stdout_truncated=False,
+            stderr_byte_count=0,
+            stderr_truncated=False,
+            timed_out=False,
+            pid=81002,
+            still_running=False,
+        )
+
+    env_builder_mock = create_autospec(build_nonarchive_subprocess_env, return_value={})
+    runner_mock = create_autospec(mdi.run_json_command, side_effect=_runner)
+    proxy_http_json_mock = create_autospec(proxy_mod._default_http_json, side_effect=_proxy_http_json)
+    proxy_clock_mock = create_autospec(time.time, return_value=float(now_ts))
+
+    def _start_real_uds_proxy(
+        mail_bundle: Mapping[str, Any],
+        *,
+        execution_id: str,
+        backend_base_url: str,
+        admin_token: str,
+    ) -> tuple[Any, bytes]:
+        uds = proxy_mod.FeishuMailReadOnlyUdsProxy(
+            mail_bundle,
+            execution_id=execution_id,
+            backend_base_url=backend_base_url or "http://backend.local",
+            admin_token=admin_token or "adm-513-secret",
+            http_json_fn=proxy_http_json_mock,
+            clock_fn=proxy_clock_mock,
+        )
+        active_proxy.append(uds)
+        desc = uds.child_descriptor()
+        return uds, (json.dumps(desc, ensure_ascii=False) + "\n").encode("utf-8")
+
+    cfg_stub = SimpleNamespace(
+        market_digest_state_root=prep_cfg.state_root,
+        market_digest_prepare_config=root / "prep.json",
+        backend_internal_url="http://backend.local",
+        admin_token="adm-513-secret",
+    )
+    server_obj = object.__new__(bridge_mod.ResearchDataBridge)
+    server_obj.cfg = cfg_stub
+
+    def _bridge_prep(loaded_cfg: Any, per: str, eid: str, **kw: Any) -> dict[str, Any]:
+        return mdi.prepare_execution_inputs(
+            loaded_cfg, per, eid, now=now_hkt, runner=runner_mock, env_builder=env_builder_mock, **kw
+        )
+
+    def _bridge_shadow(loaded_cfg: Any, per: str, eid: str, **kw: Any) -> dict[str, Any]:
+        with patch.object(
+            mdi,
+            "_start_mail_uds_proxy",
+            create_autospec(mdi._start_mail_uds_proxy, side_effect=_start_real_uds_proxy),
+        ):
+            return mdi.run_shadow_compare_inputs(
+                loaded_cfg, per, eid, now=now_hkt, runner=runner_mock, env_builder=env_builder_mock, **kw
+            )
+
+    async def _post_bridge(path: str, body: Mapping[str, Any], timeout: float) -> tuple[int, dict[str, Any] | None]:
+        _ = timeout
+        if path == "/internal/market-digest/prepare":
+            return await server_obj.handle_market_digest_prepare(dict(body))
+        return await server_obj.handle_market_digest_shadow_compare(dict(body))
+
+    async def _build_bundle(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        timeline.append(f"build_mail_bundle:{exec_row['status']}")
+        return dict(signed_bundle)
+
+    tool_obj = md_tools.create_market_digest_tools()[0]
+    with (
+        patch.object(bridge_mod, "_load_market_digest_prepare_config", create_autospec(bridge_mod._load_market_digest_prepare_config, return_value=prep_cfg)),
+        patch.object(bridge_mod, "_call_prepare_execution_inputs", create_autospec(bridge_mod._call_prepare_execution_inputs, side_effect=_bridge_prep)),
+        patch.object(bridge_mod, "_call_run_shadow_compare_inputs", create_autospec(bridge_mod._call_run_shadow_compare_inputs, side_effect=_bridge_shadow)),
+        patch.object(md_tools, "extract_automation_turn_identity", create_autospec(md_tools.extract_automation_turn_identity, return_value=ident)),
+        patch.object(md_tools, "is_internal_or_admin", create_autospec(md_tools.is_internal_or_admin, return_value=True)),
+        patch.object(md_tools, "build_market_digest_mail_bundle", create_autospec(md_tools.build_market_digest_mail_bundle, side_effect=_build_bundle)),
+        patch.object(md_tools, "_post_json", create_autospec(md_tools._post_json, side_effect=_post_bridge)),
+        patch.object(md_db, "get_db_connection", create_autospec(md_db.get_db_connection, side_effect=_lane513_fake_db_connection())),
+        patch.object(md_db, "lock_report_execution", create_autospec(md_db.lock_report_execution, side_effect=_load_exec_row)),
+        patch.object(md_mail, "verify_bound_feishu_mail_epoch", create_autospec(md_mail.verify_bound_feishu_mail_epoch, side_effect=_verify_epoch)),
+    ):
+        prep_res = json.loads(
+            await tool_obj.ainvoke({"period": "AM", "action": "prepare"}, config={"configurable": {}})
+        )
+        timeline.append(f"prepare_returned:{exec_row['status']}")
+
+        # Verdict MUST already be written & green BEFORE the execution transitions to completed!
+        verdict_path = fmi.shadow_verdicts_dir(root) / f"verdict_{exec_id}.json"
+        assert verdict_path.is_file(), "Shadow verdict must be written before prepare returns"
+        verdict_doc = json.loads(verdict_path.read_text(encoding="utf-8"))
+
+        # Immediately complete the execution (simulating fast SKIP or report completion)
+        exec_row["status"] = "completed"
+        timeline.append("execution_completed")
+
+        # Post-completion token exchange STILL fails closed with 403 execution_not_running via real auth
+        with pytest.raises(md_mail.MailExchangeError) as exc_info:
+            await md_mail.exchange_market_digest_mail_token(
+                mail_exchange_handle=signed_bundle["mail_exchange_handle"],
+                check_only=True,
+                seen_auth_epoch=1,
+                now_ts=float(now_ts),
+            )
+        assert exc_info.value.code == "execution_not_running"
+        assert exc_info.value.status_code == 403
+
+    assert prep_res["ok"] is True
+    assert prep_res["usable"] is True
+    assert prep_res["preparation_status"] == "ready"
+    assert verdict_doc["verdict"] == "green", verdict_doc
+    assert mail_token_statuses == [200]
+    assert timeline == [
+        "gmail_formal:running",
+        "build_mail_bundle:running",
+        "shadow_cli:running",
+        "mail_token_exchange:running",
+        "prepare_returned:running",
+        "execution_completed",
+    ]
+    assert verdict_doc["verdict"] == "green"
+    assert verdict_doc["ok"] is True
+    assert verdict_doc["all_green"] is True
+    assert verdict_doc["report_written"] is True
+    assert verdict_doc["reason"] is None
+    assert verdict_doc["all_green_reasons"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["token_timeout", "token_error", "shadow_http_error"])
+async def test_shadow_failure_during_prepare_never_breaks_formal_gmail_response(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """Awaiting shadow compare inside prepare still isolates token/shadow failures from Gmail formal output."""
+    import uuid
+    from collections.abc import Mapping
+    from unittest.mock import patch
+
+    from src.dalton.integrations import market_digest_mail as md_mail
+    from src.dalton.tools import market_digest_tools as md_tools
+
+    owner_id = str(uuid.uuid4())
+    exec_id = str(uuid.uuid4())
+    monkeypatch.setenv("DALTON_MARKET_DIGEST_OWNER_ID", owner_id)
+    monkeypatch.setenv("DALTON_MAIL_INGEST_BACKEND", "shadow_compare_user_only")
+    ident = _lane513_identity(owner_id, exec_id)
+    today_hkt = "2026-12-11"
+    posted_paths: list[str] = []
+
+    async def _fake_post(path: str, body: Mapping[str, Any], timeout: float) -> tuple[int, dict[str, Any] | None]:
+        _ = (body, timeout)
+        posted_paths.append(path)
+        if path == "/internal/market-digest/shadow-compare":
+            if failure_mode == "shadow_http_error":
+                raise RuntimeError("bridge down")
+            return 200, {"ok": True, "shadow_compare": {"ok": False, "failed": True}}
+        return 200, {
+            "ok": True,
+            "usable": True,
+            "preparation_status": "ready",
+            "period": "AM",
+            "started_hkt_date": today_hkt,
+            "authoritative_date": today_hkt,
+            "execution_id": "a" * 32,
+            "automation_execution_id": exec_id,
+            "batch_id": f"AM/{today_hkt}",
+            "hashes": {"input_sha256": "b" * 64},
+        }
+
+    async def _fake_bundle(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        if failure_mode == "token_timeout":
+            raise TimeoutError("slow token")
+        if failure_mode == "token_error":
+            raise md_mail.MailExchangeError("owner_disconnected", "Disconnected")
+        return {
+            "mode": "user_only",
+            "run_mode": "shadow",
+            "production_source": "legacy_gws",
+            "shadow_source": "user_only",
+            "ingest_backend": "shadow_compare_user_only",
+            "mail_exchange_handle": "h.s",
+            "user_mailbox": {"access_token": "u", "expires_at": 9_999_999_999, "mailbox_id": "me", "auth_epoch": 1, "token_generation": 1},
+            "public_mailbox": None,
+        }
+
+    tool_obj = md_tools.create_market_digest_tools()[0]
+    with (
+        patch.object(md_tools, "extract_automation_turn_identity", create_autospec(md_tools.extract_automation_turn_identity, return_value=ident)),
+        patch.object(md_tools, "is_internal_or_admin", create_autospec(md_tools.is_internal_or_admin, return_value=True)),
+        patch.object(md_tools, "authorize_market_digest_execution", create_autospec(md_tools.authorize_market_digest_execution, return_value={"ok": True})),
+        patch.object(md_tools, "build_market_digest_mail_bundle", create_autospec(md_tools.build_market_digest_mail_bundle, side_effect=_fake_bundle)),
+        patch.object(md_tools, "_post_json", create_autospec(md_tools._post_json, side_effect=_fake_post)),
+    ):
+        res = json.loads(
+            await tool_obj.ainvoke({"period": "AM", "action": "prepare"}, config={"configurable": {}})
+        )
+
+    assert res["ok"] is True
+    assert res["usable"] is True
+    assert res["preparation_status"] == "ready"
+    assert posted_paths == ["/internal/market-digest/prepare", "/internal/market-digest/shadow-compare"]
+

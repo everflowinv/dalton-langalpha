@@ -45,8 +45,8 @@ _HTTP_TIMEOUT_S = 30.0
 # 2 * 3600 + 60 also leaves room for the execution lock.
 _PREPARE_HTTP_TIMEOUT_S = 7260.0
 _SHADOW_TOKEN_TIMEOUT_S = 30.0
-_SHADOW_HTTP_TIMEOUT_S = 180.0
-_BACKGROUND_SHADOW_TASKS: set[asyncio.Task[Any]] = set()
+# Must exceed the host shadow subprocess ceiling (scripts/dalton/market_digest_inputs.py scan budget + SHADOW_SUBPROCESS_TIMEOUT_GRACE_SECONDS).
+_SHADOW_HTTP_TIMEOUT_S = 600.0
 _MAX_HOST_RESPONSE_BYTES = 128 * 1024
 _READ_PATH = "/internal/market-digest/read"
 _PREPARE_PATH = "/internal/market-digest/prepare"
@@ -214,10 +214,11 @@ def create_market_digest_tools() -> list[BaseTool]:
 
             # Mode 2: shadow_compare / shadow_compare_user_only — Gmail production (digest + TMTB)
             # runs and persists FIRST via the exact verbatim formal 2-key prepare path with ZERO
-            # shadow fields or Feishu token calls; as soon as formal prepare returns, hand off
-            # Feishu token acquisition and isolated shadow-compare to a decoupled background task
-            # and RETURN formal_response IMMEDIATELY so shadow slowness, timeout, or failure NEVER
-            # delays or cancels the formal result.
+            # shadow fields or Feishu token calls. Once formal prepare returns and releases formal
+            # locks, run the deadline-bounded isolated shadow compare BEFORE prepare returns so
+            # Feishu token exchange, mailbox scan, epoch check, and verdict write all finish while
+            # the automation execution is still running (never racing with execution completion),
+            # while any shadow failure or timeout stays isolated from formal_response.
             if ingest_backend in _GMAIL_PROD_SHADOW_BACKENDS:
                 try:
                     status, payload = await _post_market_digest_prepare(
@@ -241,7 +242,7 @@ def create_market_digest_tools() -> list[BaseTool]:
                     and payload.get("ok") is True
                     and not payload.get("reused")
                 ):
-                    _schedule_shadow_compare_background(
+                    await _run_shadow_compare(
                         ingest_backend=ingest_backend,
                         identity=dict(identity),
                         parsed=dict(parsed),
@@ -410,14 +411,14 @@ async def _post_market_digest_prepare(
         return 0, {"ok": False, "code": "prepare_unconfirmed"}
 
 
-async def _run_shadow_compare_in_background(
+async def _run_shadow_compare(
     *,
     ingest_backend: str,
     identity: Mapping[str, Any],
     parsed: Mapping[str, Any],
     execution_id: str,
 ) -> None:
-    """Acquire Feishu shadow credentials and trigger isolated host shadow-compare after formal return."""
+    """Acquire Feishu shadow credentials and run isolated host shadow-compare while execution is running."""
     mail_bundle: Mapping[str, Any] | None = None
     shadow_failure: dict[str, Any] | None = None
     try:
@@ -473,55 +474,6 @@ async def _run_shadow_compare_in_background(
             "market_digest_inputs isolated shadow-compare call failed (formal Gmail unaffected): backend=%s err=%s",
             ingest_backend,
             type(exc).__name__,
-        )
-
-
-def _on_background_shadow_task_done(task: asyncio.Task[Any]) -> None:
-    _BACKGROUND_SHADOW_TASKS.discard(task)
-    if task.cancelled():
-        return
-    try:
-        exc = task.exception()
-    except asyncio.CancelledError:
-        return
-    if exc is not None:
-        logger.warning(
-            "market_digest_inputs background shadow task ended with error: %s",
-            type(exc).__name__,
-        )
-
-
-def _schedule_shadow_compare_background(
-    *,
-    ingest_backend: str,
-    identity: Mapping[str, Any],
-    parsed: Mapping[str, Any],
-    execution_id: str,
-) -> asyncio.Task[Any]:
-    task = asyncio.create_task(
-        _run_shadow_compare_in_background(
-            ingest_backend=ingest_backend,
-            identity=identity,
-            parsed=parsed,
-            execution_id=execution_id,
-        )
-    )
-    _BACKGROUND_SHADOW_TASKS.add(task)
-    task.add_done_callback(_on_background_shadow_task_done)
-    return task
-
-
-async def wait_for_background_shadow_tasks(timeout: float | None = None) -> None:
-    """Await any pending background shadow-compare tasks (intended for tests/shutdown)."""
-    pending = [t for t in list(_BACKGROUND_SHADOW_TASKS) if not t.done()]
-    if not pending:
-        return
-    if timeout is None:
-        await asyncio.gather(*pending, return_exceptions=True)
-    else:
-        await asyncio.wait_for(
-            asyncio.gather(*pending, return_exceptions=True),
-            timeout=timeout,
         )
 
 
