@@ -2539,20 +2539,36 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
         "fail_users_lookup": False,
     }
 
-    class _SingleTxCursor:
-        def __init__(self, conn: "_SingleTxConn") -> None:
-            self._conn = conn
-            self._one: Any = None
+    tx_state: dict[str, Any] = {
+        "executed_sql": [],
+        "working_store": dict(automations_store),
+        "tx_depth": 0,
+        "rollbacks": 0,
+    }
 
-        async def __aenter__(self) -> "_SingleTxCursor":
-            return self
+    def _make_single_tx_cursor(
+        name: str = "",
+        *,
+        binary: bool = False,
+        row_factory: Any = None,
+        scrollable: bool | None = None,
+        withhold: bool = False,
+    ) -> Any:
+        cur = create_autospec(psycopg.AsyncCursor, instance=True)
+        cur.__aenter__.return_value = cur
+        cur.__aexit__.return_value = None
+        cur.fetchone.return_value = None
+        cur.fetchall.return_value = []
 
-        async def __aexit__(self, *exc: object) -> None:
-            return None
-
-        async def execute(self, sql: str, params: Any = None) -> None:
-            norm_sql = " ".join(sql.split())
-            self._conn.executed_sql.append(norm_sql)
+        async def _execute(
+            query: Any,
+            params: Any = None,
+            *,
+            prepare: bool | None = None,
+            binary: bool | None = None,
+        ) -> Any:
+            norm_sql = " ".join(str(query).split())
+            tx_state["executed_sql"].append(norm_sql)
             if "FROM users WHERE user_id = %s" in norm_sql or "FROM users u LEFT JOIN dalton_user_roles" in norm_sql:
                 pool_state["users_queries"] += 1
                 if pool_state["fail_users_lookup"]:
@@ -2560,22 +2576,22 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
                 uid = str(params[0]) if params else ""
                 u_row = users_table.get(uid)
                 if u_row is None:
-                    self._one = None
+                    cur.fetchone.return_value = None
                 else:
-                    self._one = {**u_row, "tier": roles_table.get(uid)}
+                    cur.fetchone.return_value = {**u_row, "tier": roles_table.get(uid)}
             elif "FROM user_preferences WHERE user_id = %s" in norm_sql:
-                self._one = dict(pref_row)
+                cur.fetchone.return_value = dict(pref_row)
             elif "FROM automations WHERE user_id = %s" in norm_sql and "file_name" in norm_sql:
-                self._one = None
+                cur.fetchone.return_value = None
             elif "SELECT" in norm_sql and "FROM automations" in norm_sql and "FOR UPDATE" in norm_sql:
                 aid = str(params[0])
-                row = self._conn.working_store.get(aid)
-                self._one = dict(row) if row is not None else None
+                row = tx_state["working_store"].get(aid)
+                cur.fetchone.return_value = dict(row) if row is not None else None
             elif norm_sql.startswith("INSERT INTO automations"):
                 # Persist into working_store inside transaction; rolled back if transaction fails
                 aid = str(params[0])
                 uid = str(params[1])
-                name = str(params[2])
+                name_val = str(params[2])
                 audit_val = params[-1]
                 audit_list = (
                     audit_val.obj
@@ -2586,7 +2602,7 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
                     **_sample_automation_row(
                         automation_id=aid,
                         user_id=uid,
-                        name=name,
+                        name=name_val,
                         scope="research_tracking",
                         config_version=int(params[-3]),
                         active_version=int(params[-2]),
@@ -2595,13 +2611,13 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
                     ),
                     "audit_history": audit_list,
                 }
-                self._conn.working_store[aid] = created
-                self._one = created
+                tx_state["working_store"][aid] = created
+                cur.fetchone.return_value = created
             elif "UPDATE automations SET" in norm_sql:
                 aid = str(params[-2])
-                existing = dict(self._conn.working_store[aid])
+                existing = dict(tx_state["working_store"][aid])
                 # Extract updated fields from parameters
-                for idx, token in enumerate(norm_sql.split(",")):
+                for token in norm_sql.split(","):
                     if "description =" in token:
                         existing["description"] = params[0]
                 for p in params:
@@ -2609,46 +2625,37 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
                         existing["audit_history"] = list(p.obj)
                         existing["config_version"] = int(p.obj[-1]["version"])
                         existing["active_version"] = int(p.obj[-1]["version"])
-                self._conn.working_store[aid] = existing
-                self._one = existing
+                tx_state["working_store"][aid] = existing
+                cur.fetchone.return_value = existing
             else:
-                self._one = None
+                cur.fetchone.return_value = None
+            return cur
 
-        async def fetchone(self) -> Any:
-            return self._one
+        cur.execute.side_effect = _execute
+        return cur
 
-        async def fetchall(self) -> list[Any]:
-            return []
+    @asynccontextmanager
+    async def _single_tx_transaction(
+        savepoint_name: str | None = None,
+        force_rollback: bool = False,
+    ):
+        snap = {k: dict(v) for k, v in tx_state["working_store"].items()}
+        tx_state["tx_depth"] += 1
+        try:
+            yield
+        except BaseException:
+            tx_state["working_store"] = snap
+            tx_state["rollbacks"] += 1
+            raise
+        finally:
+            tx_state["tx_depth"] -= 1
+            if tx_state["tx_depth"] == 0:
+                automations_store.clear()
+                automations_store.update(tx_state["working_store"])
 
-    class _SingleTxConn:
-        info = object()
-
-        def __init__(self) -> None:
-            self.executed_sql: list[str] = []
-            self.working_store: dict[str, dict[str, Any]] = dict(automations_store)
-            self.tx_depth = 0
-            self.rollbacks = 0
-
-        def cursor(self, **kwargs: Any) -> _SingleTxCursor:
-            return _SingleTxCursor(self)
-
-        @asynccontextmanager
-        async def transaction(self):
-            snap = {k: dict(v) for k, v in self.working_store.items()}
-            self.tx_depth += 1
-            try:
-                yield
-            except BaseException:
-                self.working_store = snap
-                self.rollbacks += 1
-                raise
-            finally:
-                self.tx_depth -= 1
-                if self.tx_depth == 0:
-                    automations_store.clear()
-                    automations_store.update(self.working_store)
-
-    single_conn = _SingleTxConn()
+    single_conn = create_autospec(psycopg.AsyncConnection, instance=True)
+    single_conn.cursor.side_effect = _make_single_tx_cursor
+    single_conn.transaction.side_effect = _single_tx_transaction
 
     @asynccontextmanager
     async def _single_slot_get_db_connection(conn: Any = None):
@@ -2668,12 +2675,6 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
     monkeypatch.setattr(company_auto_db, "get_db_connection", _single_slot_get_db_connection)
     monkeypatch.setattr(auto_db, "get_db_connection", _single_slot_get_db_connection)
     monkeypatch.setattr(user_db, "get_db_connection", _single_slot_get_db_connection)
-    # The scripted connection stands in for a database connection.
-    monkeypatch.setattr(
-        company_auto_db,
-        "_is_real_db_conn",
-        create_autospec(company_auto_db._is_real_db_conn, return_value=True),
-    )
 
     # 1. Create automation while holding the ONLY pool connection for INTERNAL_UID (outside admin list):
     #    retains group route and makes 0 additional pool acquisitions.
@@ -2780,7 +2781,7 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
     # 4. Lookup failure during create_automation and update_automation aborts & rolls back the write!
     pool_state["fail_users_lookup"] = True
     pre_failure_store = {k: dict(v) for k, v in automations_store.items()}
-    rollbacks_before = single_conn.rollbacks
+    rollbacks_before = tx_state["rollbacks"]
 
     with pytest.raises(psycopg.OperationalError, match="simulated users lookup failure"):
         await auto_db.update_automation(
@@ -2788,7 +2789,7 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
             INTERNAL_UID,
             description="Must be rolled back on lookup failure",
         )
-    assert single_conn.rollbacks == rollbacks_before + 1
+    assert tx_state["rollbacks"] == rollbacks_before + 1
     assert automations_store[auto_id]["config_version"] == 2
     assert automations_store[auto_id]["description"] == "Updated calendar description"
     assert len(automations_store[auto_id]["audit_history"]) == 2
@@ -2803,5 +2804,42 @@ async def test_au1_owner_tier_single_connection_and_lookup_failure_rollback(
             instruction="Should not be created",
             scope="research_tracking",
         )
-    assert single_conn.rollbacks == rollbacks_before + 2
+    assert tx_state["rollbacks"] == rollbacks_before + 2
     assert set(automations_store.keys()) == set(pre_failure_store.keys())
+
+
+@pytest.mark.asyncio
+async def test_lock_and_fetch_user_preferences_uses_real_connection_without_type_gate() -> None:
+    """``lock_and_fetch_user_preferences_for_snapshot`` locks and queries any non-None connection."""
+    import psycopg
+
+    assert not hasattr(company_auto_db, "_is_real_db_conn")
+
+    conn = create_autospec(psycopg.AsyncConnection, instance=True)
+    cur = create_autospec(psycopg.AsyncCursor, instance=True)
+    cur.__aenter__.return_value = cur
+    cur.__aexit__.return_value = None
+    cur.fetchone.return_value = {"other_preference": {"dalton_notify_enabled": True}}
+    conn.cursor.return_value = cur
+
+    result = await company_auto_db.lock_and_fetch_user_preferences_for_snapshot(
+        "u-autospec",
+        conn=conn,
+        notify_storage_mode="legacy",
+    )
+    assert result == {"other_preference": {"dalton_notify_enabled": True}}
+    assert cur.execute.await_count == 2
+    assert "pg_advisory_xact_lock" in str(cur.execute.await_args_list[0].args[0])
+    assert "FROM user_preferences" in str(cur.execute.await_args_list[1].args[0])
+    assert (
+        await company_auto_db.lock_and_fetch_user_preferences_for_snapshot(
+            "u-autospec", conn=None, notify_storage_mode="legacy"
+        )
+        == {}
+    )
+    assert (
+        await company_auto_db.lock_and_fetch_user_preferences_for_snapshot(
+            "u-autospec", conn=conn, notify_storage_mode="task_row"
+        )
+        == {}
+    )

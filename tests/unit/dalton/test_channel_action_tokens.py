@@ -1610,17 +1610,44 @@ def test_d078_drops_runtime_config_table() -> None:
 
 
 def test_interrupt_runtime_flags_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.dalton import settings as dalton_settings
+
     for env in (
         "DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED",
         "DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED",
         "DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED",
     ):
         monkeypatch.delenv(env, raising=False)
+
+    yaml_loader = create_autospec(
+        dalton_settings._load_profile_dalton_raw,
+        return_value={
+            "channels": {
+                "interactive_actions_enabled": False,
+                "interrupt_ledger_enabled": False,
+                "bt2_link_recovery_enabled": False,
+            }
+        },
+    )
+    monkeypatch.setattr(dalton_settings, "_load_profile_dalton_raw", yaml_loader)
+
     assert cat.read_interrupt_runtime_flags() == {
         "interactive_actions_enabled": True,
         "interrupt_ledger_enabled": True,
         "bt2_link_recovery_enabled": True,
     }
+    assert yaml_loader.call_count == 0
+
+    # Unrecognized or blank values fall back to default (True), matching previous behavior.
+    monkeypatch.setenv("DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED", "ture")
+    monkeypatch.setenv("DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED", "   ")
+    monkeypatch.setenv("DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED", "maybe")
+    assert cat.read_interrupt_runtime_flags() == {
+        "interactive_actions_enabled": True,
+        "interrupt_ledger_enabled": True,
+        "bt2_link_recovery_enabled": True,
+    }
+    assert yaml_loader.call_count == 0
 
     monkeypatch.setenv("DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED", "false")
     assert cat.read_interrupt_runtime_flags()["interactive_actions_enabled"] is False

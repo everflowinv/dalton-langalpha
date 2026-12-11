@@ -33,7 +33,12 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, TypeVar
 
-from src.dalton.profile import DeploymentProfile, parse_env_bool, resolve_profile
+from src.dalton.profile import (
+    FALSY_ENV_VALUES,
+    DeploymentProfile,
+    parse_env_bool,
+    resolve_profile,
+)
 
 logger = logging.getLogger(__name__)
 _ServerT = TypeVar("_ServerT")
@@ -42,7 +47,6 @@ _ServerT = TypeVar("_ServerT")
 # not require any optional capability.
 CORE_CAPABILITY: None = None
 
-_FALSY_VALUES = frozenset({"0", "false", "no", "off"})
 
 HOST_PLATFORM_MACOS = "macos"
 HOST_PLATFORM_LINUX = "linux"
@@ -355,7 +359,7 @@ def _parse_explicit_cap_env(name: str, raw: str | None) -> bool | None:
         return None
     if parse_env_bool(cleaned):
         return True
-    if cleaned in _FALSY_VALUES:
+    if cleaned in FALSY_ENV_VALUES:
         return False
     logger.warning(
         "Unrecognized boolean value for %s=%r; treating capability as disabled (fail-closed).",
@@ -1655,7 +1659,7 @@ def resolve_connector_cutover_state(
         b4_enabled = False
     elif parse_env_bool(b4_cleaned):
         b4_enabled = True
-    elif b4_cleaned in _FALSY_VALUES:
+    elif b4_cleaned in FALSY_ENV_VALUES:
         b4_enabled = False
     else:
         return ConnectorCutoverState.CUTOVER_MODE_CONFLICT
@@ -1810,7 +1814,7 @@ def is_extra_plugin_enabled(
             cleaned = raw_override.strip().lower()
             if parse_env_bool(cleaned):
                 return True
-            if cleaned in _FALSY_VALUES:
+            if cleaned in FALSY_ENV_VALUES:
                 return False
             logger.warning(
                 "Unrecognized boolean value for %s; treating plugin %r as disabled (fail-closed).",

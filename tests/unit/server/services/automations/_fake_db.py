@@ -62,6 +62,9 @@ class _Cursor:
     async def execute(self, sql: str, params: Any = None) -> None:
         self.connection.db.sql.append(" ".join(sql.split()))
 
+    async def fetchone(self) -> None:  # DALTON-HOOK(company-automations): lock_user_preferences reads preferences on conn
+        return None
+
 
 class FakeConn:
     def __init__(self, db: FakeAutomationsDb) -> None:

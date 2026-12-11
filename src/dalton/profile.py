@@ -32,6 +32,7 @@ class ProfileConfigError(DaltonStartupConfigError, ValueError):
 
 
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 
 
 def parse_env_bool(raw: str | None) -> bool:

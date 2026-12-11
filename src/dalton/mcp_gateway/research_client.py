@@ -31,7 +31,7 @@ import httpx
 from src.dalton.capabilities import CapabilityId, effective_capabilities
 from src.dalton.mcp_gateway.guards import MAX_SLICE_CHARS, McpToolError, slice_text
 from src.dalton.plugin_loader import DALTON_EXTENSION_NAMESPACE, iter_extra_plugin_dirs
-from src.dalton.profile import DeploymentProfile, resolve_profile
+from src.dalton.profile import FALSY_ENV_VALUES, DeploymentProfile, resolve_profile
 from src.dalton.sandbox_caller_identity import resolve_caller_tier, sign_caller_token
 from src.dalton.settings import (
     get_dalton_research_host_base_url,
@@ -44,7 +44,6 @@ logger = logging.getLogger(__name__)
 RESEARCH_HOST_TIMEOUT_SECONDS: float = 25.0
 CALLER_TOKEN_TTL_SECONDS: int = 300
 
-_FALSY_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 _CONNECTOR_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 _research_host_client_singleton: ResearchHostClient | None = None
@@ -640,7 +639,7 @@ def _is_gateway_plugin_enabled(
         raw_override = environ.get(spec.enabled_env)
         if raw_override is not None and raw_override.strip():
             lowered = raw_override.strip().lower()
-            if lowered in _FALSY_VALUES:
+            if lowered in FALSY_ENV_VALUES:
                 return False
             if parse_env_bool(lowered):
                 return True

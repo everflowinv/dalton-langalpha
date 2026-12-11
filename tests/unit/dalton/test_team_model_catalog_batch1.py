@@ -8546,3 +8546,35 @@ def test_catalog_model_with_reasoning_block_validates_against_real_surface_check
             pricing_explicit=True,
         )
     assert exc_info.value.code == "invalid_reasoning_surface"
+
+
+@pytest.mark.asyncio
+async def test_acquire_catalog_shared_lock_always_locks_without_pool_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``acquire_catalog_shared_lock`` always executes the shared advisory lock when ``conn`` is provided."""
+    import psycopg
+
+    from src.dalton.database import team_model_catalog as tmc_db
+    from src.dalton.services.team_model_catalog.constants import CATALOG_LOCK_KEY
+
+    assert not hasattr(tmc_db, "_is_real_pg_connection")
+
+    monkeypatch.setattr(
+        tmc_db,
+        "is_conversation_db_pool_open",
+        create_autospec(tmc_db.is_conversation_db_pool_open, return_value=False),
+    )
+
+    conn = create_autospec(psycopg.AsyncConnection, instance=True)
+    cur = create_autospec(psycopg.AsyncCursor, instance=True)
+    cur.__aenter__.return_value = cur
+    cur.__aexit__.return_value = None
+    conn.cursor.return_value = cur
+
+    await tmc_db.acquire_catalog_shared_lock(conn)
+
+    cur.execute.assert_awaited_once_with(
+        "SELECT pg_advisory_xact_lock_shared(hashtext(%s))",
+        (CATALOG_LOCK_KEY,),
+    )
