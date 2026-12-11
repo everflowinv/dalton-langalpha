@@ -4395,7 +4395,8 @@ class TestBatch3Step3aDeploymentCredentials:
         ):
             assert ef_fields[cap_key]["requires_restart"] == "gateway_hint"
         assert ef_fields["DALTON_STATUS_FEEDBACK_ENABLED"]["effective_value"] is True
-        assert ef_fields["DALTON_FEISHU_ENABLED"]["effective_value"] is False
+        # Never saved: the adapter switch follows the (on) Feishu channel capability.
+        assert ef_fields["DALTON_FEISHU_ENABLED"]["effective_value"] is True
 
         # Discord bot token rejects "Bot " prefix and whitespace
         r_bot_prefix = client.put(
