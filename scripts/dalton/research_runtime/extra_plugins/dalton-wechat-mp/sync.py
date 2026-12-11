@@ -55,6 +55,9 @@ DEFAULT_LOOKBACK_DAYS = 14
 DEFAULT_MAX_DAILY_PER_ACCOUNT = 10
 DEFAULT_MAX_DAILY_TOTAL = 40
 DEFAULT_MAX_DAILY_IMAGE_DISCOVERS = 10
+DEFAULT_BACKFILL_MAX_DAILY_IMAGE_DISCOVERS = 0
+DEFAULT_IMAGE_DRAIN_MAX_IMAGES = 200
+DEFAULT_IMAGE_DRAIN_SECONDS = 360
 DEFAULT_BACKFILL_MONTHS = 6
 DEFAULT_BACKFILL_MAX_READS = 100
 GET_DOC_MAX_CHARS = 30000
@@ -851,6 +854,8 @@ def _default_image_drain(
     code_root: Path,
     *,
     max_jobs: int,
+    max_images: int = DEFAULT_IMAGE_DRAIN_MAX_IMAGES,
+    seconds: int = DEFAULT_IMAGE_DRAIN_SECONDS,
     max_discoveries: int | None = None,
     usage_date: str | None = None,
 ) -> dict[str, Any]:
@@ -861,6 +866,8 @@ def _default_image_drain(
 
     return drain(
         SOURCE_ID,
+        seconds=seconds,
+        max_images=max_images,
         max_jobs=max_jobs,
         max_discoveries=max_discoveries,
         usage_date=usage_date,
@@ -903,6 +910,8 @@ def _call_image_drainer(
         return _default_image_drain(
             code_root,
             max_jobs=max_jobs,
+            max_images=DEFAULT_IMAGE_DRAIN_MAX_IMAGES,
+            seconds=DEFAULT_IMAGE_DRAIN_SECONDS,
             max_discoveries=max_discoveries,
             usage_date=usage_date,
         )
@@ -978,7 +987,12 @@ def _enqueue_and_drain_images(
     actual_discoveries = ledger_delta if ledger_delta > 0 else reported
 
     if isinstance(drain_res, dict):
-        drain_res = {**drain_res, "max_jobs": max_jobs, "discovery_reads": actual_discoveries}
+        drain_res = {
+            **drain_res,
+            "max_jobs": max_jobs,
+            "max_images": DEFAULT_IMAGE_DRAIN_MAX_IMAGES,
+            "discovery_reads": actual_discoveries,
+        }
     return enqueue_res, drain_res, actual_discoveries
 
 
@@ -1494,6 +1508,14 @@ def _load_backfill_state(store: Store) -> dict[str, Any]:
         return {}
 
 
+def _remaining_backfill_image_discovers(store: Store, usage_date: str) -> int:
+    backfill_discover_cap = min(
+        DEFAULT_MAX_DAILY_IMAGE_DISCOVERS,
+        DEFAULT_BACKFILL_MAX_DAILY_IMAGE_DISCOVERS,
+    )
+    return max(0, backfill_discover_cap - store.get_daily_usage(usage_date)["image_discover"])
+
+
 def _pending_month_slices(
     slices: list[tuple[str, str, str]],
     known_ids: list[str],
@@ -1611,7 +1633,7 @@ def _run_backfill_locked(
     # Auto-stop once every known enabled account has completed every month slice.
     if id_to_account and not pending_slices:
         embed_res = store.index_pending(embed=embed_fn)
-        remaining_image_daily = max(0, DEFAULT_MAX_DAILY_IMAGE_DISCOVERS - store.get_daily_usage(today_str)["image_discover"])
+        remaining_image_daily = _remaining_backfill_image_discovers(store, today_str)
         image_enqueue_res, image_drain_res, img_reads = _enqueue_and_drain_images(
             store,
             enqueue_images=enqueue_images,
@@ -1939,7 +1961,7 @@ def _run_backfill_locked(
     image_enqueue_res: dict[str, Any] = {"enqueued": 0, "failed": 0, "remaining_pending": 0}
     image_drain_res: dict[str, Any] | None = None
     if not disconnected:
-        remaining_image_daily = max(0, DEFAULT_MAX_DAILY_IMAGE_DISCOVERS - store.get_daily_usage(today_str)["image_discover"])
+        remaining_image_daily = _remaining_backfill_image_discovers(store, today_str)
         image_enqueue_res, image_drain_res, recorded_img = _enqueue_and_drain_images(
             store,
             enqueue_images=enqueue_images,
