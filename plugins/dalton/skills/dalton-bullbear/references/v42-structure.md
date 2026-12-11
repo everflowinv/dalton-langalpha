@@ -111,6 +111,7 @@
   - **一致预期现状**：下一财年 EPS 与收入、7/30/90 天轨迹、近 30 天上调/下调家数、买方预期（whisper<!-- DALTON_CAP:sales_notes|tmtb -->，来自 sales-notes / TMTB<!-- DALTON_CAP_ELSE -->，如有公开渠道可查<!-- /DALTON_CAP -->）。若当期 EPS low-high 区间异常宽或 90 天陡降，核对是否有分析师计入一次性项目（减值、和解、税项）。
   - **修正分层**：收入、费用/capex（或利润率）、一次性项目三层各自往哪边修，按对 EPS 影响大小排序。
   - **隐含费用对比**：`[假设] 卖方费用比一致预期隐含空间多 X，对应 EPS 少 Y（快照敏感度）`（此行不要含 `→` 符号）。
+  - **本方模型对照**：读取准备阶段产出的 `model-status.json`，有可读本方模型（`has_model=true`）时，本方（House）一栏与下文赔率卡基准情景 EPS 取自 `model-status.json`，并按 `.agents/skills/dalton-conventions/references/model-standards.md`「本方数字与来源标注」标明来源（`implied_model.py` 结果保留并标为「一致预期倒推」）；若 `has_model=true` 但 JSON 里缺基准 EPS 或所需数字，按该节的补充取数规则直接从模型工作簿对应单元格读取，文末引用写成 `model:<路径>!<工作表>!<单元格>`（见下文文末引用示例），知识层来源引用的 `kind` 标为 `model_cell`；工作簿中也没有该数或读不到模型时，照原流程用一致预期并写明来源。
 - **驱动变量回指规则**：Revenue、Margin、EPS 三组驱动各 ≤3 条。**凡含 `→` 的行，必须写成 `变量名 → Debate N 短名 → 敏感度（[假设] 变量变动 X 对应收入/EPS 变动 Y）`**（必须带 `Debate N`，不能只写短名）。EPS 驱动只列 revenue/margin 之外的税率、利息、股本、一次性项目。
 - **赔率卡（本节末尾必附）**：三情景 EPS × 倍数 = 价格带（单个价带宽度 `(hi − lo) / mid`〔（上沿 − 下沿）÷ 中点〕≤ 25%，三档中点严格递增，主判定取价带中点）＋ 所需胜率与裁决；算法与写法按 `.agents/skills/dalton-conventions/references/risk-reward.md` §2 第 4 条（base〔基准情景〕测试权重固定 25% / 50% 两行，注明"测试权重，不是预测"；裁决用中文四选一——显著高于门槛 / 在门槛附近 / 低于门槛 / 无法判断——并写明方向、所用权重行与所依据分歧的具体内容，正文不写英文枚举值或 `D1` 编号）。
 

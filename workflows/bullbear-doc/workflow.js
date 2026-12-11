@@ -69,7 +69,7 @@ const prep = await agent(
 为 ${C}（${T}）准备 bull/bear 成稿的底稿，写到 ${runDir}/：
 1) 跑 .agents/skills/dalton-financial-lenses/scripts/anchors.py 锁定市值与汇率 → ${runDir}/anchors.json；
 2) 跑 ${S}/scripts/fincheck.py → ${runDir}/fincheck.md；
-3) 取一致预期快照（存 ${W}/data/consensus/）+ 跑 ${S}/scripts/implied_model.py → ${runDir}/consensus.md；
+3) 取一致预期快照（存 ${W}/data/consensus/）+ 跑 ${S}/scripts/implied_model.py → ${runDir}/consensus.md（倒推结果标为「一致预期倒推」）；并跑 python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir ${W}（已知最新已披露季度时传 --latest-disclosed <季度>）把结果存进 ${runDir}/model-status.json（读不到模型时照常继续）；
 4) 价格锚（收盘价、日期、来源）→ ${runDir}/price.md。
 返回各文件路径与一句话摘要。`,
   { agentType: 'dalton-evidence', label: `${T} 准备`, phase: '准备', schema: PREP_SCHEMA }
@@ -149,7 +149,7 @@ phase('主稿')
 const main = await agent(
   `${conv}
 写 ${C}（${T}）Bull/Bear Discussion 主稿到 ${runDir}/main.md，严格按 v4.2 结构（${S}/references/v42-structure.md 与 ${S}/references/ai-revenue-rules.md）。
-研究窗口 ${days} 天（截至 ${D}）。股东回报只引用 ${runDir}/return_summary.md，预留 <!-- INSERT:return --> 与 <!-- INSERT:return_appendix --> 占位，不自行重算。
+研究窗口 ${days} 天（截至 ${D}）。股东回报只引用 ${runDir}/return_summary.md，预留 <!-- INSERT:return --> 与 <!-- INSERT:return_appendix --> 占位，不自行重算。读取 ${runDir}/model-status.json（存在且有可读本方模型时按 ${S}/references/v42-structure.md 第四节使用本方模型数字，读不到时照原流程）。
 ${args.prior_draft ? `上一版：${args.prior_draft}，“我的判断”有变化要写明原因。` : ''}
 必须检索：/* DALTON_CAP:sales_notes|tmtb|funda_ai */研究库（/* DALTON_CAP:sales_notes */dalton_sales_notes、/* /DALTON_CAP *//* DALTON_CAP:tmtb */dalton_tmtb、/* /DALTON_CAP *//* DALTON_CAP:funda_ai */dalton_funda_ai/* /DALTON_CAP */）、/* /DALTON_CAP *//* DALTON_CAP:company_wiki */公司 Wiki（dalton_company_wiki，只读）、/* /DALTON_CAP *//* DALTON_CAP:alphaengine */AlphaEngine（/* DALTON_CAP:batch4_connectors */dalton_alphaengine.search_library，/* /DALTON_CAP */foreign_report、sell_side_comment、meeting_minutes 分开搜）、/* /DALTON_CAP *//* DALTON_CAP:guidepoint */Guidepoint（dalton_guidepoint.search_library 英文检索，原话 ≤20 英文词）、/* /DALTON_CAP */最新 filing 与电话会。/* DALTON_CAP:wechat_mp */可按需补充检索公众号文章库（dalton_wechat_mp），引用与来源口径见 .agents/skills/dalton-conventions/references/evidence-and-sources.md。/* /DALTON_CAP */
 写完跑 python ${S}/scripts/bb_check.py ${runDir}/main.md，直到 0 WARN。`,

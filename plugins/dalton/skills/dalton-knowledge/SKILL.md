@@ -21,7 +21,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 | `management.md` / `data/management.json` | 管理层团队、指引风格（Beat 率/中位 Surprise 由服务端计算）、指引对实际历史 | `knowledge_update(doc="management", ...)` |
 | `lessons.md` / `data/lessons.json` | 经验教训与来源纪律（含适用条件、反例；只可 `retract` 撤回，不可删除） | `knowledge_update(doc="lessons", ...)` |
 | `agenda.md` / `data/agenda.json` | 待解研究问题、近期验证点、催化剂日历（非官方来源日期标 `estimated`/待确认）、唤醒条件 | `knowledge_update(doc="agenda", ...)` |
-| `data/company.json` | 公司基本资料、覆盖层级（core/watch）、覆盖阶段、同业与基准 ETF | `knowledge_update(doc="company", ...)` |
+| `data/company.json` | 公司基本资料、覆盖层级（core/watch）、覆盖阶段、同业与基准 ETF（各层级默认建模规则见 `.agents/skills/dalton-conventions/references/analyst-levels.md` §3） | `knowledge_update(doc="company", ...)` |
 | `data/models.json` | `model/<TICKER>-model-v<NN>.xlsx` 版本登记与关键输出单元格 | `knowledge_update(doc="models", ...)` |
 | `verdicts.md` | 最近 60 条事件五词结论日志（全量在 `dalton_verdicts` 表） | `knowledge_append_verdict(...)` |
 
