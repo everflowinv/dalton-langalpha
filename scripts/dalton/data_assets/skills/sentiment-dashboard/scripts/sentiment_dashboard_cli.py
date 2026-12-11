@@ -1315,7 +1315,8 @@ def asia_leverage_series(workspace: Path) -> dict[str, pd.Series]:
     else:
         out["jp_margin_ratio"] = pd.Series(dtype=float)
 
-    credit = asia_leverage_column(asia_leverage_csv(workspace, "kr", "kofia_credit.csv"), "credit_loan_total")
+    credit_100mw = asia_leverage_column(asia_leverage_csv(workspace, "kr", "naver_deposit.csv"), "credit_loan_100mw")
+    credit = credit_100mw * 100 if not credit_100mw.empty else credit_100mw  # 亿₩ → 百万₩
     out["kr_credit_total"] = credit / 1e6 if not credit.empty else credit  # 百万₩ → 兆₩
     kospi_mcap = asia_leverage_column(asia_leverage_csv(workspace, "kr", "kofia_kospi.csv"), "mcap")
     kosdaq_mcap = asia_leverage_column(asia_leverage_csv(workspace, "kr", "kofia_kosdaq.csv"), "mcap")
@@ -1366,9 +1367,11 @@ def asia_country_charts(workspace: Path, config: dict[str, Any], refresh: bool =
                 missing.append(f"{country['name']}·{indicator['label']}")
                 continue
             unit_zh = display_currency_unit(indicator["unit"])
-            payload = [series_payload(raw, f"{indicator['label']}（{unit_zh}）", indicator["color"], "left", True, 1400)]
+            step_days = raw.index.to_series().diff().dt.days.median()
+            max_gap = 21 if pd.notna(step_days) and step_days >= 5 else 14
+            payload = [series_payload(raw, f"{indicator['label']}（{unit_zh}）", indicator["color"], "left", True, 1400, max_gap_days=max_gap)]
             if not index_series.empty:
-                payload.append(series_payload(index_series, country["msci_name"], country.get("msci_color", "#8fb7ff"), "right", False, 1400))
+                payload.append(series_payload(index_series, country["msci_name"], country.get("msci_color", "#8fb7ff"), "right", False, 1400, max_gap_days=14))
             span = f"{iso_date(raw.index.min())} 至 {iso_date(raw.index.max())}"
             note = (
                 f"左轴 {indicator['label']}（{unit_zh}），右轴 {country['msci_name']}（{span}）。两轴量纲不同，仅比较拐点与方向。"
@@ -3460,7 +3463,8 @@ for(let i=0;i<=4;i++){const y=pad.t+ph*i/4;ctx.strokeStyle='#1f3251';ctx.beginPa
 hl.forEach(l=>{const a=l.axis||'left',q=a==='right'?R:L;if(l.value<Math.min(q[0],q[1])||l.value>Math.max(q[0],q[1]))return;const y=yp(l.value,a),c=l.tone==='hot'?TEMP_HOT:l.tone==='cold'?TEMP_COLD:'#93a7c2';ctx.save();ctx.strokeStyle=c+'99';ctx.setLineDash(l.tone==='zero'?[2,3]:[6,4]);ctx.beginPath();ctx.moveTo(pad.l,y);ctx.lineTo(w-pad.r,y);ctx.stroke();ctx.restore();if(l.label){ctx.font='10px -apple-system,sans-serif';ctx.fillStyle=c+'cc';ctx.textAlign='left';ctx.fillText(l.label,pad.l+5,y-4);ctx.font='11px -apple-system,sans-serif'}});
 const spanDays=(xmax-xmin)/864e5;ctx.textAlign='center';ctx.fillStyle='#8294ae';for(let i=0;i<5;i++){const t=xmin+(xmax-xmin)*i/4,dt=new Date(t),y=dt.getFullYear(),m=String(dt.getMonth()+1).padStart(2,'0');ctx.fillText(spanDays>150?y+'/'+m:m+'/'+String(dt.getDate()).padStart(2,'0'),xp(t),h-8)}
 d.series.forEach(s=>{const groups=chartSegments(s.data,s.maxGapDays).map(group=>group.map(p=>[xp(+new Date(p[0])),yp(+p[1],s.axis)]));if(!groups.length)return;groups.forEach(pts=>{if(s.fill){const g=ctx.createLinearGradient(0,pad.t,0,pad.t+ph);g.addColorStop(0,s.color+'55');g.addColorStop(1,s.color+'05');ctx.fillStyle=g;ctx.beginPath();ctx.moveTo(pts[0][0],pad.t+ph);pts.forEach(p=>ctx.lineTo(...p));ctx.lineTo(pts.at(-1)[0],pad.t+ph);ctx.closePath();ctx.fill()}ctx.strokeStyle=s.color;ctx.lineWidth=1.8;ctx.beginPath();pts.forEach((p,i)=>i?ctx.lineTo(...p):ctx.moveTo(...p));ctx.stroke()});const last=groups.at(-1).at(-1);ctx.fillStyle=s.color;ctx.beginPath();ctx.arc(last[0],last[1],3.2,0,6.284);ctx.fill()});el._chart={d,xmin,xmax,xp,yp,pad,pw,ph,w,h,ctx};}
-function hover(e){const el=e.currentTarget,c=el._chart;if(!c)return;const r=el.getBoundingClientRect(),rawX=e.clientX-r.left,t=Math.min(c.xmax,Math.max(c.xmin,c.xmin+(rawX-c.pad.l)/c.pw*(c.xmax-c.xmin)));const lines=[];let nearest=null;c.d.series.forEach(s=>{if(!s.data.length)return;let best=s.data.reduce((a,b)=>Math.abs(+new Date(b[0])-t)<Math.abs(+new Date(a[0])-t)?b:a);const bt=+new Date(best[0]);if(s.maxGapDays&&Math.abs(bt-t)>s.maxGapDays*864e5/2){lines.push(`<span style="color:${s.color}">●</span> ${s.name}: 暂无数据`);return}if(nearest==null||Math.abs(bt-t)<Math.abs(nearest-t))nearest=bt;lines.push(`<span style="color:${s.color}">●</span> ${s.name}: <b>${(+best[1]).toFixed(2)}</b>`)});const hx=c.pad.l+((nearest==null?t:nearest)-c.xmin)/(c.xmax-c.xmin||1)*c.pw;c.ctx.save();c.ctx.strokeStyle='#8ea5c4aa';c.ctx.setLineDash([4,4]);c.ctx.beginPath();c.ctx.moveTo(hx,c.pad.t);c.ctx.lineTo(hx,c.pad.t+c.ph);c.ctx.stroke();c.ctx.restore();const dt=new Date(nearest==null?t:nearest).toISOString().slice(0,10),tip=$('.tooltip',el);tip.innerHTML=`<b>${dt}</b><br>${lines.join('<br>')}`;tip.style.display='block';tip.style.left=Math.min(Math.max(hx+12,8),c.w-tip.offsetWidth-8)+'px';tip.style.top='20px';}
+function hoverPoint(s,t){if(!s.data.length)return null;const lastT=+new Date(s.data.at(-1)[0]);if(t-lastT>432e5)return null;const best=s.data.reduce((a,b)=>Math.abs(+new Date(b[0])-t)<Math.abs(+new Date(a[0])-t)?b:a);const bt=+new Date(best[0]);if(s.maxGapDays&&Math.abs(bt-t)>s.maxGapDays*864e5/2)return null;return{t:bt,v:+best[1]}}
+function hover(e){const el=e.currentTarget,c=el._chart;if(!c)return;const r=el.getBoundingClientRect(),rawX=e.clientX-r.left,t=Math.min(c.xmax,Math.max(c.xmin,c.xmin+(rawX-c.pad.l)/c.pw*(c.xmax-c.xmin)));const lines=[];let nearest=null;c.d.series.forEach(s=>{if(!s.data.length)return;const hit=hoverPoint(s,t);if(!hit){lines.push(`<span style="color:${s.color}">●</span> ${s.name}: 暂无数据`);return}const bt=hit.t;if(nearest==null||Math.abs(bt-t)<Math.abs(nearest-t))nearest=bt;lines.push(`<span style="color:${s.color}">●</span> ${s.name}: <b>${hit.v.toFixed(2)}</b>`)});const hx=c.pad.l+((nearest==null?t:nearest)-c.xmin)/(c.xmax-c.xmin||1)*c.pw;c.ctx.save();c.ctx.strokeStyle='#8ea5c4aa';c.ctx.setLineDash([4,4]);c.ctx.beginPath();c.ctx.moveTo(hx,c.pad.t);c.ctx.lineTo(hx,c.pad.t+c.ph);c.ctx.stroke();c.ctx.restore();const dt=new Date(nearest==null?t:nearest).toISOString().slice(0,10),tip=$('.tooltip',el);tip.innerHTML=`<b>${dt}</b><br>${lines.join('<br>')}`;tip.style.display='block';tip.style.left=Math.min(Math.max(hx+12,8),c.w-tip.offsetWidth-8)+'px';tip.style.top='20px';}
 function leave(e){$('.tooltip',e.currentTarget).style.display='none';drawChart(e.currentTarget)}
 function zoneColor(x){return x>=80?TEMP_HOT:x<=20?TEMP_COLD:TEMP_NEUTRAL}
 const SCALE_ORDER={z:0,pct:1,score:2},SCALE_TAG={z:'相对历史偏离度',pct:'拥挤度1年分位',score:'杠杆综合分 0–100'},Z_FULL=2.5;

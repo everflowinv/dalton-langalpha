@@ -108,7 +108,7 @@ tasks:
 
   - task_code: "T8"
     job_key: "kr-leverage-daily"
-    title: "韩国杠杆/拥挤度监控日频抓取+看板重建 (KOFIA/Naver -> research-outputs/kr-leverage)"
+    title: "韩国杠杆/拥挤度监控日频抓取+看板重建 (Naver -> research-outputs/kr-leverage)"
     batch_no: 3
     runner: "container"
     cron: "40 5 * * 1-5"

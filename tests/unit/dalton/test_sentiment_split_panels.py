@@ -306,6 +306,14 @@ def _populate_fake_workspace(ws: Path) -> tuple[Path, Path]:
             {"date": comp_dates.strftime("%Y-%m-%d"), "long_value_mjpy": np.linspace(4.0e6, 4.2e6, len(comp_dates)), "short_value_mjpy": np.full(len(comp_dates), 8.0e5)},
         ),
         (
+            "research-outputs/kr-leverage/data/naver_deposit.csv",
+            {
+                "date": comp_dates.strftime("%Y-%m-%d"),
+                "customer_deposit_100mw": np.linspace(8.5e5, 9.1e5, len(comp_dates)),
+                "credit_loan_100mw": np.linspace(2.0e5, 2.14e5, len(comp_dates)),
+            },
+        ),
+        (
             "research-outputs/kr-leverage/data/kofia_credit.csv",
             {"date": comp_dates.strftime("%Y-%m-%d"), "credit_loan_total": np.linspace(2.0e7, 2.14e7, len(comp_dates))},
         ),

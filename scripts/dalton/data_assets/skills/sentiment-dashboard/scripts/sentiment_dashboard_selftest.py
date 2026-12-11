@@ -873,7 +873,7 @@ def self_test(as_json: bool) -> int:
           "美股截止日只能取美股序列。拿全部行情的最大值，美东盘前跑时会把A股当天收盘写成美股截止日，卡片就自称有还没发生的美股数据")
 
     for rel in ["temp/bbg_data_latest.csv", "state/cn-leverage/margin_core.csv", "state/cn-leverage/index_prices.csv", "research-outputs/index-crowding/official-all.json",
-                "research-outputs/jp-leverage/data/margin_weekly.csv", "research-outputs/kr-leverage/data/kofia_credit.csv", "research-outputs/tw-leverage/data/margin_market.csv",
+                "research-outputs/jp-leverage/data/margin_weekly.csv", "research-outputs/kr-leverage/data/naver_deposit.csv", "research-outputs/tw-leverage/data/margin_market.csv",
                 "state/sentiment-dashboard/gs_prime_positioning.json"]:
         check("source_" + Path(rel).name, (WORKSPACE / rel).exists(), f"Run the upstream monitor that creates {rel}")
 

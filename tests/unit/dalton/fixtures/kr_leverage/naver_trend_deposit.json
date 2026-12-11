@@ -1,0 +1,14 @@
+{
+  "content": [
+    {"bizdate": "20261208", "customerDeposit": 913259, "creditLoan": 243928},
+    {"bizdate": "20261207", "customerDeposit": 924240, "creditLoan": 241463},
+    {"bizdate": "20261204", "customerDeposit": 915777, "creditLoan": 241953},
+    {"bizdate": "20261203", "customerDeposit": 904695, "creditLoan": 241618},
+    {"bizdate": "20261202", "customerDeposit": 917153, "creditLoan": 241023},
+    {"bizdate": "20261201", "customerDeposit": 910500, "creditLoan": 240812},
+    {"bizdate": "20261130", "customerDeposit": 908200, "creditLoan": 242105},
+    {"bizdate": "20261127", "customerDeposit": 905120, "creditLoan": 244320},
+    {"bizdate": "20261126", "customerDeposit": 901840, "creditLoan": 246110},
+    {"bizdate": "20261125", "customerDeposit": 899500, "creditLoan": 249980}
+  ]
+}

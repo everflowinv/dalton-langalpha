@@ -269,7 +269,7 @@ def delever_tracker(s_raw, weekly=False, since_label=""):
 CROWD_W = {"L": 0.40, "T": 0.40, "R": 0.20}  # 水平/趋势偏离/相对市值(冻结分母)
 
 
-def crowding_history(bal, denom=None, weekly=False):
+def crowding_history(bal, denom=None, weekly=False, *, denom_cutoff=None):
     """主杠杆存量三视角加权拥挤度 0-100 历史序列.
 
     L 水平    = 余额 滚动1y分位            (权40%)
@@ -295,11 +295,14 @@ def crowding_history(bal, denom=None, weekly=False):
         d = _dt_series(denom)
         d = d.reindex(b.index.union(d.index)).ffill(limit=10).reindex(b.index)
         dfroz = d.rolling(ma_d, min_periods=ma_d // 2).mean()
-        cols["R"] = rp(b / dfroz, w3, m3)
+        r_ser = rp(b / dfroz, w3, m3)
+        cols["R"] = r_ser.where(b.index <= pd.Timestamp(denom_cutoff)) if denom_cutoff is not None else r_ser
     df = pd.DataFrame(cols)
     w = pd.Series({k: CROWD_W[k] for k in df.columns})
-    avail = df.notna() * 1.0
-    comp = (df.fillna(0) * w).sum(axis=1) / (avail * w).sum(axis=1)
+    # 每行实际生效的权重(缺成分时按比例归一); 综合分与展示共用
+    eff_w = (df.notna() * w).div((df.notna() * w).sum(axis=1), axis=0)
+    comp = (df.fillna(0) * eff_w).sum(axis=1)
+    comp = comp.where(df.notna().any(axis=1))
     comp = comp.dropna()
     if not len(comp):
         return None, None
@@ -307,6 +310,8 @@ def crowding_history(bal, denom=None, weekly=False):
     last_d = {k: (round(float(last[k]), 1) if pd.notna(last[k]) else None)
               for k in df.columns}
     last_d["asof"] = str(comp.index[-1].date())
+    last_w = eff_w.loc[comp.index[-1]]
+    last_d["weights"] = {k: round(float(v * 100)) for k, v in last_w.items() if pd.notna(last[k])}
     return comp, last_d
 
 
@@ -338,13 +343,10 @@ def build_cn():
         "全市场换手率", turn_s,
         "%", composite=True, chg_mode="abs", fmt="{:.2f}", tier=2))
     fb = load("cn", "futures_basis.csv")
-    im_s = None
     if fb is not None:
         for v, t in (("IM", 1), ("IC", 2)):
             sub = fb[fb["variety"] == v]
             s = series_of(sub, "annualized_basis_pct")
-            if v == "IM":
-                im_s = s
             out["indicators"].append(ind(
                 f"{v}年化基差", s, "%", direction=-1, composite=(v == "IM"),
                 chg_mode="abs", fmt="{:+.1f}",
@@ -407,10 +409,14 @@ def build_cn():
 
 
 def build_kr():
-    credit = load("kr", "kofia_credit.csv")
+    deposit = load("kr", "naver_deposit.csv")
     funds = load("kr", "kofia_funds.csv")
     out = {"market": "韩国", "indicators": [], "flows": [], "stress": []}
-    tot = series_of(credit, "credit_loan_total")
+    # 韩国读数始终排除 stale; 有存款表时再排除早于其最新日期的读数
+    out["_reading_cutoff"] = (str(deposit["date"].iloc[-1])[:10]
+                              if deposit is not None and len(deposit) else "")
+    credit_100mw = series_of(deposit, "credit_loan_100mw")
+    tot = credit_100mw * 100 if credit_100mw is not None else None  # 亿₩ → 百万₩
     tot_t = tot / 1e6 if tot is not None else None  # 百万₩ → 兆₩
     out["delever"] = delever_tracker(tot_t, since_label="2002")
     out["indicators"].append(ind(
@@ -428,7 +434,8 @@ def build_kr():
     out["indicators"].append(ind(
         "信用融资/两市市值", ratio, "%", composite=True, chg_mode="abs", fmt="{:.3f}",
         note="2002-24回测最优预警, 但2026-06失效(指数涨速>信用), 与绝对余额并读", tier=1))
-    dep = series_of(funds, "investor_deposit")
+    dep_100mw = series_of(deposit, "customer_deposit_100mw")
+    dep = dep_100mw * 100 if dep_100mw is not None else None  # 亿₩ → 百万₩
     out["indicators"].append(ind(
         "投资者预托金", dep / 1e6 if dep is not None else None, "兆₩", fmt="{:.1f}",
         note="待入场弹药, 高低本身中性", tier=2))
@@ -442,7 +449,9 @@ def build_kr():
     fl_t = fl / 10000 if fl is not None else None  # 억₩ → 兆₩
     out["flows"].append({"label": "KOSPI个人净买入累计", "unit": "兆₩",
                          "cum5": cum(fl_t, 5), "cum10": cum(fl_t, 10)})
-    out["_crowd"] = dict(bal=tot_t, denom=mc, weekly=False, denom_label="两市市值")
+    mc_cutoff = mc.index[-1] if mc is not None and len(mc) else None
+    out["_crowd"] = dict(bal=tot_t, denom=mc, weekly=False, denom_label="两市市值",
+                         denom_cutoff=mc_cutoff)
     out["_chart"] = dict(idx_label="KOSPI", idx=series_of(kospi, "index_close"),
                          main_label="信用融资余额", main_unit="兆₩", main=tot_t,
                          weekly=False)
@@ -558,14 +567,15 @@ def crowd_evidence(block):
         return None
     weekly = (block.get("_crowd") or {}).get("weekly", False)
     ma_lab = "40周" if weekly else "200日"
+    wt = {k: f"{v}%" for k, v in (c.get("weights") or {}).items()}
     parts = []
     if c.get("L") is not None:
-        parts.append(f"余额水平1y分位{c['L']:.0f}(权40%)")
+        parts.append(f"余额水平1y分位{c['L']:.0f}(权{wt['L']})")
     if c.get("T") is not None:
-        parts.append(f"较{ma_lab}趋势偏离3y分位{c['T']:.0f}(权40%)")
+        parts.append(f"较{ma_lab}趋势偏离3y分位{c['T']:.0f}(权{wt['T']})")
     if c.get("R") is not None:
         dl = block.get("crowd_denom_label") or "市值"
-        parts.append(f"余额/{dl}[冻结分母]3y分位{c['R']:.0f}(权20%)")
+        parts.append(f"余额/{dl}[冻结分母]3y分位{c['R']:.0f}(权{wt['R']})")
     return " · ".join(parts) if parts else None
 
 
@@ -593,11 +603,25 @@ def fmt_chg(i):
     return ", ".join(parts)
 
 
+def _reading_cutoff(block):
+    """韩国: naver_deposit.csv 最新一行的日期(含字段为空的行, 缺表时为空串); 其他市场为 None."""
+    return block.get("_reading_cutoff")
+
+
+def _is_current_reading(item, cutoff):
+    if not item.get("available"):
+        return False
+    if cutoff is not None and (item.get("stale") or (item.get("asof") or "") < cutoff):
+        return False
+    return True
+
+
 def evidence_line(block, n=2):
     """挑方向化分位最极端的 composite/tier1 指标作为拥挤度判断依据."""
+    cutoff = _reading_cutoff(block)
     cands = []
     for i in block["indicators"]:
-        if not (i.get("available") and i.get("pct_1y") is not None):
+        if not (_is_current_reading(i, cutoff) and i.get("pct_1y") is not None):
             continue
         if i.get("tier") != 1:
             continue
@@ -777,9 +801,10 @@ def render_md(result):
 
 def stress_extremes(block):
     """极端压力读数(1y分位>=90或<=10)一句话; 无极端返回None."""
+    cutoff = _reading_cutoff(block)
     hits = []
     for s in block["stress"]:
-        if isinstance(s, str) or not s.get("available") or s.get("pct_1y") is None:
+        if isinstance(s, str) or not _is_current_reading(s, cutoff) or s.get("pct_1y") is None:
             continue
         if s["pct_1y"] >= 90 or s["pct_1y"] <= 10:
             hits.append(f"{s['label']} {s['value_fmt']}{s['unit']}(1y分位{s['pct_1y']:.0f})")
@@ -854,8 +879,10 @@ def main():
     comp_hists = {}
     for m, b in result["markets"].items():
         cw = b.get("_crowd") or {}
-        ch, last_comp = crowding_history(cw.get("bal"), cw.get("denom"),
-                                         weekly=cw.get("weekly", False))
+        ch, last_comp = crowding_history(
+            cw.get("bal"), cw.get("denom"),
+            weekly=cw.get("weekly", False),
+            denom_cutoff=cw.get("denom_cutoff"))
         comp_hists[m] = ch
         b["composite"] = round(float(ch.iloc[-1]), 1) if ch is not None else None
         b["crowd_components"] = last_comp
