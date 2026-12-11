@@ -24,6 +24,8 @@ interface SegmentedControlProps<T extends string> {
   disabled?: boolean;
   /** `compact` is the row-height variant, for a control at the edge of a list row. */
   size?: 'default' | 'compact';
+  /** Extra classes for each segment button (e.g. mobile tap height). // DALTON-HOOK(ui-unify) */
+  optionClassName?: string;
 }
 
 /**
@@ -45,6 +47,7 @@ export function SegmentedControl<T extends string>({
   label,
   disabled = false,
   size = 'default',
+  optionClassName, // DALTON-HOOK(ui-unify)
 }: SegmentedControlProps<T>): React.ReactElement {
   const compact = size === 'compact';
   return (
@@ -83,6 +86,7 @@ export function SegmentedControl<T extends string>({
                 : selected
                   ? 'text-(--color-text-primary)'
                   : 'text-(--color-text-secondary)',
+              optionClassName, // DALTON-HOOK(ui-unify)
             )}
             style={{ backgroundColor: selected ? 'var(--color-shell-fill, var(--color-bg-tag))' : 'transparent' }}
           >

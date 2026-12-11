@@ -602,7 +602,17 @@ class WatchlistMutationService:
             if act == "set_tier_policy":
                 proposed_tier_policy = validate_tier_policy_update(before_tier_policy, policy)
             else:
-                proposed_tier_policy = get_default_tier_policy(target_tier)
+                default_tier_policy = get_default_tier_policy(target_tier)
+                reset_tz = (
+                    policy.get("delta_timezone")
+                    if isinstance(policy, Mapping)
+                    else None
+                )
+                proposed_tier_policy = (
+                    validate_tier_policy_update(default_tier_policy, {"delta_timezone": reset_tz})
+                    if reset_tz is not None
+                    else default_tier_policy
+                )
             policy_diff = diff_tier_policies(before_tier_policy, proposed_tier_policy)
             policies_for_preview[target_tier] = proposed_tier_policy
             norm_tickers = sorted(

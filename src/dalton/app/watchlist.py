@@ -838,7 +838,13 @@ async def preview_watchlist_tier_policy_endpoint(
             status_code=400,
             detail="action 仅支持 set_tier_policy 或 reset_tier_policy。",
         )
-    patch = _extract_tier_policy_patch(body) if act == "set_tier_policy" else None
+    if act == "set_tier_policy":
+        patch: dict[str, Any] | None = _extract_tier_policy_patch(body)
+    else:
+        raw_reset_tz = body.delta_timezone
+        if raw_reset_tz is None and isinstance(body.policy, dict):
+            raw_reset_tz = body.policy.get("delta_timezone")
+        patch = {"delta_timezone": raw_reset_tz} if raw_reset_tz is not None else None
     try:
         return await WatchlistMutationService().preview_mutation(
             uid,
