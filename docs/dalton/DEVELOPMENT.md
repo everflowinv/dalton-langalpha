@@ -68,7 +68,7 @@ uv run python scripts/dalton/check_report_claims.py --strict <path/to/report.md>
 
 ## 5. 前端首屏体积预算与按需导入规则
 
-生产前端包会用 `web/scripts/check-critical-path.mjs` 强制卡住两项指标：首屏 JS 块集合必须等于 `EXPECTED = ['index', 'rolldown-runtime', 'vendor-react']`，首屏总负载上限是 **`MAX_EAGER_KB = 515`**（单位为 **KiB**，即 `bytes / 1024`）。统计范围包括 **gzip** 压缩后的入口 `index.html`、所有被引用的首屏 JS/CSS 资源，以及体积最大的语言包（当前为默认中文包 `zh-CN`）字节总和。
+生产前端包会用 `web/scripts/check-critical-path.mjs` 强制卡住两项指标：首屏 JS 块集合必须等于 `EXPECTED = ['index', 'rolldown-runtime', 'vendor-react']`，首屏总负载上限是 **`MAX_EAGER_KB = 520`**（单位为 **KiB**，即 `bytes / 1024`）。统计范围包括 **gzip** 压缩后的入口 `index.html`、所有被引用的首屏 JS/CSS 资源，以及体积最大的语言包（当前为默认中文包 `zh-CN`）字节总和。
 
 - **按需文案命名空间（`locales/<ns>/<locale>.json`）**：仅懒加载页面使用的文案放在 `web/src/locales/<ns>/` 下，并在懒加载入口通过 `withCopy(..., ['<ns>'])` 声明所需命名空间；构建插件 `copyNamespaces` 会在入口或懒加载块未声明就读取命名空间时直接令构建失败。
 - **严禁在 Settings 以外的页面从 `@/components/dalton/primitives`（即 `web/src/components/dalton/primitives/index.ts` 汇总导出入口）导入组件**。
