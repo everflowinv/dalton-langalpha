@@ -373,7 +373,6 @@ function ChatInput({
     giveBack: giveBackDraft, onCompositionStart: holdDraftWrites, onCompositionEnd: releaseDraftWrites,
   } = useSendsInFlight({
     draftKey: draftKey ?? undefined,
-    liveDraftStore: 'composerDrafts',
     prefillMessage,
     getDraftParts: () => draftPartsRef.current,
     onSendReturned: (sentText, parts) => returnSendRef.current?.(sentText, parts),
@@ -1166,12 +1165,12 @@ function ChatInput({
       const blocks = chips.map((f) => formatContextBlock(f, t));
       finalMessage = finalMessage.trimEnd() + '\n' + blocks.join('\n');
     }
-    // DALTON-HOOK(composer-drafts): the input clears immediately; the stored
-    // draft is removed only once the send is accepted (onAccepted fires from
-    // the host) or resolves truthy — upstream hosts that report nothing fall
-    // back to the promise's value, and a void return settles as sent. A send
-    // handed to its own automatic resend (onHandedOff) settles only when the
-    // resend itself is taken.
+    // DALTON-HOOK(composer-drafts): the input clears immediately; the upstream
+    // draft drops once the send's in-flight copy is verified in storage (or
+    // stays held until settle if storage refuses the copy). The copy clears on
+    // acceptance (onAccepted or truthy resolve; handed-off sends wait for the
+    // resend or cross-page target), or on definite refusal once the words are
+    // saved back to the draft.
     // DALTON-HOOK(composer-drafts): clear the chips before the send settles,
     // not after — a send refused at once is put back (its quote chips
     // included) inside submitWithDraft, and a later reset would drop them.
@@ -1204,7 +1203,7 @@ function ChatInput({
           antigravitySeriesId: pillSeriesMatch?.series.series_id ?? null,
         }),
       }),
-      // DALTON-HOOK(composer-drafts): files still being read go unsent and leave the box
+      // DALTON-HOOK(composer-drafts): files still being read go unsent and leave the box; drop draft once copy is stored
       { filesWithheld: readyAttachments.length < totalBeforeTake, onCopyKept: (kept) => { if (kept) dropDraft(); } },
     );
     // DALTON-HOOK(automation-effort): a normal send consumes any pending retry effort pick
@@ -1553,11 +1552,12 @@ function ChatInput({
                       {copy.text}
                     </div>
                   )}
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       data-testid="in-flight-draft-restore"
-                      className="press rounded-md border border-(--color-border-muted) px-2 py-0.5 text-xs hover:bg-(--color-border-muted)"
+                      // DALTON-HOOK(composer-drafts): real h-9 md:h-7 button height avoids overlapping touch targets across banner rows
+                      className="press inline-flex items-center h-9 md:h-7 rounded-md border border-(--color-border-muted) px-2.5 text-xs font-medium hover:bg-(--color-bg-hover)"
                       onClick={() => restoreInFlightCopy(copy.id)}
                     >
                       {t('chat.composer.inFlightDraftRestore')}
@@ -1565,7 +1565,8 @@ function ChatInput({
                     <button
                       type="button"
                       data-testid="in-flight-draft-discard"
-                      className="press rounded-md px-2 py-0.5 text-xs hover:bg-(--color-border-muted)"
+                      // DALTON-HOOK(composer-drafts): real h-9 md:h-7 button height avoids overlapping touch targets across banner rows
+                      className="press inline-flex items-center h-9 md:h-7 rounded-md px-2.5 text-xs font-medium hover:bg-(--color-bg-hover)"
                       onClick={() => discardInFlightCopy(copy.id)}
                     >
                       {t('chat.composer.inFlightDraftDiscard')}
@@ -1577,7 +1578,8 @@ function ChatInput({
                 <button
                   type="button"
                   data-testid="in-flight-draft-expand"
-                  className="press self-start rounded-md px-2 py-0.5 text-xs hover:bg-(--color-border-muted)"
+                  // DALTON-HOOK(composer-drafts): real h-9 md:h-7 button height avoids overlapping touch targets across banner rows
+                  className="press inline-flex items-center self-start h-9 md:h-7 rounded-md px-2.5 text-xs font-medium hover:bg-(--color-bg-hover)"
                   onClick={() => setCopiesExpanded(true)}
                 >
                   {t('chat.composer.inFlightDraftMore', { count: inFlightCopies.length - 3 })}
@@ -1586,8 +1588,8 @@ function ChatInput({
             </div>
           )}
 
-          {/* DALTON-HOOK(composer-drafts): attachments are not kept in a stored
-              draft — say so on restore until they are beside it again */}
+          {/* DALTON-HOOK(composer-drafts): attachments are not kept in an in-flight
+              copy (or when draft file bytes are unavailable) — say so on restore until re-added */}
           {((restoredHadAttachments && attachedFiles.length === 0) || lostFileNames.length > 0) && (
             <div
               role="status"

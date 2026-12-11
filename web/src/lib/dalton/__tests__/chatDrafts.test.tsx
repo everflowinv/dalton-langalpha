@@ -10,19 +10,16 @@ import { queryKeys } from '@/lib/queryKeys';
 import { quoteToken } from '@/components/ui/chat-input.quoteTokens';
 import type { QuoteMention } from '@/components/ui/chat-input.types';
 import {
-  DRAFT_SAVE_DEBOUNCE_MS,
-  DRAFT_TTL_MS,
-  MAX_DRAFT_BYTES,
+  INFLIGHT_COPY_TTL_MS,
+  INFLIGHT_STORAGE_PREFIX,
   appendInFlightCopy,
-  buildDraftStorageKey,
-  clear,
-  load as daltonLoad,
   loadInFlightCopies,
-  pruneExpired,
-  save as daltonSave,
+  pruneExpiredInFlightCopies,
   settleSendResult,
 } from '../chatDrafts';
 import { flushDrafts, readDraft, scheduleDraftSave } from '@/lib/composerDrafts';
+
+const SAVE_DEBOUNCE_MS = 300;
 
 // DALTON-HOOK(composer-drafts): the box's draft lives in upstream's store
 // (`lib/composerDrafts`); the composer keeps only the sends still out. These
@@ -570,45 +567,43 @@ describe('chatDrafts storage module & ChatInput composer drafts', () => {
     expect(view.getTextarea().value).toBe('Analyze NVDA earnings');
   });
 
-  it('reads no draft older than 7 days, validates with Zod, and removes old draft when exceeding 100KB', () => {
-    const now = Date.now();
-    const eightDaysAgo = now - DRAFT_TTL_MS - 24 * 60 * 60 * 1000;
-    const expiredKey = buildDraftStorageKey('thread:expired', 'anon');
-    localStorage.setItem(
-      expiredKey,
-      JSON.stringify({ text: 'stale draft from 8 days ago', savedAt: eightDaysAgo }),
-    );
-    expect(daltonLoad('thread:expired', 'anon', now)).toBe('');
-    expect(localStorage.getItem(expiredKey)).toBeNull();
-
-    // Invalid schema payloads are rejected by Zod and removed from localStorage
-    const corruptKey = buildDraftStorageKey('thread:corrupt', 'anon');
-    localStorage.setItem(corruptKey, JSON.stringify({ text: 12345, savedAt: 'invalid' }));
-    expect(daltonLoad('thread:corrupt', 'anon', now)).toBe('');
+  it('drops corrupt in-flight copy entries validated with Zod', () => {
+    const corruptKey = `${INFLIGHT_STORAGE_PREFIX}anon:thread:corrupt`;
+    localStorage.setItem(corruptKey, JSON.stringify([{ id: 123, text: 456, savedAt: 'bad' }]));
+    expect(loadInFlightCopies('thread:corrupt', 'anon')).toEqual([]);
     expect(localStorage.getItem(corruptKey)).toBeNull();
+  });
 
-    // pruneExpired also cleans other expired or invalid keys in localStorage
-    const otherExpiredKey = buildDraftStorageKey('thread:other-expired', 'anon');
-    const freshKey = buildDraftStorageKey('thread:fresh', 'anon');
+  it('prunes in-flight copies older than 7 days on mount without touching fresh copies', () => {
+    const now = Date.now();
+    const eightDaysAgo = now - INFLIGHT_COPY_TTL_MS - 24 * 60 * 60 * 1000;
+    const abandonedKey = `${INFLIGHT_STORAGE_PREFIX}u-1:thread:abandoned`;
+    const mixedKey = `${INFLIGHT_STORAGE_PREFIX}u-1:thread:mixed`;
+    const recentKey = `${INFLIGHT_STORAGE_PREFIX}u-1:thread:recent`;
+
     localStorage.setItem(
-      otherExpiredKey,
-      JSON.stringify({ text: 'expired', savedAt: eightDaysAgo }),
+      abandonedKey,
+      JSON.stringify([{ id: 'old-1', text: 'stale send from 8 days ago', savedAt: eightDaysAgo }]),
     );
     localStorage.setItem(
-      freshKey,
-      JSON.stringify({ text: 'still valid', savedAt: now }),
+      mixedKey,
+      JSON.stringify([
+        { id: 'old-2', text: 'expired copy in mixed slot', savedAt: eightDaysAgo },
+        { id: 'fresh-2', text: 'fresh copy in mixed slot', savedAt: now },
+      ]),
     );
-    expect(pruneExpired(now)).toBe(1);
-    expect(localStorage.getItem(otherExpiredKey)).toBeNull();
-    expect(daltonLoad('thread:fresh', 'anon', now)).toBe('still valid');
+    localStorage.setItem(
+      recentKey,
+      JSON.stringify([{ id: 'fresh-1', text: 'recent unresolved send', savedAt: now }]),
+    );
 
-    // Drafts > 100KB are not saved AND delete any previous draft under that key so it cannot resurrect
-    daltonSave('thread:oversized', 'earlier short draft', 'anon', now);
-    expect(daltonLoad('thread:oversized', 'anon', now)).toBe('earlier short draft');
-
-    const oversized = 'x'.repeat(MAX_DRAFT_BYTES + 10);
-    expect(daltonSave('thread:oversized', oversized, 'anon', now)).toBe(false);
-    expect(daltonLoad('thread:oversized', 'anon', now)).toBe('');
+    // Opening another conversation sweeps expired in-flight copies across localStorage.
+    const view = renderComposer({ draftKey: 'thread:other' }, { userId: 'u-1' });
+    expect(localStorage.getItem(abandonedKey)).toBeNull();
+    expect(loadInFlightCopies('thread:mixed', 'u-1').map((c) => c.text)).toEqual(['fresh copy in mixed slot']);
+    expect(loadInFlightCopies('thread:recent', 'u-1').map((c) => c.text)).toEqual(['recent unresolved send']);
+    expect(pruneExpiredInFlightCopies(now)).toBe(0);
+    view.unmount();
   });
 
   it('degrades silently without throwing when localStorage throws errors', () => {
@@ -622,12 +617,10 @@ describe('chatDrafts storage module & ChatInput composer drafts', () => {
       throw new DOMException('Blocked', 'SecurityError');
     });
 
-    expect(() => daltonLoad('thread:err', 'u-1')).not.toThrow();
-    expect(daltonLoad('thread:err', 'u-1')).toBe('');
-    expect(() => daltonSave('thread:err', 'some text', 'u-1')).not.toThrow();
-    expect(daltonSave('thread:err', 'some text', 'u-1')).toBe(false);
-    expect(() => clear('thread:err', 'u-1')).not.toThrow();
-    expect(() => pruneExpired()).not.toThrow();
+    expect(() => loadInFlightCopies('thread:err', 'u-1')).not.toThrow();
+    expect(loadInFlightCopies('thread:err', 'u-1')).toEqual([]);
+    expect(() => appendInFlightCopy('thread:err', 'some text', 'u-1')).not.toThrow();
+    expect(appendInFlightCopy('thread:err', 'some text', 'u-1')).toBeNull();
 
     expect(() => {
       const view = renderComposer({ draftKey: 'thread:err' }, { userId: 'u-1' });
@@ -1151,7 +1144,7 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
       target: { value: 'draft with a file, edited', selectionStart: 24 },
     });
     act(() => {
-      vi.advanceTimersByTime(DRAFT_SAVE_DEBOUNCE_MS);
+      vi.advanceTimersByTime(SAVE_DEBOUNCE_MS);
     });
     expect(storedDraft('thread:t-att-keep').text).toBe('draft with a file, edited');
     expect(screen.getByTestId('attachments-lost-notice')).toBeTruthy();
@@ -1206,11 +1199,11 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     // gone, but the send's copy — under its own key — is untouched.
     fireEvent.change(view.getTextarea(), { target: { value: 'fleeting thought', selectionStart: 16 } });
     act(() => {
-      vi.advanceTimersByTime(DRAFT_SAVE_DEBOUNCE_MS);
+      vi.advanceTimersByTime(SAVE_DEBOUNCE_MS);
     });
     fireEvent.change(view.getTextarea(), { target: { value: '', selectionStart: 0 } });
     act(() => {
-      vi.advanceTimersByTime(DRAFT_SAVE_DEBOUNCE_MS);
+      vi.advanceTimersByTime(SAVE_DEBOUNCE_MS);
     });
     expect(load('thread:t-cleared', 'u-1')).toBe('');
     expect(loadInFlightCopies('thread:t-cleared', 'u-1')[0]?.text).toBe('sent and unresolved');
@@ -1225,11 +1218,11 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     vi.useRealTimers();
   });
 
-  it('moves the unresolved send\'s copy and the typed continuation together when ws:new resolves to a thread', () => {
+  it('moves the unresolved send\'s copy and the typed continuation together when new:<ws> resolves to a thread', () => {
     vi.useFakeTimers();
     const pending = new Promise<boolean>(() => {});
     const onSend = vi.fn<ChatInputProps['onSend']>().mockReturnValue(pending);
-    const view = renderComposer({ draftKey: 'ws:ws-7:new', onSend }, { userId: 'u-1' });
+    const view = renderComposer({ draftKey: 'new:ws-7', onSend }, { userId: 'u-1' });
     fireEvent.change(view.getTextarea(), { target: { value: 'the opening question', selectionStart: 20 } });
     fireEvent.click(screen.getByLabelText('Send message'));
     expect(view.getTextarea().value).toBe('');
@@ -1237,12 +1230,12 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     // A follow-up typed while the thread id settles.
     fireEvent.change(view.getTextarea(), { target: { value: 'typed before the id settled', selectionStart: 29 } });
     act(() => {
-      vi.advanceTimersByTime(DRAFT_SAVE_DEBOUNCE_MS);
+      vi.advanceTimersByTime(SAVE_DEBOUNCE_MS);
     });
 
     // The key resolves: both the copy and the live continuation move.
     view.rerenderComposer({ draftKey: 'thread:t-resolved', onSend });
-    expect(loadInFlightCopies('ws:ws-7:new', 'u-1')).toHaveLength(0);
+    expect(loadInFlightCopies('new:ws-7', 'u-1')).toHaveLength(0);
     expect(loadInFlightCopies('thread:t-resolved', 'u-1')[0]?.text).toBe('the opening question');
     expect(view.getTextarea().value).toBe('typed before the id settled');
     expect(load('thread:t-resolved', 'u-1')).toBe('typed before the id settled');
@@ -1356,26 +1349,26 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     view.unmount();
   });
 
-  it('a migration leaves nothing behind on the resolved ws:new key', () => {
+  it('a migration leaves nothing behind on the resolved new:<ws> key', () => {
     vi.useFakeTimers();
     const pending = new Promise<boolean>(() => {});
     const onSend = vi.fn<ChatInputProps['onSend']>().mockReturnValue(pending);
-    const view = renderComposer({ draftKey: 'ws:ws-9:new', onSend }, { userId: 'u-1' });
+    const view = renderComposer({ draftKey: 'new:ws-9', onSend }, { userId: 'u-1' });
     fireEvent.change(view.getTextarea(), { target: { value: 'the opening question', selectionStart: 20 } });
     fireEvent.click(screen.getByLabelText('Send message'));
     // The follow-up lands in storage on the old key before the id settles.
     fireEvent.change(view.getTextarea(), { target: { value: 'follow-up flushed early', selectionStart: 24 } });
     act(() => {
-      vi.advanceTimersByTime(DRAFT_SAVE_DEBOUNCE_MS);
+      vi.advanceTimersByTime(SAVE_DEBOUNCE_MS);
     });
-    expect(load('ws:ws-9:new', 'u-1')).toBe('follow-up flushed early');
+    expect(load('new:ws-9', 'u-1')).toBe('follow-up flushed early');
 
     view.rerenderComposer({ draftKey: 'thread:t-clean', onSend });
     // The follow-up moved to the thread's key; the resolved key keeps
     // neither a live draft nor a copy.
     expect(load('thread:t-clean', 'u-1')).toBe('follow-up flushed early');
-    expect(load('ws:ws-9:new', 'u-1')).toBe('');
-    expect(loadInFlightCopies('ws:ws-9:new', 'u-1')).toHaveLength(0);
+    expect(load('new:ws-9', 'u-1')).toBe('');
+    expect(loadInFlightCopies('new:ws-9', 'u-1')).toHaveLength(0);
     expect(loadInFlightCopies('thread:t-clean', 'u-1').map((c) => c.text)).toEqual(['the opening question']);
     view.unmount();
     vi.useRealTimers();
@@ -1548,19 +1541,6 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
       expect(load('thread:ime-late-fail', 'u-1')).toBe('sent A\n\ntyped B');
     });
 
-    it('a draft cleared from outside during a composition stays cleared after it ends', async () => {
-      const view = renderComposer({ draftKey: 'thread:ime-clear-store' }, { userId: 'u-1' });
-      compose(view.getTextarea(), 'abc');
-      act(() => { clear('thread:ime-clear-store'); });
-      // The composition goes on past the save debounce.
-      fireEvent.change(view.getTextarea(), { target: { value: 'abcd', selectionStart: 4 } });
-      await act(async () => { await new Promise((r) => setTimeout(r, DRAFT_SAVE_DEBOUNCE_MS + 50)); });
-      await endComposition(view.getTextarea(), 'abcd');
-      expect(view.getTextarea().value).toBe('');
-      expect(load('thread:ime-clear-store', 'u-1')).toBe('');
-      view.unmount();
-    });
-
     it('handed-back text waits for the composition and is not repeated', async () => {
       const ref = React.createRef<ChatInputHandle>();
       const view = renderComposer({ draftKey: 'thread:ime-giveback', ref } as Partial<ChatInputProps>, { userId: 'u-1' });
@@ -1580,12 +1560,12 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
       const ref = React.createRef<ChatInputHandle>();
       const view = renderComposer({ draftKey: 'thread:ime-order', ref } as Partial<ChatInputProps>, { userId: 'u-1' });
       compose(view.getTextarea(), 'abc');
-      act(() => { clear('thread:ime-order'); });
+      act(() => { ref.current!.giveBack('first'); });
       fireEvent.change(view.getTextarea(), { target: { value: 'abc', selectionStart: 3 } });
       fireEvent.compositionEnd(view.getTextarea());
       act(() => { ref.current!.giveBack('later'); });
       await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-      expect(view.getTextarea().value).toBe('later');
+      expect(view.getTextarea().value).toBe('abc\n\nfirst\n\nlater');
       view.unmount();
     });
 
@@ -1603,16 +1583,6 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
       });
       await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
       expect(view.getTextarea().value).toBe('abcd\n\nreturned');
-      view.unmount();
-    });
-
-    it('an outside clear of the draft waits for the composition to end', async () => {
-      const view = renderComposer({ draftKey: 'thread:ime-clear' }, { userId: 'u-1' });
-      compose(view.getTextarea(), 'abc');
-      act(() => { clear('thread:ime-clear'); });
-      expect(view.getTextarea().value).toBe('abc');
-      await endComposition(view.getTextarea(), 'abc');
-      expect(view.getTextarea().value).toBe('');
       view.unmount();
     });
 
@@ -1731,7 +1701,7 @@ describe('chatDrafts v2 — quotes and the attachments-lost notice', () => {
     expect(screen.queryByTestId('attachments-lost-notice')).toBeNull();
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(DRAFT_SAVE_DEBOUNCE_MS);
+      await vi.advanceTimersByTimeAsync(SAVE_DEBOUNCE_MS);
     });
     const stored = storedDraft('thread:t-live-att');
     expect(stored.text).toBe('plain send without files');
@@ -1770,11 +1740,25 @@ describe('upstream drafts beside the sends still out', () => {
     fireEvent.click(screen.getByLabelText('Send message'));
   };
 
+  /** Reads upstream's persisted `composerDrafts` record straight from localStorage, bypassing the in-memory pending queue. */
+  const rawStoredComposerDraft = (draftKey: string): { text?: string } | undefined => {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (!k || !k.endsWith('composerDrafts')) continue;
+      const raw = localStorage.getItem(k);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as { drafts?: Record<string, { text?: string }> };
+      if (parsed.drafts && draftKey in parsed.drafts) return parsed.drafts[draftKey];
+    }
+    return undefined;
+  };
+
   it('keeps the box in upstream\'s store, and a send moves the words from the draft to its copy', () => {
     const first = renderComposer({ draftKey: KEY }, { userId: 'u-1' });
     fireEvent.change(first.getTextarea(), { target: { value: 'half a question', selectionStart: 15 } });
     first.unmount();
     expect(load(KEY)).toBe('half a question');
+    expect(rawStoredComposerDraft(KEY)?.text).toBe('half a question');
 
     const onSend = vi.fn<ChatInputProps['onSend']>().mockReturnValue(new Promise<boolean>(() => {}));
     const second = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
@@ -1784,6 +1768,9 @@ describe('upstream drafts beside the sends still out', () => {
     expect(second.getTextarea().value).toBe('');
     expect(load(KEY)).toBe('');
     expect(copies()).toEqual(['half a question']);
+    // Even without unmount/pagehide (hard crash), raw localStorage already drops the upstream draft and holds only the copy.
+    expect(rawStoredComposerDraft(KEY)).toBeUndefined();
+    expect(localStorage.getItem(`${INFLIGHT_STORAGE_PREFIX}u-1:${KEY}`)).toContain('half a question');
     second.unmount();
   });
 
@@ -1813,6 +1800,13 @@ describe('upstream drafts beside the sends still out', () => {
     const reloaded = renderComposer({ draftKey: KEY }, { userId: 'u-1' });
     expect(reloaded.getTextarea().value).toBe('');
     expect(screen.getAllByTestId('in-flight-draft-text').map((el) => el.textContent)).toEqual(['question before reload']);
+    for (const testId of ['in-flight-draft-restore', 'in-flight-draft-discard']) {
+      const cls = screen.getByTestId(testId).className;
+      expect(cls).toContain('h-9');
+      expect(cls).toContain('md:h-7');
+      expect(cls).not.toContain('tap-target');
+      expect(cls).not.toContain('whitespace-nowrap');
+    }
 
     fireEvent.click(screen.getByTestId('in-flight-draft-restore'));
     expect(reloaded.getTextarea().value).toBe('question before reload');
@@ -1953,6 +1947,73 @@ describe('upstream drafts beside the sends still out', () => {
     await act(async () => { resolvers[0](true); });
     expect(load(KEY)).toBe('');
     view.unmount();
+  });
+
+  it('clears a held draft on acceptance even after the composer unmounts, unless overwritten', async () => {
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key.startsWith('dalton.chatInFlight')) throw new DOMException('full', 'QuotaExceededError');
+      setItem.call(this, key, value);
+    });
+    const { onSend, resolvers } = heldSends();
+    const view = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
+    typeAndSend(view, 'held across unmount');
+    view.unmount();
+    expect(load(KEY)).toBe('held across unmount');
+
+    await act(async () => { resolvers[0](true); });
+    expect(load(KEY)).toBe('');
+  });
+
+  it('keeps a newly updated draft (same text + new attachment) when a held send confirms late', async () => {
+    mockUploadAttachment.mockResolvedValue('att-new');
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key.startsWith('dalton.chatInFlight')) throw new DOMException('full', 'QuotaExceededError');
+      setItem.call(this, key, value);
+    });
+    const { onSend, resolvers } = heldSends();
+    const first = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
+    typeAndSend(first, 'kept with new file');
+    first.unmount();
+    expect(load(KEY)).toBe('kept with new file');
+
+    // Return before acceptance, keep the same text, attach a file, and leave again.
+    const second = renderComposer({ draftKey: KEY }, { userId: 'u-1' });
+    expect(second.getTextarea().value).toBe('kept with new file');
+    const fileInput = second.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    fireEvent.change(fileInput, { target: { files: [new File(['x'], 'new-note.txt', { type: 'text/plain' })] } });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await waitFor(() => expect(storedDraft(KEY).files).toEqual(['new-note.txt']));
+    second.unmount();
+
+    // Late acceptance of the earlier text-only send must not wipe out the updated draft.
+    await act(async () => { resolvers[0](true); });
+    expect(storedDraft(KEY).text).toBe('kept with new file');
+    expect(storedDraft(KEY).files).toEqual(['new-note.txt']);
+  });
+
+  it('clears both storage and a remounted box when a held send confirms after returning to the same key', async () => {
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key.startsWith('dalton.chatInFlight')) throw new DOMException('full', 'QuotaExceededError');
+      setItem.call(this, key, value);
+    });
+    const { onSend, resolvers } = heldSends();
+    const first = renderComposer({ draftKey: KEY, onSend }, { userId: 'u-1' });
+    typeAndSend(first, 'sent before returning');
+    first.unmount();
+
+    // User returns to the same draftKey before acceptance; upstream fills the held text back.
+    const returned = renderComposer({ draftKey: KEY }, { userId: 'u-1' });
+    expect(returned.getTextarea().value).toBe('sent before returning');
+
+    // Acceptance clears the held draft and empties the remounted box so it is not re-saved.
+    await act(async () => { resolvers[0](true); });
+    expect(returned.getTextarea().value).toBe('');
+    expect(load(KEY)).toBe('');
+    returned.unmount();
+    expect(load(KEY)).toBe('');
   });
 
   it('keeps the send\'s copy when the refused words cannot be stored in the draft', async () => {

@@ -223,7 +223,7 @@ const pending = new Map<string, { user: string; draft: DraftContent | null }>();
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
 const isEmpty = (d: DraftContent) => !d.text.trim() && !d.mentions.length && !d.commands.length && !d.files.length;
-const contentOf = (d: DraftContent) => JSON.stringify([d.text, d.mentions, d.commands, d.files]);
+export const contentOf = (d: DraftContent) => JSON.stringify([d.text, d.mentions, d.commands, d.files]); // DALTON-HOOK(composer-drafts)
 
 /** The draft under `key`, a save still waiting first. */
 export function readDraft(key: string): DraftContent | null {

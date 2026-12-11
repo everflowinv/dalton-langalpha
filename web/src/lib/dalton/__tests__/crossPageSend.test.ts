@@ -79,7 +79,7 @@ describe('crossPageSend', () => {
     const draftKey = draftKeys.dashboard;
 
     const { result } = renderHookWithProviders(
-      () => useComposerDraft({ draftKey, liveDraftStore: 'composerDrafts' }),
+      () => useComposerDraft({ draftKey }),
       { queryClient },
     );
 
@@ -163,7 +163,7 @@ describe('crossPageSend', () => {
     const draftKey = draftKeys.dashboard;
 
     const { result, unmount } = renderHookWithProviders(
-      () => useComposerDraft({ draftKey, liveDraftStore: 'composerDrafts' }),
+      () => useComposerDraft({ draftKey }),
       { queryClient },
     );
 
@@ -198,7 +198,7 @@ describe('crossPageSend', () => {
     const draftKey = draftKeys.dashboard;
 
     const { result, unmount } = renderHookWithProviders(
-      () => useComposerDraft({ draftKey, liveDraftStore: 'composerDrafts' }),
+      () => useComposerDraft({ draftKey }),
       { queryClient },
     );
 
@@ -231,7 +231,7 @@ describe('crossPageSend', () => {
 
     // Case 1: send -> unmount -> remount source composer -> rejected -> new composer shows restored draft and clears banner
     const first = renderHookWithProviders(
-      () => useComposerDraft({ draftKey, liveDraftStore: 'composerDrafts' }),
+      () => useComposerDraft({ draftKey }),
       { queryClient },
     );
     let rejectToken = '';
@@ -248,7 +248,7 @@ describe('crossPageSend', () => {
     first.unmount();
 
     const remountedAfterReject = renderHookWithProviders(
-      () => useComposerDraft({ draftKey, liveDraftStore: 'composerDrafts' }),
+      () => useComposerDraft({ draftKey }),
       { queryClient },
     );
     expect(remountedAfterReject.result.current.inFlightCopies.map((c) => c.text)).toEqual([
@@ -267,7 +267,7 @@ describe('crossPageSend', () => {
 
     // Case 2: send -> unmount -> remount source composer -> accepted -> banner clears while box stays empty
     const second = renderHookWithProviders(
-      () => useComposerDraft({ draftKey, liveDraftStore: 'composerDrafts' }),
+      () => useComposerDraft({ draftKey }),
       { queryClient },
     );
     let acceptToken = '';
@@ -284,7 +284,7 @@ describe('crossPageSend', () => {
     second.unmount();
 
     const remountedAfterAccept = renderHookWithProviders(
-      () => useComposerDraft({ draftKey, liveDraftStore: 'composerDrafts' }),
+      () => useComposerDraft({ draftKey }),
       { queryClient },
     );
     expect(remountedAfterAccept.result.current.inFlightCopies.map((c) => c.text)).toEqual([
