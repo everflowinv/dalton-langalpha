@@ -43,8 +43,10 @@ from src.dalton import sharing as dalton_sharing
 from src.dalton.app.channels_router import channels_router
 from src.dalton.auth import roles as dalton_roles
 from src.dalton.database import channel_gateway as cg_db
+from src.dalton.database import member_removals as dalton_member_removals
 from src.dalton.database import members as dalton_members
 from src.dalton.database import weixin_multi_account as wx_db
+from src.dalton.services import member_removal_state as dalton_member_removal_state
 from src.server.database import pool as db_pool
 from src.server.database import user as user_db
 from src.server.database import workspace as workspace_db
@@ -472,8 +474,10 @@ async def db_env(
     monkeypatch.setattr(dalton_invites, "get_db_connection", mock_gdc)
     monkeypatch.setattr(dalton_members, "get_db_connection", mock_gdc)
     monkeypatch.setattr(dalton_roles, "get_db_connection", mock_gdc)
+    monkeypatch.setattr(dalton_member_removals, "get_db_connection", mock_gdc)
     monkeypatch.setattr(user_db, "get_db_connection", mock_gdc)
     monkeypatch.setattr(workspace_db, "get_db_connection", mock_gdc)
+    dalton_member_removal_state.reset_member_removal_cache_for_test()
 
     prefix = f"ch1_{uuid4().hex[:8]}"
     user_a = f"{prefix}_user_a"
@@ -4889,10 +4893,12 @@ async def _serve_cli_harness_main() -> None:
         dalton_invites,
         dalton_members,
         dalton_roles,
+        dalton_member_removals,
         user_db,
         workspace_db,
     ):
         setattr(mod, "get_db_connection", _pooled_get_db_connection)
+    dalton_member_removal_state.reset_member_removal_cache_for_test()
 
     prefix = f"ch1_http_{uuid4().hex[:8]}"
     user_a = f"{prefix}_user_a"
