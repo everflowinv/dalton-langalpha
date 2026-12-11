@@ -13,7 +13,7 @@ from uuid import UUID
 import httpx
 import pytest
 
-from src.dalton.data_jobs.notification_payloads import markdown_to_card_elements
+from src.dalton.channels.feishu.cards import markdown_to_card_elements
 from src.dalton.database.automation_reports import automation_report_content_sha256
 from src.dalton.database.market_digest import authorize_market_digest_execution
 from src.dalton.tools import market_digest_output_tools as tools
@@ -400,7 +400,7 @@ async def test_period_marker_line_is_not_sent(
 async def test_oversized_pm_digest_splits_into_numbered_cards_within_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         FEISHU_CARD_MAX_ELEMENTS,
         feishu_card_serialized_utf8_bytes,
@@ -467,7 +467,7 @@ async def test_recover_oversized_35kb_legacy_single_card_splits_sends_and_finali
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Saved 35 KB legacy single card recovers via split send without report_conflict, then finalizes."""
-    from src.dalton.data_jobs.notification_payloads import (
+    from src.dalton.channels.feishu.cards import (
         FEISHU_CARD_MAX_BYTES,
         FEISHU_CARD_MAX_ELEMENTS,
         feishu_card_serialized_utf8_bytes,

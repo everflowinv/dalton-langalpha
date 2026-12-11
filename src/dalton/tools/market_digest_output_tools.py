@@ -24,7 +24,8 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 
 from src.dalton.access_tiers import is_internal_or_admin
-from src.dalton.data_jobs.notification_payloads import (
+# 随 M7 整体搬进插件
+from src.dalton.channels.feishu.cards import (
     extract_feishu_cards_body_fingerprint,
     is_feishu_card_within_envelope,
     markdown_to_card_chunks,

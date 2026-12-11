@@ -1985,10 +1985,12 @@ def test_semi_rescue_3_images_split_into_2_cards_with_per_card_image_mapping(
     """3-image semi_rescue AM report split into 2 cards keeps per-card image mappings for delivery plan."""
     from typing import Any
     from uuid import uuid4
+    from src.dalton.channels.feishu.cards import (
+        FEISHU_CARD_MAX_BYTES,
+        feishu_card_gateway_utf8_bytes,
+    )
     from src.dalton.data_jobs.notification_payloads import (
         build_data_task_delivery_plan,
-        feishu_card_gateway_utf8_bytes,
-        FEISHU_CARD_MAX_BYTES,
     )
 
     workspace = tmp_path / "ws"

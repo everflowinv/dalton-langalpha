@@ -19,7 +19,7 @@ from harness.agent.middleware.skills import dalton_registry as dr_mod
 from harness.agent.middleware.skills import registry as skill_reg_mod
 from src.config.core import clear_config_cache
 from src.dalton.capabilities import CapabilityId, has_capability
-from src.dalton.data_jobs.notification_payloads import (
+from src.dalton.channels.feishu.cards import (
     FEISHU_CARD_MAX_BYTES,
     FEISHU_CARD_MAX_ELEMENTS,
     FEISHU_CARD_TABLE_LIMIT,

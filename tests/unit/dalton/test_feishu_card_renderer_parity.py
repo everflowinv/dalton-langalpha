@@ -2,10 +2,10 @@
 
 ``batch3_messages`` (semi-rescue card) used to load ``markdown_to_card_elements``
 from ``scripts/dalton/data_assets/scripts/feishu_send_card.py``. It now calls
-``notification_payloads.markdown_to_card_elements``. ``_old_markdown_to_card_elements``
+``src.dalton.channels.feishu.cards.markdown_to_card_elements``. ``_old_markdown_to_card_elements``
 below is the script function copied verbatim. Its helpers (``content_to_elements``,
 ``auto_infer_tag`` and the two title patterns) are code-identical in both files, so the
-test binds them from ``notification_payloads``.
+test binds them from ``src.dalton.channels.feishu.cards``.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from src.dalton.data_jobs.notification_payloads import (
+from src.dalton.channels.feishu.cards import (
     COLLAPSIBLE_SUFFIX_RE,
     NOTATION_SECTION_RE,
     auto_infer_tag,
