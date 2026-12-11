@@ -5992,7 +5992,18 @@ async def test_sec_probe_skips_non_sec_tickers_without_degrading(
     mock_client_cls = create_autospec(httpx.AsyncClient)
     monkeypatch.setattr(sec_mod.httpx, "AsyncClient", mock_client_cls)
 
-    for ticker in ("0700.HK", "005930.KS", "035420.KQ", "600519.SS", "7203.T", "2330.TW"):
+    for ticker in (
+        "0700.HK",
+        "1234.HK",
+        "005930.KS",
+        "035420.KQ",
+        "600519.SS",
+        "9432.T",
+        "2317.TW",
+        "ABI.BR",
+        "KRX:005930",
+        "LON:LLOY",
+    ):
         with caplog.at_level("WARNING"):
             sigs, st = await sec_mod.probe_sec(
                 ticker=ticker,
@@ -6005,6 +6016,148 @@ async def test_sec_probe_skips_non_sec_tickers_without_degrading(
 
     mock_client_cls.assert_not_called()
     assert not any("marking sec_probe_degraded=True" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_sec_probe_resolves_dual_listed_9988_hk_via_baba_cik_and_keeps_both_tickers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """两地上市 9988.HK 按插件声明映射至美股 BABA：用 BABA CIK 拉披露，信号保留原代码与美股代码。"""
+    from src.dalton.autonomy.probes import sec as sec_mod
+
+    assert sec_mod.resolve_sec_ticker_alias("9988.HK") == "BABA"
+    assert sec_mod.is_non_sec_ticker("9988.HK") is False
+    assert sec_mod.is_non_sec_ticker("0700.HK") is True
+
+    cik = await sec_mod.resolve_company_cik("9988.HK", watch_state={}, allow_network=False)
+    assert cik == "0001577552"
+
+    requested_urls: list[str] = []
+    fake_submissions = {
+        "filings": {
+            "recent": {
+                "accessionNumber": ["0001577552-26-000020", "0001577552-26-000010"],
+                "form": ["20-F", "6-K"],
+                "filingDate": ["2026-06-25", "2026-05-15"],
+                "primaryDocument": ["baba-20260331.htm", "baba-6k.htm"],
+            }
+        }
+    }
+
+    fake_resp = create_autospec(httpx.Response, instance=True)
+    fake_resp.raise_for_status.return_value = None
+    fake_resp.json.return_value = fake_submissions
+
+    async def _fake_get(url: Any, *args: Any, **kwargs: Any) -> httpx.Response:
+        requested_urls.append(str(url))
+        return fake_resp
+
+    fake_client = create_autospec(httpx.AsyncClient, instance=True)
+    fake_client.__aenter__.return_value = fake_client
+    fake_client.__aexit__.return_value = None
+    fake_client.get.side_effect = _fake_get
+
+    mock_client_cls = create_autospec(httpx.AsyncClient, return_value=fake_client)
+    monkeypatch.setattr(sec_mod.httpx, "AsyncClient", mock_client_cls)
+
+    sigs, st = await sec_mod.probe_sec(
+        ticker="9988.HK",
+        watch_state={"last_sec_accession": "0001577552-26-000010", "sec_probe_unsupported": True},
+        allow_network=True,
+    )
+    assert requested_urls == ["https://data.sec.gov/submissions/CIK0001577552.json"]
+    assert st["cik"] == "0001577552"
+    assert st.get("sec_probe_degraded") is False
+    assert "sec_probe_unsupported" not in st
+    assert len(sigs) == 1
+    assert sigs[0].probe == "sec"
+    assert sigs[0].signal_key == "filing:0001577552-26-000020"
+    assert "9988.HK" in sigs[0].summary
+    assert "BABA" in sigs[0].summary
+
+
+@pytest.mark.asyncio
+async def test_sec_probe_prefers_original_ticker_coverage_cik_before_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """原代码在用户覆盖表里已有 CIK 时（如 7203.T），直接复用该 CIK，不跳过原代码查别名。"""
+    from src.dalton.autonomy.probes import sec as sec_mod
+
+    mock_cov = create_autospec(
+        sec_mod.get_user_coverage,
+        return_value={"companies": [{"ticker": "7203.T", "cik": "0001094517"}]},
+    )
+    monkeypatch.setattr(sec_mod, "get_user_coverage", mock_cov)
+
+    cik = await sec_mod.resolve_company_cik(
+        "7203.T",
+        watch_state={},
+        user_id="user-toyota",
+        allow_network=False,
+    )
+    assert cik == "0001094517"
+    mock_cov.assert_awaited_once_with("user-toyota")
+
+    sigs, st = await sec_mod.probe_sec(
+        ticker="7203.T",
+        watch_state={},
+        user_id="user-toyota",
+        allow_network=False,
+    )
+    assert sigs == []
+    assert st["cik"] == "0001094517"
+    assert st.get("sec_probe_degraded") is False
+    assert "sec_probe_unsupported" not in st
+
+
+@pytest.mark.asyncio
+async def test_sec_probe_missing_issuer_map_falls_back_to_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """表文件不存在时按结构后缀/前缀与 CN/HK 判不支持且不降级；美股股类正常放行；非缺文件读取错误照常抛出。"""
+    from plugins.dalton_sec import dalton_sec_issuer_map as issuer_map_mod
+    from src.dalton.autonomy.probes import sec as sec_mod
+
+    missing_map = tmp_path / "missing_sec_issuer_map.json"
+    assert issuer_map_mod.load_sec_issuer_map(missing_map) is None
+    assert issuer_map_mod.resolve_sec_issuer_alias("9988.HK", map_path=missing_map) is None
+
+    broken_map = tmp_path / "broken_sec_issuer_map.json"
+    broken_map.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        issuer_map_mod.load_sec_issuer_map(broken_map)
+
+    monkeypatch.setattr(
+        sec_mod,
+        "load_sec_issuer_map",
+        create_autospec(
+            issuer_map_mod.load_sec_issuer_map,
+            side_effect=lambda map_path=None: issuer_map_mod.load_sec_issuer_map(missing_map),
+        ),
+    )
+
+    assert sec_mod.resolve_sec_ticker_alias("9988.HK") is None
+    for ticker in ("9988.HK", "0700.HK", "600519.SS", "005930.KS", "9432.T", "LLOY.L", "KRX:005930"):
+        assert sec_mod.is_non_sec_ticker(ticker) is True
+    for us_ticker in ("NVDA", "BRK.B", "BRK-B"):
+        assert sec_mod.is_non_sec_ticker(us_ticker) is False
+
+    mock_client_cls = create_autospec(httpx.AsyncClient)
+    monkeypatch.setattr(sec_mod.httpx, "AsyncClient", mock_client_cls)
+
+    for ticker in ("9988.HK", "0700.HK", "005930.KS", "9432.T", "LLOY.L"):
+        sigs, st = await sec_mod.probe_sec(
+            ticker=ticker,
+            watch_state={},
+            allow_network=True,
+        )
+        assert sigs == []
+        assert st.get("sec_probe_degraded") is False
+        assert st.get("sec_probe_unsupported") is True
+
+    mock_client_cls.assert_not_called()
+    assert await sec_mod.resolve_company_cik("NVDA", watch_state={}, allow_network=False) == "0001045810"
 
 
 @pytest.mark.asyncio

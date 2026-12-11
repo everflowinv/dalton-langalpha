@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import subprocess
 import importlib.util
 import json
 import sys
@@ -583,6 +584,7 @@ async def test_sandbox_assets_syncs_and_hashes_sec_issuer_map_json(tmp_path: Pat
     uploaded_map = {remote: local for local, remote in uploaded_batches[0]}
     assert "/work/mcp_servers/dalton_sec_mcp_server.py" in uploaded_map
     assert "/work/mcp_servers/sec_issuer_map.json" in uploaded_map
+    assert "/work/mcp_servers/dalton_sec_issuer_map.py" in uploaded_map
     assert Path(uploaded_map["/work/mcp_servers/sec_issuer_map.json"]).is_file()
 
     # 3. Loading dalton_sec_mcp_server.py from the synced flat directory (without src/) resolves 9988.HK -> BABA and 7203.T -> TM
@@ -599,3 +601,14 @@ async def test_sandbox_assets_syncs_and_hashes_sec_issuer_map_json(tmp_path: Pat
     spec.loader.exec_module(sandbox_sec_mod)
     assert sandbox_sec_mod.DUAL_LISTED_SEC_ALIASES.get("9988.HK") == "BABA"
     assert sandbox_sec_mod.DUAL_LISTED_SEC_ALIASES.get("7203.T") == "TM"
+
+    # The flat directory alone must be enough: a fresh interpreter without the repo on sys.path.
+    probe = subprocess.run(
+        [sys.executable, "-I", "-c",
+         "import sys; sys.path.insert(0, sys.argv[1]); import dalton_sec_mcp_server as m; "
+         "print(m.DUAL_LISTED_SEC_ALIASES.get('9988.HK'))",
+         str(sandbox_mcp_dir)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.strip() == "BABA"

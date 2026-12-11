@@ -1,19 +1,19 @@
 {
   "non_sec_market_patterns": [
     [
-      "^(?:\\d{1,5}\\.HK|HK:\\d{1,5}|0\\d{3,4})$",
+      "^(?:\\d{1,5}\\.HK|(?:HK|HKG):\\d{1,5}|0\\d{3,4})$",
       "港股"
     ],
     [
-      "^(?:\\d{6}\\.(?:KS|KQ)|(?:KR|KS|KQ):\\d{6})$",
+      "^(?:\\d{6}\\.(?:KS|KQ)|(?:KR|KS|KQ|KRX|KOSDAQ):\\d{5,6}|KR\\d{5,6})$",
       "韩股"
     ],
     [
-      "^(?:\\d{6}\\.(?:SH|SZ|SS|BJ)|(?:SH|SZ|BJ)\\d{6})$",
+      "^(?:\\d{6}\\.(?:SH|SZ|SS|BJ)|(?:SH|SZ|BJ)\\d{6}|(?:SSE|SZSE):\\d{6})$",
       "A股"
     ],
     [
-      "^[A-Z0-9._-]+\\.(?:T|JP|TW|TWO|L|PA|DE|SW|AS|MI|TO|AX|SI|NS|BO|CO|HE|ST|MC)$",
+      "^(?:[A-Z0-9._-]+\\.(?:T|JP|TW|TWO|L|PA|DE|SW|AS|MI|TO|AX|SI|NS|BO|CO|HE|ST|MC|BR|OL|SA|MX|KL|JK|BK|NZ|TA|WA|VI|F|V)|(?:TYO|TSE|TWSE|ASX|SGX|LON):[A-Z0-9._-]+)$",
       "非美股交易所标的"
     ]
   ],

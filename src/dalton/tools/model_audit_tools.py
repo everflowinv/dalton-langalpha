@@ -2319,7 +2319,7 @@ async def _fetch_default_sec_facts(
     except Exception as exc:
         return [], f"dalton_sec unavailable: {exc}"
     try:
-        status, effective_ticker, _market = await asyncio.to_thread(sec_srv._classify_sec_ticker, ticker)
+        status, effective_ticker, _market = await asyncio.to_thread(sec_srv.classify_sec_ticker, ticker)
         if status not in ("direct", "mapped") or not effective_ticker:
             return [], f"non-SEC issuer for {ticker} ({status})"
         cik10, _company_name = await asyncio.to_thread(sec_srv.resolve_cik, effective_ticker)

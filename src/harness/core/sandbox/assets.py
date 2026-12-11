@@ -61,7 +61,7 @@ logger = structlog.get_logger(__name__)
 
 # DALTON-HOOK(sec-issuer-map): sidecar data files shipped beside specific built-in MCP server entrypoints
 _MCP_SERVER_SIDECAR_FILES: dict[str, tuple[str, ...]] = {
-    "dalton_sec_mcp_server.py": ("sec_issuer_map.json",),
+    "dalton_sec_mcp_server.py": ("dalton_sec_issuer_map.py", "sec_issuer_map.json"),
 }
 
 _ASSET_SYNC_CONTEXT: ContextVar[
