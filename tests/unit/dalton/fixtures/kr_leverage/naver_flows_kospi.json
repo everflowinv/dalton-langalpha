@@ -1,0 +1,32 @@
+{
+  "content": [
+    {
+      "bizdate": "20261210",
+      "netAmounts": [
+        {"investorGubun": "8000", "diffValue": -622000000000},
+        {"investorGubun": "9000", "diffValue": -492200000000},
+        {"investorGubun": "1000", "diffValue": -408900000000},
+        {"investorGubun": "2000", "diffValue": 79200000000},
+        {"investorGubun": "3000", "diffValue": 542300000000},
+        {"investorGubun": "4000", "diffValue": 300000000},
+        {"investorGubun": "5000", "diffValue": 11300000000},
+        {"investorGubun": "6000", "diffValue": -63700000000},
+        {"investorGubun": "7100", "diffValue": 953600000000}
+      ]
+    },
+    {
+      "bizdate": "20261208",
+      "netAmounts": [
+        {"investorGubun": "8000", "diffValue": -152300000000},
+        {"investorGubun": "9000", "diffValue": -1052000000000},
+        {"investorGubun": "1000", "diffValue": -95000000000},
+        {"investorGubun": "2000", "diffValue": 47600000000},
+        {"investorGubun": "3000", "diffValue": 185900000000},
+        {"investorGubun": "4000", "diffValue": 4100000000},
+        {"investorGubun": "5000", "diffValue": 12400000000},
+        {"investorGubun": "6000", "diffValue": 130000000000},
+        {"investorGubun": "7100", "diffValue": 919200000000}
+      ]
+    }
+  ]
+}
