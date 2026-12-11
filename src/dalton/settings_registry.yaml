@@ -854,8 +854,8 @@ settings:
   - key: workspace.dalton_auto_ingest
     stored_in: workspaces.config.dalton_auto_ingest
     web_entry: 对应工作区对话列表顶部 → 自动入库开关
-    cos: tool:dalton_workspace_settings
-    note: set_auto_ingest 经用户确认卡片后只改 config.dalton_auto_ingest 一个键，权限与网页 PUT /workspaces/{workspace_id} 相同；仅适用于具体工作区
+    cos: tool:manage_workspaces
+    note: manage_workspaces 的 set_auto_ingest 经用户确认卡片后只改 config.dalton_auto_ingest 一个键，权限与网页 PUT /workspaces/{workspace_id} 相同；仅适用于具体工作区；get_settings 查看当前状态
     profiles: [everflow, core]
     capability: [company_wiki, sales_notes]
 
@@ -962,14 +962,14 @@ settings:
   - key: dalton.workspace.team_memory
     stored_in: dalton_workspace_settings.team_memory_enabled
     web_entry: 对应工作区对话列表顶部 → 共享设置 → 团队记忆
-    cos: tool:dalton_workspace_settings
+    cos: tool:manage_workspaces
     profiles: [everflow]
     capability: conversation_archive
     routes:
       - PUT /api/v1/dalton/workspaces/{workspace_id}/settings
     route_fields:
       - team_memory_enabled
-    note: set_team_memory 经用户确认卡片后调用同一接口，修改权限与设置页相同（仅限内部工作区所有者本人修改）
+    note: manage_workspaces 的 set_team_memory 经用户确认卡片后调用同一接口，修改权限与设置页相同（仅限内部工作区所有者本人修改）；get_settings 查看当前状态
 
   - key: dalton.sharing.cos_rw_enabled
     stored_in: dalton_user_sharing.cos_rw_enabled
@@ -985,14 +985,14 @@ settings:
   - key: dalton.user.home_team_memory
     stored_in: dalton_user_settings.home_team_memory_enabled
     web_entry: 设置 → 对话与助手 → 共享团队历史研究记录
-    cos: tool:dalton_workspace_settings
+    cos: tool:manage_workspaces
     profiles: [everflow]
     capability: conversation_archive
     routes:
       - PUT /api/v1/dalton/user-settings
     route_fields:
       - home_team_memory_enabled
-    note: set_team_memory 不传 workspace_id（或传 Home）时经用户确认卡片后调用同一接口；限内部成员本人修改
+    note: manage_workspaces 的 set_team_memory 不传 workspace_id（或传 Home）时经用户确认卡片后调用同一接口；限内部成员本人修改；get_settings 查看当前状态
 
   - key: dalton.automation.managed
     stored_in: automations 表（受覆盖单元管理的 dalton-* 自动化任务）
@@ -1175,9 +1175,9 @@ settings:
   - key: dalton.watchlist.custom_column.create
     stored_in: dalton_watchlist_custom_columns（个人自定义指标列定义与强类型表达式树）
     web_entry: 行情中心 → 关注列表 → 列配置 / 右侧对话区新建自定义列
-    cos: tool:watchlist_create_custom_column
+    cos: tool:watchlist_manage_columns
     profiles: [everflow, core]
-    note: 仅在本人私有会话（allow_personal_watchlist）下可用；研究总监可通过 watchlist_create_custom_column 新建自定义列，修改与删除见 dalton.watchlist.custom_column.update
+    note: 仅在本人私有会话（allow_personal_watchlist）下可用；通过 watchlist_manage_columns(action="create_column") 新建自定义列，修改与删除见 dalton.watchlist.custom_column.update
 
   - key: dalton.watchlist.custom_column.update
     stored_in: dalton_watchlist_custom_columns（已有自定义列的名称、说明、格式、精度与公式修改）

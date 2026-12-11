@@ -7,7 +7,7 @@
 - Explicit transaction boundary around advisory lock + read + validate + write (with `create_autospec`)
 - Metrics service: 420d built-in stability when enabling >252d custom window, >500/empty pre-fetch guards,
   private benchmark filtering, removal of `custom_columns_override`
-- Chat tools (`watchlist_query_metrics`, `watchlist_create_custom_column`, `watchlist_apply_table_state`):
+- Chat tools (`watchlist_query_metrics`, `watchlist_manage_columns`, `watchlist_apply_table_state`):
   mounting gate, caller identity checks, unified Chinese LangChain validation errors,
   and canonical `range_52w` table IDs
 - 300-symbol performance & resilience across hot cache, cold cache, and simulated upstream 429 (§11 #2)
@@ -1269,14 +1269,14 @@ async def test_watchlist_chat_tools_validation_range52w_and_mounting_gate(
         }
         for tname in (
             "watchlist_query_metrics",
-            "watchlist_create_custom_column",
+            "watchlist_manage_columns",
             "watchlist_apply_table_state",
         ):
             assert tname in allowed_names
             assert tname not in blocked_names
 
     tools = {t.name: t for t in wl_tools_mod.build_watchlist_tools()}
-    create_tool = tools["watchlist_create_custom_column"]
+    create_tool = tools["watchlist_manage_columns"]
     table_tool = tools["watchlist_apply_table_state"]
     query_tool = tools["watchlist_query_metrics"]
 
@@ -1288,7 +1288,12 @@ async def test_watchlist_chat_tools_validation_range52w_and_mounting_gate(
         for tool_obj, args in (
             (
                 create_tool,
-                {"slug": "x", "label": "X", "formula_spec": {"kind": "const", "value": 1}},
+                {
+                    "action": "create_column",
+                    "slug": "x",
+                    "label": "X",
+                    "formula_spec": {"kind": "const", "value": 1},
+                },
             ),
             (table_tool, {"tier_filter": "core"}),
             (query_tool, {"tier": "all"}),
@@ -1303,7 +1308,12 @@ async def test_watchlist_chat_tools_validation_range52w_and_mounting_gate(
     # 2. Unified Chinese LangChain schema validation errors (never crash with raw English Pydantic error)
     lc_err_create = json.loads(
         await create_tool.ainvoke(
-            {"slug": "bad", "label": "坏", "formula_spec": "not-a-dict"},
+            {
+                "action": "create_column",
+                "slug": "bad",
+                "label": "坏",
+                "formula_spec": "not-a-dict",
+            },
             config=alice_cfg,
         )
     )
@@ -1328,6 +1338,7 @@ async def test_watchlist_chat_tools_validation_range52w_and_mounting_gate(
 
     # 3. Create custom column
     create_args = {
+        "action": "create_column",
         "slug": "corr_tlt_252d",
         "label": "TLT 252日相关性",
         "format_type": "number",
@@ -1468,7 +1479,7 @@ def test_settings_registry_separates_custom_column_create_and_patch() -> None:
     create_entry = by_key["dalton.watchlist.custom_column.create"]
     update_entry = by_key["dalton.watchlist.custom_column.update"]
 
-    assert create_entry["cos"] == "tool:watchlist_create_custom_column"
+    assert create_entry["cos"] == "tool:watchlist_manage_columns"
     assert "routes" not in create_entry
     assert update_entry["cos"] == "tool:watchlist_manage_columns"
     assert update_entry["routes"] == ["PATCH /api/v1/dalton/watchlist/custom-columns/{column_id}"]

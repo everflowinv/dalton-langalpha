@@ -27,6 +27,7 @@ from src.dalton.capabilities import CapabilityId, effective_capabilities, has_ca
 from src.dalton.tools import DALTON_TOOL_REGISTRY
 from src.dalton.watchlist.custom_columns import (
     CustomColumnValidationError,
+    create_custom_column,
     delete_custom_column,
     list_custom_columns,
     update_custom_column,
@@ -47,7 +48,7 @@ from src.tools.secretary.chief_of_staff import chief_of_staff_workspaces
 _REAL_GET_WORKSPACE = ws_db.get_workspace
 
 USER = "u-1"
-CFG = {"configurable": {"user_id": USER}}
+CFG = {"configurable": {"user_id": USER}, "metadata": {"origin": "user"}}
 WS_ID = "44444444-4444-4444-4444-444444444444"
 COL = {
     "column_id": "11111111-1111-1111-1111-111111111111",
@@ -85,6 +86,7 @@ def _payload(cmd: Any) -> dict[str, Any]:
 @pytest.fixture
 def wl(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     mocks = {
+        "create_custom_column": create_autospec(create_custom_column, return_value=COL),
         "list_custom_columns": create_autospec(list_custom_columns, return_value=[COL]),
         "update_custom_column": create_autospec(
             update_custom_column, return_value={**COL, "label": "新名"}
@@ -107,8 +109,51 @@ def wl(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
 
 async def _wl(args: dict[str, Any], config: dict[str, Any] = CFG) -> dict[str, Any]:
-    tool = wl_tools_mod.build_watchlist_settings_tools()[0]
+    tool = next(
+        t for t in wl_tools_mod.build_watchlist_tools() if t.name == "watchlist_manage_columns"
+    )
     return json.loads(await tool.ainvoke(args, config=config))
+
+
+@pytest.mark.asyncio
+async def test_watchlist_create_column_via_manage_columns(wl: dict[str, Any]) -> None:
+    res = await _wl(
+        {
+            "action": "create_column",
+            "slug": "corr_tlt",
+            "label": "TLT 相关性",
+            "formula_spec": {"kind": "const", "value": 1},
+        }
+    )
+    assert res["ok"] is True
+    assert res["column_key"] == "custom:corr_tlt"
+    assert res["column"]["slug"] == "corr_tlt"
+    assert "TLT 相关性" in res["message"]
+    wl["create_custom_column"].assert_awaited_once_with(
+        USER,
+        slug="corr_tlt",
+        label="TLT 相关性",
+        formula_spec={"kind": "const", "value": 1},
+        description=None,
+        format_type="number",
+        decimals=2,
+    )
+
+    wl["create_custom_column"].side_effect = CustomColumnValidationError(
+        "duplicate_slug", "已存在"
+    )
+    err = await _wl(
+        {
+            "action": "create_column",
+            "slug": "corr_tlt",
+            "label": "TLT 相关性",
+            "formula_spec": {"kind": "const", "value": 1},
+        }
+    )
+    assert err["ok"] is False
+    assert err["code"] == "duplicate_slug"
+    assert err["error"] == "已存在"
+    assert err["hint"]
 
 
 @pytest.mark.asyncio
@@ -209,7 +254,7 @@ async def test_watchlist_settings_refuse_company_user_and_unknown_action(
 
 
 # ---------------------------------------------------------------------------
-# dalton_workspace_settings
+# manage_workspaces: get_settings / set_auto_ingest / set_team_memory
 # ---------------------------------------------------------------------------
 
 
@@ -258,9 +303,110 @@ def team_memory(monkeypatch: pytest.MonkeyPatch, caps_on: None) -> dict[str, Any
     return mocks
 
 
-async def _ws(args: dict[str, Any]) -> Any:
-    tool = ws_tools_mod.create_workspace_switch_tools()[0]
-    return await tool.ainvoke(_call("dalton_workspace_settings", args), config=CFG)
+async def _ws(args: dict[str, Any], config: dict[str, Any] = CFG) -> Any:
+    return await chief_of_staff_workspaces.ainvoke(
+        _call("manage_workspaces", {**args, "state": {}}), config=config
+    )
+
+
+@pytest.mark.asyncio
+async def test_manage_workspaces_dispatches_settings_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.tools.secretary._commands import success_command
+
+    delegate = create_autospec(
+        ws_tools_mod.workspaces_settings,
+        side_effect=lambda uid, action, ws_id, enabled, call_id, config=None: success_command(
+            {
+                "dispatched": action,
+                "ws": ws_id,
+                "enabled": enabled,
+                "origin": ((config or {}).get("metadata") or {}).get("origin"),
+            },
+            call_id,
+        ),
+    )
+    monkeypatch.setattr(ws_tools_mod, "workspaces_settings", delegate)
+
+    for action, ws_id, enabled in (
+        ("get_settings", WS_ID, None),
+        ("set_auto_ingest", WS_ID, True),
+        ("set_team_memory", None, False),
+    ):
+        args: dict[str, Any] = {"action": action}
+        if ws_id is not None:
+            args["workspace_id"] = ws_id
+        if enabled is not None:
+            args["enabled"] = enabled
+        res = _payload(await _ws(args))
+        assert res == {
+            "dispatched": action,
+            "ws": ws_id,
+            "enabled": enabled,
+            "origin": "user",
+        }
+    assert delegate.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_workspace_settings_refuses_automation_and_non_user_turns(
+    monkeypatch: pytest.MonkeyPatch, team_memory: dict[str, Any], auto_ingest: dict[str, Any]
+) -> None:
+    forbid = create_autospec(real_hitl_confirm, side_effect=AssertionError("no card"))
+    monkeypatch.setattr(ws_tools_mod, "hitl_confirm", forbid)
+
+    auto_cfg = {
+        "configurable": {
+            "user_id": USER,
+            "automation_execution_id": "exec-1",
+            "platform": "automation",
+        },
+        "metadata": {"origin": "automation"},
+    }
+    system_cfg = {"configurable": {"user_id": USER}, "metadata": {"origin": "system"}}
+
+    for bad_cfg in (auto_cfg, system_cfg):
+        res_mem = _payload(
+            await _ws({"action": "set_team_memory", "enabled": True}, config=bad_cfg)
+        )
+        assert res_mem["success"] is False and "本人" in res_mem["error"]
+        res_ing = _payload(
+            await _ws(
+                {"action": "set_auto_ingest", "workspace_id": WS_ID, "enabled": True},
+                config=bad_cfg,
+            )
+        )
+        assert res_ing["success"] is False and "本人" in res_ing["error"]
+
+    team_memory["update_user_settings_endpoint"].assert_not_awaited()
+    assert auto_ingest["cursor"].executed == []
+
+    # Read-only get_settings still works on non-user turns.
+    read_res = _payload(
+        await _ws({"action": "get_settings", "workspace_id": WS_ID}, config=auto_cfg)
+    )
+    assert read_res["success"] is True and read_res["auto_ingest"] is False
+
+
+@pytest.mark.asyncio
+async def test_workspace_settings_user_started_turn_shows_card(
+    monkeypatch: pytest.MonkeyPatch, team_memory: dict[str, Any], auto_ingest: dict[str, Any]
+) -> None:
+    spy = create_autospec(real_hitl_confirm, side_effect=_approve_with_token)
+    monkeypatch.setattr(ws_tools_mod, "hitl_confirm", spy)
+
+    res_mem = _payload(await _ws({"action": "set_team_memory", "enabled": True}, config=CFG))
+    assert res_mem["success"] is True and res_mem["changed"] is True
+    res_ing = _payload(
+        await _ws(
+            {"action": "set_auto_ingest", "workspace_id": WS_ID, "enabled": True},
+            config=CFG,
+        )
+    )
+    assert res_ing["success"] is True and res_ing["changed"] is True
+    assert spy.call_count == 2
+    assert all(call.args[0] == "dalton_workspace_setting" for call in spy.call_args_list)
 
 
 @pytest.mark.asyncio
@@ -388,7 +534,7 @@ def auto_ingest(monkeypatch: pytest.MonkeyPatch, caps_on: None) -> dict[str, Any
 async def test_auto_ingest_sets_only_its_own_key_in_one_statement(
     monkeypatch: pytest.MonkeyPatch, team_memory: dict[str, Any], auto_ingest: dict[str, Any]
 ) -> None:
-    res = _payload(await _ws({"action": "get", "workspace_id": WS_ID}))
+    res = _payload(await _ws({"action": "get_settings", "workspace_id": WS_ID}))
     assert res["auto_ingest"] is False
     assert res["team_memory"]["scope"] == f"workspace:{WS_ID}"
 
@@ -472,19 +618,44 @@ async def test_auto_ingest_follows_the_web_switch_capabilities(
         "has_capability",
         create_autospec(has_capability, side_effect=lambda cap: cap is CapabilityId.COMPANY_WIKI),
     )
-    res = _payload(await _ws({"action": "get", "workspace_id": WS_ID}))
+    res = _payload(await _ws({"action": "get_settings", "workspace_id": WS_ID}))
     assert res == {"success": True, "auto_ingest": False}
 
 
-def test_workspace_settings_tool_mounts_under_default_capabilities() -> None:
-    """company_wiki is on by default in both forms, so the switch tool mounts in core too."""
-    reg = next(r for r in DALTON_TOOL_REGISTRY if "dalton_workspace_settings" in r.tool_names)
+@pytest.mark.asyncio
+async def test_get_settings_when_all_three_capabilities_off_returns_clear_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        ws_tools_mod,
+        "has_capability",
+        create_autospec(has_capability, return_value=False),
+    )
+    for args in ({"action": "get_settings"}, {"action": "get_settings", "workspace_id": WS_ID}):
+        res = _payload(await _ws(args))
+        assert res == {"success": False, "error": "当前部署没有可设置的工作区开关。"}
+
+
+@pytest.mark.asyncio
+async def test_get_settings_on_home_with_only_auto_ingest_asks_for_a_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        ws_tools_mod,
+        "has_capability",
+        create_autospec(has_capability, side_effect=lambda cap: cap is CapabilityId.COMPANY_WIKI),
+    )
+    res = _payload(await _ws({"action": "get_settings"}))
+    assert res == {"success": False, "error": "自动入库开关按具体工作区设置，请提供目标工作区的 workspace_id 再查看。"}
+
+
+def test_workspace_settings_capabilities_match_web_switch() -> None:
+    """company_wiki is on by default in both forms, so auto-filing works in core too."""
     assert set(ws_tools_mod.AUTO_INGEST_CAPABILITIES) == {
         CapabilityId.COMPANY_WIKI,
         CapabilityId.SALES_NOTES,
     }
-    assert set(ws_tools_mod.AUTO_INGEST_CAPABILITIES) <= set(reg.any_capabilities)
-    assert CapabilityId.RESEARCHDATA_BRIDGE not in reg.any_capabilities
+    assert CapabilityId.RESEARCHDATA_BRIDGE not in ws_tools_mod.AUTO_INGEST_CAPABILITIES
     assert CapabilityId.COMPANY_WIKI in effective_capabilities(dalton_enabled=True)
 
 
@@ -492,7 +663,7 @@ def test_workspace_settings_tool_mounts_under_default_capabilities() -> None:
 async def test_home_string_means_home_team_memory(
     monkeypatch: pytest.MonkeyPatch, team_memory: dict[str, Any]
 ) -> None:
-    res = _payload(await _ws({"action": "get", "workspace_id": "HOME"}))
+    res = _payload(await _ws({"action": "get_settings", "workspace_id": "HOME"}))
     assert res["team_memory"]["scope"] == "home"
     team_memory["get_workspace_settings_endpoint"].assert_not_awaited()
 
@@ -576,11 +747,12 @@ def test_workspace_switch_module_imports_no_optional_connector() -> None:
     assert not any("ingest" in mod or "research" in mod for mod in top_level)
 
 
-def test_new_tools_are_chief_of_staff_only_and_cards_registered() -> None:
+def test_merged_tools_registration_and_cards() -> None:
     by_tool = {name: reg for reg in DALTON_TOOL_REGISTRY for name in reg.tool_names}
-    for name in ("watchlist_manage_columns", "dalton_workspace_settings"):
-        assert by_tool[name].roles == frozenset({"chief_of_staff"})
-    assert puts_card("dalton_workspace_settings", {"action": "set_team_memory"})
-    assert puts_card("dalton_workspace_settings", {"action": "set_auto_ingest"})
-    assert not puts_card("dalton_workspace_settings", {"action": "get"})
+    assert "watchlist_manage_columns" in by_tool
+    assert by_tool["watchlist_manage_columns"].roles == frozenset({"chief_of_staff", "analyst"})
+    assert puts_card("manage_workspaces", {"action": "set_team_memory"})
+    assert puts_card("manage_workspaces", {"action": "set_auto_ingest"})
+    assert not puts_card("manage_workspaces", {"action": "get_settings"})
+    assert not puts_card("watchlist_manage_columns", {"action": "create_column"})
     assert not puts_card("watchlist_manage_columns", {"action": "delete_column"})

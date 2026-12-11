@@ -445,15 +445,13 @@ async def test_workspace_switch_tool_emits_identical_pre_change_token(
         create_autospec(real_hitl_confirm, side_effect=_capture),
     )
 
-    (tool,) = workspace_switch_tools.create_workspace_switch_tools()
-    await tool.ainvoke(
-        {
-            "name": tool.name,
-            "args": {"action": "set_team_memory", "enabled": False},
-            "id": "tc-ws-1",
-            "type": "tool_call",
-        },
-        config={"configurable": {"user_id": "u-alice"}},
+    await workspace_switch_tools.workspaces_settings(
+        "u-alice",
+        "set_team_memory",
+        None,
+        False,
+        "tc-ws-1",
+        config={"configurable": {"user_id": "u-alice"}, "metadata": {"origin": "user"}},
     )
     assert len(captured) == 1
     assert captured[0]["confirm_token"] == GOLDEN_WS_SWITCH_TOOL

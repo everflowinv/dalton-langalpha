@@ -147,7 +147,7 @@ export interface StreamRuntime {
   t: Translate;
   updateSubagentCard: CardUpdater | null;
   onWorkspaceCreated: ((info: { workspaceId: string; question: string }) => void) | null;
-  // DALTON-HOOK(watchlist): live callback for watchlist_apply_table_state / watchlist_create_custom_column results
+  // DALTON-HOOK(watchlist): live callback for watchlist_apply_table_state / watchlist_manage_columns(create_column) results
   onWatchlistToolResult?: ((event: WatchlistChatToolEvent) => void) | null;
   onFileArtifact: ((event: SSEEvent) => void) | null;
   onPreviewUrl: ((data: PreviewData) => void) | null;

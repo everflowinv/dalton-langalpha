@@ -526,7 +526,7 @@ CREATE INDEX IF NOT EXISTS idx_dalton_watchlist_custom_cols_user
 
 ### 7.3 行情中心右侧对话区协同（严格限定本人私有会话）
 
-在本人私有会话（`scope === 'all'` 或本人私有工作区线程）内，右侧对话区复用 `MarketChatPanel.tsx`：研究总监通过扩展后的 `dalton_coverage` 完成名单增删、三档调级与各档策略修改（含确认卡片），并通过面板只读/交互工具 `watchlist_query_metrics`（在第 1 批支持对当前个人关注列表执行统计问答，如「找出 14D RSI 最低的 5 只跟踪档股票」）、第 3 批的 `watchlist_apply_table_state` 与 `watchlist_create_custom_column` 联动前端表格排序及创建个人自定义列。
+在本人私有会话（`scope === 'all'` 或本人私有工作区线程）内，右侧对话区复用 `MarketChatPanel.tsx`：研究总监通过扩展后的 `dalton_coverage` 完成名单增删、三档调级与各档策略修改（含确认卡片），并通过面板只读/交互工具 `watchlist_query_metrics`（在第 1 批支持对当前个人关注列表执行统计问答，如「找出 14D RSI 最低的 5 只跟踪档股票」）、第 3 批的 `watchlist_apply_table_state` 与 `watchlist_manage_columns`（`action="create_column"`）联动前端表格排序及创建个人自定义列。
 
 ---
 
@@ -577,7 +577,7 @@ CREATE INDEX IF NOT EXISTS idx_dalton_watchlist_custom_cols_user
 
 ### 第 3 批：强类型自定义指标列引擎 + 对话生成列库 + 多视图预设与导入导出
 
-- **交付内容**：启用 `dalton_watchlist_custom_columns` 与封闭 JSON AST 解释器 `CustomColumnEngine`（含深度/节点/窗口/2 秒超时限制与纯公开行情缓存隔离）；上线对话工具 `watchlist_create_custom_column`、`watchlist_apply_table_state`、个人多视图预设、批量粘贴代码导入 `Radar` 档、CSV 导出及美股盘前盘后异动副标。
+- **交付内容**：启用 `dalton_watchlist_custom_columns` 与封闭 JSON AST 解释器 `CustomColumnEngine`（含深度/节点/窗口/2 秒超时限制与纯公开行情缓存隔离）；上线对话工具 `watchlist_manage_columns`、`watchlist_apply_table_state`、个人多视图预设、批量粘贴代码导入 `Radar` 档、CSV 导出及美股盘前盘后异动副标。
 
 ### 第 4 批：跨股票定时任务迁移（决定 11、12）+ 行业周报一键转入 `Radar` 档
 
