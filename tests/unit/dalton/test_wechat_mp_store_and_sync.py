@@ -59,6 +59,16 @@ def _write_accounts(path: Path, accounts: list[dict[str, Any]], **extra: Any) ->
     return path
 
 
+def _enable_real_wechat_mp_plugin(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(CODE_ROOT / "extra_plugins"))
+    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(CODE_ROOT))
+    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(root))
+    monkeypatch.setenv("APP_ENV", "everflow")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+    monkeypatch.delenv("DALTON_PROFILE", raising=False)
+    monkeypatch.delenv("DALTON_PLUGIN_WECHAT_MP_ENABLED", raising=False)
+
+
 def test_template_accounts_preset_and_bootstrap_copy(tmp_path: Path) -> None:
     template = json.loads((PLUGIN_DIR / "config" / "accounts.json").read_text(encoding="utf-8"))
     accounts = template["accounts"]
@@ -1065,14 +1075,7 @@ def test_real_image_worker_entry_accepts_wechat_mp_without_research_connector(
 
     from src.dalton.capabilities import extra_image_source_ids, extra_research_connector_specs
 
-    extra_plugins_dir = CODE_ROOT / "extra_plugins"
-    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(extra_plugins_dir))
-    monkeypatch.setenv("DALTON_RESEARCH_CODE", str(CODE_ROOT))
-    monkeypatch.setenv("DALTON_RESEARCH_HOME", str(tmp_path))
-    monkeypatch.setenv("APP_ENV", "everflow")
-    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
-    monkeypatch.delenv("DALTON_PROFILE", raising=False)
-    monkeypatch.delenv("DALTON_PLUGIN_WECHAT_MP_ENABLED", raising=False)
+    _enable_real_wechat_mp_plugin(monkeypatch, tmp_path)
 
     # 1. Plugin declares both image_source and research_connector
     assert "wechat-mp" in extra_image_source_ids()
@@ -1553,8 +1556,8 @@ def test_quota_includes_images_and_stops_at_cap_for_sync_and_backfill(
     assert r_full["daily_reads_total"] == 50  # 40 text + 10 image_discover recorded by worker
     assert store_default.get_daily_usage("2026-12-02")["image_discover"] == 10
 
-    # 3. Backfill also uses the separate daily image cap (not read_limit - reads_used),
-    #    worker records image_discover into daily_usage, and does not starve images when text hits read_limit.
+    # 3. Both active and already_completed backfill reserve daily image discovery quota for daily sync
+    #    (0 discoveries consumed by backfill); same-day sync still gets the full daily cap and stops at cap.
     bf_store = store_mod.Store(root=tmp_path / "bf", code_root=CODE_ROOT)
     bf_img_store = research_images.ImageStore(root=bf_store.root, code_root=CODE_ROOT)
     bf_catalog = [
@@ -1587,7 +1590,7 @@ def test_quota_includes_images_and_stops_at_cap_for_sync_and_backfill(
             bf_img_store,
             source="wechat-mp",
             seconds=30,
-            max_images=48,
+            max_images=sync_mod.DEFAULT_IMAGE_DRAIN_MAX_IMAGES,
             max_jobs=max_jobs,
             max_discoveries=max_discoveries,
             usage_date=usage_date,
@@ -1595,7 +1598,7 @@ def test_quota_includes_images_and_stops_at_cap_for_sync_and_backfill(
 
     with monkeypatch.context() as mp:
         mp.setattr(sync_mod, "DEFAULT_MAX_DAILY_IMAGE_DISCOVERS", 2)
-        # max_reads=2 hits text cap (2/2), yet legacy image discovery still runs with its separate cap (2)
+        # Active backfill run 1 (2/2 text reads): consumes 0 image_discover quota so daily sync keeps its budget
         rb = sync_mod.run_backfill(
             store=bf_store,
             accounts_path=acc_file,
@@ -1608,14 +1611,14 @@ def test_quota_includes_images_and_stops_at_cap_for_sync_and_backfill(
             drain_images=True,
             image_drainer=bf_worker_drainer,
         )
+        assert rb["status"] == "in_progress"
         assert rb["text_reads_used"] == 2
-        assert rb["image_reads_used"] == 2
-        assert rb["reads_used"] == 4
-        assert bf_drainer_calls == [2]
-        assert bf_store.get_daily_usage("2026-11-30")["total"] == 2
-        assert bf_store.get_daily_usage("2026-11-30")["image_discover"] == 2
+        assert rb["image_reads_used"] == 0
+        assert rb["reads_used"] == 2
+        assert bf_drainer_calls == []
+        assert bf_store.get_daily_usage("2026-11-30")["image_discover"] == 0
 
-        # Second backfill same day: daily image_discover cap (2/2) already exhausted -> image worker NOT called
+        # Active backfill run 2 finishes remaining 1 article -> still reserves discovery quota
         rb2 = sync_mod.run_backfill(
             store=bf_store,
             accounts_path=acc_file,
@@ -1628,10 +1631,59 @@ def test_quota_includes_images_and_stops_at_cap_for_sync_and_backfill(
             drain_images=True,
             image_drainer=bf_worker_drainer,
         )
+        assert rb2["status"] == "completed"
         assert rb2["text_reads_used"] == 1
         assert rb2["image_reads_used"] == 0
+        assert bf_drainer_calls == []
+        assert bf_store.get_daily_usage("2026-11-30")["image_discover"] == 0
+
+        # already_completed backfill shares the same backfill discovery cap (0) -> consumes 0 discovery quota
+        rb3 = sync_mod.run_backfill(
+            store=bf_store,
+            accounts_path=acc_file,
+            since="2026-11-01",
+            today="2026-11-30",
+            max_reads=2,
+            mcp_fn=bf_mcp,
+            embed_fn=_fake_embed,
+            enqueue_images=True,
+            drain_images=True,
+            image_drainer=bf_worker_drainer,
+        )
+        assert rb3["status"] == "already_completed"
+        assert rb3["text_reads_used"] == 0
+        assert rb3["image_reads_used"] == 0
+        assert bf_drainer_calls == []
+        assert rb3["image_drain"]["reason"] == "quota_exhausted"
+        assert bf_store.get_daily_usage("2026-11-30")["image_discover"] == 0
+
+        # Same-day daily sync after already_completed backfill still gets the full cap (2/2), then stops at cap
+        rs_after_bf = sync_mod.run_sync(
+            store=bf_store,
+            accounts_path=acc_file,
+            today="2026-11-30",
+            mcp_fn=empty_mcp,
+            embed_fn=_fake_embed,
+            enqueue_images=True,
+            drain_images=True,
+            image_drainer=bf_worker_drainer,
+        )
+        assert rs_after_bf["image_drain"]["discovery_reads"] == 2
         assert bf_drainer_calls == [2]
-        assert rb2["image_drain"]["reason"] == "quota_exhausted"
+        assert bf_store.get_daily_usage("2026-11-30")["image_discover"] == 2
+
+        rs_after_bf2 = sync_mod.run_sync(
+            store=bf_store,
+            accounts_path=acc_file,
+            today="2026-11-30",
+            mcp_fn=empty_mcp,
+            embed_fn=_fake_embed,
+            enqueue_images=True,
+            drain_images=True,
+            image_drainer=bf_worker_drainer,
+        )
+        assert bf_drainer_calls == [2]
+        assert rs_after_bf2["image_drain"]["reason"] == "quota_exhausted"
 
 
 def test_transport_errors_http_401_whitelist_and_adjacent_failure_days(tmp_path: Path) -> None:
@@ -2623,3 +2675,306 @@ def test_post_hoc_discovery_ledger_lock_contention_and_search_quota_independence
     assert discover_stub.call_count == 3
     assert r_after["image_drain"]["discovery_reads"] == 3
     assert store.get_daily_usage("2026-12-07")["image_discover"] == 3
+
+
+def test_backfill_preserves_image_discovery_quota_for_same_day_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import Image
+
+    scripts_dir = str(CODE_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import research_image_ingest
+    import research_images
+
+    assert sync_mod.DEFAULT_MAX_DAILY_IMAGE_DISCOVERS == 10
+    assert sync_mod.DEFAULT_BACKFILL_MAX_DAILY_IMAGE_DISCOVERS == 0
+
+    store = store_mod.Store(root=tmp_path, code_root=CODE_ROOT)
+    acc_file = _write_accounts(
+        tmp_path / "accounts.json",
+        [{"name": "本分阿卓", "institution_id": "INST_A", "enabled": True}],
+    )
+    store.ensure_schema()
+
+    # Seed 12 undiscovered legacy image jobs (more than daily cap 10)
+    for idx in range(12):
+        research_images.enqueue(
+            "wechat-mp",
+            f"alphaengine:legacy_{idx:02d}",
+            "tmtb",
+            {"doc_id": f"legacy_{idx:02d}"},
+            {"title": f"Legacy {idx}", "date": "2026-11-20"},
+            root=tmp_path,
+        )
+
+    bf_img_url = "https://mmbiz.qpic.cn/backfill_predisc.png?wx_fmt=png"
+
+    def fake_mcp(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        if name == "search_library":
+            d_from, d_to = args["date_from"], args["date_to"]
+            if d_from <= "2026-11-05" <= d_to:
+                return {
+                    "results": [
+                        {
+                            "doc_id": "bf_predisc",
+                            "title": "补库含图篇",
+                            "publish_time": "2026-11-05 09:00:00",
+                            "institution_id": ["INST_A"],
+                        },
+                        {
+                            "doc_id": "bf_extra",
+                            "title": "补库待续篇",
+                            "publish_time": "2026-11-06 09:00:00",
+                            "institution_id": ["INST_A"],
+                        },
+                    ],
+                    "has_more": False,
+                    "cursor": None,
+                }
+            return {"results": [], "has_more": False, "cursor": None}
+        if name == "get_document":
+            if args["doc_id"] == "bf_predisc":
+                return {
+                    "text": "补库含图正文",
+                    "next_offset": None,
+                    "complete": True,
+                    "metadata": {},
+                    "image_urls": [bf_img_url],
+                }
+            return {"text": "普通正文", "next_offset": None, "complete": True, "metadata": {}}
+        raise AssertionError(name)
+
+    png_buf = io.BytesIO()
+    Image.new("RGB", (200, 160), color=(30, 120, 210)).save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+
+    discover_stub = create_autospec(research_image_ingest.discover, return_value=[])
+    download_stub = create_autospec(research_image_ingest.download_image, return_value=png_bytes)
+    monkeypatch.setattr(research_image_ingest, "discover", discover_stub)
+    monkeypatch.setattr(research_image_ingest, "download_image", download_stub)
+
+    _enable_real_wechat_mp_plugin(monkeypatch, tmp_path)
+    img_store = research_images.ImageStore(root=tmp_path, code_root=CODE_ROOT)
+    img_store.embed = create_autospec(img_store.embed, return_value=np.ones(research_images.DIMS, dtype=np.float32))
+    assert "wechat-mp" in research_images.allowed_sources(CODE_ROOT)
+
+    def real_drainer(
+        max_jobs: int,
+        *,
+        max_discoveries: int | None = None,
+        usage_date: str | None = None,
+    ) -> dict[str, Any]:
+        return research_image_ingest.process(
+            img_store,
+            source="wechat-mp",
+            seconds=sync_mod.DEFAULT_IMAGE_DRAIN_SECONDS,
+            max_images=sync_mod.DEFAULT_IMAGE_DRAIN_MAX_IMAGES,
+            max_jobs=max_jobs,
+            max_discoveries=max_discoveries,
+            usage_date=usage_date,
+        )
+
+    # 1. Nightly backfill runs first on 2026-12-11 (02:30 Shanghai):
+    #    drains pre-discovered image WITHOUT consuming any daily image_discover quota!
+    rb = sync_mod.run_backfill(
+        store=store,
+        accounts_path=acc_file,
+        since="2026-11-01",
+        today="2026-12-11",
+        max_reads=1,
+        mcp_fn=fake_mcp,
+        embed_fn=_fake_embed,
+        enqueue_images=True,
+        drain_images=True,
+        image_drainer=real_drainer,
+    )
+    assert rb["ok"] is True
+    assert rb["status"] == "in_progress"
+    assert rb["captured_new"] == 1
+    assert rb["image_reads_used"] == 0
+    assert rb["image_drain"]["indexed"] == 1
+    assert rb["image_drain"]["discovery_reads"] == 0
+    assert discover_stub.call_count == 0
+    assert download_stub.call_count == 1
+    assert store.get_daily_usage("2026-12-11")["image_discover"] == 0
+
+    # 2. Finish backfill and run the already_completed backfill path on the SAME day:
+    #    neither active-completion nor already_completed backfill consumes image_discover quota.
+    rb_finish = sync_mod.run_backfill(
+        store=store,
+        accounts_path=acc_file,
+        since="2026-11-01",
+        today="2026-12-11",
+        max_reads=10,
+        mcp_fn=fake_mcp,
+        embed_fn=_fake_embed,
+        enqueue_images=True,
+        drain_images=True,
+        image_drainer=real_drainer,
+    )
+    assert rb_finish["status"] == "completed"
+    assert rb_finish["image_reads_used"] == 0
+    assert discover_stub.call_count == 0
+
+    rb_done = sync_mod.run_backfill(
+        store=store,
+        accounts_path=acc_file,
+        since="2026-11-01",
+        today="2026-12-11",
+        max_reads=10,
+        mcp_fn=fake_mcp,
+        embed_fn=_fake_embed,
+        enqueue_images=True,
+        drain_images=True,
+        image_drainer=real_drainer,
+    )
+    assert rb_done["status"] == "already_completed"
+    assert rb_done["image_reads_used"] == 0
+    assert discover_stub.call_count == 0
+    assert store.get_daily_usage("2026-12-11")["image_discover"] == 0
+
+    # 3. Same-day incremental sync runs later (07:00 Shanghai):
+    #    gets the full DEFAULT_MAX_DAILY_IMAGE_DISCOVERS (10) quota for legacy image discovery.
+    rs = sync_mod.run_sync(
+        store=store,
+        accounts_path=acc_file,
+        today="2026-12-11",
+        mcp_fn=fake_mcp,
+        embed_fn=_fake_embed,
+        enqueue_images=True,
+        drain_images=True,
+        image_drainer=real_drainer,
+    )
+    assert rs["ok"] is True
+    assert discover_stub.call_count == sync_mod.DEFAULT_MAX_DAILY_IMAGE_DISCOVERS
+    assert rs["image_drain"]["discovery_reads"] == sync_mod.DEFAULT_MAX_DAILY_IMAGE_DISCOVERS
+    assert store.get_daily_usage("2026-12-11")["image_discover"] == sync_mod.DEFAULT_MAX_DAILY_IMAGE_DISCOVERS
+
+
+def test_default_image_drain_uses_raised_per_round_limit_and_processes_over_48(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import Image
+
+    scripts_dir = str(CODE_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import research_image_ingest
+    import research_images
+
+    assert sync_mod.DEFAULT_IMAGE_DRAIN_MAX_IMAGES == 200
+    assert sync_mod.DEFAULT_IMAGE_DRAIN_SECONDS == 360
+    assert 1 <= sync_mod.DEFAULT_IMAGE_DRAIN_MAX_IMAGES <= 500
+    assert 1 <= sync_mod.DEFAULT_IMAGE_DRAIN_SECONDS <= 600
+
+    store = store_mod.Store(root=tmp_path / "wired", code_root=CODE_ROOT)
+    acc_file = _write_accounts(
+        tmp_path / "accounts.json",
+        [{"name": "本分阿卓", "institution_id": "INST_A", "enabled": True}],
+    )
+    store.ensure_schema()
+
+    img_url = "https://mmbiz.qpic.cn/sample_wired.png?wx_fmt=png"
+    research_images.enqueue(
+        "wechat-mp",
+        "alphaengine:wired_predisc",
+        "tmtb",
+        {"doc_id": "wired_predisc"},
+        {"title": "Wired", "date": "2026-12-11"},
+        root=store.root,
+        items=[{"kind": "url", "src": img_url, "name": "", "locator": f"html:{research_images.sha(img_url.encode())}"}],
+    )
+
+    drain_stub = create_autospec(
+        research_images.drain,
+        return_value={"ok": True, "status": "ok", "indexed": 1, "discovery_reads": 0},
+    )
+    monkeypatch.setattr(research_images, "drain", drain_stub)
+
+    def empty_mcp(name: str, _args: dict[str, Any]) -> dict[str, Any]:
+        if name == "auth_status":
+            return {"status": "ready"}
+        return {"results": [], "has_more": False, "cursor": None}
+
+    # Verify default production path (image_drainer=None) passes raised max_images & seconds to research_images.drain
+    rs = sync_mod.run_sync(
+        store=store,
+        accounts_path=acc_file,
+        today="2026-12-11",
+        mcp_fn=empty_mcp,
+        embed_fn=_fake_embed,
+        drain_images=True,
+    )
+    assert rs["ok"] is True
+    assert drain_stub.call_count == 1
+    assert drain_stub.call_args.kwargs["max_images"] == sync_mod.DEFAULT_IMAGE_DRAIN_MAX_IMAGES
+    assert drain_stub.call_args.kwargs["seconds"] == sync_mod.DEFAULT_IMAGE_DRAIN_SECONDS
+    assert rs["image_drain"]["max_images"] == sync_mod.DEFAULT_IMAGE_DRAIN_MAX_IMAGES
+
+    rb = sync_mod.run_backfill(
+        store=store,
+        accounts_path=acc_file,
+        since="2026-12-01",
+        today="2026-12-11",
+        mcp_fn=empty_mcp,
+        embed_fn=_fake_embed,
+        drain_images=True,
+    )
+    assert rb["ok"] is True
+    assert drain_stub.call_count == 2
+    assert drain_stub.call_args.kwargs["max_images"] == sync_mod.DEFAULT_IMAGE_DRAIN_MAX_IMAGES
+    assert drain_stub.call_args.kwargs["seconds"] == sync_mod.DEFAULT_IMAGE_DRAIN_SECONDS
+    assert drain_stub.call_args.kwargs["max_discoveries"] == 0
+    assert rb["image_drain"]["max_images"] == sync_mod.DEFAULT_IMAGE_DRAIN_MAX_IMAGES
+
+    # Verify the worker processes > 48 pre-discovered images in one round under the raised constant
+    batch_root = tmp_path / "batch60"
+    _enable_real_wechat_mp_plugin(monkeypatch, batch_root)
+    img_store = research_images.ImageStore(root=batch_root, code_root=CODE_ROOT)
+    img_store.embed = create_autospec(img_store.embed, return_value=np.ones(research_images.DIMS, dtype=np.float32))
+    assert "wechat-mp" in research_images.allowed_sources(CODE_ROOT)
+
+    items_60 = [
+        {
+            "kind": "url",
+            "src": f"https://mmbiz.qpic.cn/batch_{i:03d}.png",
+            "name": "",
+            "locator": f"html:{research_images.sha(f'batch_{i:03d}'.encode())}",
+        }
+        for i in range(60)
+    ]
+    research_images.enqueue(
+        "wechat-mp",
+        "alphaengine:batch_60_doc",
+        "tmtb",
+        {"doc_id": "batch_60_doc"},
+        {"title": "Batch 60", "date": "2026-12-11"},
+        root=batch_root,
+        items=items_60,
+    )
+
+    png_buf = io.BytesIO()
+    Image.new("RGB", (180, 140), color=(40, 150, 90)).save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+    download_stub = create_autospec(research_image_ingest.download_image, return_value=png_bytes)
+    monkeypatch.setattr(research_image_ingest, "download_image", download_stub)
+
+    res = research_image_ingest.process(
+        img_store,
+        source="wechat-mp",
+        seconds=sync_mod.DEFAULT_IMAGE_DRAIN_SECONDS,
+        max_images=sync_mod.DEFAULT_IMAGE_DRAIN_MAX_IMAGES,
+        max_jobs=10,
+        max_discoveries=0,
+        usage_date="2026-12-11",
+    )
+    assert res["ok"] is True
+    assert res["indexed"] == 60
+    assert res["pending_jobs"] == 0
+    assert download_stub.call_count == 60
