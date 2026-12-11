@@ -190,33 +190,37 @@ async def list_verdicts(
     workspace_id: str,
     limit: int = 60,
     since: datetime | str | None = None,
+    origin_type: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return recent verdicts for ``workspace_id`` ordered by ``verdict_at DESC``."""
     capped = max(1, min(limit, 200))
+    origin_filter = (
+        strip_pg_nul_str(origin_type).strip()
+        if isinstance(origin_type, str) and origin_type.strip()
+        else None
+    )
+    clauses = ["workspace_id = %s"]
+    params: list[Any] = [workspace_id]
+    if since is not None:
+        clauses.append("verdict_at >= %s")
+        params.append(since)
+    if origin_filter:
+        clauses.append("origin_type = %s")
+        params.append(origin_filter)
+    params.append(capped)
+    where_sql = " AND ".join(clauses)
     async with get_db_connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
-            if since is not None:
-                await cur.execute(
-                    f"""
-                    SELECT {_VERDICT_COLS}
-                    FROM dalton_verdicts
-                    WHERE workspace_id = %s AND verdict_at >= %s
-                    ORDER BY verdict_at DESC, length(verdict_id) DESC, verdict_id DESC
-                    LIMIT %s
-                    """,
-                    (workspace_id, since, capped),
-                )
-            else:
-                await cur.execute(
-                    f"""
-                    SELECT {_VERDICT_COLS}
-                    FROM dalton_verdicts
-                    WHERE workspace_id = %s
-                    ORDER BY verdict_at DESC, length(verdict_id) DESC, verdict_id DESC
-                    LIMIT %s
-                    """,
-                    (workspace_id, capped),
-                )
+            await cur.execute(
+                f"""
+                SELECT {_VERDICT_COLS}
+                FROM dalton_verdicts
+                WHERE {where_sql}
+                ORDER BY verdict_at DESC, length(verdict_id) DESC, verdict_id DESC
+                LIMIT %s
+                """,
+                tuple(params),
+            )
             rows = await cur.fetchall()
             return [_serialize_row(r) for r in rows if r is not None]  # type: ignore[misc]
 

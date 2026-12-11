@@ -29,6 +29,7 @@ Covers:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import create_autospec
@@ -1150,3 +1151,206 @@ def test_render_verdicts_md_labels_director_proxy_and_preserves_regular_rows() -
     assert f"【研究总监代写 · 来自{_SRC_WS_UUID}的{_AUTO_DECLARED_UUID}】常规跟踪无变化" in out
     assert "| 本工作区自主判断 |" in out
     assert "【研究总监代写" not in out.splitlines()[-1]
+
+
+# ---------------------------------------------------------------------------
+# 5. Step 2: knowledge_read & list_verdicts origin_type filtering
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_knowledge_read_verdicts_filters_by_origin_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy_row = {
+        "verdict_id": "VD-20261211-01",
+        "word": "THESIS_STRENGTHENED",
+        "origin_type": "director_proxy",
+        "conversation_thread_id": "thread-src-1",
+        "run_id": "run-src-1",
+        "automation_execution_id": _EXEC_RUNNING_UUID,
+    }
+    regular_row = {
+        "verdict_id": "VD-20261211-02",
+        "word": "NO_CHANGE",
+        "origin_type": "user",
+        "conversation_thread_id": "thread-dst-1",
+        "run_id": "run-dst-1",
+        "automation_execution_id": None,
+    }
+    all_rows = [proxy_row, regular_row]
+
+    async def _fake_list_verdicts(
+        workspace_id: str,
+        limit: int = 60,
+        since: Any = None,
+        origin_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if origin_type is not None:
+            return [r for r in all_rows if r.get("origin_type") == origin_type][:limit]
+        return list(all_rows)[:limit]
+
+    list_spy = create_autospec(
+        db_verdicts_mod.list_verdicts,
+        side_effect=_fake_list_verdicts,
+    )
+    monkeypatch.setattr(db_verdicts_mod, "list_verdicts", list_spy)
+    monkeypatch.setattr(
+        db_knowledge_mod,
+        "list_all_latest_for_workspace",
+        create_autospec(db_knowledge_mod.list_all_latest_for_workspace, return_value={}),
+    )
+    monkeypatch.setattr(
+        kt_mod,
+        "verify_workspace_access",
+        create_autospec(
+            kt_mod.verify_workspace_access,
+            return_value={"workspace_id": _DST_WS_UUID, "user_id": _OWNER_ID},
+        ),
+    )
+
+    _, _, k_read = kt_mod.create_knowledge_tools(None, role="chief_of_staff")
+    cfg = {
+        "configurable": {
+            "user_id": _OWNER_ID,
+            "workspace_id": "home",
+        }
+    }
+
+    # With origin_type="director_proxy" -> returns only proxy rows and forwards arg
+    out_filtered = await _invoke_tool(
+        k_read,
+        {
+            "workspace_id": _DST_WS_UUID,
+            "doc": "verdicts",
+            "limit": 10,
+            "origin_type": "director_proxy",
+        },
+        config=cfg,
+    )
+    data_filtered = json.loads(out_filtered)
+    assert data_filtered["ok"] is True
+    assert [v["verdict_id"] for v in data_filtered["verdicts"]] == ["VD-20261211-01"]
+    assert data_filtered["verdicts"][0]["conversation_thread_id"] == "thread-src-1"
+    list_spy.assert_awaited_once_with(
+        _DST_WS_UUID,
+        limit=10,
+        origin_type="director_proxy",
+    )
+
+    # Without origin_type -> behavior unchanged (returns all rows)
+    list_spy.reset_mock()
+    out_all_verdicts = await _invoke_tool(
+        k_read,
+        {
+            "workspace_id": _DST_WS_UUID,
+            "doc": "verdicts",
+            "limit": 10,
+        },
+        config=cfg,
+    )
+    data_all_verdicts = json.loads(out_all_verdicts)
+    assert data_all_verdicts["ok"] is True
+    assert [v["verdict_id"] for v in data_all_verdicts["verdicts"]] == [
+        "VD-20261211-01",
+        "VD-20261211-02",
+    ]
+    list_spy.assert_awaited_once_with(
+        _DST_WS_UUID,
+        limit=10,
+        origin_type=None,
+    )
+
+    # With doc="all" -> origin_type only applies to doc="verdicts"
+    list_spy.reset_mock()
+    out_doc_all = await _invoke_tool(
+        k_read,
+        {
+            "workspace_id": _DST_WS_UUID,
+            "doc": "all",
+            "limit": 10,
+            "origin_type": "director_proxy",
+        },
+        config=cfg,
+    )
+    data_doc_all = json.loads(out_doc_all)
+    assert data_doc_all["ok"] is True
+    assert len(data_doc_all["verdicts"]) == 2
+    list_spy.assert_awaited_once_with(_DST_WS_UUID, limit=10)
+
+
+@pytest.mark.asyncio
+async def test_list_verdicts_sql_origin_type_with_and_without_since(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _CurSpec:
+        async def __aenter__(self) -> _CurSpec: ...
+        async def __aexit__(self, *args: Any) -> None: ...
+        async def execute(self, sql: str, params: Any = None) -> None: ...
+        async def fetchall(self) -> list[dict[str, Any]]: ...
+
+    class _ConnSpec:
+        async def __aenter__(self) -> _ConnSpec: ...
+        async def __aexit__(self, *args: Any) -> None: ...
+        def cursor(self, **kwargs: Any) -> _CurSpec: ...
+
+    cur = create_autospec(_CurSpec, instance=True)
+    cur.__aenter__.return_value = cur
+    cur.__aexit__.return_value = None
+
+    async def _exec(sql: str, params: Any = None) -> None:
+        executed.append((" ".join(sql.split()), tuple(params or ())))
+
+    cur.execute.side_effect = _exec
+    cur.fetchall.return_value = []
+
+    conn = create_autospec(_ConnSpec, instance=True)
+    conn.__aenter__.return_value = conn
+    conn.__aexit__.return_value = None
+    conn.cursor.return_value = cur
+
+    monkeypatch.setattr(
+        db_verdicts_mod,
+        "get_db_connection",
+        create_autospec(db_verdicts_mod.get_db_connection, return_value=conn),
+    )
+
+    await db_verdicts_mod.list_verdicts(_DST_WS_UUID, limit=15)
+    await db_verdicts_mod.list_verdicts(
+        _DST_WS_UUID, limit=15, origin_type="director_proxy"
+    )
+    await db_verdicts_mod.list_verdicts(
+        _DST_WS_UUID, limit=15, since="2026-12-01T00:00:00Z"
+    )
+    await db_verdicts_mod.list_verdicts(
+        _DST_WS_UUID,
+        limit=15,
+        since="2026-12-01T00:00:00Z",
+        origin_type="director_proxy",
+    )
+
+    assert len(executed) == 4
+    # 1. No since, no origin_type
+    assert "WHERE workspace_id = %s ORDER BY" in executed[0][0]
+    assert "origin_type" not in executed[0][0].split("WHERE", 1)[1]
+    assert executed[0][1] == (_DST_WS_UUID, 15)
+    # 2. No since, with origin_type
+    assert "WHERE workspace_id = %s AND origin_type = %s ORDER BY" in executed[1][0]
+    assert executed[1][1] == (_DST_WS_UUID, "director_proxy", 15)
+    # 3. With since, no origin_type
+    assert "WHERE workspace_id = %s AND verdict_at >= %s ORDER BY" in executed[2][0]
+    assert "origin_type" not in executed[2][0].split("WHERE", 1)[1]
+    assert executed[2][1] == (_DST_WS_UUID, "2026-12-01T00:00:00Z", 15)
+    # 4. With since, with origin_type
+    assert (
+        "WHERE workspace_id = %s AND verdict_at >= %s AND origin_type = %s ORDER BY"
+        in executed[3][0]
+    )
+    assert executed[3][1] == (
+        _DST_WS_UUID,
+        "2026-12-01T00:00:00Z",
+        "director_proxy",
+        15,
+    )

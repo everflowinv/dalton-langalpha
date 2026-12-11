@@ -147,3 +147,4 @@ python3 .agents/skills/dalton-research-director/scripts/render_coverage.py \
    - 当用户说“把 X 加进覆盖或财报日历”“把某类股票加进来”“把 X 调成 Core/Watch”“不再跟踪 X”或“查看我的覆盖名单”时，调用 `dalton_coverage` 工具维护当前用户独立的覆盖名单与规则组。
    - 用户点名具体股票时，直接调用 `dalton_coverage(action="add", tickers=[...], tier=...)`；用户说的是一类股票（如“美股半导体大票”）时，必须先调用 `dalton_coverage(action="preview_group", label=..., criteria=...)` 把解析出的公司名单展示给用户确认，确认后再调用 `add_group`。
    - 覆盖名单修改完成后，主动询问用户是否需要立即运行一次财报日历任务（用户确认后调用 `dalton_system_jobs(action="run_now", key="dalton-earnings-calendar")`）。
+4. **查看代写的判断**：跨工作区代写的行业判断会在目标工作区的 `verdicts.md` 中标注「研究总监代写」。当用户询问「替各行业写了哪些判断」时，从 `dalton_coverage_board()` 返回的 `units` 里取行业工作区的 `workspace_id`，逐个调用 `knowledge_read(workspace_id=..., doc="verdicts", origin_type="director_proxy")` 汇总列出。用户要看某条判断的推导时，用条目里的 `conversation_thread_id` 调用 `agent_output(thread_id=..., turns=0)` 查看来源对话，按条目的判断时间找到写下这条判断的那一轮再引用（同一对话可能有后续轮次）。

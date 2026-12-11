@@ -1076,6 +1076,7 @@ def create_knowledge_tools(
         workspace_id: str | None = None,
         doc: str = "all",
         limit: int = 20,
+        origin_type: str | None = None,
         *,
         config: RunnableConfig,
     ) -> str:
@@ -1085,6 +1086,7 @@ def create_knowledge_tools(
             workspace_id: Target workspace UUID (defaults to current workspace in RunnableConfig).
             doc: Document key ("company", "sector", "thesis", "debate", "drivers", "management", "lessons", "agenda", "models"), "verdicts", or "all" (default). A sector workspace holds sector instead of company/management; asking for a doc the workspace's profile refuses returns content null — switch doc or ask in the right workspace.
             limit: Maximum number of verdicts to return when doc is "verdicts" or "all" (default 20).
+            origin_type: Optional verdict origin filter (only applies when doc is "verdicts"); pass "director_proxy" to return only verdicts written by the research director on the workspace's behalf.
 
         Returns:
             JSON string with the requested knowledge document(s) and/or verdicts. 单文档时带 `latest_version_no`（最新版本号，含校验失败的行；无任何行为 `null`）——做 `knowledge_update` 时用它作 `base_version`（`version` 是最新有效版本号，最新行无效时用它会 `version_conflict`）。当读取的 `thesis` 含 `underwriting` 时，返回 JSON 中一并附带 `underwriting_summary`（含三情景价格区间、达标终值与盈亏平衡所需概率）。
@@ -1128,7 +1130,11 @@ def create_knowledge_tools(
             return raw_json
 
         if cleaned_doc == "verdicts":
-            items = await db_verdicts.list_verdicts(target_ws_id, limit=safe_limit)
+            items = await db_verdicts.list_verdicts(
+                target_ws_id,
+                limit=safe_limit,
+                origin_type=origin_type,
+            )
             return _finalize_read_output(
                 json.dumps(
                     {"ok": True, "workspace_id": target_ws_id, "verdicts": items},
