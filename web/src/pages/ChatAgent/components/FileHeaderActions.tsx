@@ -28,6 +28,7 @@ import { targetFor as artifactTargetFor } from '@/lib/artifactTarget';
 // DALTON-HOOK(monitors): inspect bound monitor visibility so historical public monitors show stop-share entry
 import { queryKeys } from '@/lib/queryKeys';
 import { getMonitorByArtifact, type MonitorSummary } from '@/pages/Monitors/api';
+import { useDaltonHeaderUnshare } from '@/lib/dalton/headerUnshare'; // DALTON-HOOK(external-share-guard)
 import { useWorkspaceFolders } from '../contexts/WorkspaceContext';
 import { sameTarget, threadOf } from './artifactComments/destinations';
 import { useArtifactCommentSender } from './artifactComments/sendContext';
@@ -246,26 +247,9 @@ function FileHeaderActions({
     selectedFile && isHtmlFile(selectedFile) ? selectedFile : null,
     access,
   );
-  // DALTON-HOOK(external-share-guard): the record behind the selected file,
-  // read when the stop-share entry can show (non-owners for any public share, or owners for historical public monitors).
-  const contextClient = useContext(QueryClientContext);
-  const monitorQueryClient = contextClient ?? FALLBACK_MONITOR_QUERY_CLIENT;
   const root = useWorkspaceFolders()?.rootDir;
-  const unsharePath = access.kind === 'owner' && artifactDoc ? artifactDoc : selectedFile;
-  const { data: unshareRecord } = useArtifactRecord(
-    openUnshareOnly ? workspaceId : null,
-    openUnshareOnly && unsharePath ? artifactTargetFor('file', unsharePath, root) : null,
-  );
-  // DALTON-HOOK(monitors): also surface stop-share entry when a historical public monitor is attached even if artifact.shared is false
-  const { data: unshareMonitor } = useQuery<MonitorSummary | null>(
-    {
-      queryKey: queryKeys.daltonMonitors.byArtifact(unshareRecord?.artifact_id ?? ''),
-      queryFn: () => getMonitorByArtifact(unshareRecord!.artifact_id),
-      enabled: Boolean(contextClient && openUnshareOnly && unshareRecord?.artifact_id),
-      retry: false,
-    },
-    monitorQueryClient,
-  );
+  // DALTON-HOOK(external-share-guard): stop-share path and visibility resolved in the Dalton helper
+  const { unsharePath, unshareShared } = useDaltonHeaderUnshare({ workspaceId, accessKind: access.kind, artifactDoc, selectedFile, root, openUnshareOnly: Boolean(openUnshareOnly) });
 
   const handleExportHtmlPdf = async () => {
     if (!selectedFile || pdfInFlight.current) return;
@@ -519,10 +503,6 @@ function FileHeaderActions({
     );
   };
 
-  // DALTON-HOOK(monitors): include historical public monitors alongside active public artifact links;
-  // for owner panels show the dedicated stop-share entry when artifact.shared is false but a historical public monitor exists.
-  const hasHistoricalPublicMonitor =
-    !unshareRecord?.shared && unshareMonitor?.visibility === 'public';
   // DALTON-HOOK(mobile-web): compute visibility flags once and share them across both desktop toolbar and mobile HTML overflow menu
   const suppressFileActions = isLinkedHtmlDoc || isUnbridgedHtmlDoc;
   const actions = resolveHeaderActionFlags({
@@ -530,10 +510,7 @@ function FileHeaderActions({
     access,
     onToggleHtmlSource,
     openUnshareOnly,
-    unshareShared:
-      access.kind === 'owner'
-        ? hasHistoricalPublicMonitor
-        : Boolean(unshareRecord?.shared || unshareMonitor?.visibility === 'public'),
+    unshareShared,
     openPublish,
     openUrl,
     canDownload,
@@ -612,11 +589,11 @@ function FileHeaderActions({
               {htmlSource ? <Eye className="h-4 w-4" /> : <Code2 className="h-4 w-4" />}
             </button>
           )}
-          {/* DALTON-HOOK(external-share-guard): stop an already-public link or historical public monitor. */}
+          {/* DALTON-HOOK(external-share-guard): stop an already-shared link, public monitor, or non-HTML shared doc (mobile tap-target). */}
           {actions.showUnshareOnly && openUnshareOnly && (
             <button
               onClick={() => openUnshareOnly(unsharePath ?? selectedFile)}
-              className="file-panel-icon-btn"
+              className="file-panel-icon-btn tap-target"
               title={t('artifact.unshareOnly')}
               aria-label={t('artifact.unshareOnly')}
               disabled={isPendingHtmlDoc}

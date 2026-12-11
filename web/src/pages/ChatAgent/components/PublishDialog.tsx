@@ -23,6 +23,7 @@ import { queryKeys } from '@/lib/queryKeys';
 import { useCopyShareLink } from '@/hooks/useCopyShareLink';
 import { useIsMobile } from '@/hooks/useIsMobile'; // DALTON-HOOK(mobile-web)
 import { isCoarsePointer } from '@/lib/dalton/pointer'; // DALTON-HOOK(mobile-web)
+import { canStopDaltonShare } from '@/lib/dalton/headerUnshare'; // DALTON-HOOK(external-share-guard)
 import { useLocale } from '@/hooks/useLocale';
 import { useCapabilities } from '@/hooks/useCapabilities'; // DALTON-HOOK(colleague-access): gate auto-publish pause tracking on colleague_sharing capability
 import { useCallerIdentity, type CallerIdentity } from '@/hooks/useCallerIdentity'; // DALTON-HOOK(external-share-guard)
@@ -1236,12 +1237,12 @@ function PublishReview({ open, workspaceId, path, busyRef, onClose, unshareOnly 
                 )}
               </div>
             </div>
-            {/* DALTON-HOOK(external-share-guard): stop button stays available for active shares and historical public monitors even while confirming */}
-            {(shared || activeShare?.visibility === 'public') && (
+            {/* DALTON-HOOK(external-share-guard): stop button stays available for active shares, public monitors, and shared non-HTML documents even while confirming */}
+            {canStopDaltonShare({ shared, activeShare, existingSharedDoc }) && (
               <Button
                 variant="outline"
                 size="sm"
-                className="h-7 shrink-0 gap-1.5 px-2.5 text-xs"
+                className="h-9 md:h-7 shrink-0 gap-1.5 px-2.5 text-xs"
                 onClick={stop}
                 disabled={busy || lockedOut}
               >

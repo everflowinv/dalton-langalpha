@@ -50,6 +50,7 @@ from src.server.app.artifacts.models import (
 from src.server.app.threads import crud as threads_crud
 from src.server.app.threads import messaging as threads_messaging
 from src.server.app.threads import sharing as threads_sharing
+from src.server.services import share_audience as share_audience_mod
 from src.server.database import artifacts as artifacts_db
 from src.server.database import conversation as conv_db
 from src.server.database import share_links as share_links_db
@@ -1408,33 +1409,20 @@ async def test_five_thread_routes_and_external_stop_sharing_legacy_payload(
     assert "share_permissions" not in saved_kwargs
     assert resp_stop.permissions.allow_files is False
 
-    # Enabling public sharing (is_shared=True) as external member succeeds without files,
-    # while selecting organization audience returns 403 external_member_forbidden.
-    resp_pub = await threads_sharing.update_thread_share(
-        THREAD_ID,
-        ThreadShareRequest(
-            is_shared=True,
-            permissions=SharePermissions(audience="public", allow_files=True, allow_download=True),
-        ),
-        x_user_id="ext-1",
-    )
-    assert resp_pub.is_shared is True
-    assert resp_pub.permissions.audience == "public"
-    assert resp_pub.permissions.allow_files is False
-    assert resp_pub.permissions.allow_download is False
-    assert resp_pub.audiences == ["public"]
-
-    with pytest.raises(HTTPException) as exc_org_share:
-        await threads_sharing.update_thread_share(
-            THREAD_ID,
-            ThreadShareRequest(
-                is_shared=True,
-                permissions=SharePermissions(audience="organization"),
-            ),
-            x_user_id="ext-1",
-        )
-    assert exc_org_share.value.status_code == 403
-    assert exc_org_share.value.detail["code"] == "external_member_forbidden"
+    # Enabling sharing (is_shared=True) as an external member is rejected with 403 external_member_forbidden
+    # regardless of audience (Decision 7).
+    for forbidden_aud in ("public", "organization"):
+        with pytest.raises(HTTPException) as exc_enable:
+            await threads_sharing.update_thread_share(
+                THREAD_ID,
+                ThreadShareRequest(
+                    is_shared=True,
+                    permissions=SharePermissions(audience=forbidden_aud, allow_files=True, allow_download=True),
+                ),
+                x_user_id="ext-1",
+            )
+        assert exc_enable.value.status_code == 403
+        assert exc_enable.value.detail["code"] == "external_member_forbidden"
 
 
 # ---------------------------------------------------------------------------
@@ -2515,3 +2503,308 @@ async def test_r5_data_job_approver_for_share_order_cut_and_delete_conn_reuse(
     )
     assert deleted is True
     assert del_conns == [("caller-d", cur.connection)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_mode", ["supabase", "local"])
+async def test_demoted_external_member_stops_old_org_thread_share_and_cannot_reopen(
+    auth_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lane 535 Issue 2 (Decision 7): demoted external owner can stop an existing organization thread share, cannot re-open."""
+    monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
+    monkeypatch.setenv("DALTON_AUTH_MODE", auth_mode)
+
+    monkeypatch.setattr(
+        threads_sharing,
+        "_authorize_thread_share",
+        create_autospec(threads_sharing._authorize_thread_share, return_value=Access("ext-demoted")),
+    )
+    monkeypatch.setattr(
+        threads_sharing,
+        "refuse_link_change",
+        create_autospec(threads_sharing.refuse_link_change, return_value=None),
+    )
+    monkeypatch.setattr(
+        threads_sharing,
+        "get_user_tier",
+        create_autospec(threads_sharing.get_user_tier, return_value="external"),
+    )
+    monkeypatch.setattr(
+        threads_sharing,
+        "offered",
+        create_autospec(threads_sharing.offered, return_value=["public"]),
+    )
+
+    existing_org_thread = {
+        "conversation_thread_id": THREAD_ID,
+        "user_id": "ext-demoted",
+        "workspace_owner_id": "ext-demoted",
+        "workspace_id": WS_ID,
+        "is_shared": True,
+        "share_token": "tok-old-org",
+        "share_permissions": {
+            "audience": "organization",
+            "allow_files": True,
+            "allow_download": True,
+        },
+    }
+    monkeypatch.setattr(
+        threads_sharing,
+        "get_thread_by_id",
+        create_autospec(threads_sharing.get_thread_by_id, return_value=existing_org_thread),
+    )
+
+    saved_calls: list[dict[str, Any]] = []
+
+    async def _fake_update_thread_sharing(tid: str, **kwargs: Any) -> dict[str, Any]:
+        _ = tid
+        saved_calls.append(dict(kwargs))
+        return {**existing_org_thread, **kwargs}
+
+    monkeypatch.setattr(
+        threads_sharing,
+        "update_thread_sharing",
+        create_autospec(
+            threads_sharing.update_thread_sharing,
+            side_effect=_fake_update_thread_sharing,
+        ),
+    )
+
+    # 1) Stopping the old organization-audience share (without permissions payload) -> 200
+    resp_stop_bare = await threads_sharing.update_thread_share(
+        THREAD_ID,
+        ThreadShareRequest(is_shared=False),
+        x_user_id="ext-demoted",
+    )
+    assert resp_stop_bare.is_shared is False
+    assert resp_stop_bare.share_token is None
+    assert len(saved_calls) == 1 and saved_calls[0]["is_shared"] is False
+
+    # 2) Stopping with legacy permissions={"audience": "organization", ...} payload -> 200
+    resp_stop_legacy = await threads_sharing.update_thread_share(
+        THREAD_ID,
+        ThreadShareRequest(
+            is_shared=False,
+            permissions=SharePermissions(
+                audience="organization", allow_files=True, allow_download=True
+            ),
+        ),
+        x_user_id="ext-demoted",
+    )
+    assert resp_stop_legacy.is_shared is False
+    assert "share_permissions" not in saved_calls[-1]
+
+    # 3) Trying to re-open the old organization-audience share (omitting permissions) -> 403
+    calls_before_reject = len(saved_calls)
+    with pytest.raises(HTTPException) as exc_reopen:
+        await threads_sharing.update_thread_share(
+            THREAD_ID,
+            ThreadShareRequest(is_shared=True),
+            x_user_id="ext-demoted",
+        )
+    assert exc_reopen.value.status_code == 403
+    assert exc_reopen.value.detail["code"] == "external_member_forbidden"
+
+    # 4) Trying to widen or open a public share on a personal workspace where public links are allowed -> 403,
+    #    and original share_token stays untouched (Decision 7).
+    monkeypatch.setattr(
+        share_audience_mod,
+        "refuse_public_link_of",
+        create_autospec(share_audience_mod.refuse_public_link_of, return_value=None),
+    )
+    with pytest.raises(HTTPException) as exc_pub_widen:
+        await threads_sharing.update_thread_share(
+            THREAD_ID,
+            ThreadShareRequest(
+                is_shared=True,
+                permissions=SharePermissions(audience="public"),
+            ),
+            x_user_id="ext-demoted",
+        )
+    assert exc_pub_widen.value.status_code == 403
+    assert exc_pub_widen.value.detail["code"] == "external_member_forbidden"
+
+    # 5) Trying to open a new organization-audience share explicitly -> 403
+    with pytest.raises(HTTPException) as exc_new_org:
+        await threads_sharing.update_thread_share(
+            THREAD_ID,
+            ThreadShareRequest(
+                is_shared=True,
+                permissions=SharePermissions(audience="organization", allow_files=True),
+            ),
+            x_user_id="ext-demoted",
+        )
+    assert exc_new_org.value.status_code == 403
+    assert exc_new_org.value.detail["code"] == "external_member_forbidden"
+    assert len(saved_calls) == calls_before_reject
+    assert existing_org_thread["share_token"] == "tok-old-org"
+
+
+@pytest.mark.asyncio
+async def test_demoted_external_member_file_share_links_members_company_closure_and_owner_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lane 535 Issue 2: list_shared, unshare/downgrade, and /a/{code} owner recognition align for members/company shares."""
+    from src.dalton.monitors import shared_documents as shared_doc_service
+    from src.dalton.monitors.models import ShareDocumentRequest, UpdateSharedDocumentRequest
+    from src.server.app import share_access as share_access_app
+    from src.server.app import share_links as share_links_app
+
+    monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
+    monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+
+    # 1) list_shared SQL reuses shared_documents' canonical predicate:
+    #    - single-backslash PostgreSQL regex '\.html?$' (matches report.html so !~* excludes company/members HTML monitors)
+    #    - published_seq > 0, source_kind = 'workspace', and dalton_shared_documents takeover precedence (d.doc_id IS NULL)
+    import re
+
+    sql = monitor_db.build_list_shared_with_monitors_sql(
+        columns=share_links_db._COLUMNS,
+        links_filter=share_links_db._LINKS,
+    )
+    assert "LEFT JOIN dalton_shared_documents d ON d.artifact_id = l.artifact_id" in sql
+    assert r"COALESCE(l.path, '') !~* '\.html?$'" in sql
+    assert r"'\\.html?$'" not in sql
+    assert "d.visibility <> 'own' AND d.published_seq > 0" in sql
+    assert "d.doc_id IS NULL AND m.monitor_id IS NOT NULL AND m.source_kind = 'workspace' AND m.visibility <> 'own' AND m.published_seq > 0" in sql
+    assert "m.visibility = 'public'" in sql
+
+    # Prove the PostgreSQL regex excludes HTML company/members monitors like report.html
+    # while admitting non-HTML shared documents like notes/memo.md.
+    html_re = re.compile(shared_doc_service.HTML_PATH_SQL_REGEX, re.IGNORECASE)
+    assert html_re.search("report.html") is not None
+    assert html_re.search("nested/dashboard.HTM") is not None
+    assert html_re.search("notes/internal-memo.md") is None
+    assert html_re.search("slides/deck.pdf") is None
+
+    # 2) Demoted external owner can downgrade an existing company/members shared document to 'own',
+    #    and cannot open a new members/company share or widen visibility.
+    monkeypatch.setattr(
+        shared_doc_service,
+        "get_user_tier",
+        create_autospec(shared_doc_service.get_user_tier, return_value="external"),
+    )
+    monkeypatch.setattr(
+        monitor_perms,
+        "get_user_tier",
+        create_autospec(monitor_perms.get_user_tier, return_value="external"),
+    )
+    existing_doc = shared_doc_service.SharedDocumentRecord(
+        doc_id="50000000-0000-4000-8000-000000000001",
+        artifact_id=ARTIFACT_ID,
+        artifact_code="doccode01",
+        workspace_id=WS_ID,
+        entry_path="notes/internal-memo.md",
+        owner_user_id="ext-demoted",
+        owner_name="Demoted",
+        owner_email="demoted@example.com",
+        title="Internal Memo",
+        visibility="company",
+        member_user_ids=(),
+        published_seq=2,
+        keep_updated=False,
+        acl_revision=1,
+        created_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+    )
+    downgraded_doc = shared_doc_service.SharedDocumentRecord(
+        **{**existing_doc.__dict__, "visibility": "own", "acl_revision": 2}
+    )
+    monkeypatch.setattr(
+        shared_doc_service,
+        "_find_record_or_legacy_monitor",
+        create_autospec(
+            shared_doc_service._find_record_or_legacy_monitor,
+            return_value=(existing_doc, None),
+        ),
+    )
+    monkeypatch.setattr(
+        shared_doc_service,
+        "db_get_workspace",
+        create_autospec(
+            shared_doc_service.db_get_workspace,
+            return_value={"workspace_id": WS_ID, "user_id": "ext-demoted", "status": "running"},
+        ),
+    )
+    tx_spy = create_autospec(
+        shared_doc_service.update_shared_document_settings_tx,
+        return_value=downgraded_doc,
+    )
+    monkeypatch.setattr(shared_doc_service, "update_shared_document_settings_tx", tx_spy)
+
+    # Downgrade company -> own succeeds
+    res_own = await shared_doc_service.update_shared_document_settings(
+        ARTIFACT_ID,
+        UpdateSharedDocumentRequest(visibility="own", member_user_ids=[]),
+        caller_id="ext-demoted",
+    )
+    assert res_own["document"]["visibility"] == "own"
+    tx_spy.assert_awaited_once()
+
+    # Attempting to widen or set members/company -> 403 external_member_forbidden
+    for forbidden_vis in ("members", "company"):
+        with pytest.raises(HTTPException) as exc_widen:
+            await shared_doc_service.update_shared_document_settings(
+                ARTIFACT_ID,
+                UpdateSharedDocumentRequest(
+                    visibility=forbidden_vis,
+                    member_user_ids=["colleague-1"] if forbidden_vis == "members" else [],
+                ),
+                caller_id="ext-demoted",
+            )
+        assert exc_widen.value.status_code == 403
+        assert exc_widen.value.detail["code"] == "external_member_forbidden"
+
+        with pytest.raises(HTTPException) as exc_new_share:
+            await shared_doc_service.share_workspace_document(
+                ShareDocumentRequest(
+                    workspace_id=WS_ID,
+                    path="notes/internal-memo.md",
+                    visibility=forbidden_vis,
+                    member_user_ids=["colleague-1"] if forbidden_vis == "members" else [],
+                ),
+                caller_id="ext-demoted",
+            )
+        assert exc_new_share.value.status_code == 403
+        assert exc_new_share.value.detail["code"] == "external_member_forbidden"
+
+    # 3) Share link recognition (/a/{code} resolve_link) and owner link lookup (get_share_link)
+    #    consistently recognize the demoted external owner even when link.shared is False (company/members doc).
+    art_unshared = _make_artifact(shared_at=None)
+    link_obj = share_links_db.file_link(art_unshared)
+    ws_row = {"workspace_id": WS_ID, "user_id": "ext-demoted", "status": "running"}
+
+    monkeypatch.setattr(
+        share_access_app,
+        "is_share_code",
+        create_autospec(share_access_app.is_share_code, return_value=True),
+    )
+    monkeypatch.setattr(
+        share_access_app,
+        "get_link",
+        create_autospec(share_access_app.get_link, return_value=link_obj),
+    )
+    monkeypatch.setattr(
+        share_access_app,
+        "db_get_workspace",
+        create_autospec(share_access_app.db_get_workspace, return_value=ws_row),
+    )
+    monkeypatch.setattr(
+        share_links_app,
+        "get_link",
+        create_autospec(share_links_app.get_link, return_value=link_obj),
+    )
+    monkeypatch.setattr(
+        share_links_app,
+        "db_get_workspace",
+        create_autospec(share_links_app.db_get_workspace, return_value=ws_row),
+    )
+
+    resolved_owner = await share_access_app.resolve_link(link_obj.code, user_id="ext-demoted")
+    assert resolved_owner is not None
+    assert resolved_owner.owner is True
+    assert resolved_owner.link.artifact_id == art_unshared.artifact_id
+
+    owner_link_resp = await share_links_app.get_share_link(link_obj.code, x_user_id="ext-demoted")
+    assert owner_link_resp.code == link_obj.code
+    assert owner_link_resp.artifact_id == art_unshared.artifact_id

@@ -39,18 +39,13 @@ from src.server.services.share_audience import (
     ORGANIZATION,
     PUBLIC,  # DALTON-HOOK(external-share-guard)
     offered,
-    refuse_public_link_of,
-    require_members_audience,
     thread_audience,
 )
 from src.server.services.shared_workspaces import access as shared_access
 from src.server.services.shared_workspaces.share_out import refuse_link_change
 from ._deps import router
 
-# DALTON-HOOK(external-share-guard): two-tier thread sharing policy:
-# - internal/admin members may share with organization (files allowed) or public (text only);
-# - external members may only create public links (text only) and cannot choose organization.
-EXTERNAL_ORG_SHARE_FORBIDDEN_DETAIL = "外部成员仅支持创建公开分享链接"
+# DALTON-HOOK(external-share-guard): gate thread sharing by internal/external tier (已决 7)
 PUBLIC_THREAD_FILES_FORBIDDEN_DETAIL = "仅内部成员可在内部可见对话分享中开启工作区文件访问"
 get_user_tier = _default_get_user_tier
 is_dalton_supabase_auth_enabled = _default_is_dalton_supabase_auth_enabled
@@ -80,17 +75,6 @@ def _is_multiuser_auth_active() -> bool:
 
 def _is_two_tier_policy_active() -> bool:
     return _is_multiuser_auth_active() or _resolve_tier_fn() is not _default_get_user_tier
-
-
-async def _require_internal_for_org_share(user_id: str | None) -> None:
-    """Reject external members from choosing the organization audience."""
-    tier_fn = _resolve_tier_fn()
-    if not _is_multiuser_auth_active() and tier_fn is _default_get_user_tier:
-        return
-    if await tier_fn(user_id) not in ("admin", "internal"):
-        from src.dalton.auth_guards import raise_external_member_forbidden
-
-        raise_external_member_forbidden(EXTERNAL_ORG_SHARE_FORBIDDEN_DETAIL)
 
 
 # DALTON-HOOK(external-share-guard): gate workspace file access and offered audiences by internal/external tier
@@ -221,44 +205,9 @@ async def update_thread_share(
         if ws_owner and str(ws_owner) != str(x_user_id):
             raise HTTPException(status_code=403, detail="Forbidden")
 
-    # DALTON-HOOK(external-share-guard): external members may create public links (no files)
-    # and cannot choose organization; when stopping sharing (is_shared=False), ignore any
-    # accompanying permissions payload for external callers so legacy requests turn off cleanly.
-    two_tier_active = _is_two_tier_policy_active()
-    if request.is_shared:
-        effective_req_permissions = request.permissions
-    else:
-        tier_fn = _resolve_tier_fn()
-        if two_tier_active and await tier_fn(x_user_id) == "external":
-            effective_req_permissions = None
-        else:
-            effective_req_permissions = request.permissions
-
-    chosen = (
-        effective_req_permissions.audience
-        if effective_req_permissions is not None
-        and "audience" in effective_req_permissions.model_fields_set
-        else thread_audience(_perms(thread.get("share_permissions")))
-    )
-    if chosen == ORGANIZATION:
-        # DALTON-HOOK(external-share-guard): internal/admin members may select organization audience in Dalton multi-user mode; external members are rejected
-        if two_tier_active:
-            await _require_internal_for_org_share(x_user_id)
-            from src.server.services.membership import teams_door_open
-
-            if (
-                teams_door_open()
-                and effective_req_permissions is not None
-                and "audience" in effective_req_permissions.model_fields_set
-            ):
-                await require_members_audience(owner_id)
-        elif (
-            effective_req_permissions is not None
-            and "audience" in effective_req_permissions.model_fields_set
-        ):
-            await require_members_audience(owner_id)
-    elif request.is_shared:
-        await refuse_public_link_of(owner_id)
+    # DALTON-HOOK(external-share-guard): enforce external-member & audience policy (已决 7)
+    from src.dalton.share_redaction import resolve_thread_share_audience_policy
+    effective_req_permissions = await resolve_thread_share_audience_policy(request, thread, x_user_id=x_user_id, owner_id=owner_id)
 
     # Build update kwargs
     kwargs: dict = {"is_shared": request.is_shared}

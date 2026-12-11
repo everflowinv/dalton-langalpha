@@ -13,13 +13,17 @@ Strictly separates:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextvars import ContextVar
 import hmac
 from dataclasses import dataclass
+from typing import Any
 
 from fastapi import Request
 
-from src.dalton.sandbox_caller_identity import verify_caller_token as shared_verify_caller_token
+from src.dalton.sandbox_caller_identity import (
+    verify_caller_token_live as shared_verify_caller_token_live,
+)
 
 CURRENT_CALLER_HEADERS: ContextVar[dict[str, str]] = ContextVar("dalton_caller_headers", default={})
 CURRENT_CALLER_IDENTITY: ContextVar[CallerIdentity | None] = ContextVar(
@@ -82,20 +86,29 @@ def verify_constant_time_token(presented: str, expected: str) -> bool:
     return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
 
 
-def verify_caller_token(
-    token: str,
+async def resolve_verified_caller_identity(
     *,
+    request: Request | None = None,
+    headers: Mapping[str, str] | None = None,
     admin_secrets: tuple[str, ...],
+    pool: Any = None,
     now: float | None = None,
 ) -> CallerIdentity:
-    """Verify ``X-Dalton-Caller-Token`` against one or more candidate admin secrets.
-
-    The check itself is the backend's ``sandbox_caller_identity.verify_caller_token``
-    (same HKDF key, strict base64url, finite unexpired ``exp``); any failure is
-    the anonymous identity.
-    """
+    """Single entry point: verify ``X-Dalton-Caller-Token`` and clamp ``tier`` via live role lookup."""
+    hdrs: Mapping[str, str] = request.headers if request is not None else (headers or {})
+    scope = str(hdrs.get("x-dalton-caller-scope") or "").strip().lower()
+    if scope != "per-request":
+        return CallerIdentity(verified=False)
+    token = str(hdrs.get("x-dalton-caller-token") or "").strip()
+    if not token:
+        return CallerIdentity(verified=False)
     for secret in admin_secrets:
-        claims = shared_verify_caller_token(token, admin_token=secret or "", now_ts=now)
+        claims = await shared_verify_caller_token_live(
+            token,
+            admin_token=secret or "",
+            now_ts=now,
+            pool=pool,
+        )
         if claims is not None:
             return CallerIdentity(
                 verified=True,
@@ -106,18 +119,3 @@ def verify_caller_token(
                 tier=claims["tier"],
             )
     return CallerIdentity(verified=False)
-
-
-def resolve_caller_identity(
-    request: Request,
-    *,
-    admin_secrets: tuple[str, ...],
-) -> CallerIdentity:
-    """Extract and verify per-request caller identity headers (anonymous on mismatch)."""
-    scope = request.headers.get("x-dalton-caller-scope", "").strip().lower()
-    if scope != "per-request":
-        return CallerIdentity(verified=False)
-    token = request.headers.get("x-dalton-caller-token", "").strip()
-    if not token:
-        return CallerIdentity(verified=False)
-    return verify_caller_token(token, admin_secrets=admin_secrets)

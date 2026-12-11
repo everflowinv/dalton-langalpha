@@ -443,6 +443,63 @@ async def apply_thread_share_update(
     return await update_fn(thread_id, **kwargs)
 
 
+EXTERNAL_THREAD_SHARE_FORBIDDEN_DETAIL = "外部成员不能开启对话分享"
+
+
+async def resolve_thread_share_audience_policy(
+    request: Any,
+    thread: Mapping[str, Any],
+    *,
+    x_user_id: str | None,
+    owner_id: str,
+) -> Any | None:
+    """Enforce thread share audience & external-member policy (已决 7).
+
+    Returns ``effective_req_permissions`` after enforcing member tier,
+    organization-audience, and public-link policy checks:
+    - External/unknown callers turning sharing OFF (``is_shared=False``) drop any
+      accompanying permissions payload and skip audience checks (200).
+    - External/unknown callers turning sharing ON (``is_shared=True``) are
+      rejected with ``403 external_member_forbidden`` regardless of audience.
+    """
+    from src.dalton.auth_guards import raise_external_member_forbidden
+    from src.server.app.threads import sharing as sharing_app
+    from src.server.services.membership import teams_door_open
+    from src.server.services.share_audience import (
+        ORGANIZATION,
+        refuse_public_link_of,
+        require_members_audience,
+        thread_audience,
+    )
+
+    is_shared = bool(request.is_shared)
+    request_permissions = request.permissions
+    two_tier_active = sharing_app._is_two_tier_policy_active()
+    if two_tier_active:
+        caller_tier = await sharing_app._resolve_tier_fn()(x_user_id)
+        if caller_tier not in ("admin", "internal"):
+            if is_shared:
+                raise_external_member_forbidden(EXTERNAL_THREAD_SHARE_FORBIDDEN_DETAIL)
+            return None
+
+    has_explicit_audience = (
+        request_permissions is not None
+        and "audience" in request_permissions.model_fields_set
+    )
+    chosen = (
+        request_permissions.audience
+        if has_explicit_audience
+        else thread_audience(sharing_app._perms(thread.get("share_permissions")))
+    )
+    if chosen == ORGANIZATION:
+        if has_explicit_audience and (not two_tier_active or teams_door_open()):
+            await require_members_audience(owner_id)
+        return request_permissions
+    if is_shared:
+        await refuse_public_link_of(owner_id)
+    return request_permissions
+
+
 async def apply_share_update_request(
     thread_id: str,
     existing_perms: Mapping[str, Any] | None,

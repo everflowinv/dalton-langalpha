@@ -37,17 +37,29 @@ __all__ = [
     "bound_caller",
     "bound_caller_from_config",
     "caller_env",
+    "clamp_caller_tier",
+    "is_system_caller_id",
     "normalize_caller_tier",
     "resolve_caller_tier",
     "resolve_caller_tier_from_config",
     "sign_caller_token",
     "sign_caller_token_for_user",
     "verify_caller_token",
+    "verify_caller_token_live",
 ]
 
 _CALLER_TOKEN_HKDF_INFO = b"dalton-bridge-caller-v1"
 _DEFAULT_EXP_FALLBACK_S = 21600
 _VALID_CALLER_TIERS: frozenset[str] = frozenset({"admin", "internal", "external"})
+_CALLER_TIER_RANK: dict[str, int] = {"external": 0, "internal": 1, "admin": 2}
+_TRUSTED_CALLER_TOKEN_SERVICE_IDS: frozenset[str] = frozenset(
+    {
+        "ops:check-bridge",
+        "ops:preflight",
+        "system:data-map-probe",
+        "backend-discovery",
+    }
+)
 
 _current: contextvars.ContextVar[Mapping[str, Any] | None] = contextvars.ContextVar(
     "dalton_caller_identity", default=None
@@ -282,6 +294,74 @@ def verify_caller_token(
         }
     except Exception:
         return None
+
+
+def is_system_caller_id(user_id: Any) -> bool:
+    """Return True for trusted signed service/probe caller IDs without user role rows."""
+    from src.dalton.company_identity import is_company_system_user
+
+    uid = _clean(user_id).lower()
+    if not uid:
+        return False
+    return is_company_system_user(uid) or uid in _TRUSTED_CALLER_TOKEN_SERVICE_IDS
+
+
+def clamp_caller_tier(token_tier: Any, live_tier: Any) -> str:
+    """Return the lower of ``token_tier`` and ``live_tier`` (never elevates a token)."""
+    tok = normalize_caller_tier(token_tier)
+    live = normalize_caller_tier(live_tier)
+    return tok if _CALLER_TIER_RANK[tok] <= _CALLER_TIER_RANK[live] else live
+
+
+async def verify_caller_token_live(
+    token: str,
+    *,
+    admin_token: str | None = None,
+    now_ts: float | None = None,
+    pool: Any = None,
+) -> dict[str, str] | None:
+    """Verify HMAC + ``exp`` on ``token`` and clamp ``tier`` to the user's current live tier.
+
+    Reuses ``src.dalton.access_tiers.get_user_tier(uid, conn=...)`` directly (no
+    second identity cache). When the caller passes an open ``pool`` (such as
+    ``ResearchHostRuntime._db_pool``), checks out a connection from that pool;
+    otherwise calls ``get_user_tier(uid)`` directly. Fails closed to
+    ``"external"`` on any lookup failure or missing role row.
+    """
+    claims = verify_caller_token(token, admin_token=admin_token, now_ts=now_ts)
+    if claims is None:
+        return None
+
+    tok_tier = normalize_caller_tier(claims.get("tier"))
+    claims["tier"] = tok_tier
+    if tok_tier == "external":
+        return claims
+
+    uid = _clean(claims.get("user"))
+    if not uid:
+        claims["tier"] = "external"
+        return claims
+    if is_system_caller_id(uid):
+        return claims
+
+    try:
+        from src.dalton.access_tiers import get_user_tier
+
+        if pool is not None and not getattr(pool, "closed", True):
+            async with pool.connection(timeout=1.5) as conn:
+                live_tier = await get_user_tier(uid, conn=conn)
+        else:
+            live_tier = await get_user_tier(uid)
+    except Exception as exc:
+        logger.warning(
+            "verify_caller_token_live tier lookup failed for user=%s (clamped to external): %s",
+            uid,
+            type(exc).__name__,
+        )
+        live_tier = "external"
+
+    claims["tier"] = clamp_caller_tier(tok_tier, live_tier)
+    return claims
 
 
 @contextlib.contextmanager

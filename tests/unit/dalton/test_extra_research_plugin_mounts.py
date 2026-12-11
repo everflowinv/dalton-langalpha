@@ -9,11 +9,12 @@ import logging
 import shutil
 from pathlib import Path
 from typing import Any
+from unittest.mock import create_autospec
 
 import httpx
 import pytest
 
-from src.dalton import plugin_loader
+from src.dalton import access_tiers, plugin_loader
 from src.dalton.capabilities import (
     CapabilityId,
     capabilities_fingerprint,
@@ -894,6 +895,11 @@ class TestResearchHostStartupBindingHTTP:
         from src.dalton.sandbox_caller_identity import sign_caller_token
 
         app = create_app(runtime=rt)
+        monkeypatch.setattr(
+            access_tiers,
+            "get_user_tier",
+            create_autospec(access_tiers.get_user_tier, return_value="internal"),
+        )
         internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
         assert internal_tok is not None
         headers = {
@@ -1073,6 +1079,11 @@ class TestResearchHostStartupBindingHTTP:
         from src.dalton.sandbox_caller_identity import sign_caller_token
 
         app = create_app(runtime=rt)
+        monkeypatch.setattr(
+            access_tiers,
+            "get_user_tier",
+            create_autospec(access_tiers.get_user_tier, return_value="internal"),
+        )
         internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
         assert internal_tok is not None
         headers = {
@@ -1438,6 +1449,11 @@ def register(registry: Any, config: Any) -> None:
         from src.dalton.sandbox_caller_identity import sign_caller_token
 
         app = create_app(runtime=rt)
+        monkeypatch.setattr(
+            access_tiers,
+            "get_user_tier",
+            create_autospec(access_tiers.get_user_tier, return_value="internal"),
+        )
         internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
         assert internal_tok is not None
         headers = {
@@ -1654,6 +1670,11 @@ def register(registry: Any, config: Any) -> None:
         from src.dalton.sandbox_caller_identity import sign_caller_token
 
         app = create_app(runtime=rt)
+        monkeypatch.setattr(
+            access_tiers,
+            "get_user_tier",
+            create_autospec(access_tiers.get_user_tier, return_value="internal"),
+        )
         internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
         assert internal_tok is not None
         headers = {
@@ -1804,6 +1825,11 @@ def register(registry: Any, config: Any) -> None:
         from src.dalton.sandbox_caller_identity import sign_caller_token
 
         app = create_app(runtime=rt)
+        monkeypatch.setattr(
+            access_tiers,
+            "get_user_tier",
+            create_autospec(access_tiers.get_user_tier, return_value="internal"),
+        )
         internal_tok = sign_caller_token({"user": "u-internal", "tier": "internal"}, admin_token="test-admin-token")
         assert internal_tok is not None
         headers = {

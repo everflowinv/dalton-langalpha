@@ -3550,13 +3550,18 @@ async def list_company_members() -> list[CompanyMember]:
 
 
 def build_list_shared_with_monitors_sql(*, columns: str, links_filter: str) -> str:
-    """Build the workspace shared-links SQL that also includes historical public monitor artifacts."""
+    """Build the workspace shared-links SQL including public monitors and active shared non-HTML documents."""
+    from src.dalton.monitors.shared_documents import active_shared_document_sql_predicate
+
+    shared_doc_predicate = active_shared_document_sql_predicate(
+        link_alias="l", doc_alias="d", monitor_alias="m"
+    )
     return (
         f"SELECT {columns} "
         "FROM share_links l "
-        "LEFT JOIN dalton_monitors m "
-        "  ON m.artifact_id = l.artifact_id AND m.visibility = 'public' "
+        "LEFT JOIN dalton_monitors m ON m.artifact_id = l.artifact_id "
+        "LEFT JOIN dalton_shared_documents d ON d.artifact_id = l.artifact_id "
         "WHERE l.workspace_id = %s "
-        f"  AND (l.shared_at IS NOT NULL OR m.monitor_id IS NOT NULL) AND {links_filter} "
-        "ORDER BY COALESCE(l.shared_at, m.updated_at, l.created_at) DESC"
+        f"  AND (l.shared_at IS NOT NULL OR m.visibility = 'public' OR {shared_doc_predicate}) AND {links_filter} "
+        "ORDER BY COALESCE(l.shared_at, d.updated_at, m.updated_at, l.created_at) DESC"
     )

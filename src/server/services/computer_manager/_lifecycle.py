@@ -371,6 +371,8 @@ class SessionLifecycleMixin:
                         workspace_view = self._freeze_tool_view(
                             computer_id, workspace_id, session
                         )
+                    # DALTON-HOOK(research-source-access): tier change bypasses cooldown to sync sandbox wrappers
+                    from src.dalton.research_source_access import is_mcp_tool_view_stamp_stale
                     needs_sync = (
                         workspace_view is None
                         or not self._sync_cooldown_ok(computer_id, workspace_id)
@@ -380,6 +382,7 @@ class SessionLifecycleMixin:
                         # The rebuild must go with an asset sync, which this
                         # cooldown path skips.
                         or workspace_view.builtins_superseded()
+                        or await is_mcp_tool_view_stamp_stale(workspace_user_id, workspace_view)
                     )
                     if not needs_sync:
                         # JWT age is an in-memory check unless near expiry, about once per 1.5h.

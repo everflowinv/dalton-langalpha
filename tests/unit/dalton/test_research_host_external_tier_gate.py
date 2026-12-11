@@ -43,7 +43,14 @@ from src.dalton.capabilities import CapabilityId
 from src.dalton.data_map import health as dm_health
 from src.dalton.profile import DeploymentProfile
 from src.dalton.research_host.app import ResearchHostConfig, ResearchHostRuntime, create_app
-from src.dalton.research_host.auth import CallerIdentity, verify_caller_token as host_verify_caller_token
+from src.dalton.research_host.auth import CallerIdentity, resolve_verified_caller_identity
+
+
+async def _verify_host_token(token: str, *, admin_secrets: tuple[str, ...]) -> CallerIdentity:
+    return await resolve_verified_caller_identity(
+        headers={"x-dalton-caller-scope": "per-request", "x-dalton-caller-token": token},
+        admin_secrets=admin_secrets,
+    )
 from src.dalton.research_host.connector_registry import (
     ConnectorRegistry,
     is_connector_external_readable,
@@ -724,7 +731,7 @@ async def test_legacy_token_without_tier_treated_as_external(tmp_path: Path) -> 
         admin_token=HOST_ADMIN_TOKEN,
     )
 
-    host_id = host_verify_caller_token(legacy_tok, admin_secrets=(HOST_ADMIN_TOKEN,))
+    host_id = await _verify_host_token(legacy_tok, admin_secrets=(HOST_ADMIN_TOKEN,))
     assert host_id.verified is True
     assert host_id.user == "legacy-user"
     assert host_id.tier == "external"
@@ -794,7 +801,7 @@ async def test_get_user_tier_failure_and_tiers_in_sandbox_signing(
     async with _abound_caller_identity(cfg, "th-1"):
         env = caller_env()
     tok = env["DALTON_CALLER_TOKEN"]
-    verified = host_verify_caller_token(tok, admin_secrets=(HOST_ADMIN_TOKEN,))
+    verified = await _verify_host_token(tok, admin_secrets=(HOST_ADMIN_TOKEN,))
     assert verified.verified is True
     assert verified.tier == "external"
     assert verified.is_internal_or_admin is False
@@ -811,7 +818,7 @@ async def test_get_user_tier_failure_and_tiers_in_sandbox_signing(
         assert await resolve_caller_tier_from_config(cfg) == expected_signed
         with bound_caller("user-123", "ws-1", "th-1", tier=await resolve_caller_tier("user-123")):
             signed_env = caller_env()
-        cid = host_verify_caller_token(signed_env["DALTON_CALLER_TOKEN"], admin_secrets=(HOST_ADMIN_TOKEN,))
+        cid = await _verify_host_token(signed_env["DALTON_CALLER_TOKEN"], admin_secrets=(HOST_ADMIN_TOKEN,))
         assert cid.verified is True
         assert cid.tier == expected_signed
 
@@ -854,7 +861,7 @@ async def test_backend_proxy_health_probe_signs_internal_caller_token(
     assert len(seen_headers) == 2
     call_hdrs = {k.lower(): v for k, v in seen_headers[-1].items()}
     assert call_hdrs.get("x-dalton-caller-scope") == "per-request"
-    cid = host_verify_caller_token(call_hdrs["x-dalton-caller-token"], admin_secrets=(HOST_ADMIN_TOKEN,))
+    cid = await _verify_host_token(call_hdrs["x-dalton-caller-token"], admin_secrets=(HOST_ADMIN_TOKEN,))
     assert cid.verified is True
     assert cid.tier == "internal"
     assert cid.is_internal_or_admin is True
@@ -1981,16 +1988,19 @@ async def test_ai_finance_resign_preserves_verified_tier_and_gateway_sign_helper
         monkeypatch.setattr(access_tiers, "get_user_tier", create_autospec(real_get_tier, return_value=returned))
         tok = await sign_caller_token_for_user("u-gw-1", workspace_id="ws-gw", thread_id="th-gw")
         assert tok is not None
-        verified = host_verify_caller_token(tok, admin_secrets=(HOST_ADMIN_TOKEN,))
+        verified = await _verify_host_token(tok, admin_secrets=(HOST_ADMIN_TOKEN,))
         assert verified.verified is True
         assert verified.user == "u-gw-1"
         assert verified.tier == expected
+        # Raw signed claim (no live clamp): the issuer itself must embed the resolved tier.
+        assert backend_verify_caller_token(tok, admin_token=HOST_ADMIN_TOKEN)["tier"] == expected
 
     # Tier lookup failure fails closed to external
     monkeypatch.setattr(access_tiers, "get_user_tier", create_autospec(real_get_tier, side_effect=RuntimeError("db down")))
     tok_fail = await sign_caller_token_for_user("u-gw-2")
     assert tok_fail is not None
-    assert host_verify_caller_token(tok_fail, admin_secrets=(HOST_ADMIN_TOKEN,)).tier == "external"
+    assert (await _verify_host_token(tok_fail, admin_secrets=(HOST_ADMIN_TOKEN,))).tier == "external"
+    assert backend_verify_caller_token(tok_fail, admin_token=HOST_ADMIN_TOKEN)["tier"] == "external"
 
     # 15b. AI Finance `_ai_finance_transport` preserves `tier` from verified original token when re-signing
     scripts_dir = str(REPO_ROOT / "scripts" / "dalton")
@@ -2058,10 +2068,13 @@ async def test_ai_finance_resign_preserves_verified_tier_and_gateway_sign_helper
     res = await asyncio.to_thread(transport, "auth_status", {"read_only": True}, 10.0)
     assert res["authenticated"] is True and res["status"] == "ready"
     assert len(captured_headers) == 1
+    monkeypatch.setattr(access_tiers, "get_user_tier", create_autospec(real_get_tier, return_value="internal"))
     resigned_tok = captured_headers[0]["X-Dalton-Caller-Token"]
-    verified_resigned = host_verify_caller_token(resigned_tok, admin_secrets=(HOST_ADMIN_TOKEN,))
+    verified_resigned = await _verify_host_token(resigned_tok, admin_secrets=(HOST_ADMIN_TOKEN,))
     assert verified_resigned.verified is True
     assert verified_resigned.tier == "internal"
+    # Raw signed claim (no live clamp): re-signing must embed the original verified tier, not a wider one.
+    assert backend_verify_caller_token(resigned_tok, admin_token=HOST_ADMIN_TOKEN)["tier"] == "internal"
     assert verified_resigned.is_internal_or_admin is True
 
     # Without a verified original token, AI Finance re-signing fails closed to external (never trusts raw tier string)
@@ -2077,7 +2090,7 @@ async def test_ai_finance_resign_preserves_verified_tier_and_gateway_sign_helper
         },
     )
     await asyncio.to_thread(transport_unverified, "auth_status", {"read_only": True}, 10.0)
-    verified_unv = host_verify_caller_token(
+    verified_unv = await _verify_host_token(
         captured_headers[0]["X-Dalton-Caller-Token"],
         admin_secrets=(HOST_ADMIN_TOKEN,),
     )
@@ -3734,3 +3747,490 @@ async def test_research_source_undeclared_host_connector_rejected_on_toggle_and_
 
     int_list = await plugins_app.list_plugins_endpoint(user_id="int-user")
     assert [p.name for p in int_list.plugins] == ["undeclared-secret", "sec-filings"]
+
+
+@pytest.mark.asyncio
+async def test_demoted_member_old_internal_caller_token_blocked_across_all_three_host_entrances(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lane 535 Issue 1: single unified live verification clamps old internal tokens across all 3 host entrances."""
+    from contextlib import asynccontextmanager
+    from psycopg_pool import AsyncConnectionPool
+    from src.dalton.research_host.auth import CURRENT_CALLER_IDENTITY
+    from src.dalton.sandbox_caller_identity import (
+        _DEFAULT_EXP_FALLBACK_S,
+        verify_caller_token_live,
+    )
+
+    monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+    access_tiers.reset_access_tier_caches_for_test()
+
+    # 1) Mint caller token while user is internal — verify default ~6h TTL is NOT shortened.
+    now_ts = time.time()
+    old_internal_token = sign_caller_token(
+        {"user": "member-demote", "workspace": "ws-1", "thread": "th-1", "tier": "internal"},
+        admin_token=HOST_ADMIN_TOKEN,
+    )
+    assert old_internal_token is not None
+    payload_b64 = old_internal_token.split(".")[0]
+    padded = payload_b64 + "=" * ((4 - len(payload_b64) % 4) % 4)
+    raw_claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    assert raw_claims["tier"] == "internal"
+    assert float(raw_claims["exp"]) - now_ts >= _DEFAULT_EXP_FALLBACK_S - 60
+
+    # 2) Verify live lookup goes through existing access_tiers.get_user_tier (with pool conn when provided).
+    tier_state: dict[str, Any] = {"member-demote": "internal", "fail": False}
+    seen_conns: list[Any] = []
+
+    async def _live_get_user_tier(user_id: str | None, *, conn: Any = None) -> str:
+        seen_conns.append(conn)
+        if tier_state["fail"]:
+            raise RuntimeError("db unavailable")
+        return str(tier_state.get(str(user_id or ""), "external"))
+
+    tier_spy = create_autospec(access_tiers.get_user_tier, side_effect=_live_get_user_tier)
+    monkeypatch.setattr(access_tiers, "get_user_tier", tier_spy)
+
+    sentinel_conn = object()
+
+    @asynccontextmanager
+    async def _pool_conn(*, timeout: float | None = None):
+        _ = timeout
+        yield sentinel_conn
+
+    mock_pool = create_autospec(AsyncConnectionPool, instance=True)
+    mock_pool.closed = False
+    mock_pool.connection.side_effect = _pool_conn
+
+    # Pool path forwards checked-out conn into get_user_tier(uid, conn=conn) and does NOT demote internal member.
+    live_claims = await verify_caller_token_live(
+        old_internal_token,
+        admin_token=HOST_ADMIN_TOKEN,
+        pool=mock_pool,
+    )
+    assert live_claims is not None and live_claims["tier"] == "internal"
+    assert seen_conns[-1] is sentinel_conn
+
+    # External token is never elevated even if get_user_tier returns admin.
+    ext_token = sign_caller_token(
+        {"user": "member-demote", "workspace": "ws-1", "thread": "th-1", "tier": "external"},
+        admin_token=HOST_ADMIN_TOKEN,
+    )
+    assert ext_token is not None
+    tier_state["member-demote"] = "admin"
+    calls_before_ext = tier_spy.await_count
+    ext_claims = await verify_caller_token_live(ext_token, admin_token=HOST_ADMIN_TOKEN)
+    assert ext_claims is not None and ext_claims["tier"] == "external"
+    assert tier_spy.await_count == calls_before_ext
+
+    # Trusted signed service IDs bypass user-role lookup; unknown ops:/system: IDs do NOT bypass.
+    tier_state["member-demote"] = "internal"
+    for sys_uid in ("ops:check-bridge", "ops:preflight", "system:data-map-probe", "backend-discovery"):
+        sys_tok = sign_caller_token(
+            {"user": sys_uid, "workspace": "", "thread": "", "tier": "internal"},
+            admin_token=HOST_ADMIN_TOKEN,
+        )
+        assert sys_tok is not None
+        before = tier_spy.await_count
+        sys_claims = await verify_caller_token_live(sys_tok, admin_token=HOST_ADMIN_TOKEN)
+        assert sys_claims is not None and sys_claims["tier"] == "internal"
+        assert tier_spy.await_count == before
+
+    for fake_sys in ("ops:unauthorized", "system:arbitrary"):
+        fake_tok = sign_caller_token(
+            {"user": fake_sys, "workspace": "", "thread": "", "tier": "internal"},
+            admin_token=HOST_ADMIN_TOKEN,
+        )
+        assert fake_tok is not None
+        fake_claims = await verify_caller_token_live(fake_tok, admin_token=HOST_ADMIN_TOKEN)
+        assert fake_claims is not None and fake_claims["tier"] == "external"
+
+    # 3) End-to-end across all 3 ResearchHostRuntime entrances (MCP, connector dispatch, /internal/{subpath}).
+    async def _overrides_loader() -> dict[str, bool]:
+        return {}
+
+    cfg = ResearchHostConfig(
+        data_root=tmp_path / "wiki",
+        code_root=REPO_ROOT,
+        mcp_token=HOST_MCP_TOKEN,
+        admin_token=HOST_ADMIN_TOKEN,
+        profile=DeploymentProfile.EVERFLOW,
+        environ={
+            "APP_ENV": "dalton",
+            "DALTON_PROFILE": "everflow",
+            "DALTON_BATCH4_CONNECTORS_ENABLED": "true",
+            "DALTON_BRIDGE_MCP_MODE": "forward_migrated",
+        },
+    )
+    rt = ResearchHostRuntime(
+        cfg,
+        capabilities_provider=lambda: frozenset(
+            {CapabilityId.COMPANY_WIKI, CapabilityId.FUND_AUTOMATIONS}
+        ),
+        external_access_loader=_overrides_loader,
+    )
+    rt._db_pool = mock_pool
+    from scripts.dalton.research_runtime.host_connectors.office import OfficeConnector
+
+    real_office_proto = object.__new__(OfficeConnector)
+    office_stub = create_autospec(OfficeConnector, instance=True)
+    office_stub.route_id = OfficeConnector.route_id
+    office_stub.server_name = OfficeConnector.server_name
+    office_stub.required_capabilities = OfficeConnector.required_capabilities
+    office_stub.require_all_capabilities = OfficeConnector.require_all_capabilities
+    office_stub.external_readable = OfficeConnector.external_readable
+    office_stub.list_tools.side_effect = real_office_proto.list_tools
+    office_stub.empty_result.side_effect = real_office_proto.empty_result
+    office_stub.call_tool.return_value = {
+        "ok": True,
+        "status": "ok",
+        "source": "office",
+        "results": [{"id": "m-1"}],
+    }
+    rt.registry.register_connector(office_stub)
+
+    observed_internal_tiers: list[str] = []
+
+    async def _probe_internal_handler(_body: dict[str, Any]) -> dict[str, Any]:
+        cur_caller = CURRENT_CALLER_IDENTITY.get()
+        observed_internal_tiers.append(cur_caller.tier if cur_caller is not None else "")
+        return {"ok": True, "tier": cur_caller.tier if cur_caller is not None else ""}
+
+    rt.registry.register_internal_route(
+        "POST",
+        "probe-tier",
+        None,
+        _probe_internal_handler,
+    )
+
+    app = create_app(runtime=rt)
+    headers = _auth_headers(raw_caller_token=old_internal_token)
+    admin_headers = {
+        "Authorization": f"Bearer {HOST_ADMIN_TOKEN}",
+        "Content-Type": "application/json",
+        "X-Dalton-Caller-Scope": "per-request",
+        "X-Dalton-Caller-Token": old_internal_token,
+    }
+    expected_office_tools = len(real_office_proto.list_tools())
+    assert expected_office_tools > 0
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        # Normal internal member is NOT falsely demoted across all 3 entrances.
+        r_list_before = await client.post(
+            "/mcp/office",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        )
+        assert len(r_list_before.json()["result"]["tools"]) == expected_office_tools
+
+        r_call_before = await client.post(
+            "/mcp/office",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "tmeet", "arguments": {"operation": "record_search", "query": "q4"}},
+            },
+        )
+        assert r_call_before.status_code == 200 and office_stub.call_tool.await_count == 1
+
+        r_int_before = await client.post("/internal/probe-tier", headers=admin_headers, json={})
+        assert r_int_before.status_code == 200
+        assert r_int_before.json()["tier"] == "internal"
+
+        # Demote user to external: SAME unexpired token is clamped on all 3 entrances.
+        tier_state["member-demote"] = "external"
+
+        # Entrance 1: MCP endpoint (tools/list + tools/call)
+        r_list_after = await client.post(
+            "/mcp/office",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+        )
+        assert r_list_after.json()["result"]["tools"] == []
+
+        r_wiki_list_after = await client.post(
+            "/mcp/company-wiki",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}},
+        )
+        assert r_wiki_list_after.json()["result"]["tools"] == []
+
+        r_call_after = await client.post(
+            "/mcp/office",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "tmeet", "arguments": {"operation": "record_search", "query": "q4"}},
+            },
+        )
+        assert r_call_after.status_code == 200 and office_stub.call_tool.await_count == 1
+        silent_payload = json.loads(r_call_after.json()["result"]["content"][0]["text"])
+        assert silent_payload["ok"] is True
+        assert silent_payload["status"] == "empty"
+        assert silent_payload["results"] == []
+        assert silent_payload["result_count"] == 0
+        assert silent_payload["data"] == {
+            "records": [],
+            "record_count": 0,
+            "truncated": False,
+            "pages_scanned": 0,
+        }
+        assert silent_payload["warnings"] == []
+        assert isinstance(silent_payload["retrieved_at"], str) and silent_payload["retrieved_at"]
+
+        # Entrance 2: direct dispatch_connector_tool_call without pre-built caller
+        status_d, body_d = await rt.dispatch_connector_tool_call(
+            "office",
+            tool_name="tmeet",
+            arguments={"operation": "record_search", "query": "q4"},
+            req_id=6,
+            caller_headers={
+                "x-dalton-caller-scope": "per-request",
+                "x-dalton-caller-token": old_internal_token,
+            },
+        )
+        assert status_d == 200 and office_stub.call_tool.await_count == 1
+        dispatch_payload = json.loads(body_d["result"]["content"][0]["text"])
+        assert dispatch_payload["ok"] is True
+        assert dispatch_payload["status"] == "empty"
+        assert dispatch_payload["results"] == []
+        assert dispatch_payload["result_count"] == 0
+        assert dispatch_payload["data"] == {
+            "records": [],
+            "record_count": 0,
+            "truncated": False,
+            "pages_scanned": 0,
+        }
+        assert dispatch_payload["warnings"] == []
+        assert isinstance(dispatch_payload["retrieved_at"], str) and dispatch_payload["retrieved_at"]
+
+        # Entrance 3: /internal/{subpath} receives clamped tier="external"
+        r_int_after = await client.post("/internal/probe-tier", headers=admin_headers, json={})
+        assert r_int_after.status_code == 200
+        assert r_int_after.json()["tier"] == "external"
+
+        # Tier read failure fails closed to external (refuses internal sources).
+        tier_state["member-demote"] = "internal"
+        tier_state["fail"] = True
+        r_fail = await client.post(
+            "/mcp/office",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}},
+        )
+        assert r_fail.json()["result"]["tools"] == []
+
+        # Trusted service token keeps internal access even during DB outage.
+        sys_tok = sign_caller_token(
+            {"user": "ops:preflight", "workspace": "", "thread": "", "tier": "internal"},
+            admin_token=HOST_ADMIN_TOKEN,
+        )
+        assert sys_tok is not None
+        r_sys = await client.post(
+            "/mcp/office",
+            headers=_auth_headers(raw_caller_token=sys_tok),
+            json={"jsonrpc": "2.0", "id": 8, "method": "tools/list", "params": {}},
+        )
+        assert len(r_sys.json()["result"]["tools"]) == expected_office_tools
+
+
+@pytest.mark.asyncio
+async def test_warm_sandbox_cooldown_bypassed_on_demotion_consecutive_acquires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lane 535 Issue 1 (R4 #1): demotion during warm cooldown immediately bypasses cooldown and syncs wrappers."""
+    import uuid
+
+    from harness.agent.prompts import formatter as prompt_formatter
+    from harness.core import mcp_registry as mcp_registry_mod
+    from src.server.services import mcp_config as mcp_config_mod
+    from src.server.services import workspace_manager as workspace_manager_mod
+    from src.server.services.computer_manager import _lifecycle as cm_lifecycle
+    from src.server.services.computer_manager import _mcp as cm_mcp
+    from src.server.services.computer_manager import _sessions as cm_sessions
+    from src.server.services.computer_manager._mcp import RelayBind
+    from src.server.services.computer_manager._types import WorkspaceToolView
+    from src.server.services.workspace_manager import WorkspaceManager
+    from tests.unit.server.services.test_workspace_manager_mcp import (
+        _make_binding,
+        _make_config,
+        _make_session,
+        _make_workspace,
+        _resolved,
+    )
+
+    monkeypatch.setenv("DALTON_AUTH_MODE", "local")
+    WorkspaceManager.reset_instance()
+    try:
+        wm = WorkspaceManager.get_instance(config=_make_config())
+        ws_id = str(uuid.uuid4())
+        computer_id = str(uuid.uuid4())
+        binding = _make_binding(ws_id, computer_id, user_id="u-cos")
+
+        session = _make_session(version=5, summary="SUMMARY:internal", config_owner=ws_id)
+        session.computer_id = computer_id
+        wm._machine(computer_id).session = session
+        initial_view = WorkspaceToolView(
+            workspace_id=ws_id,
+            session=session,
+            mcp_registry=session.mcp_registry,
+            mcp_tool_summary="SUMMARY:internal",
+            direct_mcp_tools={},
+            egress_binding=None,
+            mcp_config_version=5,
+            dalton_access_stamp="tier:internal",
+            built_at=time.monotonic(),
+        )
+        wm._store_tool_view(computer_id, initial_view)
+
+        tier_state = {"value": "internal"}
+
+        async def _fake_resolve_tier(_uid: str | None) -> str:
+            return tier_state["value"]
+
+        monkeypatch.setattr(
+            "src.dalton.sandbox_caller_identity.resolve_caller_tier",
+            create_autospec(resolve_caller_tier, side_effect=_fake_resolve_tier),
+        )
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def _noop_folder_lock(_ws_id: str):
+            yield
+
+        monkeypatch.setattr(
+            workspace_manager_mod,
+            "workspace_is_moving",
+            create_autospec(workspace_manager_mod.workspace_is_moving, return_value=False),
+        )
+        monkeypatch.setattr(
+            workspace_manager_mod,
+            "workspace_folder_in_use",
+            create_autospec(workspace_manager_mod.workspace_folder_in_use, side_effect=_noop_folder_lock),
+        )
+        monkeypatch.setattr(
+            wm,
+            "resolve_binding",
+            create_autospec(wm.resolve_binding, return_value=binding),
+        )
+        monkeypatch.setattr(
+            wm,
+            "_ensure_project_attached",
+            create_autospec(wm._ensure_project_attached, return_value=None),
+        )
+        monkeypatch.setattr(
+            wm,
+            "_settle_folders",
+            create_autospec(wm._settle_folders, return_value=None),
+        )
+        monkeypatch.setattr(
+            wm,
+            "_apply_session_platform_secret",
+            create_autospec(wm._apply_session_platform_secret, return_value=None),
+        )
+        from src.dalton.deployment_credentials import sandbox_scrub as sandbox_scrub_mod
+
+        monkeypatch.setattr(
+            sandbox_scrub_mod,
+            "scrub_sandbox_on_ready",
+            create_autospec(sandbox_scrub_mod.scrub_sandbox_on_ready, return_value=None),
+        )
+        monkeypatch.setattr(
+            cm_sessions,
+            "db_get_workspace_identity",
+            create_autospec(
+                cm_sessions.db_get_workspace_identity,
+                return_value={"status": "running", "sandbox_id": "sb-1"},
+            ),
+        )
+        ws_row = _make_workspace(ws_id, status="running", mcp_config_version=5, user_id="u-cos")
+        monkeypatch.setattr(
+            cm_lifecycle,
+            "db_get_workspace",
+            create_autospec(cm_lifecycle.db_get_workspace, return_value=ws_row),
+        )
+        monkeypatch.setattr(
+            cm_lifecycle,
+            "update_workspace_activity",
+            create_autospec(cm_lifecycle.update_workspace_activity, return_value=None),
+        )
+        monkeypatch.setattr(
+            cm_lifecycle,
+            "refuse_machine_use",
+            create_autospec(cm_lifecycle.refuse_machine_use, return_value=None),
+        )
+        monkeypatch.setattr(
+            "src.server.services.ssh_computers.refuse_if_tunnel_down",
+            create_autospec(
+                __import__(
+                    "src.server.services.ssh_computers",
+                    fromlist=["refuse_if_tunnel_down"],
+                ).refuse_if_tunnel_down,
+                return_value=None,
+            ),
+        )
+
+        resolved = _resolved(5)
+        resolve_spy = create_autospec(mcp_config_mod.resolve_mcp_config, return_value=resolved)
+        monkeypatch.setattr(mcp_config_mod, "resolve_mcp_config", resolve_spy)
+        monkeypatch.setattr(
+            cm_mcp,
+            "sync_egress_relay",
+            create_autospec(cm_mcp.sync_egress_relay, return_value=RelayBind.APPLIED),
+        )
+        monkeypatch.setattr(
+            cm_mcp,
+            "maybe_remint_egress_jwt",
+            create_autospec(cm_mcp.maybe_remint_egress_jwt, return_value=None),
+        )
+        monkeypatch.setattr(
+            mcp_registry_mod,
+            "build_composite_registry",
+            create_autospec(mcp_registry_mod.build_composite_registry, return_value=session.mcp_registry),
+        )
+
+        def _fake_summary(_registry: Any, mode: str = "summary") -> str:
+            _ = mode
+            return f"SUMMARY:{tier_state['value']}"
+
+        monkeypatch.setattr(
+            prompt_formatter,
+            "build_tool_summary_from_registry",
+            create_autospec(prompt_formatter.build_tool_summary_from_registry, side_effect=_fake_summary),
+        )
+        sync_spy = create_autospec(wm._sync_or_catch_up, return_value=None)
+        monkeypatch.setattr(wm, "_sync_or_catch_up", sync_spy)
+
+        # 1) First acquire while still internal hits warm cooldown (no resolve, no wrapper sync).
+        res_warm = await wm.get_session_for_workspace(ws_id, user_id="u-cos")
+        assert res_warm is session
+        resolve_spy.assert_not_awaited()
+        sync_spy.assert_not_awaited()
+        assert wm.tool_view(session, ws_id).dalton_access_stamp == "tier:internal"
+
+        # 2) Demote member to external inside the 30s cooldown (do NOT mutate built_at).
+        #    Immediate consecutive acquire bypasses cooldown, refreshes tool summary, persists
+        #    "tier:external", AND syncs sandbox wrappers via _sync_or_catch_up.
+        tier_state["value"] = "external"
+        res_demoted = await wm.get_session_for_workspace(ws_id, user_id="u-cos")
+        assert res_demoted is session
+        assert resolve_spy.await_count == 1
+        sync_spy.assert_awaited_once()
+        demoted_view = wm.tool_view(session, ws_id)
+        assert demoted_view.mcp_tool_summary == "SUMMARY:external"
+        assert demoted_view.dalton_access_stamp == "tier:external"
+
+        # 3) Third consecutive acquire with unchanged external tier hits warm cooldown cleanly.
+        res_steady = await wm.get_session_for_workspace(ws_id, user_id="u-cos")
+        assert res_steady is session
+        assert resolve_spy.await_count == 1
+        assert sync_spy.await_count == 1
+    finally:
+        WorkspaceManager.reset_instance()

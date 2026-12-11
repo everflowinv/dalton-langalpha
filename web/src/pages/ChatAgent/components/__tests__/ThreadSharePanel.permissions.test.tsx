@@ -44,6 +44,7 @@ const h = vi.hoisted(() => ({
   toast: vi.fn(),
   findArtifact: vi.fn<() => Promise<Artifact | null>>(),
   getMonitorByArtifact: vi.fn<() => Promise<MonitorSummary | null>>(),
+  getSharedDocumentByArtifact: vi.fn<() => Promise<Record<string, unknown> | null>>(),
 }));
 
 vi.mock('@/hooks/useCallerIdentity', () => ({
@@ -91,6 +92,7 @@ vi.mock('@/pages/Monitors/api', async (importOriginal) => {
   return {
     ...actual,
     getMonitorByArtifact: () => h.getMonitorByArtifact(),
+    getSharedDocumentByArtifact: () => h.getSharedDocumentByArtifact(),
   };
 });
 
@@ -177,6 +179,7 @@ describe('ThreadSharePanel, ShareButton, and FileHeaderActions permissions', () 
     });
     h.findArtifact.mockResolvedValue(null);
     h.getMonitorByArtifact.mockResolvedValue(null);
+    h.getSharedDocumentByArtifact.mockResolvedValue(null);
   });
 
   it('sends only { is_shared: false } without permissions when stopping a share, even for external or confirming callers', async () => {
@@ -596,5 +599,72 @@ describe('ThreadSharePanel, ShareButton, and FileHeaderActions permissions', () 
     const stopBtn = await screen.findByRole('button', { name: /Stop sharing|停止分享|Unshare/i });
     fireEvent.click(stopBtn);
     expect(openUnshareOnly).toHaveBeenCalledWith('results/report.html');
+  });
+
+  it('shows stop-share entry in FileHeaderActions for a demoted external member on a non-HTML company/members shared document', async () => {
+    const openUnshareOnly = vi.fn();
+    h.findArtifact.mockResolvedValue({
+      kind: 'file' as const,
+      artifact_id: 'art-doc-company',
+      code: 'doc-code',
+      url: '/a/doc-code',
+      workspace_id: 'ws-1',
+      path: 'notes/memo.md',
+      name: 'memo.md',
+      shared: false,
+      shared_at: null,
+      latest_seq: 1,
+      keep_updated: false,
+      bound_thread_id: null,
+      open_comments: 0,
+      unread: 0,
+      created_at: '2026-01-01T00:00:00Z',
+    });
+    h.getSharedDocumentByArtifact.mockResolvedValue({
+      doc_id: 'doc-1',
+      artifact_id: 'art-doc-company',
+      workspace_id: 'ws-1',
+      entry_path: 'notes/memo.md',
+      title: 'Memo',
+      visibility: 'company',
+      published_seq: 1,
+      keep_updated: false,
+      member_user_ids: [],
+    });
+
+    renderWithProviders(
+      <FileHeaderActions
+        selectedFile="notes/memo.md"
+        isEditing={false}
+        workspaceId="ws-1"
+        fileContent="# Memo"
+        fileMime="text/markdown"
+        canEdit={false}
+        onStartEdit={vi.fn()}
+        onOpenExportModal={vi.fn()}
+        triggerDownloadFn={vi.fn()}
+        canDownload={false}
+        readFileFullFn={vi.fn()}
+        access={{ kind: 'readOnly' }}
+        openUnshareOnly={openUnshareOnly}
+        htmlSource={false}
+        onToggleHtmlSource={null}
+        editorRef={{ current: null }}
+        canUndo={false}
+        canRedo={false}
+        hasUnsavedChanges={false}
+        showDiff={false}
+        setShowDiff={vi.fn()}
+        isSaving={false}
+        saveError={null}
+        onSave={vi.fn()}
+        onCancelEdit={vi.fn()}
+      />,
+    );
+
+    const stopBtn = await screen.findByRole('button', { name: /Stop sharing|停止分享|Unshare/i });
+    expect(stopBtn.className).toContain('tap-target');
+    fireEvent.click(stopBtn);
+    expect(openUnshareOnly).toHaveBeenCalledWith('notes/memo.md');
   });
 });

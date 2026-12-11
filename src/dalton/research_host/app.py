@@ -36,8 +36,7 @@ from src.dalton.research_host.auth import (
     CURRENT_CALLER_IDENTITY,
     CallerIdentity,
     extract_bearer_or_header,
-    resolve_caller_identity,
-    verify_caller_token,
+    resolve_verified_caller_identity,
     verify_constant_time_token,
 )
 from src.dalton.research_host.connector_registry import (
@@ -783,16 +782,11 @@ class ResearchHostRuntime:
                     fwd_headers[lk] = sv
 
         if caller is None:
-            if (
-                fwd_headers.get("x-dalton-caller-scope", "").lower() == "per-request"
-                and fwd_headers.get("x-dalton-caller-token")
-            ):
-                caller = verify_caller_token(
-                    fwd_headers["x-dalton-caller-token"],
-                    admin_secrets=self._caller_admin_secrets(),
-                )
-            else:
-                caller = CallerIdentity(verified=False)
+            caller = await resolve_verified_caller_identity(
+                headers=fwd_headers,
+                admin_secrets=self._caller_admin_secrets(),
+                pool=self._db_pool,
+            )
 
         if not caller.is_internal_or_admin and not await self.is_source_external_readable(
             connector_key, connector=connector
@@ -1559,7 +1553,11 @@ def create_app(
             req_id = rpc.get("id")
             method = str(rpc.get("method") or "")
             params = rpc.get("params") if isinstance(rpc.get("params"), dict) else {}
-            caller = resolve_caller_identity(request, admin_secrets=rt._caller_admin_secrets())
+            caller = await resolve_verified_caller_identity(
+                request=request,
+                admin_secrets=rt._caller_admin_secrets(),
+                pool=rt._db_pool,
+            )
 
             if method == "initialize":
                 if connector_key == "federated" and hasattr(connector, "initialize_result"):
@@ -1879,7 +1877,11 @@ def create_app(
                 if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
             )
             call_args: tuple[Any, ...] = (body,) if positional_count >= 1 else ()
-            caller = resolve_caller_identity(request, admin_secrets=rt._caller_admin_secrets())
+            caller = await resolve_verified_caller_identity(
+                request=request,
+                admin_secrets=rt._caller_admin_secrets(),
+                pool=rt._db_pool,
+            )
             fwd_headers: dict[str, str] = {}
             for hdr in (
                 "x-dalton-caller-token",

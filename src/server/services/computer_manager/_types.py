@@ -192,6 +192,8 @@ class WorkspaceToolView:
     #: The organization's connector list this view was resolved from
     #: (``ResolvedMCP.org_digest``); "" when it lists none.
     org_digest: str = ""
+    # DALTON-HOOK(research-source-access): bind cached tool view to member tier & external policy
+    dalton_access_stamp: str = ""
     built_at: float = field(default_factory=time.monotonic)
 
     @classmethod
