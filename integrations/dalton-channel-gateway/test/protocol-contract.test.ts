@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { verifyServiceToken } from "../src/auth.js";
 import { HttpBackendClient, parseSseStream, type SseEvent } from "../src/backend-client.js";
 import { loadConfig } from "../src/config.js";
+import { CHANNEL_ATTACHMENT_LIMITS } from "../src/types.js";
 import {
   DALTON_CHANNEL_NAMESPACE,
   makeCreditSupplementSteerKey,
@@ -367,6 +368,7 @@ describe("Protocol Contract & Wire Payloads (PROTOCOL.md)", () => {
       USER_ID,
       WORKSPACE_ID,
       "reports/summary.pdf",
+      { maxBytes: CHANNEL_ATTACHMENT_LIMITS.feishu.outboundFileBytes },
     );
     // Platform adapter receives `ou_platform_recipient_777` as `recipientPlatformUserId`
     expect(h.feishuAdapter.sentTexts[0]?.recipientPlatformUserId).toBe(

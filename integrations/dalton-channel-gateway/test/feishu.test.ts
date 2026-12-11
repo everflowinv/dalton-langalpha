@@ -6138,11 +6138,13 @@ describe("main.ts adapter registration & shared helpers", () => {
         USER_ID,
         WORKSPACE_ID,
         "reports/first.pdf",
+        { maxBytes: CHANNEL_ATTACHMENT_LIMITS.feishu.outboundFileBytes },
       );
       expect(h.backend.downloadWorkspaceFile).toHaveBeenCalledWith(
         USER_ID,
         WORKSPACE_ID,
         "reports/second.pdf",
+        { maxBytes: CHANNEL_ATTACHMENT_LIMITS.feishu.outboundFileBytes },
       );
       const attUpdates = h.backend.deliveryUpdates.filter(
         (u) => u.delivery_key === "tool:run_inc_att:1",

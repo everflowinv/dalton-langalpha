@@ -27,19 +27,21 @@ import {
 } from "./shared/logger.js";
 import {
   buildWorkspaceFileDeepLinkLine,
+  canBuildWorkspaceFileDeepLink,
   rewriteSandboxLinks,
 } from "./shared/sandbox-links.js";
+import { SafeFetchError } from "./shared/safe-fetch.js";
 import {
   type AgentSendFileOutcome,
   type AgentSendFileRef,
   type AgentSendRequest,
   type AgentSendResponse,
   type ChannelPlatform,
+  formatAttachmentSizeLimit,
+  getChannelAttachmentLimits,
   isSupportedPlatform,
-  MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_COUNT,
   MAX_SEND_TEXT_CHARS,
-  MAX_TOTAL_ATTACHMENT_BYTES,
 } from "./types.js";
 
 /**
@@ -149,7 +151,7 @@ export interface ExecuteDeliveryOptions {
   linkOnlyFiles?: LinkOnlyFileRef[];
   /** `"deliverable"` downloads via `/internal/deliverables/download` and applies DM deliverable dedupe/link fallback. */
   downloadMode?: "workspace" | "deliverable";
-  /** When true (DM auto-attach deliverables), version mismatch / 404 / oversize falls back to a web login deep link. */
+  /** When true (DM auto-attach deliverables), version mismatch / 404 / sandbox unavailable falls back to a web login deep link (oversize always falls back). */
   linkFallbackOnDeliverableMismatch?: boolean;
   /** When true, emit web login deep links only (never download/upload binaries) for un-delivered DM deliverables. */
   forceLinkOnly?: boolean;
@@ -929,6 +931,7 @@ export class DeliveryService {
       return failResp;
     }
 
+    const outboundLimits = getChannelAttachmentLimits(platformStr);
     const adapter = this.adapters.get(platformStr);
     if (!adapter || !adapter.isConfigured() || !adapter.isConnected()) {
       const failResp: AgentSendResponse = {
@@ -1815,6 +1818,16 @@ export class DeliveryService {
           const unsentStatus: AgentSendFileOutcome["status"] =
             j === i && chunkFailure.outcome === "unknown" ? "unknown" : "failed";
           for (const unsent of chunkLinkOutcomes[j] ?? []) {
+            if (
+              fileOutcomes.some(
+                (existing) =>
+                  existing.status === "linked" &&
+                  existing.path === unsent.path &&
+                  (existing.workspace_id ?? null) === (unsent.workspace_id ?? null),
+              )
+            ) {
+              continue;
+            }
             fileOutcomes.push({
               ...unsent,
               status: unsentStatus,
@@ -1916,12 +1929,46 @@ export class DeliveryService {
       }
     };
 
+    const recordFileDeliveryError = (
+      fileRef: AgentSendFileRef,
+      wsId: string,
+      err: unknown,
+    ): void => {
+      anyFileFailed = true;
+      let fileEntryStatus: AgentSendFileOutcome["status"] = "failed";
+      if (err instanceof ChannelDeliveryError) {
+        if (err.outcome === "unknown") {
+          fileUnknownError = err.message;
+          fileEntryStatus = "unknown";
+        }
+        if (!fileFailureCode) {
+          fileFailureCode = err.code;
+        }
+        if (!fileFailureDenyCode && err.denyCode) {
+          fileFailureDenyCode = err.denyCode;
+        }
+        if (!fileFailureErrorDetail && err.errorDetail) {
+          fileFailureErrorDetail = err.errorDetail;
+        }
+      } else {
+        fileUnknownError =
+          err instanceof Error ? err.message : String(err);
+        fileEntryStatus = "unknown";
+      }
+      fileOutcomes.push({
+        path: fileRef.path,
+        workspace_id: wsId || null,
+        status: fileEntryStatus,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+    };
+
     const sendDeliverableLinkFallback = async (
       fileRef: AgentSendFileRef,
       wsId: string,
       reason: string,
       fallbackChunkIdx: number,
-    ): Promise<boolean> => {
+    ): Promise<void> => {
       const linkLine = buildWorkspaceFileDeepLinkLine(
         basename(fileRef.path) || fileRef.path,
         fileRef.path,
@@ -1930,9 +1977,10 @@ export class DeliveryService {
         wsId || null,
         currentSessionWsId,
       );
+      let linkRes: { messageId: string };
       try {
         await verifyDmRecipientNow();
-        const linkRes = await runWithWeixinSignal(
+        linkRes = await runWithWeixinSignal(
           claim.weixin_account_id ?? null,
           async ({ signal, attachAccount }) => {
             let weixinPreflight: WeixinPreflightAuthorizedData | null = null;
@@ -1970,22 +2018,6 @@ export class DeliveryService {
             });
           },
         );
-        platformMessageIds.push(linkRes.messageId);
-        anyFileSucceeded = true;
-        fileOutcomes.push({
-          path: fileRef.path,
-          workspace_id: wsId || null,
-          status: "linked",
-          reason,
-        });
-        await recordProgress({
-          delivery_key: options.deliveryKey,
-          sent_chunks: sentChunks,
-          total_chunks: totalChunks,
-          platform_message_ids: [...platformMessageIds],
-          files_status: [...fileOutcomes],
-        });
-        return true;
       } catch (err) {
         if (isStaleGatewayEpochError(err) || this.leaseLost) {
           throw isStaleGatewayEpochError(err)
@@ -1995,7 +2027,46 @@ export class DeliveryService {
                 { cause: err },
               );
         }
-        return false;
+        recordFileDeliveryError(fileRef, wsId, err);
+        return;
+      }
+
+      platformMessageIds.push(linkRes.messageId);
+      anyFileSucceeded = true;
+      maybeNotifyFirstCurrentDelivery();
+      fileOutcomes.push({
+        path: fileRef.path,
+        workspace_id: wsId || null,
+        status: "linked",
+        reason,
+      });
+
+      try {
+        await recordProgress({
+          delivery_key: options.deliveryKey,
+          sent_chunks: sentChunks,
+          total_chunks: totalChunks,
+          platform_message_ids: [...platformMessageIds],
+          files_status: [...fileOutcomes],
+        });
+      } catch (progressErr) {
+        if (isStaleGatewayEpochError(progressErr) || this.leaseLost) {
+          throw isStaleGatewayEpochError(progressErr)
+            ? progressErr
+            : new StaleGatewayEpochError(
+                "Gateway lease lost during deliverable link fallback progress write",
+                { cause: progressErr },
+              );
+        }
+        this.logger.warn(
+          "Intermediate I-7 progress write failed after deliverable link fallback was confirmed by platform",
+          {
+            deliveryKey: options.deliveryKey,
+            platform: platformStr,
+            filePath: fileRef.path,
+            ...extractSafeLogErrorFields(progressErr),
+          },
+        );
       }
     };
 
@@ -2025,6 +2096,7 @@ export class DeliveryService {
               deliveryAttempt,
               workspaceId: wsId,
               path: fileRef.path,
+              maxBytes: outboundLimits.outboundFileBytes,
             });
             downloaded = {
               content: verifiedDl.content,
@@ -2036,6 +2108,7 @@ export class DeliveryService {
               daltonUserId,
               wsId,
               fileRef.path,
+              { maxBytes: outboundLimits.outboundFileBytes },
             );
           }
         } catch (err) {
@@ -2068,25 +2141,30 @@ export class DeliveryService {
             err instanceof BackendHttpError &&
             err.status === 503 &&
             dlErrCode === "deliverable_sandbox_unavailable";
+          const isSafeFetchError = err instanceof SafeFetchError;
           const isSizeExceeded =
-            err instanceof Error && err.name === "SafeFetchError";
+            isSafeFetchError && err.code === "size_exceeded";
           if (
-            options.linkFallbackOnDeliverableMismatch &&
-            (isVersionOrMissing || isSandboxUnavailable || isSizeExceeded)
+            (isSizeExceeded ||
+              (options.linkFallbackOnDeliverableMismatch &&
+                (isVersionOrMissing ||
+                  isSandboxUnavailable ||
+                  isSafeFetchError))) &&
+            canBuildWorkspaceFileDeepLink(fileRef.path)
           ) {
-            const linked = await sendDeliverableLinkFallback(
+            await sendDeliverableLinkFallback(
               fileRef,
               wsId,
               isSizeExceeded
                 ? "deliverable_size_exceeded_link_fallback"
-                : isSandboxUnavailable
-                  ? "deliverable_sandbox_unavailable_link_fallback"
-                  : "deliverable_version_mismatch_link_fallback",
+                : isSafeFetchError
+                  ? "deliverable_download_error_link_fallback"
+                  : isSandboxUnavailable
+                    ? "deliverable_sandbox_unavailable_link_fallback"
+                    : "deliverable_version_mismatch_link_fallback",
               chunks.length + fileIdx,
             );
-            if (linked) {
-              continue;
-            }
+            continue;
           }
           anyFileFailed = true;
           if (!fileFailureCode && err instanceof BackendHttpError && err.status === 403) {
@@ -2102,41 +2180,41 @@ export class DeliveryService {
         }
 
         const byteLen = downloaded.content.byteLength;
-        if (byteLen > MAX_ATTACHMENT_BYTES) {
-          if (options.linkFallbackOnDeliverableMismatch) {
-            const linked = await sendDeliverableLinkFallback(
+        if (byteLen > outboundLimits.outboundFileBytes) {
+          if (canBuildWorkspaceFileDeepLink(fileRef.path)) {
+            await sendDeliverableLinkFallback(
               fileRef,
               wsId,
               "deliverable_size_exceeded_link_fallback",
               chunks.length + fileIdx,
             );
-            if (linked) continue;
+            continue;
           }
           anyFileFailed = true;
           fileOutcomes.push({
             path: fileRef.path,
             workspace_id: wsId,
             status: "failed",
-            reason: "File exceeds 20 MB limit",
+            reason: `File exceeds ${formatAttachmentSizeLimit(outboundLimits.outboundFileBytes)} limit`,
           });
           continue;
         }
-        if (totalDownloadedBytes + byteLen > MAX_TOTAL_ATTACHMENT_BYTES) {
-          if (options.linkFallbackOnDeliverableMismatch) {
-            const linked = await sendDeliverableLinkFallback(
+        if (totalDownloadedBytes + byteLen > outboundLimits.outboundTotalBytes) {
+          if (canBuildWorkspaceFileDeepLink(fileRef.path)) {
+            await sendDeliverableLinkFallback(
               fileRef,
               wsId,
               "deliverable_total_size_exceeded_link_fallback",
               chunks.length + fileIdx,
             );
-            if (linked) continue;
+            continue;
           }
           anyFileFailed = true;
           fileOutcomes.push({
             path: fileRef.path,
             workspace_id: wsId,
             status: "failed",
-            reason: "Total attachments exceed 50 MB limit",
+            reason: `Total attachments exceed ${formatAttachmentSizeLimit(outboundLimits.outboundTotalBytes)} limit`,
           });
           continue;
         }
@@ -2270,33 +2348,7 @@ export class DeliveryService {
                   { cause: err },
                 );
           }
-          anyFileFailed = true;
-          let fileEntryStatus: AgentSendFileOutcome["status"] = "failed";
-          if (err instanceof ChannelDeliveryError) {
-            if (err.outcome === "unknown") {
-              fileUnknownError = err.message;
-              fileEntryStatus = "unknown";
-            }
-            if (!fileFailureCode) {
-              fileFailureCode = err.code;
-            }
-            if (!fileFailureDenyCode && err.denyCode) {
-              fileFailureDenyCode = err.denyCode;
-            }
-            if (!fileFailureErrorDetail && err.errorDetail) {
-              fileFailureErrorDetail = err.errorDetail;
-            }
-          } else {
-            fileUnknownError =
-              err instanceof Error ? err.message : String(err);
-            fileEntryStatus = "unknown";
-          }
-          fileOutcomes.push({
-            path: fileRef.path,
-            workspace_id: wsId,
-            status: fileEntryStatus,
-            reason: err instanceof Error ? err.message : String(err),
-          });
+          recordFileDeliveryError(fileRef, wsId, err);
         }
       }
     } else if (filesToSend.length > 0 && !terminalNoticeCompleted) {

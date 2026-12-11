@@ -12689,8 +12689,7 @@ export class ChannelGatewayOrchestrator {
         ...uniqueDeliverables.filter((item) => !isMentioned(item)),
       ];
 
-      // Step 1 keeps outbound planning aligned with delivery-service (20 MiB / 50 MiB);
-      // Step 2 switches outbound planning and downloads to per-channel streaming limits.
+      const outboundLimits = getChannelAttachmentLimits(params.platform);
       const maxAutoAttach = params.platform === "weixin" ? 3 : 5;
       const filesToAttach: Array<{ path: string; workspace_id: string | null }> =
         [];
@@ -12706,10 +12705,10 @@ export class ChannelGatewayOrchestrator {
         const lowerPath = item.path.toLowerCase();
         const isHtml =
           lowerPath.endsWith(".html") || lowerPath.endsWith(".htm");
-        const tooLargeSingle = item.size > MAX_ATTACHMENT_BYTES;
+        const tooLargeSingle = item.size > outboundLimits.outboundFileBytes;
         const exceedsCap = filesToAttach.length >= maxAutoAttach;
         const exceedsTotalBytes =
-          plannedBytes + item.size > MAX_TOTAL_ATTACHMENT_BYTES;
+          plannedBytes + item.size > outboundLimits.outboundTotalBytes;
 
         if (isHtml || tooLargeSingle || exceedsCap || exceedsTotalBytes) {
           linkOnlyFiles.push({
