@@ -20,7 +20,7 @@ import pytest
 
 from src.dalton.data_jobs.container_runner import build_path_map, read_run_artifacts
 from src.dalton.data_jobs.evaluators import TaskEvaluationContext, evaluate_task_run
-from src.dalton.data_jobs.manifest import load_data_task_manifest
+from src.dalton.data_jobs.manifest import OutboxContractDecl, load_data_task_manifest
 from src.dalton.data_jobs.runner_wrapper import (
     resolve_task_payload_source,
     run_wrapped_command,
@@ -283,6 +283,11 @@ def test_t26_manifest_and_seed_overlay_contract(tmp_path: Path) -> None:
         "us-topbottom-dm-v23",
     ]
     assert resolve_task_payload_source(T26_JOB_KEY) == "outbox_file"
+    assert entry.outbox_contract == OutboxContractDecl(
+        format="items",
+        item_count=2,
+        items_need_text_and_media=True,
+    )
     assert OVERLAY_SCRIPT.is_file()
 
     # Verify seed_openclaw_data.sh installs the cron_command_tasks.py asset into target data dir.

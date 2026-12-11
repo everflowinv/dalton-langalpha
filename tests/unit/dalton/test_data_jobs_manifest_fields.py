@@ -16,6 +16,7 @@ import pytest
 from src.dalton.data_jobs.evaluators import EVALUATOR_REGISTRY, get_evaluator
 from src.dalton.data_jobs.manifest import (
     DataTaskManifestEntry,
+    OutboxContractDecl,
     load_data_task_manifest,
 )
 from src.dalton.data_jobs.notification_payloads import _text_artifact_suffixes
@@ -110,6 +111,7 @@ _MINIMAL_ENTRY = {
         ("payload_source", "stdout_html"),
         ("text_attachments", [".pdf"]),
         ("host_command", "ssh"),
+        ("outbox_contract", {"format": "plain_text"}),
     ],
 )
 def test_unknown_field_values_are_manifest_errors(field: str, value: object) -> None:
@@ -123,3 +125,18 @@ def test_field_defaults() -> None:
     assert entry.text_attachments == []
     assert entry.evaluator is None
     assert entry.host_command == "manifest"
+    assert entry.outbox_contract is None
+
+
+def test_manifest_outbox_contract_declarations() -> None:
+    by_key = load_data_task_manifest().by_job_key()
+    assert by_key["us-topbottom-dm-v23"].outbox_contract == OutboxContractDecl(
+        format="items",
+        item_count=2,
+        items_need_text_and_media=True,
+    )
+    assert by_key[
+        "asia-leverage-crossview-daily"
+    ].outbox_contract == OutboxContractDecl(
+        format="feishu_cards",
+    )

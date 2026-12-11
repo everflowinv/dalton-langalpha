@@ -1,4 +1,4 @@
-"""Deterministic data-task report delivery plans, T27 snapshot capture, and safe artifact reads.
+"""Deterministic data-task report delivery plans and safe artifact reads.
 
 Constructs validated, secret-redacted delivery plans from persisted run artifacts under
 ``.dalton-runs/<run_id>/`` without loading OpenClaw configuration or invoking external tools.
@@ -11,18 +11,26 @@ import copy
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 from pathlib import Path, PurePosixPath
 import re
 from typing import Any
 from uuid import UUID
 
-from src.dalton.data_jobs.manifest import discord_mirror_snapshot, find_manifest_entry
-from src.dalton.data_jobs.runner_wrapper import DEFAULT_WORKSPACE_DIR, SecretRedactor
+import yaml
+
+from src.dalton.data_jobs.manifest import (
+    DataTaskManifestEntry,
+    OutboxContractDecl,
+    discord_mirror_snapshot,
+    find_manifest_entry,
+)
 from src.dalton.data_jobs.safe_fs import (
     SafeFsError,
     safe_atomic_write_bytes,
     safe_read_contained_regular_bytes,
 )
+
 
 MAX_NOTIFICATION_ARTIFACT_BYTES = 20 * 1024 * 1024  # 20 MiB hard ceiling
 
@@ -33,18 +41,6 @@ FEISHU_CARD_MAX_ELEMENTS = 200
 FEISHU_CARD_TABLE_LIMIT = 5
 # Conservative upper bound for Feishu's uploaded image_key (img_v3_... ~44-52 chars)
 _GATEWAY_IMG_KEY_PROBE = "img_v3_" + ("x" * 57)
-
-T27_JOB_KEY = "asia-leverage-crossview-daily"
-T26_JOB_KEY = "us-topbottom-dm-v23"
-
-T27_EXPECTED_CHARTS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("cn", "cn_latest.png", ("中国", "a股")),
-    ("kr", "kr_latest.png", ("韩国", "kospi")),
-    ("jp", "jp_latest.png", ("日本", "日经")),
-    ("tw", "tw_latest.png", ("台湾", "加权")),
-)
-
-CONTAINER_WORKSPACE_PREFIX = DEFAULT_WORKSPACE_DIR
 
 ARTIFACT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -71,6 +67,8 @@ NOTATION_SECTION_RE = re.compile(
     r"^(?:📝\s*)?(?:来源|信源|数据源|口径说明|口径限制|信源与数据口径|说明|备注|免责声明)$"
 )
 COLLAPSIBLE_SUFFIX_RE = re.compile(r"[\(（](?:折叠|点击展开)[\)）]$")
+
+logger = logging.getLogger(__name__)
 
 
 class DataTaskNotificationError(ValueError):
@@ -1559,8 +1557,34 @@ def _detect_validated_image_mime(data: bytes, filename: str, *, max_bytes: int =
 
 def _text_artifact_suffixes(job_key: str) -> frozenset[str]:
     """Return the non-image suffixes the job's manifest ``text_attachments`` allows. Unknown jobs get none."""
-    entry = find_manifest_entry(job_key)
+    entry = safe_find_manifest_entry(job_key)
     return frozenset(entry.text_attachments) if entry is not None else frozenset()
+
+
+def safe_find_manifest_entry(job_key: str) -> DataTaskManifestEntry | None:
+    """Return the manifest entry for ``job_key``, or ``None`` if absent or unreadable.
+
+    Delivery checks and backend supplemental preparation read the currently deployed
+    manifest; deployment updates the manifest and code together and restarts the
+    process. A manifest that fails to load must not block unrelated runs or delivery
+    plans (see ``test_bad_manifest_does_not_block_a_feishu_text_plan``), so it reads
+    as undeclared and logs a warning.
+    """
+    try:
+        return find_manifest_entry(job_key)
+    except (OSError, yaml.YAMLError, ValueError):
+        logger.warning(
+            "Failed to load data-task manifest while checking %s",
+            job_key,
+            exc_info=True,
+        )
+        return None
+
+
+def _outbox_contract(job_key: str) -> OutboxContractDecl | None:
+    """Return the manifest ``outbox_contract`` for ``job_key``, or ``None``."""
+    entry = safe_find_manifest_entry(job_key)
+    return entry.outbox_contract if entry is not None else None
 
 
 def _detect_validated_artifact_mime(
@@ -1651,205 +1675,24 @@ def _atomic_write_snapshot_file(
         raise DataTaskNotificationPrepError(str(exc), code=exc.code) from exc
 
 
-# ---------------------------------------------------------------------------
-# T27 (asia-leverage-crossview-daily) deterministic Card 2.0 & chart capture
-# ---------------------------------------------------------------------------
+def is_feishu_cards_outbox(outbox: Mapping[str, Any] | None) -> bool:
+    """Return ``True`` when ``outbox`` already carries a non-empty ``feishu_cards`` card list.
 
-
-def _resolve_t27_workspace_rel_chart_path(raw_marker_path: str, workspace_dir: Path) -> str:
-    cleaned = str(raw_marker_path or "").strip()
-    if not cleaned:
-        raise DataTaskNotificationPrepError("Empty IMG: marker path in T27 report")
-    if "://" in cleaned or cleaned.startswith(("http:", "https:", "file:", "data:")):
-        raise DataTaskNotificationPrepError(
-            "URL markers are not allowed in T27 report",
-            code="url_rejected",
-        )
-
-    ws_posix = workspace_dir.as_posix().rstrip("/")
-    candidates_to_strip = [CONTAINER_WORKSPACE_PREFIX]
-    if ws_posix and ws_posix not in candidates_to_strip:
-        candidates_to_strip.append(ws_posix)
-
-    rel_candidate = cleaned
-    for prefix in candidates_to_strip:
-        prefix_slash = f"{prefix}/"
-        if cleaned.startswith(prefix_slash):
-            rel_candidate = cleaned[len(prefix_slash) :]
-            break
-
-    if rel_candidate.startswith("/"):
-        raise DataTaskNotificationPrepError(
-            f"T27 chart path escapes workspace root: {cleaned!r}",
-            code="path_traversal",
-        )
-
-    parts = _normalize_strict_relative_parts(rel_candidate)
-    return "/".join(parts)
-
-
-def prepare_t27_run_outbox(
-    markdown_text: str,
-    *,
-    workspace_dir: Path,
-    run_artifacts_dir: Path,
-    redactor: SecretRedactor | None = None,
-) -> dict[str, Any]:
-    """Render ``asia-leverage-crossview-daily`` Markdown into Card 2.0 and snapshot all 4 charts."""
-    effective_md = redactor.redact_text(markdown_text) if redactor is not None else str(markdown_text or "")
-    if not effective_md.strip():
-        raise DataTaskNotificationPrepError("T27 Markdown output is empty")
-
-    if MARKDOWN_LOCAL_IMAGE_RE.search(effective_md):
-        raise DataTaskNotificationPrepError(
-            "Local Markdown image links are forbidden in T27 output",
-            code="local_markdown_image_forbidden",
-        )
-
-    # Parse sections in order and verify CN -> KR -> JP -> TW each carry their chart marker.
-    sections: list[tuple[str | None, list[str]]] = []
-    current_heading: str | None = None
-    current_lines: list[str] = []
-    for raw_line in effective_md.splitlines():
-        stripped = raw_line.strip()
-        if stripped.startswith("## "):
-            if current_heading is not None or current_lines:
-                sections.append((current_heading, current_lines))
-            current_heading = stripped[3:].strip()
-            current_lines = []
-        else:
-            current_lines.append(raw_line)
-    if current_heading is not None or current_lines:
-        sections.append((current_heading, current_lines))
-
-    all_img_markers: list[tuple[int, str]] = []
-    for sec_idx, (_heading, sec_lines) in enumerate(sections):
-        for ln in sec_lines:
-            s_ln = ln.strip()
-            if s_ln.startswith("IMG:"):
-                all_img_markers.append((sec_idx, s_ln[4:].strip()))
-
-    if len(all_img_markers) != len(T27_EXPECTED_CHARTS):
-        raise DataTaskNotificationPrepError(
-            f"T27 requires exactly {len(T27_EXPECTED_CHARTS)} IMG: chart markers, found {len(all_img_markers)}"
-        )
-
-    prev_sec_idx = -1
-    snapshot_entries: list[dict[str, Any]] = []
-    marker_replacements: dict[int, tuple[str, str]] = {}
-
-    for expected_idx, (market_code, expected_filename, heading_keywords) in enumerate(T27_EXPECTED_CHARTS):
-        sec_idx, raw_marker_path = all_img_markers[expected_idx]
-        if sec_idx <= prev_sec_idx:
-            raise DataTaskNotificationPrepError(
-                f"T27 chart marker {expected_filename} is not placed in its own ordered market section"
-            )
-        sec_heading = (sections[sec_idx][0] or "").lower()
-        if not any(kw in sec_heading for kw in heading_keywords):
-            raise DataTaskNotificationPrepError(
-                f"T27 section {sections[sec_idx][0]!r} does not match expected {market_code.upper()} market order"
-            )
-        prev_sec_idx = sec_idx
-
-        rel_chart_path = _resolve_t27_workspace_rel_chart_path(raw_marker_path, workspace_dir)
-        actual_basename = PurePosixPath(rel_chart_path).name
-        if actual_basename != expected_filename:
-            raise DataTaskNotificationPrepError(
-                f"T27 expected chart {expected_filename} for {market_code.upper()}, got {actual_basename!r}"
-            )
-
-        try:
-            chart_bytes = _safe_read_contained_regular_file(
-                workspace_dir,
-                rel_chart_path,
-                reject_base_symlink=False,
-            )
-        except DataTaskArtifactError as exc:
-            raise DataTaskNotificationPrepError(
-                f"T27 required chart {expected_filename} failed validation: {exc}",
-                code=exc.code,
-            ) from exc
-
-        mime_type = _detect_validated_image_mime(chart_bytes, expected_filename)
-        digest = hashlib.sha256(chart_bytes).hexdigest()
-        run_rel_dest = f"images/t27_{expected_idx}_{expected_filename}"
-        _atomic_write_snapshot_file(run_artifacts_dir, run_rel_dest, chart_bytes)
-
-        artifact_id = f"card0-img{expected_idx}"
-        marker_replacements[expected_idx] = (raw_marker_path, run_rel_dest)
-        snapshot_entries.append(
-            {
-                "artifact_id": artifact_id,
-                "placeholder": run_rel_dest,
-                "path": run_rel_dest,
-                "filename": expected_filename,
-                "mime_type": mime_type,
-                "size_bytes": len(chart_bytes),
-                "sha256": digest,
-            }
-        )
-
-    # Rewrite IMG: lines in exact occurrence order so local host paths never enter card JSON.
-    rewritten_lines: list[str] = []
-    marker_cursor = 0
-    for raw_line in effective_md.splitlines():
-        stripped = raw_line.strip()
-        if stripped.startswith("IMG:"):
-            _, run_rel_dest = marker_replacements[marker_cursor]
-            marker_cursor += 1
-            rewritten_lines.append(f"IMG:{run_rel_dest}")
-        else:
-            rewritten_lines.append(raw_line)
-    rewritten_md = "\n".join(rewritten_lines)
-
-    title = extract_markdown_h1_title(effective_md, "亚洲四地杠杆/拥挤度监控")
-    cards = markdown_to_card_chunks(markdown=rewritten_md, title=title)
-
-    img_nodes = [
-        node
-        for card_item in cards
-        for node in _collect_card_img_placeholders(card_item)
-    ]
-    if len(img_nodes) != len(T27_EXPECTED_CHARTS):
-        raise DataTaskNotificationPrepError(
-            f"Rendered T27 Card 2.0 expected {len(T27_EXPECTED_CHARTS)} image placeholders, got {len(img_nodes)}"
-        )
-    for idx, node in enumerate(img_nodes):
-        expected_placeholder = snapshot_entries[idx]["placeholder"]
-        if node.get("path") != expected_placeholder:
-            raise DataTaskNotificationPrepError("Rendered T27 Card 2.0 placeholder order mismatch")
-
-    if any(_card_contains_raw_img_marker(card_item) for card_item in cards):
-        raise DataTaskNotificationPrepError("Unresolved raw IMG: marker remained in rendered T27 card")
-
-    by_placeholder = {entry["placeholder"]: entry for entry in snapshot_entries}
-    feishu_cards_out: list[dict[str, Any]] = []
-    for card_item in cards:
-        card_placeholders = _collect_card_img_placeholders(card_item)
-        card_images = [
-            by_placeholder[node["path"]]
-            for node in card_placeholders
-            if isinstance(node.get("path"), str) and node["path"] in by_placeholder
-        ]
-        feishu_cards_out.append({"card": card_item, "images": card_images})
-
-    outbox: dict[str, Any] = {
-        "summary": title,
-        "feishu_cards": feishu_cards_out,
-    }
-    if redactor is not None:
-        redacted_val = redactor.redact_value(outbox)
-        if isinstance(redacted_val, dict):
-            return redacted_val
-    return outbox
-
-
-def is_t27_outbox_prepared(outbox: Mapping[str, Any] | None) -> bool:
-    """Return ``True`` when ``outbox`` already carries T27's finalized ``feishu_cards`` snapshot."""
+    Checks only the payload shape (each entry has a ``card`` mapping). Task-specific
+    rules such as chart count, section order, and snapshot verification stay in the
+    task's message builder.
+    """
     if not isinstance(outbox, Mapping):
         return False
     cards = outbox.get("feishu_cards")
-    return isinstance(cards, list) and len(cards) > 0 and isinstance(cards[0], Mapping)
+    return (
+        isinstance(cards, list)
+        and len(cards) > 0
+        and all(
+            isinstance(entry, Mapping) and isinstance(entry.get("card"), Mapping)
+            for entry in cards
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2337,6 +2180,116 @@ def _build_discord_mirror_plan(
     )
 
 
+def validate_feishu_cards_outbox(
+    raw_outbox: Mapping[str, Any],
+    *,
+    run_artifacts_dir: Path,
+) -> tuple[list[DataTaskDeliveryItem], dict[str, InternalArtifactRef]]:
+    """Validate ``raw_outbox['feishu_cards']`` cards, ``__img__`` placeholders, and staged artifacts."""
+    raw_feishu_cards = raw_outbox.get("feishu_cards")
+    if not isinstance(raw_feishu_cards, list) or not raw_feishu_cards:
+        raise DataTaskNotificationError("feishu_cards must be a non-empty list")
+
+    artifacts_by_id: dict[str, InternalArtifactRef] = {}
+    plan_items: list[DataTaskDeliveryItem] = []
+
+    for card_idx, entry in enumerate(raw_feishu_cards):
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("card"), Mapping):
+            raise DataTaskNotificationError(
+                f"feishu_cards[{card_idx}] is missing a valid card object"
+            )
+        card_copy = _upgrade_card_envelope_if_needed(entry["card"])
+        if _card_contains_raw_img_marker(card_copy):
+            raise DataTaskNotificationError("Card contains raw IMG: or local image links")
+
+        raw_images = entry.get("images") or []
+        if not isinstance(raw_images, list):
+            raise DataTaskNotificationError(
+                f"feishu_cards[{card_idx}].images must be a list"
+            )
+
+        image_map_by_placeholder: dict[str, Mapping[str, Any]] = {}
+        for img_entry in raw_images:
+            if not isinstance(img_entry, Mapping):
+                raise DataTaskNotificationError(
+                    "Invalid image mapping entry in feishu_cards"
+                )
+            ph = str(img_entry.get("placeholder") or "").strip()
+            rel_p = str(img_entry.get("path") or "").strip()
+            if not ph or not rel_p:
+                raise DataTaskArtifactError(
+                    "Card image entry requires placeholder and run-relative path"
+                )
+            if (
+                ph in image_map_by_placeholder
+                and image_map_by_placeholder[ph].get("path") != rel_p
+            ):
+                raise DataTaskArtifactError(
+                    f"Conflicting artifact paths for placeholder {ph!r}"
+                )
+            image_map_by_placeholder[ph] = img_entry
+
+        placeholder_nodes = _collect_card_img_placeholders(card_copy)
+        if not placeholder_nodes and image_map_by_placeholder:
+            raise DataTaskArtifactError(
+                "Card declares staged images that do not match any __img__ element"
+            )
+
+        item_descriptors: list[PlanArtifactDescriptor] = []
+        placeholder_to_wire: dict[str, PlanArtifactDescriptor] = {}
+        next_img_idx = 0
+
+        for node in placeholder_nodes:
+            orig_ph = str(node.get("path") or "").strip()
+            if not orig_ph or orig_ph not in image_map_by_placeholder:
+                raise DataTaskArtifactError(
+                    "Unresolved __img__ placeholder in Feishu card",
+                    code="unresolved_placeholder",
+                )
+            if orig_ph not in placeholder_to_wire:
+                img_meta = image_map_by_placeholder[orig_ph]
+                artifact_id = f"card{card_idx}-img{next_img_idx}"
+                next_img_idx += 1
+                wire_placeholder = f"artifact:{artifact_id}"
+                preferred_name = str(
+                    img_meta.get("filename")
+                    or node.get("alt")
+                    or PurePosixPath(str(img_meta.get("path") or "")).name
+                )
+                desc, iref = _validate_and_register_run_artifact(
+                    artifact_id=artifact_id,
+                    rel_path=str(img_meta.get("path") or ""),
+                    run_artifacts_dir=run_artifacts_dir,
+                    expected_size_bytes=img_meta.get("size_bytes"),
+                    expected_sha256=img_meta.get("sha256"),
+                    preferred_filename=preferred_name,
+                    placeholder=wire_placeholder,
+                )
+                artifacts_by_id[artifact_id] = iref
+                placeholder_to_wire[orig_ph] = desc
+                item_descriptors.append(desc)
+
+            matched_desc = placeholder_to_wire[orig_ph]
+            node["path"] = matched_desc.placeholder
+
+        if len(placeholder_to_wire) != len(image_map_by_placeholder):
+            raise DataTaskArtifactError(
+                "Staged card image entry was not referenced by any __img__ placeholder",
+                code="unresolved_placeholder",
+            )
+
+        plan_items.append(
+            DataTaskDeliveryItem(
+                item_index=card_idx,
+                kind="feishu_card",
+                card=card_copy,
+                images=tuple(item_descriptors),
+            )
+        )
+
+    return plan_items, artifacts_by_id
+
+
 def build_data_task_delivery_plan(
     *,
     run_id: str,
@@ -2369,99 +2322,25 @@ def build_data_task_delivery_plan(
             snapshot_rel=mirror_snapshot,
         )
 
-    if cleaned_job_key == T27_JOB_KEY and not is_t27_outbox_prepared(raw_outbox):
+    outbox_contract = _outbox_contract(cleaned_job_key)
+    if (
+        outbox_contract is not None
+        and outbox_contract.format == "feishu_cards"
+        and not is_feishu_cards_outbox(raw_outbox)
+    ):
         raise DataTaskNotificationPrepError(
-            "T27 run outbox was not finalized into Card 2.0 with immutable chart snapshots"
+            f"{cleaned_job_key} run outbox was not finalized into feishu_cards"
         )
 
     artifacts_by_id: dict[str, InternalArtifactRef] = {}
     plan_items: list[DataTaskDeliveryItem] = []
 
-    # Format 1: feishu_cards: [{card, images, chat_id?}] (T13, T52, T54, finalized T27)
-    raw_feishu_cards = raw_outbox.get("feishu_cards")
-    if raw_feishu_cards is not None:
-        if not isinstance(raw_feishu_cards, list) or not raw_feishu_cards:
-            raise DataTaskNotificationError("feishu_cards must be a non-empty list")
-
-        for card_idx, entry in enumerate(raw_feishu_cards):
-            if not isinstance(entry, Mapping) or not isinstance(entry.get("card"), Mapping):
-                raise DataTaskNotificationError(f"feishu_cards[{card_idx}] is missing a valid card object")
-            card_copy = _upgrade_card_envelope_if_needed(entry["card"])
-            if _card_contains_raw_img_marker(card_copy):
-                raise DataTaskNotificationError("Card contains raw IMG: or local image links")
-
-            raw_images = entry.get("images") or []
-            if not isinstance(raw_images, list):
-                raise DataTaskNotificationError(f"feishu_cards[{card_idx}].images must be a list")
-
-            image_map_by_placeholder: dict[str, Mapping[str, Any]] = {}
-            for img_entry in raw_images:
-                if not isinstance(img_entry, Mapping):
-                    raise DataTaskNotificationError("Invalid image mapping entry in feishu_cards")
-                ph = str(img_entry.get("placeholder") or "").strip()
-                rel_p = str(img_entry.get("path") or "").strip()
-                if not ph or not rel_p:
-                    raise DataTaskArtifactError("Card image entry requires placeholder and run-relative path")
-                if ph in image_map_by_placeholder and image_map_by_placeholder[ph].get("path") != rel_p:
-                    raise DataTaskArtifactError(f"Conflicting artifact paths for placeholder {ph!r}")
-                image_map_by_placeholder[ph] = img_entry
-
-            placeholder_nodes = _collect_card_img_placeholders(card_copy)
-            if not placeholder_nodes and image_map_by_placeholder:
-                raise DataTaskArtifactError("Card declares staged images that do not match any __img__ element")
-
-            item_descriptors: list[PlanArtifactDescriptor] = []
-            placeholder_to_wire: dict[str, PlanArtifactDescriptor] = {}
-            next_img_idx = 0
-
-            for node in placeholder_nodes:
-                orig_ph = str(node.get("path") or "").strip()
-                if not orig_ph or orig_ph not in image_map_by_placeholder:
-                    raise DataTaskArtifactError(
-                        "Unresolved __img__ placeholder in Feishu card",
-                        code="unresolved_placeholder",
-                    )
-                if orig_ph not in placeholder_to_wire:
-                    img_meta = image_map_by_placeholder[orig_ph]
-                    artifact_id = f"card{card_idx}-img{next_img_idx}"
-                    next_img_idx += 1
-                    wire_placeholder = f"artifact:{artifact_id}"
-                    preferred_name = str(
-                        img_meta.get("filename")
-                        or node.get("alt")
-                        or PurePosixPath(str(img_meta.get("path") or "")).name
-                    )
-                    desc, iref = _validate_and_register_run_artifact(
-                        artifact_id=artifact_id,
-                        rel_path=str(img_meta.get("path") or ""),
-                        run_artifacts_dir=run_artifacts_dir,
-                        expected_size_bytes=img_meta.get("size_bytes"),
-                        expected_sha256=img_meta.get("sha256"),
-                        preferred_filename=preferred_name,
-                        placeholder=wire_placeholder,
-                    )
-                    artifacts_by_id[artifact_id] = iref
-                    placeholder_to_wire[orig_ph] = desc
-                    item_descriptors.append(desc)
-
-                matched_desc = placeholder_to_wire[orig_ph]
-                node["path"] = matched_desc.placeholder
-
-            if len(placeholder_to_wire) != len(image_map_by_placeholder):
-                raise DataTaskArtifactError(
-                    "Staged card image entry was not referenced by any __img__ placeholder",
-                    code="unresolved_placeholder",
-                )
-
-            plan_items.append(
-                DataTaskDeliveryItem(
-                    item_index=card_idx,
-                    kind="feishu_card",
-                    card=card_copy,
-                    images=tuple(item_descriptors),
-                )
-            )
-
+    # Format 1: feishu_cards: [{card, images, chat_id?}]
+    if raw_outbox.get("feishu_cards") is not None:
+        plan_items, artifacts_by_id = validate_feishu_cards_outbox(
+            raw_outbox,
+            run_artifacts_dir=run_artifacts_dir,
+        )
         return ResolvedDataTaskPlan(
             run_id=norm_run_id,
             job_key=cleaned_job_key,
@@ -2494,9 +2373,19 @@ def build_data_task_delivery_plan(
         if [idx for idx, _ in indexed_entries] != list(range(len(indexed_entries))):
             raise DataTaskNotificationError("Ordered items must have contiguous 0-based indices")
 
-        if cleaned_job_key == T26_JOB_KEY and len(indexed_entries) != 2:
+        items_contract = (
+            outbox_contract
+            if outbox_contract is not None and outbox_contract.format == "items"
+            else None
+        )
+        if (
+            items_contract is not None
+            and items_contract.item_count is not None
+            and len(indexed_entries) != items_contract.item_count
+        ):
             raise DataTaskNotificationError(
-                f"T26 ({T26_JOB_KEY}) requires exactly 2 ordered text/chart items, got {len(indexed_entries)}"
+                f"{cleaned_job_key} requires exactly {items_contract.item_count} ordered items, "
+                f"got {len(indexed_entries)}"
             )
 
         for ordered_idx, (_, item_obj) in enumerate(indexed_entries):
@@ -2511,18 +2400,27 @@ def build_data_task_delivery_plan(
             if keep_exact_text:
                 item_text = str(item_obj.get("text") or "")
 
-            if cleaned_job_key == T26_JOB_KEY:
+            if items_contract is not None and items_contract.items_need_text_and_media:
                 if not item_text.strip():
-                    raise DataTaskNotificationError(f"T26 item {ordered_idx} has empty text")
+                    raise DataTaskNotificationError(
+                        f"{cleaned_job_key} item {ordered_idx} has empty text"
+                    )
                 if not has_media:
-                    raise DataTaskArtifactError(f"T26 item {ordered_idx} is missing required chart media")
-                if item_obj.get("chart_bytes") is None or item_obj.get("chart_sha256") is None:
                     raise DataTaskArtifactError(
-                        f"T26 item {ordered_idx} is missing chart_bytes or chart_sha256 metadata"
+                        f"{cleaned_job_key} item {ordered_idx} is missing required chart media"
+                    )
+                if (
+                    item_obj.get("chart_bytes") is None
+                    or item_obj.get("chart_sha256") is None
+                ):
+                    raise DataTaskArtifactError(
+                        f"{cleaned_job_key} item {ordered_idx} is missing chart_bytes or chart_sha256 metadata"
                     )
 
             if MARKDOWN_LOCAL_IMAGE_RE.search(item_text):
-                raise DataTaskNotificationError("Local Markdown image links are forbidden in item text")
+                raise DataTaskNotificationError(
+                    "Local Markdown image links are forbidden in item text"
+                )
 
             if has_media:
                 artifact_id = f"item{ordered_idx}-media0"
@@ -2533,7 +2431,9 @@ def build_data_task_delivery_plan(
                     run_artifacts_dir=run_artifacts_dir,
                     expected_size_bytes=item_obj.get("chart_bytes"),
                     expected_sha256=item_obj.get("chart_sha256"),
-                    preferred_filename=preferred_name if isinstance(preferred_name, str) and preferred_name.strip() else None,
+                    preferred_filename=preferred_name
+                    if isinstance(preferred_name, str) and preferred_name.strip()
+                    else None,
                     text_suffixes=_text_artifact_suffixes(cleaned_job_key),
                 )
                 artifacts_by_id[artifact_id] = iref
@@ -2547,7 +2447,9 @@ def build_data_task_delivery_plan(
                 )
             else:
                 if not item_text.strip():
-                    raise DataTaskNotificationError(f"Item {ordered_idx} has neither text nor media")
+                    raise DataTaskNotificationError(
+                        f"Item {ordered_idx} has neither text nor media"
+                    )
                 plan_items.append(
                     DataTaskDeliveryItem(
                         item_index=ordered_idx,

@@ -15,7 +15,7 @@ import logging
 import re
 import time
 from datetime import date, datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
@@ -31,10 +31,20 @@ from src.dalton.data_jobs.batch3_messages import (
     _workspace_root,
     _writeback_snapshot_dir,
 )
-from src.dalton.data_jobs.manifest import DataTaskManifestEntry
+from src.dalton.data_jobs.manifest import DEFAULT_WORKSPACE_DIR, DataTaskManifestEntry
 from src.dalton.data_jobs.notification_payloads import (
+    MARKDOWN_LOCAL_IMAGE_RE,
+    DataTaskArtifactError,
     DataTaskNotificationPrepError,
+    _atomic_write_snapshot_file,
+    _card_contains_raw_img_marker,
+    _collect_card_img_placeholders,
+    _detect_validated_image_mime,
+    _normalize_strict_relative_parts,
+    _safe_read_contained_regular_file,
+    extract_markdown_h1_title,
     is_feishu_card_within_envelope,
+    is_feishu_cards_outbox,
     markdown_to_card_chunks,
     markdown_to_card_elements,
 )
@@ -42,6 +52,15 @@ from src.dalton.data_jobs.notification_payloads import (
 logger = logging.getLogger(__name__)
 
 FDE_WEEKLY_FAILURE_PREFIX = "⚠️ FDE 周报生成失败（"
+
+CONTAINER_WORKSPACE_PREFIX = DEFAULT_WORKSPACE_DIR
+
+T27_EXPECTED_CHARTS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("cn", "cn_latest.png", ("中国", "a股")),
+    ("kr", "kr_latest.png", ("韩国", "kospi")),
+    ("jp", "jp_latest.png", ("日本", "日经")),
+    ("tw", "tw_latest.png", ("台湾", "加权")),
+)
 
 _ALLOWED_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 _HKT = ZoneInfo("Asia/Hong_Kong")
@@ -708,8 +727,246 @@ def _etf_mirror_targets(
     return cleaned
 
 
+def _resolve_t27_workspace_rel_chart_path(
+    raw_marker_path: str, workspace_dir: Path
+) -> str:
+    cleaned = str(raw_marker_path or "").strip()
+    if not cleaned:
+        raise DataTaskNotificationPrepError("Empty IMG: marker path in T27 report")
+    if "://" in cleaned or cleaned.startswith(("http:", "https:", "file:", "data:")):
+        raise DataTaskNotificationPrepError(
+            "URL markers are not allowed in T27 report",
+            code="url_rejected",
+        )
+
+    ws_posix = workspace_dir.as_posix().rstrip("/")
+    candidates_to_strip = [CONTAINER_WORKSPACE_PREFIX]
+    if ws_posix and ws_posix not in candidates_to_strip:
+        candidates_to_strip.append(ws_posix)
+
+    rel_candidate = cleaned
+    for prefix in candidates_to_strip:
+        prefix_slash = f"{prefix}/"
+        if cleaned.startswith(prefix_slash):
+            rel_candidate = cleaned[len(prefix_slash) :]
+            break
+
+    if rel_candidate.startswith("/"):
+        raise DataTaskNotificationPrepError(
+            f"T27 chart path escapes workspace root: {cleaned!r}",
+            code="path_traversal",
+        )
+
+    parts = _normalize_strict_relative_parts(rel_candidate)
+    return "/".join(parts)
+
+
+def prepare_t27_run_outbox(
+    markdown_text: str,
+    *,
+    workspace_dir: Path,
+    run_artifacts_dir: Path,
+    redactor: Any | None = None,
+) -> dict[str, Any]:
+    """Render ``asia-leverage-crossview-daily`` Markdown into Card 2.0 and snapshot all 4 charts.
+
+    Enforces the plugin-specific four-chart check, CN->KR->JP->TW section order,
+    and per-run image snapshotting (separate from core's ``is_feishu_cards_outbox``
+    shape check). Redacts Markdown at entry before rendering when ``redactor`` is supplied.
+    """
+    effective_md = (
+        redactor.redact_text(markdown_text)
+        if redactor is not None
+        else str(markdown_text or "")
+    )
+    if not effective_md.strip():
+        raise DataTaskNotificationPrepError("T27 Markdown output is empty")
+
+    if MARKDOWN_LOCAL_IMAGE_RE.search(effective_md):
+        raise DataTaskNotificationPrepError(
+            "Local Markdown image links are forbidden in T27 output",
+            code="local_markdown_image_forbidden",
+        )
+
+    # Parse sections in order and verify CN -> KR -> JP -> TW each carry their chart marker.
+    sections: list[tuple[str | None, list[str]]] = []
+    current_heading: str | None = None
+    current_lines: list[str] = []
+    for raw_line in effective_md.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("## "):
+            if current_heading is not None or current_lines:
+                sections.append((current_heading, current_lines))
+            current_heading = stripped[3:].strip()
+            current_lines = []
+        else:
+            current_lines.append(raw_line)
+    if current_heading is not None or current_lines:
+        sections.append((current_heading, current_lines))
+
+    all_img_markers: list[tuple[int, str]] = []
+    for sec_idx, (_heading, sec_lines) in enumerate(sections):
+        for ln in sec_lines:
+            s_ln = ln.strip()
+            if s_ln.startswith("IMG:"):
+                all_img_markers.append((sec_idx, s_ln[4:].strip()))
+
+    if len(all_img_markers) != len(T27_EXPECTED_CHARTS):
+        raise DataTaskNotificationPrepError(
+            f"T27 requires exactly {len(T27_EXPECTED_CHARTS)} IMG: chart markers, found {len(all_img_markers)}"
+        )
+
+    prev_sec_idx = -1
+    snapshot_entries: list[dict[str, Any]] = []
+    marker_replacements: dict[int, tuple[str, str]] = {}
+
+    for expected_idx, (
+        market_code,
+        expected_filename,
+        heading_keywords,
+    ) in enumerate(T27_EXPECTED_CHARTS):
+        sec_idx, raw_marker_path = all_img_markers[expected_idx]
+        if sec_idx <= prev_sec_idx:
+            raise DataTaskNotificationPrepError(
+                f"T27 chart marker {expected_filename} is not placed in its own ordered market section"
+            )
+        sec_heading = (sections[sec_idx][0] or "").lower()
+        if not any(kw in sec_heading for kw in heading_keywords):
+            raise DataTaskNotificationPrepError(
+                f"T27 section {sections[sec_idx][0]!r} does not match expected {market_code.upper()} market order"
+            )
+        prev_sec_idx = sec_idx
+
+        rel_chart_path = _resolve_t27_workspace_rel_chart_path(
+            raw_marker_path, workspace_dir
+        )
+        actual_basename = PurePosixPath(rel_chart_path).name
+        if actual_basename != expected_filename:
+            raise DataTaskNotificationPrepError(
+                f"T27 expected chart {expected_filename} for {market_code.upper()}, got {actual_basename!r}"
+            )
+
+        try:
+            chart_bytes = _safe_read_contained_regular_file(
+                workspace_dir,
+                rel_chart_path,
+                reject_base_symlink=False,
+            )
+        except DataTaskArtifactError as exc:
+            raise DataTaskNotificationPrepError(
+                f"T27 required chart {expected_filename} failed validation: {exc}",
+                code=exc.code,
+            ) from exc
+
+        mime_type = _detect_validated_image_mime(chart_bytes, expected_filename)
+        digest = hashlib.sha256(chart_bytes).hexdigest()
+        run_rel_dest = f"images/t27_{expected_idx}_{expected_filename}"
+        _atomic_write_snapshot_file(run_artifacts_dir, run_rel_dest, chart_bytes)
+
+        artifact_id = f"card0-img{expected_idx}"
+        marker_replacements[expected_idx] = (raw_marker_path, run_rel_dest)
+        snapshot_entries.append(
+            {
+                "artifact_id": artifact_id,
+                "placeholder": run_rel_dest,
+                "path": run_rel_dest,
+                "filename": expected_filename,
+                "mime_type": mime_type,
+                "size_bytes": len(chart_bytes),
+                "sha256": digest,
+            }
+        )
+
+    # Rewrite IMG: lines in exact occurrence order so local host paths never enter card JSON.
+    rewritten_lines: list[str] = []
+    marker_cursor = 0
+    for raw_line in effective_md.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("IMG:"):
+            _, run_rel_dest = marker_replacements[marker_cursor]
+            marker_cursor += 1
+            rewritten_lines.append(f"IMG:{run_rel_dest}")
+        else:
+            rewritten_lines.append(raw_line)
+    rewritten_md = "\n".join(rewritten_lines)
+
+    title = extract_markdown_h1_title(effective_md, "亚洲四地杠杆/拥挤度监控")
+    cards = markdown_to_card_chunks(markdown=rewritten_md, title=title)
+
+    img_nodes = [
+        node
+        for card_item in cards
+        for node in _collect_card_img_placeholders(card_item)
+    ]
+    if len(img_nodes) != len(T27_EXPECTED_CHARTS):
+        raise DataTaskNotificationPrepError(
+            f"Rendered T27 Card 2.0 expected {len(T27_EXPECTED_CHARTS)} image placeholders, got {len(img_nodes)}"
+        )
+    for idx, node in enumerate(img_nodes):
+        expected_placeholder = snapshot_entries[idx]["placeholder"]
+        if node.get("path") != expected_placeholder:
+            raise DataTaskNotificationPrepError(
+                "Rendered T27 Card 2.0 placeholder order mismatch"
+            )
+
+    if any(_card_contains_raw_img_marker(card_item) for card_item in cards):
+        raise DataTaskNotificationPrepError(
+            "Unresolved raw IMG: marker remained in rendered T27 card"
+        )
+
+    by_placeholder = {entry["placeholder"]: entry for entry in snapshot_entries}
+    feishu_cards_out: list[dict[str, Any]] = []
+    for card_item in cards:
+        card_placeholders = _collect_card_img_placeholders(card_item)
+        card_images = [
+            by_placeholder[node["path"]]
+            for node in card_placeholders
+            if isinstance(node.get("path"), str) and node["path"] in by_placeholder
+        ]
+        feishu_cards_out.append({"card": card_item, "images": card_images})
+
+    outbox: dict[str, Any] = {
+        "summary": title,
+        "feishu_cards": feishu_cards_out,
+    }
+    if redactor is not None:
+        redacted_val = redactor.redact_value(outbox)
+        if isinstance(redacted_val, dict):
+            return redacted_val
+    return outbox
+
+
+def _build_asia_leverage_cards(
+    entry: DataTaskManifestEntry,
+    payload: dict[str, Any] | None,
+    stdout_text: str,
+    *,
+    workspace_dir: Path | None,
+    run_artifacts_dir: Path | None,
+    redactor: Any | None = None,
+    **_: Any,
+) -> dict[str, Any] | _SuppressOutbox | None:
+    """Build Card 2.0 + 4-market chart snapshots for ``asia-leverage-crossview-daily``."""
+    if isinstance(payload, Mapping) and is_feishu_cards_outbox(payload):
+        return None
+    if workspace_dir is None or run_artifacts_dir is None:
+        return None
+    md_source = ""
+    if isinstance(payload, Mapping):
+        md_source = str(payload.get("text") or payload.get("feishu_message") or "")
+    if not md_source.strip():
+        md_source = str(stdout_text or "").strip()
+    return prepare_t27_run_outbox(
+        md_source,
+        workspace_dir=Path(workspace_dir),
+        run_artifacts_dir=Path(run_artifacts_dir),
+        redactor=redactor,
+    )
+
+
 # Names a task may give in the manifest's ``message_builder``.
 MESSAGE_BUILDERS = {
+    "asia_leverage_cards": _build_asia_leverage_cards,
     "fde_weekly": _build_fde_weekly,
     "semi_rescue": _build_semi_rescue,
 }
