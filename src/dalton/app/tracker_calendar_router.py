@@ -43,7 +43,6 @@ from src.dalton.settings import (
     get_dalton_research_admin_token,
     get_tracker_calendar_automation_id,
     get_tracker_calendar_owner_id,
-    is_dalton_enabled,
 )
 
 logger = logging.getLogger(__name__)
@@ -174,8 +173,6 @@ async def tracker_calendar_mcp_endpoint(
     request: Request,
 ) -> JSONResponse:
     """Server-side gate for the earnings tracker calendar owner's calendar calls (§5.3)."""
-    if not is_dalton_enabled():
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
     require_capability(CapabilityId.FUND_AUTOMATIONS)
 
     _verify_bridge_token(request)

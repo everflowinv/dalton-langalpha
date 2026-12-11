@@ -1003,26 +1003,6 @@ class TestDaltonRoutesRegistrationGate:
 
         client = TestClient(_make_dalton_test_app("test-user-1"))
 
-        # 0. DALTON_ENABLED=false overrides repo default YAML and makes all 3 GETs return 404
-        for env_name in ("core", "dalton"):
-            _clean_cap_env(monkeypatch, app_env=env_name)
-            monkeypatch.setenv("DALTON_ENABLED", "false")
-            for path in (
-                "/api/v1/dalton/workspaces/team",
-                "/api/v1/dalton/workspaces/ws-own/sharing",
-                "/api/v1/dalton/sharing/user-settings",
-            ):
-                resp_disabled = client.get(path)
-                assert resp_disabled.status_code == 404, (
-                    f"Expected 404 for GET {path} when DALTON_ENABLED=false ({env_name}), got {resp_disabled.status_code}"
-                )
-                assert resp_disabled.json()["detail"] == "Dalton mode disabled"
-
-        # Restore Core with explicit DALTON_ENABLED=true and colleague_sharing off -> 200 neutral
-        _clean_cap_env(monkeypatch, app_env="core")
-        monkeypatch.setenv("DALTON_ENABLED", "true")
-        assert has_capability(CapabilityId.COLLEAGUE_SHARING) is False
-
         # 1. GET /workspaces/team -> 200 neutral (non-Supabase -> caller_tier="internal")
         resp_team = client.get("/api/v1/dalton/workspaces/team")
         assert resp_team.status_code == 200, resp_team.text

@@ -1030,10 +1030,6 @@ async def _enforce_rest_group_target_restriction(
     stored_routes: Mapping[str, Any] | None = None,
 ) -> None:
     """Reject non-admin REST writes containing group/channel targets on any effective route key."""
-    from src.dalton.settings import is_dalton_enabled
-
-    if not is_dalton_enabled():
-        return
     if not _rest_group_targets_in_changed_routes(submitted_routes, stored_routes):
         return
     from fastapi import HTTPException
@@ -1488,21 +1484,16 @@ async def run_with_feishu_group_prefetch(
     """Shared 'outside-lock prefetch -> in-lock validation -> at most one redo' helper
     used by ``toggle_system_job``, ``PUT /api/v1/users/me/preferences``, and
     ``apply_dalton_notify_preference_patch``."""
-    from src.dalton.settings import is_dalton_enabled
-
-    dalton_on = is_dalton_enabled()
     unlocked_routes = (
         await read_unlocked_routes()
         if (
             _new_chat_targets_in_routes(submitted_routes, None)
             or (
-                dalton_on
-                and via_rest
+                via_rest
                 and _rest_group_targets_in_changed_routes(submitted_routes, None)
             )
             or (
-                dalton_on
-                and not skip_report_profile_validation
+                not skip_report_profile_validation
                 and isinstance(submitted_routes, Mapping)
                 and any(
                     isinstance(k, str) and k.strip().startswith("automation:")
@@ -1512,12 +1503,12 @@ async def run_with_feishu_group_prefetch(
         )
         else None
     )
-    if via_rest and dalton_on:
+    if via_rest:
         await _enforce_rest_group_target_restriction(
             user_id, submitted_routes, unlocked_routes
         )
     report_changes: list[tuple[Any, dict[str, Any]]] = []
-    if dalton_on and not skip_report_profile_validation:
+    if not skip_report_profile_validation:
         report_changes = await _validate_report_automation_route_entries(
             user_id,
             submitted_routes,
@@ -1538,11 +1529,11 @@ async def run_with_feishu_group_prefetch(
                 await change.finalize(automation=auto)
             return res
         except FeishuGroupsPrefetchRequired as first_exc:
-            if via_rest and dalton_on:
+            if via_rest:
                 await _enforce_rest_group_target_restriction(
                     user_id, submitted_routes, first_exc.locked_routes
                 )
-            if dalton_on and not skip_report_profile_validation:
+            if not skip_report_profile_validation:
                 report_changes = await _validate_report_automation_route_entries(
                     user_id,
                     submitted_routes,

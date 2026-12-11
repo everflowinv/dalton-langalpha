@@ -113,7 +113,6 @@ from src.dalton.services.user_integrations_oauth import (
 from src.dalton.settings import (
     get_dalton_auth_mode,
     get_dalton_public_app_url,
-    is_dalton_enabled,
 )
 from src.server.database.shared_workspaces import is_holder
 from src.server.utils.api import CurrentUserId, caller_of
@@ -173,8 +172,6 @@ async def require_integration_web_session(
     user_id: CurrentUserId,
 ) -> IntegrationSessionContext:
     """Ensure caller is a natural-person interactive web session (never service/CLI/PAT/holder)."""
-    if not is_dalton_enabled():
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
     if "x-service-token" in request.headers:
         raise HTTPException(
             status_code=403,
@@ -597,8 +594,6 @@ async def oauth_callback_personal_integration_endpoint(
     error_description: str | None = Query(default=None),
 ) -> Response:
     """Bearer-less top-level OAuth redirect callback (§4.2(1), §4.3, §6)."""
-    if not is_dalton_enabled():
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
     norm_provider, _ = _validate_provider_service(provider)
     browser_binding_token = request.cookies.get(OAUTH_BROWSER_BINDING_COOKIE_NAME)
 
@@ -1027,8 +1022,6 @@ async def feishu_integration_internal_events_endpoint(
     request: Request,
 ) -> JSONResponse:
     """Internal service-token endpoint receiving ``auth.user_access_token.revoked_v4`` forwarded from dalton-channel-gateway (§4.2(3), §4.5(3))."""
-    if not is_dalton_enabled():
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
     try:
         raw_payload = await request.json()
     except Exception:
