@@ -648,6 +648,13 @@ def is_dalton_enabled() -> bool:
     return get_dalton_config().enabled
 
 
+_CHANNEL_ADAPTER_CAPABILITY: dict[str, str] = {
+    "DALTON_FEISHU_ENABLED": "channel_feishu",
+    "DALTON_DISCORD_ENABLED": "channel_discord",
+    "DALTON_WEIXIN_ENABLED": "channel_weixin",
+}
+
+
 def resolve_runtime_boolean_setting(
     name: str,
     *,
@@ -697,6 +704,19 @@ def resolve_runtime_boolean_setting(
             cap_id = None
         if cap_id is not None:
             return cap_id in effective_capabilities(profile=profile, environ=env)
+
+    if name in _CHANNEL_ADAPTER_CAPABILITY:
+        # A gateway adapter switch never saved follows its channel capability.
+        # The gateway runtime-credentials payload reads it through here too.
+        from src.dalton.capabilities import CapabilityId, effective_capabilities
+
+        cap_id = CapabilityId(_CHANNEL_ADAPTER_CAPABILITY[name])
+        if cap_id not in effective_capabilities(profile=profile, environ=env):
+            return False
+        raw_adapter = env.get(name)
+        if raw_adapter is None or not raw_adapter.strip():
+            return True
+        return parse_env_bool(raw_adapter)
 
     if name in (
         "DALTON_STATUS_FEEDBACK_ENABLED",

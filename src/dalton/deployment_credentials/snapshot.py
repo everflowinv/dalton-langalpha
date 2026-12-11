@@ -876,15 +876,7 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
     feishu_group = get_credential_group("feishu_app")
     feishu_ready = bool(feishu_creds_cap and feishu_group.ready)
     feishu_payload = {
-        "enabled": bool(
-            feishu_cap
-            and _resolve_snapshot_bool(
-                DALTON_FEISHU_ENABLED_KEY,
-                default=False,
-                snap=snap,
-                at_start=at_start,
-            )
-        ),
+        "enabled": resolve_runtime_boolean_setting(DALTON_FEISHU_ENABLED_KEY, environ=eff_env),
         "app_id": feishu_group.values.get(FEISHU_APP_ID_KEY, "") if feishu_ready else "",
         "app_secret": (
             feishu_group.values.get(FEISHU_APP_SECRET_KEY, "") if feishu_ready else ""
@@ -895,15 +887,7 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
     discord_group = get_credential_group("discord_bot")
     discord_ready = bool(discord_cap and discord_group.ready)
     discord_payload = {
-        "enabled": bool(
-            discord_cap
-            and _resolve_snapshot_bool(
-                DALTON_DISCORD_ENABLED_KEY,
-                default=False,
-                snap=snap,
-                at_start=at_start,
-            )
-        ),
+        "enabled": resolve_runtime_boolean_setting(DALTON_DISCORD_ENABLED_KEY, environ=eff_env),
         "bot_token": (
             discord_group.values.get(DALTON_DISCORD_BOT_TOKEN_KEY, "")
             if discord_ready
@@ -916,17 +900,8 @@ def build_channel_gateway_runtime_credentials() -> dict[str, Any]:
         ),
     }
 
-    weixin_cap = CapabilityId.CHANNEL_WEIXIN in caps
     weixin_payload = {
-        "enabled": bool(
-            weixin_cap
-            and _resolve_snapshot_bool(
-                DALTON_WEIXIN_ENABLED_KEY,
-                default=False,
-                snap=snap,
-                at_start=at_start,
-            )
-        ),
+        "enabled": resolve_runtime_boolean_setting(DALTON_WEIXIN_ENABLED_KEY, environ=eff_env),
     }
 
     return {
