@@ -4,6 +4,12 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { vi } from "vitest";
 import type {
+  ActionTokenBindCardRequest,
+  ActionTokenBindCardResponse,
+  ActionTokenConsumeRequest,
+  ActionTokenConsumeResponse,
+  ActionTokenMintRequest,
+  ActionTokenMintResponse,
   BackendClient,
   DispatchLivenessRunInfo,
   GatewayLeaseAcquireRequest,
@@ -34,6 +40,8 @@ import type {
   I8AutomationRunFinishResponse,
   I8AutomationRunStartRequest,
   I8AutomationRunStartResponse,
+  InterruptResumeAckRequest,
+  InterruptResumeAckResponse,
   SseEvent,
   SseOrErrorResponse,
   ThreadMessageDispatchPayload,
@@ -51,6 +59,13 @@ import type {
   WeixinPreflightSendRequest,
   WeixinPreflightSendResponse,
 } from "../src/backend-client.js";
+import type {
+  ApprovalResumeClaimEvent,
+  PatchApprovalCardTerminalOptions,
+  PatchApprovalCardTerminalResult,
+  SendApprovalCardOptions,
+  SendApprovalCardResult,
+} from "../src/channels/adapter.js";
 import { FakeChannelAdapter } from "../src/channels/fake-adapter.js";
 import {
   type GatewayConfig,
@@ -179,6 +194,10 @@ export type MockBackend = BackendClient &
       | "authorizeAutomationNotificationPlan"
       | "authorizeFailureNoticePlan"
       | "downloadDataTaskRunArtifact"
+      | "mintActionToken"
+      | "bindActionTokenCard"
+      | "consumeActionToken"
+      | "ackInterruptResume"
     >
   > & {
     readonly progressUpdates: I7InboundProgressRequest[];
@@ -188,6 +207,7 @@ export type MockBackend = BackendClient &
       userId: string;
       threadId: string;
       payload: ThreadMessageDispatchPayload;
+      headers?: Record<string, string>;
     }>;
     readonly createCalls: Array<{
       userId: string;
@@ -643,6 +663,7 @@ export function createMockBackend(): MockBackend {
       _userId: string,
       threadId: string,
       _payload: ThreadMessageDispatchPayload,
+      _options?: { headers?: Record<string, string> },
     ): Promise<SseOrErrorResponse> => ({
       status: 200,
       isSse: true,
@@ -772,7 +793,12 @@ export function createMockBackend(): MockBackend {
     },
     get appendCalls() {
       return appendThreadMessages.mock.calls.map(
-        ([userId, threadId, payload]) => ({ userId, threadId, payload }),
+        ([userId, threadId, payload, options]) => ({
+          userId,
+          threadId,
+          payload,
+          ...(options?.headers ? { headers: options.headers } : {}),
+        }),
       );
     },
     get createCalls() {
@@ -1143,16 +1169,193 @@ export function createMockBackend(): MockBackend {
       filename: "chart.png",
       sha256Header: null,
     })),
+
+    mintActionToken: vi.fn(
+      async (req: ActionTokenMintRequest): Promise<ActionTokenMintResponse> => ({
+        ok: true,
+        interactive_enabled: true,
+        effective_tier: "L3",
+        risk_tier: "L3",
+        action_type:
+          typeof req.prompt_summary?.action_type === "string"
+            ? req.prompt_summary.action_type
+            : "approval",
+        reason: "default_mock_l3",
+        token: null,
+      }),
+    ),
+
+    bindActionTokenCard: vi.fn(
+      async (
+        req: ActionTokenBindCardRequest,
+      ): Promise<ActionTokenBindCardResponse> => ({
+        ok: true,
+        idempotent: false,
+        abort_card_send: false,
+        bind_status:
+          req.phase === "prepare_send"
+            ? "send_in_flight"
+            : req.phase === "confirm_bound"
+              ? "bound"
+              : req.phase,
+        token_hash: req.token_hash ?? "mock_token_hash",
+      }),
+    ),
+
+    consumeActionToken: vi.fn(
+      async (
+        req: ActionTokenConsumeRequest,
+      ): Promise<ActionTokenConsumeResponse> => ({
+        ok: true,
+        idempotent_replay: false,
+        outcome: "claimed",
+        can_patch_terminal: false,
+        patch_ack_mode: null,
+        claim_id: "claim-mock-1",
+        request_key: "00000000-0000-5000-8000-000000000001",
+        thread_id: THREAD_ID,
+        run_id: RUN_ID,
+        interrupt_id: "int_mock_1",
+        resume_payload: {
+          hitl_response: {
+            int_mock_1: {
+              decisions: [{ type: req.decision === "approve" ? "approve" : "reject" }],
+            },
+          },
+        },
+        token_hash: "mock_token_hash",
+      }),
+    ),
+
+    ackInterruptResume: vi.fn(
+      async (
+        _req: InterruptResumeAckRequest,
+      ): Promise<InterruptResumeAckResponse> => ({
+        ok: true,
+        acked: true,
+        delivery_settled: true,
+      }),
+    ),
   };
 
   return mock;
+}
+
+export interface FakeSentApprovalCardRecord extends SendApprovalCardOptions {
+  messageId: string;
+  channelId?: string | null;
+}
+
+export interface FakePatchedApprovalCardRecord extends PatchApprovalCardTerminalOptions {
+  patchStatus: PatchApprovalCardTerminalResult["patchStatus"];
+}
+
+/**
+ * Test-only subclass adding interactive approval card hooks without modifying
+ * the production-exported `FakeChannelAdapter`.
+ */
+export class ApprovalFakeChannelAdapter extends FakeChannelAdapter {
+  readonly sentApprovalCards: FakeSentApprovalCardRecord[] = [];
+  readonly patchedApprovalCards: FakePatchedApprovalCardRecord[] = [];
+
+  private approvalCardCounter = 0;
+  private approvalResumeClaimedHandler:
+    | ((claim: ApprovalResumeClaimEvent) => Promise<void>)
+    | null = null;
+  private sendApprovalCardBehavior:
+    | ((
+        options: SendApprovalCardOptions,
+      ) => Promise<SendApprovalCardResult> | SendApprovalCardResult)
+    | null = null;
+  private patchApprovalCardBehavior:
+    | ((
+        options: PatchApprovalCardTerminalOptions,
+      ) => Promise<PatchApprovalCardTerminalResult> | PatchApprovalCardTerminalResult)
+    | null = null;
+
+  sendApprovalCard = async (
+    cardOpts: SendApprovalCardOptions,
+  ): Promise<SendApprovalCardResult> => {
+    if (this.sendApprovalCardBehavior) {
+      const res = await this.sendApprovalCardBehavior(cardOpts);
+      this.sentApprovalCards.push({
+        ...cardOpts,
+        messageId: res.messageId,
+        channelId: res.channelId ?? null,
+      });
+      return res;
+    }
+    this.approvalCardCounter += 1;
+    const messageId = `${this.platform}_apv_card_${this.approvalCardCounter}`;
+    const p2pChatId =
+      typeof cardOpts.mintData?.p2p_chat_id === "string"
+        ? cardOpts.mintData.p2p_chat_id
+        : null;
+    const channelId = p2pChatId ?? `oc_${this.platform}_dm_${this.approvalCardCounter}`;
+    this.sentApprovalCards.push({ ...cardOpts, messageId, channelId });
+    return {
+      messageId,
+      channelId,
+      resolvedAddress: cardOpts.targetAddress,
+    };
+  };
+
+  patchApprovalCardTerminal = async (
+    patchOpts: PatchApprovalCardTerminalOptions,
+  ): Promise<PatchApprovalCardTerminalResult> => {
+    const res = this.patchApprovalCardBehavior
+      ? await this.patchApprovalCardBehavior(patchOpts)
+      : { patchStatus: "patched" as const };
+    this.patchedApprovalCards.push({
+      ...patchOpts,
+      patchStatus: res.patchStatus,
+    });
+    return res;
+  };
+
+  onApprovalResumeClaimed(
+    handler: (claim: ApprovalResumeClaimEvent) => Promise<void>,
+  ): void {
+    this.approvalResumeClaimedHandler = handler;
+  }
+
+  async emitApprovalResumeClaimed(
+    claim: ApprovalResumeClaimEvent,
+  ): Promise<void> {
+    if (!this.approvalResumeClaimedHandler) {
+      throw new Error(
+        `No approval resume handler registered on ApprovalFakeChannelAdapter(${this.platform})`,
+      );
+    }
+    await this.approvalResumeClaimedHandler(claim);
+  }
+
+  setSendApprovalCardBehavior(
+    fn:
+      | ((
+          options: SendApprovalCardOptions,
+        ) => Promise<SendApprovalCardResult> | SendApprovalCardResult)
+      | null,
+  ): void {
+    this.sendApprovalCardBehavior = fn;
+  }
+
+  setPatchApprovalCardBehavior(
+    fn:
+      | ((
+          options: PatchApprovalCardTerminalOptions,
+        ) => Promise<PatchApprovalCardTerminalResult> | PatchApprovalCardTerminalResult)
+      | null,
+  ): void {
+    this.patchApprovalCardBehavior = fn;
+  }
 }
 
 export interface TestHarness {
   tempDir: string;
   config: GatewayConfig;
   backend: MockBackend;
-  feishuAdapter: FakeChannelAdapter;
+  feishuAdapter: ApprovalFakeChannelAdapter;
   discordAdapter: FakeChannelAdapter;
   weixinAdapter: FakeChannelAdapter;
   adapters: Map<ChannelPlatform, FakeChannelAdapter>;
@@ -1183,7 +1386,7 @@ export function createTestHarness(options?: {
     ? { ...baseConfig, statusFeedback: options.statusFeedback }
     : baseConfig;
   const backend = createMockBackend();
-  const feishuAdapter = new FakeChannelAdapter("feishu", 2000);
+  const feishuAdapter = new ApprovalFakeChannelAdapter("feishu", 2000);
   const discordAdapter = new FakeChannelAdapter("discord", 2000);
   const weixinAdapter = new FakeChannelAdapter("weixin", 2000);
   const adapters = new Map<ChannelPlatform, FakeChannelAdapter>([

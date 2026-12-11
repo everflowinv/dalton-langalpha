@@ -206,9 +206,9 @@ describe("Channel Phase 2 Batch 4 Step 1 — /help across all three channels", (
   });
 });
 
-describe("Channel Phase 2 Batch 4 Step 1 — Feishu application.bot.menu_v6 (plain-text workspace list, no card.action.trigger)", () => {
-  it("subscribes to application.bot.menu_v6 without card.action.trigger and parses all 4 menu keys", async () => {
-    const registeredHandlers: Record<string, (data: unknown) => Promise<void>> = {};
+describe("Channel Phase 2 Batch 4 Step 1 — Feishu application.bot.menu_v6 (plain-text workspace list)", () => {
+  it("subscribes to application.bot.menu_v6 and card.action.trigger and parses all 4 menu keys", async () => {
+    const registeredHandlers: Record<string, (data: unknown) => Promise<unknown>> = {};
     const receivedEvents: Array<Parameters<Parameters<typeof monitorWebSocket>[0]["onEvent"]>[0]> = [];
 
     const handle = await monitorWebSocket({
@@ -219,7 +219,7 @@ describe("Channel Phase 2 Batch 4 Step 1 — Feishu application.bot.menu_v6 (pla
       }),
       eventDispatcherFactory: () =>
         ({
-          register: (map: Record<string, (data: unknown) => Promise<void>>) => {
+          register: (map: Record<string, (data: unknown) => Promise<unknown>>) => {
             Object.assign(registeredHandlers, map);
           },
         }) as unknown as Lark.EventDispatcher,
@@ -229,7 +229,7 @@ describe("Channel Phase 2 Batch 4 Step 1 — Feishu application.bot.menu_v6 (pla
     });
 
     expect(Object.keys(registeredHandlers)).toContain("application.bot.menu_v6");
-    expect(Object.keys(registeredHandlers)).not.toContain("card.action.trigger");
+    expect(Object.keys(registeredHandlers)).toContain("card.action.trigger");
     expect(Object.keys(FEISHU_BOT_MENU_KEY_COMMANDS)).toEqual([
       "dalton:menu:main",
       "dalton:menu:workspace",

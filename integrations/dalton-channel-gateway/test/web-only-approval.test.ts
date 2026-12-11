@@ -9,7 +9,10 @@ import {
   THREAD_ID,
 } from "./helpers.js";
 
-function makeDmEvent(messageId: string): InboundChannelEvent {
+function makeDmEvent(
+  messageId: string,
+  text = "买入 10 股 AAPL",
+): InboundChannelEvent {
   return {
     platform: "feishu",
     platformUserId: "ou_alice",
@@ -18,90 +21,56 @@ function makeDmEvent(messageId: string): InboundChannelEvent {
     chatId: "oc_dm_1",
     threadScopeKey: "dm:ou_alice",
     messageId,
-    text: "Buy 10 shares of AAPL",
+    text,
   };
 }
 
 describe("web-only approval prompt", () => {
-  it("names the action in Chinese and links the thread", () => {
-    expect(webOnlyApprovalText("delete_workspace", "https://x/chat/t/1")).toBe(
-      "「删除工作区」需要在网页上确认，请打开：https://x/chat/t/1",
-    );
-    expect(
-      webOnlyApprovalText("dalton_company_task_write", "https://x/chat/t/1"),
-    ).toBe("「管理公司公共任务」需要在网页上确认，请打开：https://x/chat/t/1");
-    expect(
-      webOnlyApprovalText(undefined, "https://x/chat/t/1", [
-        {
-          type: "dalton_company_task_write",
-          name: "新建公司公共任务",
-          action: "create",
-        },
-      ]),
-    ).toBe("「管理公司公共任务」需要在网页上确认，请打开：https://x/chat/t/1");
-  });
-
-  it("maps order and trading actions to Chinese labels", () => {
+  it("uses backend-provided action_labels in Chinese and English and links the thread", () => {
     const link = "https://x/chat/t/1";
-    expect(webOnlyApprovalText("place_order", link)).toBe(
-      "「下单」需要在网页上确认，请打开：https://x/chat/t/1",
-    );
-    expect(webOnlyApprovalText("submit_order", link)).toBe(
-      "「下单」需要在网页上确认，请打开：https://x/chat/t/1",
-    );
-    expect(webOnlyApprovalText("place_equity_order", link)).toBe(
-      "「下单」需要在网页上确认，请打开：https://x/chat/t/1",
-    );
-    expect(webOnlyApprovalText("ibkr__submit_order", link)).toBe(
-      "「下单」需要在网页上确认，请打开：https://x/chat/t/1",
-    );
-    expect(webOnlyApprovalText("modify_order", link)).toBe(
-      "「改单」需要在网页上确认，请打开：https://x/chat/t/1",
-    );
-    expect(webOnlyApprovalText("replace_order", link)).toBe(
-      "「改单」需要在网页上确认，请打开：https://x/chat/t/1",
-    );
-    expect(webOnlyApprovalText("cancel_order", link)).toBe(
-      "「撤单」需要在网页上确认，请打开：https://x/chat/t/1",
-    );
-    expect(webOnlyApprovalText("cancel_equity_order", link)).toBe(
-      "「撤单」需要在网页上确认，请打开：https://x/chat/t/1",
-    );
-    expect(webOnlyApprovalText("exercise_option", link)).toBe(
-      "「期权行权」需要在网页上确认，请打开：https://x/chat/t/1",
-    );
-    expect(webOnlyApprovalText("order_approval", link)).toBe(
-      "「订单操作」需要在网页上确认，请打开：https://x/chat/t/1",
+    expect(
+      webOnlyApprovalText(
+        { zh: "删除工作区", en: "Delete Workspace" },
+        link,
+        "zh",
+      ),
+    ).toBe("「删除工作区」需要在网页上确认，请打开：https://x/chat/t/1");
+    expect(
+      webOnlyApprovalText(
+        { zh: "删除工作区", en: "Delete Workspace" },
+        link,
+        "en",
+      ),
+    ).toBe(
+      '"Delete Workspace" requires confirmation in Web. Please open: https://x/chat/t/1',
     );
     expect(
-      webOnlyApprovalText("order_approval", link, [
-        { name: "place_equity_order" },
-      ]),
+      webOnlyApprovalText(
+        { zh: "管理公司公共任务", en: "Manage Company Shared Task" },
+        link,
+        "zh",
+      ),
+    ).toBe("「管理公司公共任务」需要在网页上确认，请打开：https://x/chat/t/1");
+    expect(
+      webOnlyApprovalText({ zh: "下单", en: "Place Order" }, link, "zh"),
     ).toBe("「下单」需要在网页上确认，请打开：https://x/chat/t/1");
-    expect(
-      webOnlyApprovalText("order_approval", link, [
-        { name: "place_equity_order" },
-        { name: "cancel_equity_order" },
-      ]),
-    ).toBe("「订单操作」需要在网页上确认，请打开：https://x/chat/t/1");
-    expect(
-      webOnlyApprovalText("order_approval", link, [
-        { name: "custom_broker_order_tool" },
-      ]),
-    ).toBe("「订单操作」需要在网页上确认，请打开：https://x/chat/t/1");
   });
 
-  it("falls back to a neutral name for an action it does not know", () => {
-    expect(
-      webOnlyApprovalText("unknown_custom_action", "https://x/chat/t/1"),
-    ).toBe("「一项操作」需要在网页上确认，请打开：https://x/chat/t/1");
-    expect(webOnlyApprovalText(undefined, "https://x/chat/t/1")).toContain(
-      "一项操作",
+  it("falls back to generic localized copy when action_labels are absent or empty", () => {
+    const link = "https://x/chat/t/1";
+    expect(webOnlyApprovalText(undefined, link, "zh")).toBe(
+      "「确认操作」需要在网页上确认，请打开：https://x/chat/t/1",
+    );
+    expect(webOnlyApprovalText(null, link, "en")).toBe(
+      '"Confirm action" requires confirmation in Web. Please open: https://x/chat/t/1',
+    );
+    expect(webOnlyApprovalText({}, link, "zh")).toBe(
+      "「确认操作」需要在网页上确认，请打开：https://x/chat/t/1",
     );
   });
 });
 
-describe("real-shape order_approval SSE interrupt prompts", () => {
+describe("web-fallback approval prompts reuse backend mint action_labels", () => {
   let h: TestHarness;
 
   beforeEach(() => {
@@ -112,11 +81,13 @@ describe("real-shape order_approval SSE interrupt prompts", () => {
     await h.cleanup();
   });
 
-  it("resolves 下单, 改单, 撤单, and fallback 订单操作 from real order_governance interrupt payloads", async () => {
+  it("preserves backend mint action_labels on L3 web fallback and falls back to generic copy when omitted", async () => {
     const cases: Array<{
       messageId: string;
+      text?: string;
       interruptId: string;
       payload: Record<string, unknown>;
+      mintActionLabels?: Record<string, string> | null;
       expectedPrefix: string;
     }> = [
       {
@@ -131,19 +102,10 @@ describe("real-shape order_approval SSE interrupt prompts", () => {
             {
               name: "place_equity_order",
               args: { symbol: "AAPL", side: "buy", quantity: 10 },
-              description: "Buy 10 shares of AAPL",
-              tool_call_id: "tc_ord_1",
-              attempt_id: "att_1",
-              order: { symbol: "AAPL", side: "buy", quantity: 10 },
-            },
-          ],
-          review_configs: [
-            {
-              action_name: "place_equity_order",
-              allowed_decisions: ["approve", "reject"],
             },
           ],
         },
+        mintActionLabels: { zh: "下单", en: "Place Order" },
         expectedPrefix: "「下单」需要在网页上确认，请打开：",
       },
       {
@@ -154,40 +116,10 @@ describe("real-shape order_approval SSE interrupt prompts", () => {
           run_id: "run_ord_modify",
           interrupt_id: "int_ord_modify",
           kind: "order_approval",
-          action_requests: [
-            {
-              name: "modify_order",
-              args: { order_id: "ord_1", limit_price: 195 },
-              description: "Modify limit price to 195",
-              tool_call_id: "tc_ord_2",
-            },
-          ],
-          review_configs: [
-            {
-              action_name: "modify_order",
-              allowed_decisions: ["approve", "reject"],
-            },
-          ],
+          action_requests: [{ name: "modify_order" }],
         },
+        mintActionLabels: { zh: "改单", en: "Modify Order" },
         expectedPrefix: "「改单」需要在网页上确认，请打开：",
-      },
-      {
-        messageId: "m_ord_cancel",
-        interruptId: "int_ord_cancel",
-        payload: {
-          thread_id: THREAD_ID,
-          run_id: "run_ord_cancel",
-          interrupt_id: "int_ord_cancel",
-          kind: "order_approval",
-          action_requests: [],
-          review_configs: [
-            {
-              action_name: "cancel_order",
-              allowed_decisions: ["approve", "reject"],
-            },
-          ],
-        },
-        expectedPrefix: "「撤单」需要在网页上确认，请打开：",
       },
       {
         messageId: "m_company_task_write",
@@ -196,40 +128,55 @@ describe("real-shape order_approval SSE interrupt prompts", () => {
           thread_id: THREAD_ID,
           run_id: "run_company_task_write",
           interrupt_id: "int_company_task_write",
-          action_requests: [
-            {
-              type: "dalton_company_task_write",
-              name: "新建公司公共任务",
-              action: "create",
-              tool_call_id: "tc_company_task_1",
-              confirm_token: "tok-company-task-1",
-              args: { 任务名称: "每日财报追踪" },
-            },
-          ],
+          action_requests: [{ type: "dalton_company_task_write" }],
+        },
+        mintActionLabels: {
+          zh: "管理公司公共任务",
+          en: "Manage Company Shared Task",
         },
         expectedPrefix: "「管理公司公共任务」需要在网页上确认，请打开：",
       },
       {
-        messageId: "m_ord_unknown",
-        interruptId: "int_ord_unknown",
+        messageId: "m_unknown_zh",
+        interruptId: "int_unknown_zh",
         payload: {
           thread_id: THREAD_ID,
-          run_id: "run_ord_unknown",
-          interrupt_id: "int_ord_unknown",
+          run_id: "run_unknown_zh",
+          interrupt_id: "int_unknown_zh",
           kind: "order_approval",
-          action_requests: [
-            {
-              name: "broker_special_rebalance",
-              args: {},
-              description: "Special rebalance",
-            },
-          ],
+          action_requests: [{ name: "broker_special_rebalance" }],
         },
-        expectedPrefix: "「订单操作」需要在网页上确认，请打开：",
+        mintActionLabels: null,
+        expectedPrefix: "「确认操作」需要在网页上确认，请打开：",
+      },
+      {
+        messageId: "m_unknown_en",
+        text: "Please rebalance my portfolio",
+        interruptId: "int_unknown_en",
+        payload: {
+          thread_id: THREAD_ID,
+          run_id: "run_unknown_en",
+          interrupt_id: "int_unknown_en",
+          kind: "order_approval",
+          action_requests: [{ name: "broker_special_rebalance" }],
+        },
+        mintActionLabels: null,
+        expectedPrefix:
+          '"Confirm action" requires confirmation in Web. Please open: ',
       },
     ];
 
     for (const tc of cases) {
+      vi.mocked(h.backend.mintActionToken).mockResolvedValueOnce({
+        ok: true,
+        interactive_enabled: true,
+        effective_tier: "L3",
+        risk_tier: "L3",
+        action_type: "order_approval",
+        ...(tc.mintActionLabels ? { action_labels: tc.mintActionLabels } : {}),
+        reason: "not_in_allowlist",
+        token: null,
+      });
       vi.mocked(h.backend.appendThreadMessages).mockResolvedValueOnce({
         status: 200,
         isSse: true,
@@ -249,7 +196,7 @@ describe("real-shape order_approval SSE interrupt prompts", () => {
         ]),
       });
 
-      await h.feishuAdapter.emitInbound(makeDmEvent(tc.messageId));
+      await h.feishuAdapter.emitInbound(makeDmEvent(tc.messageId, tc.text));
       const delivered = h.feishuAdapter.sentTexts.at(-1)?.text ?? "";
       expect(delivered).toContain(tc.expectedPrefix);
       expect(delivered).toContain(THREAD_ID);

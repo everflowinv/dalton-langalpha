@@ -33,14 +33,19 @@ import {
   type InboundChannelEvent,
 } from "../../types.js";
 import {
+  type ApprovalResumeClaimEvent,
   type AvailableChatsResult,
   type ChannelAdapter,
   ChannelDeliveryError,
   type CheckTargetLiveResult,
   type DownloadedAttachment,
+  type PatchApprovalCardTerminalOptions,
+  type PatchApprovalCardTerminalResult,
   type ProcessingFeedbackContext,
   type ProcessingFeedbackHandle,
   type ProcessingFeedbackOutcome,
+  type SendApprovalCardOptions,
+  type SendApprovalCardResult,
   type SendCardImageInput,
   type SendCardOptions,
   type SendCardResult,
@@ -49,6 +54,11 @@ import {
   type SendTextChunkOptions,
   type SendTextChunkResult,
 } from "../adapter.js";
+import {
+  buildFeishuCardActionErrorToast,
+  FeishuCardActionController,
+  type FeishuCardActionResponse,
+} from "./card_action.js";
 import {
   createEventDispatcher,
   createFeishuClient,
@@ -65,6 +75,7 @@ import {
 } from "./directory.js";
 import {
   assertFeishuCardWithinEnvelope,
+  buildFeishuApprovalCard,
   chunkFeishuOutboundText,
   chunkFeishuPostMarkdown,
   chunkFeishuTextMessage,
@@ -119,6 +130,10 @@ export interface MonitorFeishuWebSocketOptions {
   resolveGroupFollowupTopic?: (event: InboundChannelEvent) => Promise<boolean>;
   client?: Lark.Client;
   onEvent: (event: InboundChannelEvent) => Promise<void>;
+  /** Handler for Feishu `card.action.trigger` interactive card button callbacks. */
+  onCardAction?: (
+    rawPayload: unknown,
+  ) => Promise<FeishuCardActionResponse | void>;
   /** Thin forwarding hook for `auth.user_access_token.revoked_v4` personal integration revocations. */
   onTokenRevoked?: (rawPayload: unknown) => Promise<void>;
   dedupe?: MemoryDedupeGuard;
@@ -440,12 +455,29 @@ export async function monitorWebSocket(
     });
   };
 
+  const handleCardActionTrigger = async (
+    rawPayload: unknown,
+  ): Promise<FeishuCardActionResponse | void> => {
+    if (!options.onCardAction) {
+      return undefined;
+    }
+    try {
+      return await options.onCardAction(rawPayload);
+    } catch (err) {
+      logger.error("Feishu card action handler error", { error: err });
+      return buildFeishuCardActionErrorToast();
+    }
+  };
+
   eventDispatcher.register({
     "im.message.receive_v1": async (data: unknown) => {
       await dispatchRawEvent(data);
     },
     "application.bot.menu_v6": async (data: unknown) => {
       await dispatchRawBotMenuEvent(data);
+    },
+    "card.action.trigger": async (data: unknown) => {
+      return await handleCardActionTrigger(data);
     },
     "auth.user_access_token.revoked_v4": async (data: unknown) => {
       if (options.onTokenRevoked) {
@@ -609,6 +641,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   private monitorHandle: MonitorFeishuWebSocketHandle | null = null;
   private connected = false;
   private backendClient?: BackendClient;
+  private readonly cardActionController: FeishuCardActionController;
   private readonly positiveTopicCache = new Map<
     string,
     {
@@ -645,6 +678,11 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     this.dedupe = createMemoryDedupe({ ttlMs: options.dedupeTtlMs });
     this.queue = createSequentialQueue({
       taskTimeoutMs: options.queueTaskTimeoutMs,
+    });
+    this.cardActionController = new FeishuCardActionController({
+      getClient: () => this.getClient(),
+      getBackendClient: () => this.backendClient,
+      logger: this.logger,
     });
   }
 
@@ -983,9 +1021,18 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       wsClientFactory: this.wsClientFactory,
       eventDispatcherFactory: this.eventDispatcherFactory,
       onEvent: async (event) => {
+        if (event.platformUsername) {
+          this.cardActionController.rememberUserName(
+            event.platformUserId,
+            event.platformUsername,
+          );
+        }
         for (const handler of this.handlers) {
           await handler(event);
         }
+      },
+      onCardAction: async (rawPayload) => {
+        return await this.cardActionController.handleCardAction(rawPayload);
       },
       onTokenRevoked: async (data) => {
         await this.forwardTokenRevokedEvent(data);
@@ -1587,6 +1634,132 @@ export class FeishuChannelAdapter implements ChannelAdapter {
           }
         : {}),
     };
+  }
+
+  onApprovalResumeClaimed(
+    handler: (claim: ApprovalResumeClaimEvent) => Promise<void>,
+  ): void {
+    this.cardActionController.setOnResumeClaimed(handler);
+  }
+
+  private parseApprovalMintMeta(mintData?: Record<string, unknown>): {
+    targetChannelId: string | null;
+    clientMsgUuid?: string;
+  } {
+    const rawP2pChatId =
+      typeof mintData?.p2p_chat_id === "string"
+        ? mintData.p2p_chat_id.trim()
+        : "";
+    const rawClientMsgUuid =
+      typeof mintData?.client_msg_uuid === "string"
+        ? mintData.client_msg_uuid.trim()
+        : "";
+    return {
+      targetChannelId: rawP2pChatId.startsWith("oc_") ? rawP2pChatId : null,
+      ...(rawClientMsgUuid ? { clientMsgUuid: rawClientMsgUuid } : {}),
+    };
+  }
+
+  buildApprovalReconcileMeta(params: {
+    cardChatType: "dm" | "group";
+    cardDeliveryAddress: string;
+    mintData?: Record<string, unknown>;
+  }): Record<string, unknown> {
+    const { targetChannelId, clientMsgUuid } = this.parseApprovalMintMeta(
+      params.mintData,
+    );
+    return {
+      card_chat_type: params.cardChatType,
+      card_delivery_address: params.cardDeliveryAddress,
+      ...(targetChannelId ? { target_channel_id: targetChannelId } : {}),
+      ...(clientMsgUuid ? { client_msg_uuid: clientMsgUuid } : {}),
+    };
+  }
+
+  async sendApprovalCard(
+    options: SendApprovalCardOptions,
+  ): Promise<SendApprovalCardResult> {
+    const client = this.getClient();
+    const target = resolveDaltonOutboundTarget({
+      targetAddress: options.targetAddress,
+      recipientPlatformUserId: options.recipientPlatformUserId,
+    });
+    if (!target) {
+      throw new ChannelDeliveryError(
+        `Unable to resolve Feishu target for address "${options.targetAddress}"`,
+        {
+          outcome: "failed",
+          code: "target_not_found",
+        },
+      );
+    }
+
+    // Reuse the single parse prepared in `buildApprovalReconcileMeta` when passed by orchestrator.
+    let p2pChatId: string | null;
+    let clientMsgUuid: string | undefined;
+    if (options.reconcileMeta) {
+      p2pChatId =
+        typeof options.reconcileMeta.target_channel_id === "string"
+          ? options.reconcileMeta.target_channel_id
+          : null;
+      clientMsgUuid =
+        typeof options.reconcileMeta.client_msg_uuid === "string"
+          ? options.reconcileMeta.client_msg_uuid
+          : undefined;
+    } else {
+      const parsedMeta = this.parseApprovalMintMeta(options.mintData);
+      p2pChatId = parsedMeta.targetChannelId;
+      clientMsgUuid = parsedMeta.clientMsgUuid;
+    }
+
+    const card = buildFeishuApprovalCard({
+      actionLabel: options.actionLabel,
+      summary: options.summary,
+      token: options.token,
+      riskTier: options.riskTier,
+      webUrl: options.webUrl,
+      locale: options.locale,
+    });
+
+    const res = await sendCardFeishu(client, {
+      to: target,
+      card,
+      replyToMessageId: options.replyToMessageId,
+      replyInThread: options.replyInThread,
+      uuid: clientMsgUuid,
+      threadId: options.threadId,
+      logger: this.logger,
+    });
+
+    if (res.messageId) {
+      this.cardActionController.rememberCard(res.messageId, {
+        actionLabel: options.actionLabel,
+        summary: options.summary,
+        webUrl: options.webUrl ?? null,
+        locale: options.locale,
+        threadId: options.threadId ?? null,
+        runId: options.runId ?? null,
+        interruptId: options.interruptId ?? null,
+      });
+    }
+
+    // Bind only a real Feishu conversation chat_id (`oc_...`), NEVER a user open_id (`ou_...`).
+    const receiptChatId = res.chatId?.trim() ?? "";
+    const resolvedChannelId = receiptChatId.startsWith("oc_")
+      ? receiptChatId
+      : p2pChatId;
+
+    return {
+      messageId: res.messageId,
+      channelId: resolvedChannelId,
+      resolvedAddress: options.targetAddress,
+    };
+  }
+
+  async patchApprovalCardTerminal(
+    options: PatchApprovalCardTerminalOptions,
+  ): Promise<PatchApprovalCardTerminalResult> {
+    return await this.cardActionController.patchTerminalCard(options);
   }
 
   async downloadAttachment(

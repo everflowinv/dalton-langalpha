@@ -561,7 +561,7 @@ type FeishuResolvedSendRoute =
 export function toFeishuMessageSendResult(
   response:
     | {
-        data?: { message_id?: string; thread_id?: string };
+        data?: { message_id?: string; thread_id?: string; chat_id?: string };
         repliedInThread?: boolean;
         usedDirectFallback?: boolean;
       }
@@ -579,9 +579,10 @@ export function toFeishuMessageSendResult(
     );
   }
   const threadId = response?.data?.thread_id?.trim() || undefined;
+  const resolvedChatId = response?.data?.chat_id?.trim() || chatId;
   return {
     messageId,
-    chatId,
+    chatId: resolvedChatId,
     ...(threadId ? { threadId } : {}),
     ...(typeof response?.repliedInThread === "boolean"
       ? { repliedInThread: response.repliedInThread }
@@ -637,18 +638,20 @@ export async function sendReplyOrFallbackDirect(
     msgType: string;
     target: string;
     receiveIdType: "chat_id" | "open_id" | "user_id";
+    uuid?: string;
     onAttemptRoute?: (route: FeishuResolvedSendRoute) => void;
   },
 ): Promise<{
-  data?: { message_id?: string; thread_id?: string };
+  data?: { message_id?: string; thread_id?: string; chat_id?: string };
   code?: number;
   msg?: string;
   repliedInThread?: boolean;
   usedDirectFallback?: boolean;
 }> {
   const allowDirectFallback = params.allowDirectFallback !== false;
+  const cleanUuid = params.uuid?.trim() || undefined;
   const sendDirect = async (): Promise<{
-    data?: { message_id?: string; thread_id?: string };
+    data?: { message_id?: string; thread_id?: string; chat_id?: string };
     code?: number;
     msg?: string;
     repliedInThread: boolean;
@@ -662,8 +665,13 @@ export async function sendReplyOrFallbackDirect(
           receive_id: params.target,
           content: params.content,
           msg_type: params.msgType,
+          ...(cleanUuid ? { uuid: cleanUuid } : {}),
         },
-      })) as { data?: { message_id?: string; thread_id?: string }; code?: number; msg?: string };
+      })) as {
+        data?: { message_id?: string; thread_id?: string; chat_id?: string };
+        code?: number;
+        msg?: string;
+      };
       if (response.code !== undefined && response.code !== 0) {
         throw classifyFeishuDeliveryError(
           { response: { status: 200, data: response } },
@@ -707,7 +715,7 @@ export async function sendReplyOrFallbackDirect(
   let lastWithdrawnError: unknown = null;
   for (const candidateId of replyCandidates) {
     let replyResponse: {
-      data?: { message_id?: string; thread_id?: string };
+      data?: { message_id?: string; thread_id?: string; chat_id?: string };
       code?: number;
       msg?: string;
     };
@@ -723,9 +731,10 @@ export async function sendReplyOrFallbackDirect(
           content: params.content,
           msg_type: params.msgType,
           ...(params.replyInThread ? { reply_in_thread: true } : {}),
+          ...(cleanUuid ? { uuid: cleanUuid } : {}),
         },
       })) as {
-        data?: { message_id?: string; thread_id?: string };
+        data?: { message_id?: string; thread_id?: string; chat_id?: string };
         code?: number;
         msg?: string;
       };
@@ -842,6 +851,7 @@ export async function sendCardFeishu(
     fallbackReplyToMessageIds?: string[];
     replyInThread?: boolean;
     allowDirectFallback?: boolean;
+    uuid?: string;
     webBaseUrl?: string | null;
     threadId?: string | null;
     workspaceId?: string | null;
@@ -879,6 +889,7 @@ export async function sendCardFeishu(
       msgType: "interactive",
       target,
       receiveIdType,
+      uuid: params.uuid,
       onAttemptRoute: (route) => {
         failedRoute = route;
       },
@@ -960,6 +971,101 @@ export async function sendStructuredCardFeishu(
     workspaceId: params.workspaceId,
     logger: params.logger,
   });
+}
+
+const UNEDITABLE_CARD_PATCH_ERROR_CODES = new Set<number>([
+  230072,
+  230073,
+  230099,
+  FEISHU_CARD_PARSE_ERROR_CODE,
+]);
+
+export interface FeishuCardPatchResult {
+  patchStatus: "patched" | "deleted" | "uneditable_expired" | "retry";
+  error?: string;
+  platformErrorCode?: number;
+}
+
+/**
+ * Patches an existing Feishu interactive card message via REST
+ * `PATCH /open-apis/im/v1/messages/:message_id` (`client.im.message.patch`).
+ * Used exclusively to write terminal card states after the unified patch gate passes.
+ */
+export async function patchCardFeishu(
+  client: Lark.Client,
+  params: {
+    messageId: string;
+    card: FeishuSchema2Card | Record<string, unknown>;
+    logger?: SubsystemLogger;
+  },
+): Promise<FeishuCardPatchResult> {
+  const messageId = params.messageId.trim();
+  if (!messageId) {
+    return {
+      patchStatus: "deleted",
+      error: "Missing Feishu card message_id",
+    };
+  }
+  const log = params.logger ?? feishuSendLogger;
+  const { card: normalizedCard } = normalizeFeishuCard(
+    params.card as Record<string, unknown>,
+  );
+  assertFeishuCardWithinEnvelope(normalizedCard, "Feishu terminal card patch");
+
+  try {
+    const response = (await client.im.message.patch({
+      path: { message_id: messageId },
+      data: { content: JSON.stringify(normalizedCard) },
+    })) as { code?: number; msg?: string } | undefined;
+
+    const code = typeof response?.code === "number" ? response.code : 0;
+    if (code === 0) {
+      return { patchStatus: "patched" };
+    }
+    const msg = response?.msg || `Feishu im.message.patch failed (code ${code})`;
+    if (WITHDRAWN_REPLY_ERROR_CODES.has(code)) {
+      return { patchStatus: "deleted", platformErrorCode: code, error: msg };
+    }
+    if (UNEDITABLE_CARD_PATCH_ERROR_CODES.has(code)) {
+      return {
+        patchStatus: "uneditable_expired",
+        platformErrorCode: code,
+        error: msg,
+      };
+    }
+    return { patchStatus: "retry", platformErrorCode: code, error: msg };
+  } catch (err) {
+    const meta = extractFeishuApiErrorMeta(err);
+    const numCode =
+      typeof meta.feishuCode === "number" ? meta.feishuCode : undefined;
+    log.warn("Feishu im.message.patch error", {
+      messageId,
+      feishuCode: meta.feishuCode,
+      error: meta.message,
+    });
+    if (numCode !== undefined && WITHDRAWN_REPLY_ERROR_CODES.has(numCode)) {
+      return {
+        patchStatus: "deleted",
+        platformErrorCode: numCode,
+        error: meta.message,
+      };
+    }
+    if (
+      numCode !== undefined &&
+      UNEDITABLE_CARD_PATCH_ERROR_CODES.has(numCode)
+    ) {
+      return {
+        patchStatus: "uneditable_expired",
+        platformErrorCode: numCode,
+        error: meta.message,
+      };
+    }
+    return {
+      patchStatus: "retry",
+      ...(numCode !== undefined ? { platformErrorCode: numCode } : {}),
+      error: meta.message,
+    };
+  }
 }
 
 export interface FeishuFetchedMessage {

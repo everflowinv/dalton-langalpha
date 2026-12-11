@@ -62,6 +62,8 @@ ADMISSION_CONFLICT_CODES = {
     "another_member",
     # DALTON-HOOK(personal-integrations): thread has an active personal integration data purge.
     "personal_data_purge_in_progress",
+    # DALTON-HOOK(channel-button-resume): channel interrupt resume claim lost or superseded before START.
+    "interrupt_claim_lost",
 }
 
 
