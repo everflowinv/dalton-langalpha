@@ -3,6 +3,7 @@ import { subscribeDrafts, waitingDraft } from './store';
 
 export {
   composerDraftsClearer,
+  contentOf as draftContentKey, // DALTON-HOOK(composer-drafts)
   draftKeys,
   flushDrafts,
   forgetThreadDraft,

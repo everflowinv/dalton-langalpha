@@ -41,9 +41,10 @@ vi.mock('@/hooks/useUser', () => ({
 import { sendChatMessageStream, cancelWorkflow } from '../../utils/api';
 import { ensureThreadId } from '../../session/threadCreation';
 import { useChatMessages } from '../useChatMessages';
-import { useComposerDraft, load, loadInFlightCopies } from '@/lib/dalton/chatDrafts';
+import { loadInFlightCopies } from '@/lib/dalton/chatDrafts'; // DALTON-HOOK(composer-drafts)
 import { draftKeys, flushDrafts, readDraft } from '@/lib/composerDrafts'; // DALTON-HOOK(composer-drafts)
 import { parkCrossPageSend, takeCrossPageSendRunner } from '@/lib/dalton/crossPageSend'; // DALTON-HOOK(composer-drafts)
+import { readComposerDraftText as load, resetComposerDraftStorage, useWiredComposerDraft } from '@/lib/dalton/__tests__/composerDraftHarness'; // DALTON-HOOK(composer-drafts)
 
 const mockSendStream = sendChatMessageStream as Mock;
 const mockEnsureThreadId = ensureThreadId as Mock;
@@ -221,7 +222,7 @@ describe('useChatMessages – send acceptance (DALTON composer drafts)', () => {
     /** The chat hook bound to a real composer draft, the way ChatInput wires them. */
     function useDraftChatHarness(threadId?: string) {
       const chat = useChatMessages('ws-test', threadId);
-      const composer = useComposerDraft({ draftKey: DRAFT_KEY });
+      const composer = useWiredComposerDraft(DRAFT_KEY); // DALTON-HOOK(composer-drafts)
       return { chat, composer };
     }
 
@@ -252,7 +253,7 @@ describe('useChatMessages – send acceptance (DALTON composer drafts)', () => {
     }
 
     beforeEach(() => {
-      localStorage.clear();
+      resetComposerDraftStorage(); // DALTON-HOOK(composer-drafts)
     });
 
     it('does not accept the parked send — its promise stays open and the draft stays live', () => {
@@ -421,7 +422,7 @@ describe('useChatMessages – send acceptance (DALTON composer drafts)', () => {
     /** The chat hook bound to a real composer draft, the way ChatInput wires them. */
     function useDraftChatHarness() {
       const chat = useChatMessages('ws-test');
-      const composer = useComposerDraft({ draftKey: DRAFT_KEY });
+      const composer = useWiredComposerDraft(DRAFT_KEY); // DALTON-HOOK(composer-drafts)
       return { chat, composer };
     }
 
@@ -447,11 +448,11 @@ describe('useChatMessages – send acceptance (DALTON composer drafts)', () => {
     }
 
     beforeEach(() => {
-      localStorage.clear();
+      resetComposerDraftStorage(); // DALTON-HOOK(composer-drafts)
     });
 
     afterEach(() => {
-      localStorage.clear();
+      resetComposerDraftStorage(); // DALTON-HOOK(composer-drafts)
     });
 
     it('keeps the draft inFlight while the auto-resend waits, and settles only when the resend is taken', async () => {
@@ -1551,7 +1552,7 @@ describe('useChatMessages – send acceptance (DALTON composer drafts)', () => {
         expect(storedCopies()).toHaveLength(0);
         expect(result.current.chat.returnedSteering).toBeNull();
         unmount();
-        localStorage.clear();
+        resetComposerDraftStorage(); // DALTON-HOOK(composer-drafts)
         mockSendStream.mockReset();
         mockSendStream.mockImplementation(async () => ({ disconnected: false }));
         vi.clearAllMocks();
@@ -2064,7 +2065,7 @@ describe('useChatMessages – send acceptance (DALTON composer drafts)', () => {
 
     const draftKey = draftKeys.dashboard;
     const source = renderHookWithProviders(() =>
-      useComposerDraft({ draftKey, liveDraftStore: 'composerDrafts' }),
+      useWiredComposerDraft(draftKey), // DALTON-HOOK(composer-drafts)
     );
 
     let token = '';

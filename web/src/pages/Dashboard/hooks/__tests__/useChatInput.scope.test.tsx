@@ -73,7 +73,7 @@ describe('useChatInput', () => {
     const { result, unmount } = renderHookWithProviders(
       () => ({
         input: useChatInput(),
-        draft: useComposerDraft({ draftKey, liveDraftStore: 'composerDrafts' }),
+        draft: useComposerDraft({ draftKey }),
       }),
       { queryClient },
     );

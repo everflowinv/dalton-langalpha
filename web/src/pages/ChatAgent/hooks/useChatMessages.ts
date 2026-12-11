@@ -1034,15 +1034,12 @@ export function useChatMessages(
       requestKeys.settle(requestKey, 'dropped');
     }
     // DALTON-HOOK(composer-drafts): the parked sends die here — settle their
-    // queueing calls' deferred booleans as failed so each composer seats its
-    // copy back whole (the plain-text giveBack below does not carry chips or
-    // the attachment notice; chatDrafts ignores a settle if a newer send on
-    // the key already owns the draft).
+    // queueing calls' deferred booleans as failed so each send seats its own
+    // in-flight copy back whole (text, quote chips, and attachment notice; the
+    // plain-text giveBack below carries only text).
     queued?.settleQueued(false);
-    // DALTON-HOOK(composer-drafts): settle newest first, so an older send the
-    // newer one superseded seats its words back AHEAD of the newer's already
-    // restored text (withGivenBack puts the returning words before what is
-    // typed), matching the order they were sent in.
+    // DALTON-HOOK(composer-drafts): settle newest first so each older send
+    // prepends its copy ahead of the newer restored text, preserving send order.
     for (const entry of [...unsent].reverse()) entry.settleQueued?.(false);
     // The optimistic shimmer bubble of the one parked during compaction.
     if (queued) setMessages((prev) => prev.filter((m) => m.id !== queued.messageId));
@@ -2091,9 +2088,8 @@ export function useChatMessages(
     sessionEpochRef.current += 1;
     historyWindow.reset();
     // DALTON-HOOK(composer-drafts): a send still parked for compaction dies
-    // with the component — settle it as failed so the composer's stored draft
-    // is not left behind an unsettled promise (chatDrafts ignores the settle
-    // when a newer send on the key already owns the draft).
+    // with the component — settle it as failed so its in-flight copy is not
+    // left behind an unsettled promise.
     queuedSendRef.current?.settleQueued(false);
     queuedSendRef.current = null;
   }, [historyWindow]);
@@ -2658,10 +2654,9 @@ export function useChatMessages(
       // DALTON-HOOK(composer-drafts): a steer ending after the user's stop —
       // `stopping`, a network error, 429/500, `compacting`, `running`, or a
       // drop — was not taken (nothing accepted it). The composer's not-taken
-      // settle seats the copy back whole (text, chips, the attachment
-      // notice); the plain-text give-back stays out of it, or the words would
-      // land twice. Sends without a draft lifecycle keep the upstream text
-      // give-back.
+      // settle restores its in-flight copy (text, quote chips, and attachment
+      // notice); the plain-text give-back stays out so the words never land
+      // twice. Sends without a draft lifecycle keep the upstream text give-back.
       if (wasStoppedRef.current) {
         requestKeys.spend(requestKey);
         setMessages((prev) => prev.filter((m) => m.id !== userMessage.id));
@@ -3013,11 +3008,8 @@ export function useChatMessages(
       // message is held, so replace any earlier optimistic bubble.
       const prevQueuedId = queuedSendRef.current?.messageId;
       // DALTON-HOOK(composer-drafts): the earlier park is dropped by this
-      // replacement — settle it as failed so its draft returns to the composer
-      // (a widget send takes the queue without touching the composer, so the
-      // displaced text belongs back in the input). A second composer send
-      // already owns the draft key, and chatDrafts' supersession guard
-      // ignores the settle there.
+      // replacement — settle it as failed so its own in-flight copy returns to
+      // the composer beside whatever was typed since.
       queuedSendRef.current?.settleQueued(false);
       // A placeholder: the send it becomes adds a bubble of its own.
       const queuedMsg = createUserMessage(message, undefined, {
