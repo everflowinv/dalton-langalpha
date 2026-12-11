@@ -39,6 +39,7 @@ import ChatInput from '../../../components/ui/chat-input';
 import type { ChatInputHandle } from '../../../components/ui/chat-input';
 import type { ComposerSend, ContextPayload, ReadyAttachment } from '../../../components/ui/chat-input.types';
 import { attachmentSendParts } from '../utils/fileUpload';
+import { navigateWithCrossPageSend, type CrossPageSendOptions } from '@/lib/dalton/crossPageSend'; // DALTON-HOOK(composer-drafts)
 import FilePanel, { SYSTEM_DIR_PREFIXES } from './FilePanel';
 import { clampPanelWidth as clampPanelWidthUtil } from '@/lib/panelUtils';
 import SandboxSettingsPanel from './SandboxSettingsPanel';
@@ -597,8 +598,8 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
     attachments: ReadyAttachment[] = [],
     slashCommands: Array<{ type: string; skillName?: string; name?: string }> = [],
     {
-      model, reasoningEffort, fastMode, subagentsAllowed, reasoningEffortOverride, fastModeOverride,
-    }: {
+      model, reasoningEffort, fastMode, subagentsAllowed, reasoningEffortOverride, fastModeOverride, ...crossPageSend // DALTON-HOOK(composer-drafts)
+    }: CrossPageSendOptions & { // DALTON-HOOK(composer-drafts)
       model?: string | null;
       reasoningEffort?: string | null;
       fastMode?: boolean | null;
@@ -606,7 +607,7 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
       reasoningEffortOverride?: string;
       fastModeOverride?: boolean;
     } = {},
-    // DALTON-HOOK(composer-drafts): return explicit boolean send outcome so ChatInput only clears draft on success
+    // DALTON-HOOK(composer-drafts): return explicit boolean send outcome so ChatInput restores draft on failure (handed-off copy stays parked until ChatView settles)
   ): Promise<boolean> => {
     if ((!message.trim() && (!attachments || attachments.length === 0)) || isSendingMessage || !workspaceId) {
       return false;
@@ -628,8 +629,8 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
 
       const additionalContext = contexts.length > 0 ? contexts : null;
 
-      navigate(`/chat/t/__default__`, {
-        state: {
+      // DALTON-HOOK(composer-drafts): park draft copy across navigation until ChatView settles
+      navigateWithCrossPageSend(crossPageSend, navigate, `/chat/t/__default__`, {
           workspaceId,
           initialMessage: message.trim(),
           ...(subagentsAllowed !== undefined ? { subagentsAllowed } : {}),
@@ -641,9 +642,8 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
           ...(reasoningEffortOverride !== undefined ? { reasoningEffortOverride } : {}),
           ...(fastModeOverride !== undefined ? { fastModeOverride } : {}),
           ...privacySendOptions,
-        },
       });
-      // DALTON-HOOK(composer-drafts): signal successful navigation handoff to clear gallery draft
+      // DALTON-HOOK(composer-drafts): signal successful navigation handoff (copy stays parked until ChatView settles)
       return true;
     } catch (error) {
       console.error('Error navigating to thread:', error);

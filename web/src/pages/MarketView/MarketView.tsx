@@ -60,6 +60,7 @@ import type { ChatCommentSends } from '../ChatAgent/components/artifactComments/
 import type { ArtifactCommentRef } from '../ChatAgent/components/artifactComments/artifactCommentReply';
 import { layerAskContext } from './utils/layerAsk';
 import { draftKeys } from '@/lib/composerDrafts';
+import { navigateWithCrossPageSend, type CrossPageSendOptions } from '@/lib/dalton/crossPageSend'; // DALTON-HOOK(composer-drafts)
 import { SidebarReveal } from '@/components/Sidebar/SidebarReveal';
 import { usePageTabTitle } from '@/components/PageTabs/usePageTabTitle';
 
@@ -591,7 +592,7 @@ function MarketViewInner() {
     setChartImageDesc(parts.join('\n'));
   }, [chartImage, selectedStock, selectedInterval, stockInfo, selectedStockDisplay, overviewData, displayPrice, quote.currency, quote.places, t, toast]);
 
-  const handleSendMessage = useCallback(async (message: string, attachments: ReadyAttachment[] = [], _slashCommands: string[] = [], { model, reasoningEffort, fastMode }: { model?: string | null; reasoningEffort?: string | null; fastMode?: boolean | null } = {}) => {
+  const handleSendMessage = useCallback(async (message: string, attachments: ReadyAttachment[] = [], _slashCommands: string[] = [], { model, reasoningEffort, fastMode, ...crossPageSend }: CrossPageSendOptions & { model?: string | null; reasoningEffort?: string | null; fastMode?: boolean | null } = {}) => { // DALTON-HOOK(composer-drafts)
     const send = buildMarketSendContexts(selectedStock || '', selectedInterval, collectViews());
     const contexts: unknown[] = [send.skill];
     if (chartImage) {
@@ -631,8 +632,8 @@ function MarketViewInner() {
         return false;
       }
 
-      navigate(`/chat/t/__default__`, {
-        state: {
+      // DALTON-HOOK(composer-drafts): park draft copy across navigation until ChatView settles
+      navigateWithCrossPageSend(crossPageSend, navigate, `/chat/t/__default__`, {
           workspaceId,
           initialMessage: message,
           ...(subagents.toSend !== undefined ? { subagentsAllowed: subagents.toSend } : {}),
@@ -646,7 +647,6 @@ function MarketViewInner() {
           ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(typeof fastMode === 'boolean' ? { fastMode } : {}),
           ...tuning.toSend,
-        },
       });
     } catch (error) {
       console.error('Error opening the chat:', error);
@@ -660,7 +660,7 @@ function MarketViewInner() {
     }
     setChartImage(null);
     setChartImageDesc(null);
-    // DALTON-HOOK(composer-drafts): signal successful handoff so ChatInput clears the draft
+    // DALTON-HOOK(composer-drafts): signal successful navigation handoff (copy stays parked until ChatView settles)
     return true;
   }, [navigate, toast, t, queryClient, chartImage, chartImageDesc, scope, selectedWorkspaceId, selectedStock, selectedInterval, subagents.toSend, tuning.toSend, collectViews]);
 

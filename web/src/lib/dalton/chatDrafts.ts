@@ -89,13 +89,36 @@ export interface SaveDraftOptions {
   parts?: DraftParts;
 }
 
+interface DraftStorageSync {
+  restored: boolean;
+  hadAttachments?: boolean;
+  storeUser?: string | null;
+}
+
 interface DraftController {
   getDraftKey: () => string | undefined;
   getUserId: () => string;
   cancelAndClearInput: () => void;
+  syncFromStorage: (change: DraftStorageSync) => void;
 }
 
 const activeControllers = new Set<DraftController>();
+
+function notifyDraftControllers(
+  draftKey: string | undefined,
+  userIds: readonly (string | undefined)[],
+  change: DraftStorageSync,
+  exclude: DraftController | null,
+): void {
+  if (!draftKey) return;
+  const targets = new Set(userIds.map((u) => normalizeUserId(u)));
+  for (const controller of activeControllers) {
+    if (controller === exclude) continue;
+    if (controller.getDraftKey() === draftKey && targets.has(controller.getUserId())) {
+      controller.syncFromStorage(change);
+    }
+  }
+}
 
 function normalizeUserId(userId?: string | null): string {
   const trimmed = typeof userId === 'string' ? userId.trim() : '';
@@ -1002,6 +1025,7 @@ export function useComposerDraft({
     }
   });
 
+  const controllerRef = useRef<DraftController | null>(null);
   useLayoutEffect(() => {
     const controller: DraftController = {
       getDraftKey: () => activeDraftKeyRef.current,
@@ -1035,12 +1059,50 @@ export function useComposerDraft({
           setMessageState('');
         });
       },
+      syncFromStorage: (change) => {
+        const key = activeDraftKeyRef.current;
+        const uid = activeUserIdRef.current;
+        if (!key) return;
+        if (shared && change.storeUser !== undefined && storageUser() !== change.storeUser) return;
+        const activeCopyId =
+          inFlightSendRef.current &&
+          !inFlightSendRef.current.settled &&
+          inFlightSendRef.current.draftKey === key
+            ? inFlightSendRef.current.copyId
+            : undefined;
+        setInFlightCopiesState(
+          prefillMessageRef.current || hadPrefillRef.current
+            ? []
+            : loadInFlightCopies(key, uid).filter(
+                (c) => c.id !== activeCopyId && !awaitingHostRef.current.has(c.id),
+              ),
+        );
+        if (!change.restored) return;
+        runExternal((currentKey) => {
+          if (currentKey !== key || (shared && unmountedRef.current)) return;
+          if (shared && change.storeUser !== undefined && storageUser() !== change.storeUser) return;
+          const saved = live.load(key, ownerOf(uid));
+          if (!saved || !saved.text.trim()) return;
+          const current = latestMessageRef.current;
+          const next = !current.trim() || saved.text === current || saved.text.startsWith(`${current}\n\n`) || saved.text.endsWith(`\n\n${current}`)
+            ? saved.text
+            : current.startsWith(`${saved.text}\n\n`) || current.endsWith(`\n\n${saved.text}`)
+              ? current
+              : `${saved.text}\n\n${current}`;
+          latestMessageRef.current = next;
+          dirtyRef.current = false;
+          applyRestored({ quotes: saved.quotes, hadAttachments: Boolean(saved.hadAttachments || change.hadAttachments) });
+          setMessageState(next);
+        });
+      },
     };
+    controllerRef.current = controller;
     activeControllers.add(controller);
     return () => {
+      if (controllerRef.current === controller) controllerRef.current = null;
       activeControllers.delete(controller);
     };
-  }, [applyRestored, runExternal, live]);
+  }, [applyRestored, runExternal, live, ownerOf, shared]);
 
   const scheduleSave = useCallback((nextText: string) => {
     if (timerRef.current !== null) {
@@ -1273,6 +1335,12 @@ export function useComposerDraft({
           removeInFlightCopy(inFlight.draftKey, inFlight.copyId, inFlight.userId);
           const owner = ownerOf(inFlight.userId);
           if (owner !== inFlight.userId) removeInFlightCopy(inFlight.draftKey, inFlight.copyId, owner);
+          notifyDraftControllers(
+            inFlight.draftKey,
+            [inFlight.userId, owner],
+            { restored: false, storeUser: inFlight.storeUser },
+            controllerRef.current,
+          );
         }
         setInFlightCopiesState((prev) => prev.filter((c) => c.id !== inFlight.copyId));
       };
@@ -1428,6 +1496,12 @@ export function useComposerDraft({
           if (owner !== sendUserId) removeInFlightCopy(sendDraftKey, inFlight.copyId, owner);
         }
         dropOffer();
+        notifyDraftControllers(
+          sendDraftKey,
+          [sendUserId, owner],
+          { restored: stored, hadAttachments: Boolean(inFlight.parts.hadAttachments), storeUser: inFlight.storeUser },
+          controllerRef.current,
+        );
       });
     };
 

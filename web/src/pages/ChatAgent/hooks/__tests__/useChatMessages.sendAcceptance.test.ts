@@ -42,6 +42,8 @@ import { sendChatMessageStream, cancelWorkflow } from '../../utils/api';
 import { ensureThreadId } from '../../session/threadCreation';
 import { useChatMessages } from '../useChatMessages';
 import { useComposerDraft, load, loadInFlightCopies } from '@/lib/dalton/chatDrafts';
+import { draftKeys, flushDrafts, readDraft } from '@/lib/composerDrafts'; // DALTON-HOOK(composer-drafts)
+import { parkCrossPageSend, takeCrossPageSendRunner } from '@/lib/dalton/crossPageSend'; // DALTON-HOOK(composer-drafts)
 
 const mockSendStream = sendChatMessageStream as Mock;
 const mockEnsureThreadId = ensureThreadId as Mock;
@@ -2034,5 +2036,80 @@ describe('useChatMessages – send acceptance (DALTON composer drafts)', () => {
       expect(result.current.chat.returnedSteering).toContain('rs two');
       unmount();
     });
+  });
+
+  // DALTON-HOOK(composer-drafts): pre-START policy_denied SSE error (no run_id, no recovery)
+  // must settle as refused (false -> onNotTaken), never as accepted via crossPageSend fallback.
+  it('restores the cross-page draft instead of accepting when the stream closes after an unstarted policy_denied frame', async () => {
+    flushDrafts();
+    localStorage.clear();
+    window.dispatchEvent(new StorageEvent('storage', { key: null }));
+
+    mockSendStream.mockImplementation(
+      async (_msg: string, _ws: string, _tid: string | null, opts: StreamOptions) => {
+        // Exact wire shape emitted by src/server/handlers/chat/error_handling.py for pre-START PolicyDenied.
+        opts.onEvent?.({
+          event: 'error',
+          thread_id: 'thread-policy',
+          error: 'Policy denied this run on the selected machine.',
+          type: 'workflow_error',
+          error_type: 'policy_denied',
+          error_class: 'PolicyDenied',
+          rule: 'computers.allowed',
+          set_by: 'organization',
+        });
+        return { disconnected: false };
+      },
+    );
+
+    const draftKey = draftKeys.dashboard;
+    const source = renderHookWithProviders(() =>
+      useComposerDraft({ draftKey, liveDraftStore: 'composerDrafts' }),
+    );
+
+    let token = '';
+    let acceptedCalls = 0;
+    let notTakenCalls = 0;
+    act(() => {
+      source.result.current.setMessage('prompt blocked by policy');
+    });
+    act(() => {
+      source.result.current.submitWithDraft((onAccepted, onHandedOff, onNotTaken) => {
+        onHandedOff();
+        token = parkCrossPageSend({
+          onAccepted: () => {
+            acceptedCalls += 1;
+            onAccepted();
+          },
+          onNotTaken: () => {
+            notTakenCalls += 1;
+            onNotTaken();
+          },
+        });
+        return true;
+      });
+    });
+    source.unmount();
+    expect(loadInFlightCopies(draftKey, 'anon').map((c) => c.text)).toEqual(['prompt blocked by policy']);
+
+    const target = renderHookWithProviders(() => useChatMessages('ws-test', '__default__'));
+    const runSend = takeCrossPageSendRunner(token);
+
+    let outcome: boolean | undefined;
+    await act(async () => {
+      outcome = await runSend((crossPageSend) =>
+        target.result.current.handleSendMessage('prompt blocked by policy', null, null, crossPageSend),
+      );
+    });
+
+    expect(outcome).toBe(false);
+    expect(acceptedCalls).toBe(0);
+    expect(notTakenCalls).toBe(1);
+    expect(readDraft(draftKey)?.text).toBe('prompt blocked by policy');
+
+    target.unmount();
+    flushDrafts();
+    localStorage.clear();
+    window.dispatchEvent(new StorageEvent('storage', { key: null }));
   });
 });

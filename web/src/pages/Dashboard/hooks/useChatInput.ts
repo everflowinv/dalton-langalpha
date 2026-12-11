@@ -11,6 +11,7 @@ import { useWorkspaces } from '../../../hooks/useWorkspaces';
 import { resolveChatWorkspace } from '@/hooks/useHomeWorkspace';
 import { ContextBus } from '@/lib/contextBus';
 import type { WidgetContextSnapshot } from '@/lib/chatContext/contextSnapshot';
+import { navigateWithCrossPageSend, type CrossPageSendOptions } from '@/lib/dalton/crossPageSend'; // DALTON-HOOK(composer-drafts)
 
 interface SlashCommand {
   type: string;
@@ -20,7 +21,7 @@ interface SlashCommand {
   aliases?: string[];
 }
 
-interface SendOptions {
+interface SendOptions extends CrossPageSendOptions { // DALTON-HOOK(composer-drafts)
   model?: string | null;
   reasoningEffort?: string | null;
   fastMode?: boolean | null;
@@ -94,7 +95,7 @@ export function useChatInput({ composing = false }: { composing?: boolean } = {}
     // they apply only inside an active chat session, not on the dashboard
     // handoff.
     _slashCommands: SlashCommand[] = [],
-    { model, reasoningEffort, fastMode, widgetSnapshots, subagentsAllowed, reasoningEffortOverride, fastModeOverride }: SendOptions = {},
+    { model, reasoningEffort, fastMode, widgetSnapshots, subagentsAllowed, reasoningEffortOverride, fastModeOverride, ...crossPageSend }: SendOptions = {}, // DALTON-HOOK(composer-drafts)
     // DALTON-HOOK(composer-drafts): return explicit boolean send outcome so ChatInput preserves draft on failure
   ): Promise<boolean> => {
     const hasContent = message.trim() || (attachments && attachments.length > 0) || (widgetSnapshots && widgetSnapshots.length > 0);
@@ -140,8 +141,8 @@ export function useChatInput({ composing = false }: { composing?: boolean } = {}
         // DALTON-HOOK(composer-drafts): signal failed send so ChatInput restores the draft
         return false;
       }
-      navigate(`/chat/t/__default__`, {
-        state: {
+      // DALTON-HOOK(composer-drafts): park draft copy across navigation until ChatView settles
+      navigateWithCrossPageSend(crossPageSend, navigate, `/chat/t/__default__`, {
           workspaceId,
           initialMessage: message.trim(),
           ...(subagentsAllowed !== undefined ? { subagentsAllowed } : {}),
@@ -155,7 +156,6 @@ export function useChatInput({ composing = false }: { composing?: boolean } = {}
           ...(reasoningEffortOverride !== undefined ? { reasoningEffortOverride } : {}),
           ...(fastModeOverride !== undefined ? { fastModeOverride } : {}),
           ...(stateWidgetSnapshots ? { widgetSnapshots: stateWidgetSnapshots } : {}),
-        },
       });
       // Clear the dashboard deck so cards don't linger after navigate.
       // Snapshots ride `location.state` and are consumed inline by the
@@ -163,7 +163,7 @@ export function useChatInput({ composing = false }: { composing?: boolean } = {}
       if (widgetSnapshots && widgetSnapshots.length > 0) {
         ContextBus.clear();
       }
-      // DALTON-HOOK(composer-drafts): signal successful handoff so ChatInput clears the draft
+      // DALTON-HOOK(composer-drafts): signal successful navigation handoff (copy stays parked until ChatView settles)
       return true;
     } catch (error) {
       console.error('Error with workspace:', error);
