@@ -193,27 +193,6 @@ async def _unbind_channels_in_tx(
         reason="member_removed",
     )
 
-    # Delete Weixin context tokens associated with the member's identities or Weixin accounts.
-    await cur.execute(
-        """
-        DELETE FROM dalton_channel_weixin_context_tokens
-        WHERE platform_user_id IN (
-            SELECT platform_user_id
-            FROM dalton_channel_identities
-            WHERE user_id = %s AND platform = 'weixin'
-            UNION
-            SELECT ilink_user_id
-            FROM dalton_channel_weixin_accounts
-            WHERE user_id = %s AND ilink_user_id IS NOT NULL
-            UNION
-            SELECT prev_ilink_user_id
-            FROM dalton_channel_weixin_accounts
-            WHERE user_id = %s AND prev_ilink_user_id IS NOT NULL
-        )
-        """,
-        (target_uid, target_uid, target_uid),
-    )
-
     # Delete personal Feishu / Discord / legacy Weixin identities and bind codes
     # (team group bindings in dalton_channel_chat_bindings are preserved).
     await cur.execute(
