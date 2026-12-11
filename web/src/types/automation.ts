@@ -1,6 +1,7 @@
 /** Automation types: the wire shapes of `/api/v1/automations*` (src/server/models/automation.py). */
 
 import type { PackAutomationTriggers } from '@/packs/wire';
+import type { ExecutionDataGap } from '@/lib/dalton/executionDataGaps'; // DALTON-HOOK(execution-data-gaps)
 
 export interface DeliveryConfig {
   methods: string[];
@@ -144,6 +145,8 @@ export interface AutomationExecution {
   delivery_result: DeliveryAttempt[] | null;
   // DALTON-HOOK(execution-delivery-status): aggregated delivery status across notify ledger and delivery_result
   delivery_summary?: ExecutionDeliverySummary | null;
+  // DALTON-HOOK(execution-data-gaps): reported data gaps on this execution (null/absent when complete)
+  data_gaps?: ExecutionDataGap[] | null;
   created_at: string;
   /** The start of the run's final answer, as plain text, when it gave one. */
   excerpt: string | null;
@@ -318,6 +321,8 @@ export interface ScriptExecutionRead {
   notify_status: string | null;
   // DALTON-HOOK(execution-delivery-status): aggregated delivery summary for script runs
   delivery_summary?: ExecutionDeliverySummary | null;
+  // DALTON-HOOK(execution-data-gaps): reported data gaps on this script run (null/absent when complete)
+  data_gaps?: ExecutionDataGap[] | null;
   triggered_by_user_id: string | null;
   log_tail: string | null;
   trigger_source: string | null;

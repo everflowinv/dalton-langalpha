@@ -24,6 +24,7 @@ import { formatClock, formatDayHeading, formatDuration } from '../utils/time';
 import { StatusGlyph } from './StatusMark';
 import { FeedRail } from './FeedRail';
 import { RunReport } from './RunReport';
+import { ExecutionDataGapsBadge } from '@/components/dalton/ExecutionDataGaps'; // DALTON-HOOK(execution-data-gaps)
 import type { TriggerReading } from '@/packs/slots/automations';
 import './FeedView.css';
 
@@ -251,6 +252,8 @@ function RunEntry({
             {run.automation_name}
           </button>
         </div>
+        {/* DALTON-HOOK(execution-data-gaps): tag completed feed runs that reported data gaps */}
+        <ExecutionDataGapsBadge run={run} showIcon={false} className="mt-1" />
         <RunReport
           run={run}
           view={view}

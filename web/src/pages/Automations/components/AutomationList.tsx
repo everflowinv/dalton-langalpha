@@ -15,6 +15,7 @@ import { usePrefetchExecutions } from '../hooks/useExecutions';
 import type { OrderedGroup } from '../hooks/useOrderedGroups';
 import { INSTANT, SELECTION_SPRING } from '../utils/motion';
 import { StatusGlyph } from './StatusMark';
+import { ExecutionDataGapsBadge } from '@/components/dalton/ExecutionDataGaps'; // DALTON-HOOK(execution-data-gaps)
 import './AutomationList.css';
 
 /** A finished group longer than this starts folded when anything else is on
@@ -211,6 +212,8 @@ export function AutomationList({
                     <span className="min-w-0 flex-1">
                       <span className="automations-list-name">{a.name}</span>
                       <span className="automation-mono automations-list-sub">{scheduleLine(a, t, homeZone, locale)}</span>
+                      {/* DALTON-HOOK(execution-data-gaps): tag tasks whose latest completed run reported data gaps */}
+                      <ExecutionDataGapsBadge run={a.last_execution} className="mt-1" />
                     </span>
                     <span className="automation-mono automations-list-trailing">{trailing(a, group)}</span>
                   </button>

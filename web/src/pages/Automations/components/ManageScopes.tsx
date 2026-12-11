@@ -31,6 +31,7 @@ import {
 import { formatDateTimeShort } from '../utils/time';
 import { AutomationList } from './AutomationList';
 import { StatusGlyph } from './StatusMark';
+import { ExecutionDataGapsBadge } from '@/components/dalton/ExecutionDataGaps'; // DALTON-HOOK(execution-data-gaps)
 
 export const MANAGE_PAGE_SIZE = 50;
 export const ATTENTION_MAX_ITEMS = 300;
@@ -545,6 +546,8 @@ function CompanyTaskRow({
           <span className="automation-mono automations-list-sub">
             {t('automation:taskScript')} · {task.cron_expression}
           </span>
+          {/* DALTON-HOOK(execution-data-gaps): tag script tasks whose latest run reported data gaps */}
+          <ExecutionDataGapsBadge run={task.last_execution} className="mt-1" />
         </span>
         <span className="automation-mono automations-list-trailing">{trailing}</span>
       </button>
@@ -569,6 +572,8 @@ function CompanyTaskRow({
         <span className="automation-mono automations-list-sub">
           {t('automation:taskAgent')} · {scheduleLine(task, t, homeZone, locale)}
         </span>
+        {/* DALTON-HOOK(execution-data-gaps): tag company agent tasks whose latest run reported data gaps */}
+        <ExecutionDataGapsBadge run={task.last_execution} className="mt-1" />
       </span>
       {trailing && <span className="automation-mono automations-list-trailing">{trailing}</span>}
     </button>

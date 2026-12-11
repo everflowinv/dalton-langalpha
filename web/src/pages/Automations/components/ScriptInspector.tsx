@@ -18,6 +18,8 @@ import { isCompanyTask, isDeletedTask, isForbiddenError, runStatusKey, scriptCan
 import { DeletedMeta, ModificationHistory, RecordTabs, RollbackDialog } from './ModificationHistory';
 // DALTON-HOOK(dalton-notify): render per-script push notification settings in detail inspector
 import { AutomationNotifySection } from '@/components/dalton/AutomationNotifySection';
+// DALTON-HOOK(execution-data-gaps): render data-incomplete tag and inline gap list on script runs
+import { ExecutionDataGapsBadge, ExecutionDataGapsList } from '@/components/dalton/ExecutionDataGaps';
 import './AutomationInspector.css';
 
 interface ScriptInspectorProps {
@@ -229,6 +231,9 @@ export default function ScriptInspector({ script, runId, configVersion, onEdit, 
                   {deliveryReason ? ` (${deliveryReason})` : ''}
                   {run.started_at ? ` · ${formatDateTimeShort(run.started_at, locale)}` : ''}
                   {run.completed_at ? ` · ${formatDateTimeShort(run.completed_at, locale)}` : ''}
+                  {/* DALTON-HOOK(execution-data-gaps): append data-incomplete badge and inline gap list */}
+                  <ExecutionDataGapsBadge run={run} className="ml-1.5" />
+                  <ExecutionDataGapsList run={run} className="mt-1.5" />
                 </li>
               );
             })}

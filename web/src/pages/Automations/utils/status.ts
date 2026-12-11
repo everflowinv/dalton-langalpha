@@ -21,6 +21,7 @@ import type {
 } from '@/types/automation';
 import { buildRateLimitError, type PageLinkSpec } from '@/utils/rateLimitError';
 import { resolveExecutionDelivery } from '@/lib/dalton/executionDelivery'; // DALTON-HOOK(execution-delivery-status)
+import { resolveDataGapRunUi } from '@/lib/dalton/executionDataGaps'; // DALTON-HOOK(execution-data-gaps)
 import { listens } from './triggerKinds';
 
 export function isRunLive(status: ExecutionStatus): boolean {
@@ -465,7 +466,8 @@ export function describeRun(run: AutomationExecution): RunView {
   const ui =
     status === 'completed' && deliveryStatus && COMPLETED_DELIVERY_UI[deliveryStatus]
       ? COMPLETED_DELIVERY_UI[deliveryStatus]!
-      : baseUi;
+      // DALTON-HOOK(execution-data-gaps): overlay data-incomplete warning on completed runs when delivery did not override
+      : resolveDataGapRunUi(run, baseUi);
   return {
     ui,
     waiting,
