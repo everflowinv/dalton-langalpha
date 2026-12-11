@@ -1048,3 +1048,30 @@ async def test_tier_policy_earnings_calendar_defaults_yaml_api_cos_and_d068(
     cos_payload = json.loads(res_cos.update["messages"][0].content)
     assert cos_payload["ok"] is True
     assert cos_payload["policy"]["earnings_calendar"] is False
+
+    # Reset preview/commit preserves explicit delta_timezone while resetting all other fields
+    r_reset_prev = client.post(
+        "/api/v1/dalton/watchlist/tier-policies/preview",
+        json={
+            "tier": "core",
+            "action": "reset_tier_policy",
+            "delta_timezone": "America/New_York",
+            "move_threshold_pct": 12.0,
+        },
+    )
+    assert r_reset_prev.status_code == 200
+    reset_prev_body = r_reset_prev.json()
+    assert reset_prev_body["policy_diff"]["after"]["delta_timezone"] == "America/New_York"
+    assert reset_prev_body["policy_diff"]["after"]["move_threshold_pct"] == 4.0
+
+    r_reset = client.post(
+        "/api/v1/dalton/watchlist/tier-policies/core/reset",
+        json={
+            "snapshot_id": reset_prev_body["snapshot_id"],
+            "expected_policy_version": reset_prev_body["expected_policy_version"],
+            "expected_roster_hash": reset_prev_body["expected_roster_hash"],
+        },
+    )
+    assert r_reset.status_code == 200
+    assert r_reset.json()["policy"]["delta_timezone"] == "America/New_York"
+    assert r_reset.json()["policy"]["move_threshold_pct"] == 4.0

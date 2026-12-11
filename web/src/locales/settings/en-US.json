@@ -1195,6 +1195,7 @@
       }
     },
     "tierPolicies": {
+      "tierSelectorAria": "Select monitoring tier",
       "tiers": {
         "core": "Core",
         "watch": "Watch",
@@ -1217,6 +1218,12 @@
         "title": "Intraday Watch",
         "desc": "Periodic intraday checks running in each security's market timezone (New York / Shanghai).",
         "presetLabel": "Intraday watch schedule preset",
+        "presets": {
+          "every_30m": "Every 30 min (Mon–Fri 6:00–20:00)",
+          "hourly": "Hourly (Mon–Fri 6:00–20:00)",
+          "every_2h": "Every 2 hours (Mon–Fri 6:00–20:00)",
+          "premarket_daily": "Once pre-market (Mon–Fri 07:30)"
+        },
         "cronInputAria": "Intraday watch 5-field cron expression",
         "dstHint": "Standard 5-field cron; server validates ≥ 30 min interval across market timezones including DST transitions."
       },
@@ -1224,13 +1231,21 @@
         "title": "Thesis Delta",
         "desc": "Scheduled digest of thesis developments, news, and consensus revisions.",
         "presetLabel": "Thesis delta schedule preset",
+        "presets": {
+          "daily_trading": "Daily after trading (Tue–Sat 11:00)",
+          "twice_weekly": "Twice weekly (Wed & Sat 11:00)",
+          "weekly": "Weekly (Sat 11:00)"
+        },
         "cronInputAria": "Thesis delta 5-field cron expression",
-        "timezoneAria": "Thesis delta timezone",
-        "dstHint": "Standard 5-field cron; DST-aware validation enforces max 1 run/local day and ≥ 23 h interval."
+        "timezoneFollowHint": "Runs in your personal timezone ({{timezone}}). Change it under General → Timezone.",
+        "timezoneSavedHint": "Currently using saved timezone ({{timezone}}). Set a personal timezone under General → Timezone to override.",
+        "dstHint": "Standard 5-field cron; DST-aware validation in {{timezone}} enforces max 1 run/local day and ≥ 23 h interval.",
+        "dstHintFallback": "Standard 5-field cron; DST-aware validation enforces max 1 run/local day and ≥ 23 h interval."
       },
       "move": {
         "title": "Price Move Alert",
         "desc": "Trigger rapid attribution commentary when intraday move reaches the threshold (24 h cooldown).",
+        "presetAria": "Price move threshold presets",
         "thresholdAria": "Price move threshold percentage"
       },
       "earningsCalendar": {
@@ -1247,7 +1262,11 @@
         }
       },
       "confirmModal": {
-        "title": "Confirm tier monitoring policy",
+        "titleUpdate": "Confirm {{tier}} policy changes",
+        "titleReset": "Reset {{tier}} policy to default",
+        "descUpdate": "Updates the {{tier}} monitoring policy across {{companies}} company(ies) and {{workspaces}} research workspace(s).",
+        "descUpdateWithCount": "Updates {{changes}} setting(s) in the {{tier}} monitoring policy across {{companies}} company(ies) and {{workspaces}} research workspace(s).",
+        "descReset": "Resets the {{tier}} monitoring policy to default values across {{companies}} company(ies) and {{workspaces}} research workspace(s).",
         "impactSummary": "Covers {{companies}} company(ies) in this tier and updates managed automations across {{workspaces}} workspace(s).",
         "overrideUserPause": "Also resume tasks I previously paused manually",
         "confirm": "Confirm & save",

@@ -8,6 +8,7 @@ import {
   isForbiddenError,
 } from '@/api/errors';
 import { Button } from '@/components/ui/button';
+import { Select } from '@/components/ui/select';
 import { isDaltonAuth } from '@/config/daltonAuth';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCallerIdentity } from '@/hooks/useCallerIdentity';
@@ -523,7 +524,7 @@ export function DaltonMembersCard({
                   }
                   trailing={
                     <>
-                      <select
+                      <Select
                         aria-label={t('settings:dalton.members.tierSelectAria', { name: displayName })}
                         data-testid={`dalton-member-tier-${member.user_id}`}
                         value={member.tier}
@@ -531,17 +532,12 @@ export function DaltonMembersCard({
                           handleSelectChange(member, e.target.value as DaltonMemberTier)
                         }
                         disabled={!canWrite || isMutating || isUpdatingThis}
-                        className="h-9 md:h-8 max-w-full rounded-md border px-2 text-xs"
-                        style={{
-                          backgroundColor: 'var(--color-bg-card)',
-                          borderColor: 'var(--color-border-muted)',
-                          color: 'var(--color-text-primary)',
-                        }}
+                        className="max-w-full"
                       >
                         <option value="admin">{t('settings:dalton.members.tierAdmin')}</option>
                         <option value="internal">{t('settings:dalton.members.tierInternal')}</option>
                         <option value="external">{t('settings:dalton.members.tierExternal')}</option>
-                      </select>
+                      </Select>
                       <span title={removeDisabledReason ?? undefined} className="inline-flex">
                         <Button
                           type="button"
@@ -578,7 +574,7 @@ export function DaltonMembersCard({
                 aria-expanded={removedSectionOpen}
                 data-testid="dalton-removed-members-toggle"
                 onClick={() => setRemovedSectionOpen((prev) => !prev)}
-                className="flex items-center gap-1.5 text-xs font-medium py-1 hover:opacity-80"
+                className="tap-target flex items-center gap-1.5 text-xs font-medium py-1 hover:opacity-80"
                 style={{ color: 'var(--color-text-secondary)' }}
               >
                 {removedSectionOpen ? (

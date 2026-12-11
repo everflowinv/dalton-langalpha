@@ -1,9 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, ChevronDown, ChevronRight, RefreshCw, RotateCcw, Save } from 'lucide-react';
+import { ChevronDown, ChevronRight, RefreshCw, RotateCcw, Save } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { apiErrorDetailMessage, apiErrorStatus } from '@/api/errors';
 import { Button } from '@/components/ui/button';
+import { CheckboxChoice } from '@/components/ui/choice';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { SegmentedControl } from '@/components/ui/segmented-control';
+import { Select } from '@/components/ui/select';
 import { ToggleSwitch } from '@/components/ui/switch';
 import {
   DaltonInlineNotice,
@@ -11,6 +23,10 @@ import {
   DaltonSettingsCard,
   DaltonStatusBadge,
 } from '@/components/dalton/primitives';
+import { useLocale } from '@/hooks/useLocale';
+import { useUser } from '@/hooks/useUser';
+import { currentTimezoneName, isKnownTimezone } from '@/lib/deviceTimezone';
+import { formatTimezoneName } from '@/lib/format';
 import { queryKeys } from '@/lib/queryKeys';
 import {
   WATCHLIST_TIERS,
@@ -25,29 +41,54 @@ import {
   type WatchlistTierPolicy,
 } from '@/lib/dalton/watchlist';
 
-const DEFAULT_WATCH_PRESETS: readonly WatchlistCronPreset[] = [
-  { id: 'every_30m', cron: '*/30 6-20 * * 1-5', label_zh: '每 30 分钟（交易日 6:00–20:00）', label_en: 'Every 30 min (Mon–Fri 6:00–20:00)' },
-  { id: 'hourly', cron: '0 6-20 * * 1-5', label_zh: '每小时（交易日 6:00–20:00）', label_en: 'Hourly (Mon–Fri 6:00–20:00)' },
-  { id: 'every_2h', cron: '0 6-20/2 * * 1-5', label_zh: '每 2 小时（交易日 6:00–20:00）', label_en: 'Every 2 hours (Mon–Fri 6:00–20:00)' },
-  { id: 'premarket_daily', cron: '30 7 * * 1-5', label_zh: '每日盘前一次（交易日 07:30）', label_en: 'Once pre-market (Mon–Fri 07:30)' },
+interface LocalCronPreset {
+  id: string;
+  cron: string;
+  labelKey: string;
+}
+
+const DEFAULT_WATCH_PRESETS: readonly LocalCronPreset[] = [
+  { id: 'every_30m', cron: '*/30 6-20 * * 1-5', labelKey: 'settings:dalton.tierPolicies.watch.presets.every_30m' },
+  { id: 'hourly', cron: '0 6-20 * * 1-5', labelKey: 'settings:dalton.tierPolicies.watch.presets.hourly' },
+  { id: 'every_2h', cron: '0 6-20/2 * * 1-5', labelKey: 'settings:dalton.tierPolicies.watch.presets.every_2h' },
+  { id: 'premarket_daily', cron: '30 7 * * 1-5', labelKey: 'settings:dalton.tierPolicies.watch.presets.premarket_daily' },
 ];
 
-const DEFAULT_DELTA_PRESETS: readonly WatchlistCronPreset[] = [
-  { id: 'daily_trading', cron: '0 11 * * 2-6', label_zh: '每交易日一次（周二至周六 11:00）', label_en: 'Daily after trading (Tue–Sat 11:00)' },
-  { id: 'twice_weekly', cron: '0 11 * * 3,6', label_zh: '每周两次（周三、周六 11:00）', label_en: 'Twice weekly (Wed & Sat 11:00)' },
-  { id: 'weekly', cron: '0 11 * * 6', label_zh: '每周一次（周六 11:00）', label_en: 'Weekly (Sat 11:00)' },
+const DEFAULT_DELTA_PRESETS: readonly LocalCronPreset[] = [
+  { id: 'daily_trading', cron: '0 11 * * 2-6', labelKey: 'settings:dalton.tierPolicies.delta.presets.daily_trading' },
+  { id: 'twice_weekly', cron: '0 11 * * 3,6', labelKey: 'settings:dalton.tierPolicies.delta.presets.twice_weekly' },
+  { id: 'weekly', cron: '0 11 * * 6', labelKey: 'settings:dalton.tierPolicies.delta.presets.weekly' },
 ];
 
-const MOVE_THRESHOLD_PRESETS = [4, 6, 8] as const;
+const WATCH_PRESET_KEY_BY_ID: Record<string, string> = Object.fromEntries(
+  DEFAULT_WATCH_PRESETS.map((p) => [p.id, p.labelKey]),
+);
+const DELTA_PRESET_KEY_BY_ID: Record<string, string> = Object.fromEntries(
+  DEFAULT_DELTA_PRESETS.map((p) => [p.id, p.labelKey]),
+);
+
+const MOVE_THRESHOLD_PRESETS = ['4', '6', '8'] as const;
+type MoveThresholdPreset = (typeof MOVE_THRESHOLD_PRESETS)[number];
 const EARNINGS_STAGE_ORDER = ['tm3', 't0', 'tp1'] as const;
-const COMMON_TIMEZONES = [
-  'Asia/Shanghai',
-  'America/New_York',
-  'Asia/Hong_Kong',
-  'UTC',
-  'Europe/London',
-  'Asia/Tokyo',
-] as const;
+
+function normalizeTimezone(tz: string | null | undefined): string | null {
+  const trimmed = typeof tz === 'string' ? tz.trim() : '';
+  if (!trimmed) return null;
+  return isKnownTimezone(trimmed) ? currentTimezoneName(trimmed) : trimmed;
+}
+
+/**
+ * Single timezone rule for Thesis Delta:
+ * 1. Use the user's explicitly set personal timezone (from General -> Timezone) when valid.
+ * 2. Otherwise keep the server-saved `delta_timezone` (never fall back to the device timezone).
+ */
+function resolveTierDeltaTimezone(
+  explicitPersonalTimezone: string | null,
+  savedDeltaTimezone: string | null | undefined,
+): string | null {
+  if (explicitPersonalTimezone) return explicitPersonalTimezone;
+  return normalizeTimezone(savedDeltaTimezone);
+}
 
 const FALLBACK_POLICIES: Record<WatchlistTier, WatchlistTierPolicy> = {
   core: {
@@ -57,7 +98,7 @@ const FALLBACK_POLICIES: Record<WatchlistTier, WatchlistTierPolicy> = {
     watch_cron: '*/30 6-20 * * 1-5',
     delta_enabled: true,
     delta_cron: '0 11 * * 2-6',
-    delta_timezone: 'Asia/Shanghai',
+    delta_timezone: '',
     move_enabled: true,
     move_threshold_pct: 4,
     earnings_calendar: true,
@@ -70,7 +111,7 @@ const FALLBACK_POLICIES: Record<WatchlistTier, WatchlistTierPolicy> = {
     watch_cron: '30 7 * * 1-5',
     delta_enabled: true,
     delta_cron: '0 11 * * 6',
-    delta_timezone: 'Asia/Shanghai',
+    delta_timezone: '',
     move_enabled: true,
     move_threshold_pct: 4,
     earnings_calendar: true,
@@ -83,7 +124,7 @@ const FALLBACK_POLICIES: Record<WatchlistTier, WatchlistTierPolicy> = {
     watch_cron: '30 7 * * 1-5',
     delta_enabled: false,
     delta_cron: '0 11 * * 6',
-    delta_timezone: 'Asia/Shanghai',
+    delta_timezone: '',
     move_enabled: false,
     move_threshold_pct: 6,
     earnings_calendar: false,
@@ -96,17 +137,23 @@ function isFiveFieldCron(expr: string): boolean {
   return parts.length === 5;
 }
 
-function policiesEqual(a: WatchlistTierPolicy, b: WatchlistTierPolicy): boolean {
+function policiesEqual(
+  draft: WatchlistTierPolicy,
+  saved: WatchlistTierPolicy,
+  effectiveDeltaTimezone: string | null,
+): boolean {
+  const targetTz = normalizeTimezone(effectiveDeltaTimezone);
+  const savedTz = normalizeTimezone(saved.delta_timezone);
   return (
-    a.watch_enabled === b.watch_enabled &&
-    a.watch_cron.trim() === b.watch_cron.trim() &&
-    a.delta_enabled === b.delta_enabled &&
-    a.delta_cron.trim() === b.delta_cron.trim() &&
-    a.delta_timezone.trim() === b.delta_timezone.trim() &&
-    a.move_enabled === b.move_enabled &&
-    Number(a.move_threshold_pct) === Number(b.move_threshold_pct) &&
-    a.earnings_calendar === b.earnings_calendar &&
-    JSON.stringify([...a.earnings_stages].sort()) === JSON.stringify([...b.earnings_stages].sort())
+    draft.watch_enabled === saved.watch_enabled &&
+    draft.watch_cron.trim() === saved.watch_cron.trim() &&
+    draft.delta_enabled === saved.delta_enabled &&
+    draft.delta_cron.trim() === saved.delta_cron.trim() &&
+    targetTz === savedTz &&
+    draft.move_enabled === saved.move_enabled &&
+    Number(draft.move_threshold_pct) === Number(saved.move_threshold_pct) &&
+    draft.earnings_calendar === saved.earnings_calendar &&
+    JSON.stringify([...draft.earnings_stages].sort()) === JSON.stringify([...saved.earnings_stages].sort())
   );
 }
 
@@ -125,8 +172,15 @@ interface NoticeState {
 
 /** Personal three-tier watchlist monitoring policy configuration card (`#dalton-tier-policies`). */
 export function DaltonTierPolicyCard(): React.ReactElement {
-  const { t, i18n } = useTranslation();
-  const isZh = (i18n.language || '').toLowerCase().startsWith('zh');
+  const { t } = useTranslation();
+  const locale = useLocale();
+  const isZh = locale.toLowerCase().startsWith('zh');
+  const { user } = useUser();
+  const rawPersonalTimezone = typeof user?.timezone === 'string' ? user.timezone.trim() : '';
+  const explicitPersonalTimezone =
+    rawPersonalTimezone && isKnownTimezone(rawPersonalTimezone)
+      ? currentTimezoneName(rawPersonalTimezone)
+      : null;
   const queryClient = useQueryClient();
 
   const { data, isLoading, isError, refetch } = useWatchlistTierPolicies(true);
@@ -160,16 +214,23 @@ export function DaltonTierPolicyCard(): React.ReactElement {
     }
   }, [data?.policies]);
 
-  const watchPresets = data?.presets?.watch_cron?.length
+  const watchPresets: readonly (WatchlistCronPreset | LocalCronPreset)[] = data?.presets?.watch_cron?.length
     ? data.presets.watch_cron
     : DEFAULT_WATCH_PRESETS;
-  const deltaPresets = data?.presets?.delta_cron?.length
+  const deltaPresets: readonly (WatchlistCronPreset | LocalCronPreset)[] = data?.presets?.delta_cron?.length
     ? data.presets.delta_cron
     : DEFAULT_DELTA_PRESETS;
 
   const activeDraft = drafts[selectedTier];
   const activeSaved = serverPolicies[selectedTier];
-  const isDirty = !policiesEqual(activeDraft, activeSaved);
+  const activeDeltaTimezone = resolveTierDeltaTimezone(
+    explicitPersonalTimezone,
+    activeSaved.delta_timezone,
+  );
+  const activeDeltaTimezoneName = activeDeltaTimezone
+    ? formatTimezoneName(activeDeltaTimezone, locale)
+    : null;
+  const isDirty = !policiesEqual(activeDraft, activeSaved, activeDeltaTimezone);
 
   const watchPresetValue = watchPresets.some((p) => p.cron === activeDraft.watch_cron.trim())
     ? activeDraft.watch_cron.trim()
@@ -177,12 +238,6 @@ export function DaltonTierPolicyCard(): React.ReactElement {
   const deltaPresetValue = deltaPresets.some((p) => p.cron === activeDraft.delta_cron.trim())
     ? activeDraft.delta_cron.trim()
     : '__custom__';
-
-  const timezoneOptions = useMemo(() => {
-    const set = new Set<string>(COMMON_TIMEZONES);
-    if (activeDraft.delta_timezone) set.add(activeDraft.delta_timezone);
-    return Array.from(set);
-  }, [activeDraft.delta_timezone]);
 
   const patchDraft = useCallback(
     (patch: Partial<WatchlistTierPolicy>) => {
@@ -247,6 +302,10 @@ export function DaltonTierPolicyCard(): React.ReactElement {
       setPreviewBusy(true);
       try {
         const d = drafts[tier];
+        const resolvedDeltaTimezone = resolveTierDeltaTimezone(
+          explicitPersonalTimezone,
+          serverPolicies[tier].delta_timezone,
+        );
         const preview = await previewWatchlistTierPolicy({
           tier,
           action,
@@ -256,13 +315,15 @@ export function DaltonTierPolicyCard(): React.ReactElement {
                 watch_cron: d.watch_cron.trim(),
                 delta_enabled: d.delta_enabled,
                 delta_cron: d.delta_cron.trim(),
-                delta_timezone: d.delta_timezone.trim() || 'Asia/Shanghai',
+                ...(resolvedDeltaTimezone ? { delta_timezone: resolvedDeltaTimezone } : {}),
                 move_enabled: d.move_enabled,
                 move_threshold_pct: Number(d.move_threshold_pct),
                 earnings_calendar: d.earnings_calendar,
                 earnings_stages: d.earnings_stages,
               }
-            : {}),
+            : resolvedDeltaTimezone
+              ? { delta_timezone: resolvedDeltaTimezone }
+              : {}),
           override_user_pause: overrideUserPause,
         });
         if (!preview.ok || preview.precheck_error) {
@@ -282,7 +343,7 @@ export function DaltonTierPolicyCard(): React.ReactElement {
         setPreviewBusy(false);
       }
     },
-    [drafts, t],
+    [drafts, explicitPersonalTimezone, serverPolicies, t],
   );
 
   const handleConfirmCommit = useCallback(async () => {
@@ -357,7 +418,17 @@ export function DaltonTierPolicyCard(): React.ReactElement {
   }, [notice?.partialJobId, retryingJob, t]);
 
   const tierLabel = (tier: WatchlistTier) => t(`settings:dalton.tierPolicies.tiers.${tier}`);
-  const presetLabel = (p: WatchlistCronPreset) => (isZh ? p.label_zh : p.label_en);
+  const presetLabel = (
+    p: WatchlistCronPreset | LocalCronPreset,
+    keyById: Record<string, string>,
+  ) => {
+    const key = 'labelKey' in p ? p.labelKey : keyById[p.id];
+    if (key) return t(key);
+    return isZh ? (p as WatchlistCronPreset).label_zh : (p as WatchlistCronPreset).label_en;
+  };
+
+  const selectedThresholdPreset: MoveThresholdPreset | null =
+    MOVE_THRESHOLD_PRESETS.find((p) => Number(p) === Number(activeDraft.move_threshold_pct)) ?? null;
 
   return (
     <>
@@ -382,22 +453,26 @@ export function DaltonTierPolicyCard(): React.ReactElement {
         below={
           notice ? (
             <div className="mt-2">
-              <DaltonInlineNotice tone={notice.tone} testId="dalton-tier-policy-notice">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span>{notice.message}</span>
-                  {notice.tone === 'warning' && (
+              <DaltonInlineNotice
+                tone={notice.tone}
+                testId="dalton-tier-policy-notice"
+                action={
+                  notice.tone === 'warning' ? (
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
                       disabled={retryingJob}
                       onClick={() => void handleRetryPartial()}
+                      className="h-9 md:h-8 text-xs"
                     >
                       <RefreshCw className="h-3 w-3 mr-1" />
                       {t('settings:dalton.tierPolicies.retryReconcile')}
                     </Button>
-                  )}
-                </div>
+                  ) : undefined
+                }
+              >
+                <span>{notice.message}</span>
               </DaltonInlineNotice>
             </div>
           ) : undefined
@@ -408,39 +483,28 @@ export function DaltonTierPolicyCard(): React.ReactElement {
         ) : isError ? (
           <div className="flex items-center justify-between py-2 text-xs" style={{ color: 'var(--color-text-secondary)' }}>
             <span>{t('settings:dalton.tierPolicies.errors.loadFailed')}</span>
-            <Button type="button" size="sm" variant="outline" onClick={() => void refetch()}>
+            <Button type="button" size="sm" variant="outline" className="h-9 md:h-8 text-xs" onClick={() => void refetch()}>
               {t('common.retry')}
             </Button>
           </div>
         ) : (
           <div className="space-y-4">
-            {/* Tier selector tabs */}
+            {/* Tier selector */}
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="inline-flex rounded-lg border p-0.5" style={{ borderColor: 'var(--color-border-muted)', backgroundColor: 'var(--color-bg-page)' }} role="tablist">
-                {WATCHLIST_TIERS.map((tier) => {
-                  const active = selectedTier === tier;
-                  return (
-                    <button
-                      key={tier}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      data-testid={`tier-policy-tab-${tier}`}
-                      onClick={() => {
-                        setSelectedTier(tier);
-                        setNotice(null);
-                      }}
-                      className="px-3 py-1.5 rounded-md text-xs font-medium transition-colors"
-                      style={{
-                        backgroundColor: active ? 'var(--color-btn-primary-bg)' : 'transparent',
-                        color: active ? 'var(--color-btn-primary-text)' : 'var(--color-text-secondary)',
-                      }}
-                    >
-                      {tierLabel(tier)}
-                    </button>
-                  );
-                })}
-              </div>
+              <SegmentedControl<WatchlistTier>
+                value={selectedTier}
+                onChange={(tier) => {
+                  setSelectedTier(tier);
+                  setNotice(null);
+                }}
+                label={t('settings:dalton.tierPolicies.tierSelectorAria')}
+                optionClassName="h-9 md:h-auto"
+                options={WATCHLIST_TIERS.map((tier) => ({
+                  value: tier,
+                  label: tierLabel(tier),
+                  testId: `tier-policy-tab-${tier}`,
+                }))}
+              />
               <span className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
                 {t('settings:dalton.tierPolicies.effectiveScopeHint')}
               </span>
@@ -460,11 +524,11 @@ export function DaltonTierPolicyCard(): React.ReactElement {
                 <ToggleSwitch
                   checked={activeDraft.watch_enabled}
                   onChange={() => patchDraft({ watch_enabled: !activeDraft.watch_enabled })}
-                  aria-label={t('settings:dalton.tierPolicies.watch.title')}
+                  ariaLabel={t('settings:dalton.tierPolicies.watch.title')}
                 />
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <select
+                <Select
                   aria-label={t('settings:dalton.tierPolicies.watch.presetLabel')}
                   data-testid="tier-policy-watch-preset"
                   value={watchPresetValue}
@@ -477,25 +541,20 @@ export function DaltonTierPolicyCard(): React.ReactElement {
                       patchDraft({ watch_cron: val });
                     }
                   }}
-                  className="text-xs rounded-md border px-2.5 py-1.5 min-w-[220px]"
-                  style={{
-                    backgroundColor: 'var(--color-bg-input)',
-                    borderColor: 'var(--color-border-muted)',
-                    color: 'var(--color-text-primary)',
-                  }}
+                  className="w-full sm:w-auto sm:min-w-[240px]"
                 >
                   {watchPresets.map((p) => (
                     <option key={p.id} value={p.cron}>
-                      {presetLabel(p)}
+                      {presetLabel(p, WATCH_PRESET_KEY_BY_ID)}
                     </option>
                   ))}
                   <option value="__custom__">{t('settings:dalton.tierPolicies.customCronOption')}</option>
-                </select>
+                </Select>
                 <button
                   type="button"
                   data-testid="tier-policy-watch-advanced-toggle"
                   onClick={() => setWatchAdvancedOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 text-xs hover:underline"
+                  className="tap-target inline-flex items-center gap-1 text-xs hover:underline"
                   style={{ color: 'var(--color-text-secondary)' }}
                 >
                   {watchAdvancedOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
@@ -504,19 +563,14 @@ export function DaltonTierPolicyCard(): React.ReactElement {
               </div>
               {watchAdvancedOpen && (
                 <div className="space-y-1 pt-1">
-                  <input
+                  <Input
                     type="text"
                     aria-label={t('settings:dalton.tierPolicies.watch.cronInputAria')}
                     data-testid="tier-policy-watch-cron-input"
                     value={activeDraft.watch_cron}
                     onChange={(e) => patchDraft({ watch_cron: e.target.value })}
                     placeholder="*/30 6-20 * * 1-5"
-                    className="w-full max-w-xs font-mono text-xs rounded-md border px-2.5 py-1.5"
-                    style={{
-                      backgroundColor: 'var(--color-bg-input)',
-                      borderColor: 'var(--color-border-muted)',
-                      color: 'var(--color-text-primary)',
-                    }}
+                    className="h-9 md:h-8 w-full max-w-xs font-mono text-xs"
                   />
                   <div className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
                     {t('settings:dalton.tierPolicies.watch.dstHint')}
@@ -539,11 +593,11 @@ export function DaltonTierPolicyCard(): React.ReactElement {
                 <ToggleSwitch
                   checked={activeDraft.delta_enabled}
                   onChange={() => patchDraft({ delta_enabled: !activeDraft.delta_enabled })}
-                  aria-label={t('settings:dalton.tierPolicies.delta.title')}
+                  ariaLabel={t('settings:dalton.tierPolicies.delta.title')}
                 />
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <select
+                <Select
                   aria-label={t('settings:dalton.tierPolicies.delta.presetLabel')}
                   data-testid="tier-policy-delta-preset"
                   value={deltaPresetValue}
@@ -556,69 +610,57 @@ export function DaltonTierPolicyCard(): React.ReactElement {
                       patchDraft({ delta_cron: val });
                     }
                   }}
-                  className="text-xs rounded-md border px-2.5 py-1.5 min-w-[220px]"
-                  style={{
-                    backgroundColor: 'var(--color-bg-input)',
-                    borderColor: 'var(--color-border-muted)',
-                    color: 'var(--color-text-primary)',
-                  }}
+                  className="w-full sm:w-auto sm:min-w-[240px]"
                 >
                   {deltaPresets.map((p) => (
                     <option key={p.id} value={p.cron}>
-                      {presetLabel(p)}
+                      {presetLabel(p, DELTA_PRESET_KEY_BY_ID)}
                     </option>
                   ))}
                   <option value="__custom__">{t('settings:dalton.tierPolicies.customCronOption')}</option>
-                </select>
+                </Select>
                 <button
                   type="button"
                   data-testid="tier-policy-delta-advanced-toggle"
                   onClick={() => setDeltaAdvancedOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 text-xs hover:underline"
+                  className="tap-target inline-flex items-center gap-1 text-xs hover:underline"
                   style={{ color: 'var(--color-text-secondary)' }}
                 >
                   {deltaAdvancedOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                   {t('settings:dalton.tierPolicies.advancedCron')}
                 </button>
               </div>
+              {activeDeltaTimezoneName && (
+                <div
+                  data-testid="tier-policy-delta-timezone-info"
+                  className="text-[11px]"
+                  style={{ color: 'var(--color-text-tertiary)' }}
+                >
+                  {t(
+                    explicitPersonalTimezone
+                      ? 'settings:dalton.tierPolicies.delta.timezoneFollowHint'
+                      : 'settings:dalton.tierPolicies.delta.timezoneSavedHint',
+                    { timezone: activeDeltaTimezoneName },
+                  )}
+                </div>
+              )}
               {deltaAdvancedOpen && (
                 <div className="space-y-1.5 pt-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      type="text"
-                      aria-label={t('settings:dalton.tierPolicies.delta.cronInputAria')}
-                      data-testid="tier-policy-delta-cron-input"
-                      value={activeDraft.delta_cron}
-                      onChange={(e) => patchDraft({ delta_cron: e.target.value })}
-                      placeholder="0 11 * * 2-6"
-                      className="w-48 font-mono text-xs rounded-md border px-2.5 py-1.5"
-                      style={{
-                        backgroundColor: 'var(--color-bg-input)',
-                        borderColor: 'var(--color-border-muted)',
-                        color: 'var(--color-text-primary)',
-                      }}
-                    />
-                    <select
-                      aria-label={t('settings:dalton.tierPolicies.delta.timezoneAria')}
-                      data-testid="tier-policy-delta-timezone"
-                      value={activeDraft.delta_timezone}
-                      onChange={(e) => patchDraft({ delta_timezone: e.target.value })}
-                      className="text-xs rounded-md border px-2.5 py-1.5"
-                      style={{
-                        backgroundColor: 'var(--color-bg-input)',
-                        borderColor: 'var(--color-border-muted)',
-                        color: 'var(--color-text-primary)',
-                      }}
-                    >
-                      {timezoneOptions.map((tz) => (
-                        <option key={tz} value={tz}>
-                          {tz}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                  <Input
+                    type="text"
+                    aria-label={t('settings:dalton.tierPolicies.delta.cronInputAria')}
+                    data-testid="tier-policy-delta-cron-input"
+                    value={activeDraft.delta_cron}
+                    onChange={(e) => patchDraft({ delta_cron: e.target.value })}
+                    placeholder="0 11 * * 2-6"
+                    className="h-9 md:h-8 w-full sm:w-48 font-mono text-xs"
+                  />
                   <div className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                    {t('settings:dalton.tierPolicies.delta.dstHint')}
+                    {activeDeltaTimezoneName
+                      ? t('settings:dalton.tierPolicies.delta.dstHint', {
+                          timezone: activeDeltaTimezoneName,
+                        })
+                      : t('settings:dalton.tierPolicies.delta.dstHintFallback')}
                   </div>
                 </div>
               )}
@@ -638,32 +680,30 @@ export function DaltonTierPolicyCard(): React.ReactElement {
                 <ToggleSwitch
                   checked={activeDraft.move_enabled}
                   onChange={() => patchDraft({ move_enabled: !activeDraft.move_enabled })}
-                  aria-label={t('settings:dalton.tierPolicies.move.title')}
+                  ariaLabel={t('settings:dalton.tierPolicies.move.title')}
                 />
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {MOVE_THRESHOLD_PRESETS.map((pct) => {
-                  const selected = Number(activeDraft.move_threshold_pct) === pct;
-                  return (
-                    <button
-                      key={pct}
-                      type="button"
-                      disabled={!activeDraft.move_enabled}
-                      onClick={() => patchDraft({ move_threshold_pct: pct })}
-                      className="px-2.5 py-1 rounded-md border text-xs font-mono disabled:opacity-50"
-                      style={{
-                        backgroundColor: selected ? 'var(--color-btn-primary-bg)' : 'var(--color-bg-page)',
-                        color: selected ? 'var(--color-btn-primary-text)' : 'var(--color-text-secondary)',
-                        borderColor: 'var(--color-border-muted)',
-                      }}
-                    >
-                      ±{pct}%
-                    </button>
-                  );
-                })}
+                <div
+                  data-testid="tier-policy-move-presets-wrap"
+                  className={!activeDraft.move_enabled ? 'opacity-50' : undefined}
+                >
+                  <SegmentedControl<MoveThresholdPreset>
+                    value={selectedThresholdPreset}
+                    onChange={(pct) => patchDraft({ move_threshold_pct: Number(pct) })}
+                    disabled={!activeDraft.move_enabled}
+                    label={t('settings:dalton.tierPolicies.move.presetAria')}
+                    optionClassName="h-9 md:h-auto"
+                    options={MOVE_THRESHOLD_PRESETS.map((pct) => ({
+                      value: pct,
+                      label: <span className="font-mono">±{pct}%</span>,
+                      testId: `tier-policy-move-preset-${pct}`,
+                    }))}
+                  />
+                </div>
                 <div className="inline-flex items-center gap-1">
                   <span className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>±</span>
-                  <input
+                  <Input
                     type="number"
                     min={1}
                     max={30}
@@ -676,12 +716,7 @@ export function DaltonTierPolicyCard(): React.ReactElement {
                       const val = parseFloat(e.target.value);
                       patchDraft({ move_threshold_pct: Number.isNaN(val) ? 0 : val });
                     }}
-                    className="w-20 font-mono text-xs rounded-md border px-2 py-1"
-                    style={{
-                      backgroundColor: 'var(--color-bg-input)',
-                      borderColor: 'var(--color-border-muted)',
-                      color: 'var(--color-text-primary)',
-                    }}
+                    className="h-9 md:h-8 w-20 font-mono text-xs px-2 tabular-nums"
                   />
                   <span className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>%</span>
                 </div>
@@ -722,19 +757,17 @@ export function DaltonTierPolicyCard(): React.ReactElement {
                 {EARNINGS_STAGE_ORDER.map((stage) => {
                   const checked = activeDraft.earnings_stages.includes(stage);
                   return (
-                    <label
+                    <CheckboxChoice
                       key={stage}
-                      className="inline-flex items-center gap-1.5 text-xs cursor-pointer"
+                      checked={checked}
+                      onCheckedChange={() => toggleEarningsStage(stage)}
+                      className="tap-target inline-flex items-center gap-1.5 text-xs"
                       style={{ color: 'var(--color-text-primary)' }}
                     >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        data-testid={`tier-policy-stage-${stage}`}
-                        onChange={() => toggleEarningsStage(stage)}
-                      />
-                      <span>{t(`settings:dalton.tierPolicies.earnings.stages.${stage}`)}</span>
-                    </label>
+                      <span data-testid={`tier-policy-stage-${stage}`}>
+                        {t(`settings:dalton.tierPolicies.earnings.stages.${stage}`)}
+                      </span>
+                    </CheckboxChoice>
                   );
                 })}
               </div>
@@ -749,6 +782,7 @@ export function DaltonTierPolicyCard(): React.ReactElement {
                 data-testid="tier-policy-reset-btn"
                 disabled={previewBusy}
                 onClick={() => void runPreview('reset_tier_policy', selectedTier, false)}
+                className="h-9 md:h-8 text-xs"
               >
                 <RotateCcw className="h-3.5 w-3.5 mr-1.5" />
                 {t('settings:dalton.tierPolicies.resetDefault')}
@@ -759,6 +793,7 @@ export function DaltonTierPolicyCard(): React.ReactElement {
                 data-testid="tier-policy-save-btn"
                 disabled={!isDirty || previewBusy}
                 onClick={() => void runPreview('set_tier_policy', selectedTier, false)}
+                className="h-9 md:h-8 text-xs"
               >
                 <Save className="h-3.5 w-3.5 mr-1.5" />
                 {previewBusy
@@ -770,130 +805,162 @@ export function DaltonTierPolicyCard(): React.ReactElement {
         )}
       </DaltonSettingsCard>
 
-      {/* Server-issued snapshot confirmation modal */}
-      {pendingPreview && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={t('settings:dalton.tierPolicies.confirmModal.title')}
+      {/* Server-issued snapshot confirmation dialog */}
+      <Dialog
+        open={pendingPreview !== null}
+        onOpenChange={(open) => {
+          if (!open && !commitBusy) {
+            setPendingPreview(null);
+            setModalError(null);
+          }
+        }}
+      >
+        <DialogContent
           data-testid="tier-policy-confirm-modal"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ backgroundColor: 'var(--color-bg-overlay)' }}
-          onClick={() => !commitBusy && setPendingPreview(null)}
+          className="sm:max-w-md"
+          onPointerDownOutside={(e) => {
+            if (commitBusy) e.preventDefault();
+          }}
+          onEscapeKeyDown={(e) => {
+            if (commitBusy) e.preventDefault();
+          }}
         >
-          <div
-            className="w-full max-w-md rounded-xl border p-5 shadow-xl space-y-3"
-            style={{
-              backgroundColor: 'var(--color-bg-card)',
-              borderColor: 'var(--color-border-muted)',
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h3 className="text-sm font-semibold" style={{ color: 'var(--color-text-primary)' }}>
-              {pendingPreview.preview.card_title || t('settings:dalton.tierPolicies.confirmModal.title')}
-            </h3>
-            {pendingPreview.preview.card_description && (
-              <p className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
-                {pendingPreview.preview.card_description}
-              </p>
-            )}
+          {pendingPreview && (
+            <>
+              <DialogHeader>
+                <DialogTitle style={{ color: 'var(--color-text-primary)' }}>
+                  {pendingPreview.action === 'reset_tier_policy'
+                    ? t('settings:dalton.tierPolicies.confirmModal.titleReset', {
+                        tier: tierLabel(pendingPreview.tier),
+                      })
+                    : t('settings:dalton.tierPolicies.confirmModal.titleUpdate', {
+                        tier: tierLabel(pendingPreview.tier),
+                      })}
+                </DialogTitle>
+                <DialogDescription className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+                  {pendingPreview.action === 'reset_tier_policy'
+                    ? t('settings:dalton.tierPolicies.confirmModal.descReset', {
+                        tier: tierLabel(pendingPreview.tier),
+                        companies: pendingPreview.preview.target_tickers.length,
+                        workspaces: pendingPreview.preview.affected_workspaces.length,
+                      })
+                    : (pendingPreview.preview.policy_diff?.changed_fields?.length ?? 0) > 0
+                      ? t('settings:dalton.tierPolicies.confirmModal.descUpdateWithCount', {
+                          tier: tierLabel(pendingPreview.tier),
+                          changes: pendingPreview.preview.policy_diff?.changed_fields?.length ?? 0,
+                          companies: pendingPreview.preview.target_tickers.length,
+                          workspaces: pendingPreview.preview.affected_workspaces.length,
+                        })
+                      : t('settings:dalton.tierPolicies.confirmModal.descUpdate', {
+                          tier: tierLabel(pendingPreview.tier),
+                          companies: pendingPreview.preview.target_tickers.length,
+                          workspaces: pendingPreview.preview.affected_workspaces.length,
+                        })}
+                </DialogDescription>
+              </DialogHeader>
 
-            <div
-              className="rounded-md border p-2.5 text-xs space-y-1.5"
-              style={{ borderColor: 'var(--color-border-muted)', backgroundColor: 'var(--color-bg-page)' }}
-            >
-              <div style={{ color: 'var(--color-text-primary)' }}>
-                {t('settings:dalton.tierPolicies.confirmModal.impactSummary', {
-                  companies: pendingPreview.preview.target_tickers.length,
-                  workspaces: pendingPreview.preview.affected_workspaces.length,
-                })}
-              </div>
-              <div className="flex flex-wrap gap-2 text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-                <span>
-                  {t('chat.watchlistConfirm.summary.create', {
-                    count: pendingPreview.preview.task_summary.create_count ?? 0,
-                  })}
-                </span>
-                <span>
-                  {t('chat.watchlistConfirm.summary.update', {
-                    count: pendingPreview.preview.task_summary.update_count ?? 0,
-                  })}
-                </span>
-                <span>
-                  {t('chat.watchlistConfirm.summary.resume', {
-                    count: pendingPreview.preview.task_summary.resume_count ?? 0,
-                  })}
-                </span>
-                <span>
-                  {t('chat.watchlistConfirm.summary.pause', {
-                    count: pendingPreview.preview.task_summary.pause_count ?? 0,
-                  })}
-                </span>
-              </div>
-            </div>
-
-            <label
-              className="flex items-center gap-2 text-xs cursor-pointer"
-              style={{ color: 'var(--color-text-secondary)' }}
-            >
-              <input
-                type="checkbox"
-                checked={pendingPreview.overrideUserPause}
-                disabled={previewBusy || commitBusy}
-                onChange={(e) =>
-                  void runPreview(pendingPreview.action, pendingPreview.tier, e.target.checked)
-                }
-              />
-              <span>{t('settings:dalton.tierPolicies.confirmModal.overrideUserPause')}</span>
-            </label>
-
-            {modalError && (
-              <div className="flex items-start justify-between gap-2 text-xs" style={{ color: 'var(--color-warning)' }}>
-                <div className="flex items-start gap-1.5">
-                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                  <span>{modalError}</span>
-                </div>
-                <button
-                  type="button"
-                  className="underline shrink-0"
-                  onClick={() =>
-                    void runPreview(
-                      pendingPreview.action,
-                      pendingPreview.tier,
-                      pendingPreview.overrideUserPause,
-                    )
-                  }
+              <div className="space-y-3">
+                <div
+                  className="rounded-md border p-2.5 text-xs space-y-1.5"
+                  style={{ borderColor: 'var(--color-border-muted)', backgroundColor: 'var(--color-bg-page)' }}
                 >
-                  {t('settings:dalton.tierPolicies.confirmModal.refreshPreview')}
-                </button>
-              </div>
-            )}
+                  <div style={{ color: 'var(--color-text-primary)' }}>
+                    {t('settings:dalton.tierPolicies.confirmModal.impactSummary', {
+                      companies: pendingPreview.preview.target_tickers.length,
+                      workspaces: pendingPreview.preview.affected_workspaces.length,
+                    })}
+                  </div>
+                  <div className="flex flex-wrap gap-2 text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+                    <span>
+                      {t('chat.watchlistConfirm.summary.create', {
+                        count: pendingPreview.preview.task_summary.create_count ?? 0,
+                      })}
+                    </span>
+                    <span>
+                      {t('chat.watchlistConfirm.summary.update', {
+                        count: pendingPreview.preview.task_summary.update_count ?? 0,
+                      })}
+                    </span>
+                    <span>
+                      {t('chat.watchlistConfirm.summary.resume', {
+                        count: pendingPreview.preview.task_summary.resume_count ?? 0,
+                      })}
+                    </span>
+                    <span>
+                      {t('chat.watchlistConfirm.summary.pause', {
+                        count: pendingPreview.preview.task_summary.pause_count ?? 0,
+                      })}
+                    </span>
+                  </div>
+                </div>
 
-            <div className="flex justify-end gap-2 pt-1">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={commitBusy}
-                onClick={() => setPendingPreview(null)}
-              >
-                {t('common.cancel')}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                data-testid="tier-policy-confirm-btn"
-                disabled={commitBusy || previewBusy}
-                onClick={() => void handleConfirmCommit()}
-              >
-                {commitBusy
-                  ? t('settings:dalton.tierPolicies.saving')
-                  : t('settings:dalton.tierPolicies.confirmModal.confirm')}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+                <CheckboxChoice
+                  checked={pendingPreview.overrideUserPause}
+                  disabled={previewBusy || commitBusy}
+                  onCheckedChange={(checked) =>
+                    void runPreview(pendingPreview.action, pendingPreview.tier, checked)
+                  }
+                  className="tap-target items-center gap-2 text-xs"
+                  style={{ color: 'var(--color-text-secondary)' }}
+                >
+                  <span>{t('settings:dalton.tierPolicies.confirmModal.overrideUserPause')}</span>
+                </CheckboxChoice>
+
+                {modalError && (
+                  <DaltonInlineNotice
+                    tone="warning"
+                    action={
+                      <button
+                        type="button"
+                        className="tap-target underline shrink-0"
+                        onClick={() =>
+                          void runPreview(
+                            pendingPreview.action,
+                            pendingPreview.tier,
+                            pendingPreview.overrideUserPause,
+                          )
+                        }
+                      >
+                        {t('settings:dalton.tierPolicies.confirmModal.refreshPreview')}
+                      </button>
+                    }
+                  >
+                    <span>{modalError}</span>
+                  </DaltonInlineNotice>
+                )}
+              </div>
+
+              <DialogFooter className="gap-2 pt-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={commitBusy}
+                  onClick={() => {
+                    setPendingPreview(null);
+                    setModalError(null);
+                  }}
+                  className="h-9 md:h-8 text-xs"
+                >
+                  {t('common.cancel')}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="tier-policy-confirm-btn"
+                  disabled={commitBusy || previewBusy}
+                  onClick={() => void handleConfirmCommit()}
+                  className="h-9 md:h-8 text-xs"
+                >
+                  {commitBusy
+                    ? t('settings:dalton.tierPolicies.saving')
+                    : t('settings:dalton.tierPolicies.confirmModal.confirm')}
+                </Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </>
   );
 }

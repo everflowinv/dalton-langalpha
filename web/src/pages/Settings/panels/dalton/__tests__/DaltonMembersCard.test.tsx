@@ -199,6 +199,7 @@ describe('DaltonMembersCard', () => {
     expect(screen.getByTestId('dalton-member-row-u-int-1')).toBeInTheDocument();
 
     const bobSelect = screen.getByTestId('dalton-member-tier-u-int-1') as HTMLSelectElement;
+    expect(bobSelect).toHaveAttribute('data-slot', 'input');
     expect(bobSelect.value).toBe('internal');
 
     // Selecting a new tier opens confirmation dialog without calling the API immediately
@@ -632,8 +633,9 @@ describe('DaltonMembersCard', () => {
 
     renderCard();
 
-    // Collapsible toggle starts collapsed
+    // Collapsible toggle starts collapsed and keeps mobile tap target
     const toggle = await screen.findByTestId('dalton-removed-members-toggle');
+    expect(toggle).toHaveClass('tap-target');
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByTestId('dalton-removed-members-section')).not.toBeInTheDocument();
 

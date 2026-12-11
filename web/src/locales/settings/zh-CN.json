@@ -1286,6 +1286,7 @@
       }
     },
     "tierPolicies": {
+      "tierSelectorAria": "选择监控档位",
       "tiers": {
         "core": "核心 (Core)",
         "watch": "跟踪 (Watch)",
@@ -1308,6 +1309,12 @@
         "title": "盘中盯盘",
         "desc": "按标的市场时区（美股纽约时间 / 中港股北京时间）定时巡检盘中动态。",
         "presetLabel": "盘中盯盘频率预设",
+        "presets": {
+          "every_30m": "每 30 分钟（交易日 6:00–20:00）",
+          "hourly": "每小时（交易日 6:00–20:00）",
+          "every_2h": "每 2 小时（交易日 6:00–20:00）",
+          "premarket_daily": "每日盘前一次（交易日 07:30）"
+        },
         "cronInputAria": "盘中盯盘 5 段 Cron 表达式",
         "dstHint": "5 段标准 Cron（定时时间表达式），服务端按市场时区与夏令时校验相邻触发间隔 ≥ 30 分钟。"
       },
@@ -1315,13 +1322,21 @@
         "title": "论点增量（Thesis Delta）",
         "desc": "定时梳理最新研究变化、新闻与一致预期修正并更新论点增量。",
         "presetLabel": "论点增量频率预设",
+        "presets": {
+          "daily_trading": "每交易日一次（周二至周六 11:00）",
+          "twice_weekly": "每周两次（周三、周六 11:00）",
+          "weekly": "每周一次（周六 11:00）"
+        },
         "cronInputAria": "论点增量 5 段 Cron 表达式",
-        "timezoneAria": "论点增量生效时区",
-        "dstHint": "5 段标准 Cron，按所选时区及夏令时校验每日最多触发 1 次且相邻间隔 ≥ 23 小时。"
+        "timezoneFollowHint": "运行时间跟随个人时区（{{timezone}}），可在「通用 → 时区」修改。",
+        "timezoneSavedHint": "当前沿用已保存时区（{{timezone}}）；在「通用 → 时区」设置个人时区后将自动跟随。",
+        "dstHint": "5 段标准 Cron，按 {{timezone}} 及夏令时校验每日最多触发 1 次且相邻间隔 ≥ 23 小时。",
+        "dstHintFallback": "5 段标准 Cron，按夏令时校验每日最多触发 1 次且相邻间隔 ≥ 23 小时。"
       },
       "move": {
         "title": "涨跌异动快评",
         "desc": "当日涨跌幅达到设定阈值时自动生成异动归因快评（24 小时冷却）。",
+        "presetAria": "涨跌异动阈值预设",
         "thresholdAria": "异动涨跌幅阈值（百分比）"
       },
       "earningsCalendar": {
@@ -1338,7 +1353,11 @@
         }
       },
       "confirmModal": {
-        "title": "确认更新分档监控策略",
+        "titleUpdate": "确认修改 {{tier}} 监控策略",
+        "titleReset": "确认恢复 {{tier}} 默认监控策略",
+        "descUpdate": "将更新 {{tier}} 监控策略，覆盖 {{companies}} 家公司、同步 {{workspaces}} 个已有研究工作区的受管任务。",
+        "descUpdateWithCount": "将更新 {{tier}} 监控策略（变更 {{changes}} 项配置），覆盖 {{companies}} 家公司、同步 {{workspaces}} 个已有研究工作区的受管任务。",
+        "descReset": "将 {{tier}} 监控策略恢复为默认值，覆盖 {{companies}} 家公司、同步 {{workspaces}} 个已有研究工作区的受管任务。",
         "impactSummary": "覆盖该档 {{companies}} 家公司，将同步 {{workspaces}} 个已有研究工作区的受管任务。",
         "overrideUserPause": "同时恢复我手动暂停的同类型任务",
         "confirm": "确认保存",
