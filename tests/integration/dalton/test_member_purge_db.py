@@ -387,6 +387,9 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
     store_prefix = f"{store_label(target_uid)}.memories"
     plugin_id = str(uuid.uuid4())
     skill_key = f"user-skills/{target_uid}/{'2' * 64}.zip"
+    target_mcp_scope = f"user:{target_uid}:srv:h1"
+    admin_mcp_scope = f"user:{admin_uid}:srv:h1"
+    shared_mcp_scope = f"brokerage:test-{uuid.uuid4().hex[:8]}:default"
     dropped_archives: list[str] = []
 
     async def _delete_archive(storage_key: str | None) -> bool:
@@ -538,6 +541,41 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                         VALUES (%s, 'uploaded', %s, %s)
                         """,
                         (target_uid, "sha256:" + "2" * 64, skill_key),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO user_subagents (user_id, name, kind, instructions, updated_by)
+                        VALUES (%s, 'custom-sa', 'custom', 'be concise', 'user'),
+                               (%s, 'admin-custom-sa', 'custom', 'keep me', 'user')
+                        """,
+                        (target_uid, admin_uid),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO user_subagents (user_id, name, kind, base_key, updated_by)
+                        VALUES (%s, 'override-sa', 'override', 'builtin:general-purpose', 'user')
+                        """,
+                        (target_uid,),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO mcp_description_jobs (
+                            scope_key, server_digest, prompt_version, user_id, server_name, tools
+                        )
+                        VALUES (%s, %s, 'v1', %s, 'srv', '[]'::jsonb),
+                               (%s, %s, 'v1', %s, 'srv', '[]'::jsonb),
+                               (%s, %s, 'v1', NULL, 'brokerage-srv', '[]'::jsonb)
+                        """,
+                        (
+                            target_mcp_scope,
+                            "d" * 64,
+                            target_uid,
+                            admin_mcp_scope,
+                            "e" * 64,
+                            admin_uid,
+                            shared_mcp_scope,
+                            "f" * 64,
+                        ),
                     )
                     await cur.execute(
                         """
@@ -917,10 +955,25 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                     ("user_preferences", "user_id"),
                     ("dalton_channel_identities", "user_id"),
                     ("user_skills", "user_id"),
+                    ("user_subagents", "user_id"),
+                    ("mcp_description_jobs", "user_id"),
                     ("user_plugins", "user_id"),
                 ):
                     await cur.execute(f"SELECT COUNT(*) AS n FROM {tbl} WHERE {col} = %s", (target_uid,))
                     assert (await cur.fetchone())["n"] == 0, f"expected {tbl} to be emptied"
+                # Another member's subagents and MCP description jobs (and shared
+                # brokerage jobs with user_id IS NULL) must not be touched.
+                await cur.execute(
+                    "SELECT COUNT(*) AS n FROM user_subagents WHERE user_id = %s",
+                    (admin_uid,),
+                )
+                assert (await cur.fetchone())["n"] == 1
+                await cur.execute(
+                    "SELECT scope_key, user_id FROM mcp_description_jobs WHERE scope_key = ANY(%s::text[])",
+                    ([target_mcp_scope, admin_mcp_scope, shared_mcp_scope],),
+                )
+                remaining_jobs = {r["scope_key"]: r["user_id"] for r in await cur.fetchall()}
+                assert remaining_jobs == {admin_mcp_scope: admin_uid, shared_mcp_scope: None}
                 # The uploaded skill's archive object is dropped once its row is gone.
                 assert dropped_archives == [skill_key]
                 await cur.execute(
@@ -1071,6 +1124,14 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                 await cur.execute("DELETE FROM dalton_daily_plans WHERE user_id = %s", (target_uid,))
                 await cur.execute("DELETE FROM workspace_file_blobs WHERE user_id = %s", (target_uid,))
                 await cur.execute("DELETE FROM user_skills WHERE user_id = %s", (target_uid,))
+                await cur.execute(
+                    "DELETE FROM user_subagents WHERE user_id = ANY(%s::text[])",
+                    ([target_uid, admin_uid],),
+                )
+                await cur.execute(
+                    "DELETE FROM mcp_description_jobs WHERE scope_key = ANY(%s::text[])",
+                    ([target_mcp_scope, admin_mcp_scope, shared_mcp_scope],),
+                )
                 await cur.execute("DELETE FROM user_plugins WHERE user_id = %s", (target_uid,))
                 await cur.execute("DELETE FROM dalton_member_removals WHERE removal_id = %s::uuid", (rid,))
                 await cur.execute(
