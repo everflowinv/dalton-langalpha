@@ -118,6 +118,7 @@ def test_trimmed_skills_come_from_skill_declarations() -> None:
     exclusions = _load("_dalton_release_exclusions", EXCLUSIONS)
     expected = (
         "dalton-ai-app-weekly-monitor",
+        "dalton-ai-chain-daily",
         "dalton-mark-weekly-newenergy",
         "dalton-richard-coverage-weekly",
         "dalton-richard-earnings",

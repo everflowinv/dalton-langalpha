@@ -110,6 +110,7 @@ def test_profile_accepts_only_named_profiles() -> None:
         assert parsed["failure_targets"] == ["discord:user:424242424242424242"]
     assert REPORT_PROFILES == {
         "general-card-report",
+        "ai-chain-daily",
         "msft-tracker",
         "meta-tracker",
         "amzn-tracker",

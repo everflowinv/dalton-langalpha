@@ -1235,8 +1235,8 @@ class TestDaltonSkillRegistrySingleSource:
 
         skills = builtin_skills()
 
-        assert len(_DALTON_SKILL_SPECS) == 61
-        assert len(DALTON_SKILL_DEFINITIONS) == 61
+        assert len(_DALTON_SKILL_SPECS) == 62
+        assert len(DALTON_SKILL_DEFINITIONS) == 62
 
         for name, skill_def in DALTON_SKILL_DEFINITIONS.items():
             skill_md = DALTON_SKILLS_DIR / name / "SKILL.md"

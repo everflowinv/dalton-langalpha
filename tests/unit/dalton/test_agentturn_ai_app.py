@@ -137,7 +137,7 @@ def test_frontmatter_registry_and_profile() -> None:
     assert description == read_skill_description(SKILL_NAME)
     assert len(description) <= 120
     assert (SKILL_NAME, None, ()) in _DALTON_SKILL_SPECS
-    assert len(_DALTON_SKILL_SPECS) == 61
+    assert len(_DALTON_SKILL_SPECS) == 62
     assert PROFILE in REPORT_PROFILES
     assert "gpt-6.2-sol-oauth" not in text
     assert "gpt-6.2-astra-oauth" not in text
