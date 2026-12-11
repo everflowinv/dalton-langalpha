@@ -397,8 +397,7 @@ async def execute_purge_db_in_tx(
     stats: dict[str, int] = {}
 
     async with conn.cursor() as cur:
-        # 1. The legacy global dalton_channel_weixin_context_tokens table is keyed by WeChat
-        #    identity, which another member may hold by now, so it is left untouched.
+        # 1. Delete per-account WeChat context tokens belonging to this member.
         weixin_tokens_deleted = 0
         await cur.execute(
             """

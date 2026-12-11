@@ -75,7 +75,7 @@ async def _reset_au1_test_rows(conn: psycopg.AsyncConnection) -> None:
     await conn.execute(
         """
         TRUNCATE TABLE
-            dalton_channel_weixin_state,
+            dalton_channel_gateway_lease,
             dalton_channel_automation_runs,
             dalton_channel_deliveries,
             dalton_channel_background_runs,
@@ -400,8 +400,11 @@ async def test_d035_upgrade_from_d031_preserves_state_and_enforces_safe_downgrad
     test_db_uri: str,
     au1_live_pool: AsyncConnectionPool,
 ) -> None:
-    dalton_cfg = _dalton_alembic_cfg(test_db_uri)
-    script_dir = ScriptDirectory.from_config(dalton_cfg)
+    from tests.integration.dalton._isolated_migration_db import async_isolated_dalton_db
+
+    _ = au1_live_pool
+    shared_cfg = _dalton_alembic_cfg(test_db_uri)
+    script_dir = ScriptDirectory.from_config(shared_cfg)
     heads = script_dir.get_heads()
     assert len(heads) == 1
     assert any(
@@ -412,9 +415,25 @@ async def test_d035_upgrade_from_d031_preserves_state_and_enforces_safe_downgrad
     assert script_dir.get_revision("d035").down_revision == "d031"
     assert script_dir.get_revision("d031").down_revision == "d030"
 
-    # First establish current d031 schema (with d030 + d031 objects intact, pre-d035).
-    await asyncio.to_thread(command.downgrade, dalton_cfg, "d031")
+    # Provision an isolated *_test DB at d031 (avoids crossing irreversible d082 on shared DB).
+    async with async_isolated_dalton_db(test_db_uri, target_revision="d031", prefix="d035_mig") as (
+        iso_dsn,
+        dalton_cfg,
+    ):
+        async with AsyncConnectionPool(
+            conninfo=iso_dsn,
+            min_size=1,
+            max_size=2,
+            kwargs={"autocommit": True},
+        ) as iso_pool:
+            await _verify_d035_upgrade_and_downgrade(iso_pool, dalton_cfg, heads)
 
+
+async def _verify_d035_upgrade_and_downgrade(
+    au1_live_pool: AsyncConnectionPool,
+    dalton_cfg: Config,
+    heads: list[str],
+) -> None:
     u1 = "u-mig-1"
     u2 = "u-mig-2"
     ws_active = str(uuid.uuid4())
@@ -560,12 +579,12 @@ async def test_d035_upgrade_from_d031_preserves_state_and_enforces_safe_downgrad
             """
         )
 
-    # Upgrade d031 -> head. d036 adds delivery columns and does not
-    # change the company automation rows asserted below.
-    await asyncio.to_thread(command.upgrade, dalton_cfg, "head")
+    # Upgrade d031 -> d035 first so the subsequent safe-downgrade check stays within d035 <-> d031
+    # without crossing irreversible d082; final upgrade at the end of the test upgrades to head.
+    await asyncio.to_thread(command.upgrade, dalton_cfg, "d035")
 
     async with au1_live_pool.connection() as db_conn:
-        assert await _dalton_alembic_versions(db_conn) == heads
+        assert await _dalton_alembic_versions(db_conn) == ["d035"]
         await _assert_d031_shared_command_columns(db_conn)
 
         async with db_conn.cursor(row_factory=dict_row) as cur:
@@ -800,6 +819,8 @@ async def test_d035_upgrade_from_d031_preserves_state_and_enforces_safe_downgrad
 
     await asyncio.to_thread(command.downgrade, dalton_cfg, "d031")
     await asyncio.to_thread(command.upgrade, dalton_cfg, "head")
+    async with au1_live_pool.connection() as db_conn:
+        assert await _dalton_alembic_versions(db_conn) == heads
 
 
 # ---------------------------------------------------------------------------
@@ -1581,7 +1602,6 @@ async def _channel_table_counts(conn: psycopg.AsyncConnection) -> dict[str, int]
         "dalton_channel_background_runs",
         "dalton_channel_deliveries",
         "dalton_channel_automation_runs",
-        "dalton_channel_weixin_state",
     )
     counts: dict[str, int] = {}
     async with conn.cursor() as cur:
@@ -2120,7 +2140,8 @@ async def test_sql_python_create_update_scope_parity_and_null_ws_pm_upsert_real_
     au1_live_pool: AsyncConnectionPool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    dalton_cfg = _dalton_alembic_cfg(test_db_uri)
+    from tests.integration.dalton._isolated_migration_db import async_isolated_dalton_db
+
     uid = "u-parity-r4"
     other_uid = "u-parity-other"
     ws_active = str(uuid.uuid4())
@@ -2267,75 +2288,71 @@ async def test_sql_python_create_update_scope_parity_and_null_ws_pm_upsert_real_
         ):
             assert classify_automation_scope(row_probe) == exp_scope, label
 
-    # 2. Downgrade to d031, seed the exact matrix (with padded/mixed-case tickers), upgrade to d035,
+    # 2. Provision an isolated *_test DB at d031 (avoids crossing irreversible d082 on shared DB),
+    #    seed the exact matrix (with padded/mixed-case tickers), upgrade to d035,
     #    and verify migration backfill + preserved name/metadata/updated_at!
-    await asyncio.to_thread(command.downgrade, dalton_cfg, "d031")
-
-    backfill_ids: dict[str, str] = {}
-    async with au1_live_pool.connection() as db_conn:
-        await _insert_user(db_conn, uid, "parity@dalton.test")
-        await _insert_user(db_conn, other_uid, "parity-other@dalton.test")
+    async def _seed_parity_prereqs(
+        conn: psycopg.AsyncConnection,
+        *,
+        post_d041: bool = False,
+    ) -> None:
+        await _insert_user(conn, uid, "parity@dalton.test")
+        await _insert_user(conn, other_uid, "parity-other@dalton.test")
         for wid, winfo in ws_map.items():
             await _insert_workspace(
-                db_conn, wid, winfo["user_id"], f"WS-{wid[:6]}", status=winfo["status"]
+                conn, wid, winfo["user_id"], f"WS-{wid[:6]}", status=winfo["status"]
             )
-        await db_conn.execute(
+        await conn.execute(
             """
             INSERT INTO dalton_coverage (user_id, ticker, name, tier)
             VALUES (%s, %s, 'NVIDIA', 'core'), (%s, %s, 'Berkshire', 'watch')
             """,
             (uid, " \tnVdA\u3000", uid, "  BrK.b\n"),
         )
-        await db_conn.execute(
-            """
-            INSERT INTO dalton_coverage_units (
-                unit_id, kind, owner_user_id, slug,
-                display_name, workspace_id, ticker, status
-            )
-            VALUES
-                (%s::uuid, 'sector', %s, 'semi', 'Semiconductors', %s::uuid, NULL, 'active'),
-                (%s::uuid, 'company', %s, 'msft', 'Microsoft', %s::uuid, 'MSFT', 'archived')
-            """,
-            (
-                str(uuid.uuid4()),
-                uid,
-                ws_unit_sector,
-                str(uuid.uuid4()),
-                uid,
-                ws_archived_unit,
-            ),
-        )
-
-        for label, name, ws_id, meta, _exp_scope in shared_matrix:
-            aid = str(uuid.uuid4())
-            backfill_ids[label] = aid
-            await db_conn.execute(
+        if post_d041:
+            await conn.execute(
                 """
-                INSERT INTO automations (
-                    automation_id, user_id, name, file_name, trigger_type,
-                    cron_expression, timezone, instruction, workspace_id,
-                    status, metadata, created_at, updated_at
+                INSERT INTO dalton_coverage_units (
+                    unit_id, kind, owner_user_id, created_by_user_id, lead_analyst_user_id, slug,
+                    display_name, workspace_id, ticker, ticker_key, status
                 )
-                VALUES (
-                    %s::uuid, %s, %s, %s, 'cron',
-                    '0 9 * * *', 'Asia/Shanghai', 'Run parity', %s::uuid,
-                    'active', %s::jsonb, %s, %s
-                )
+                VALUES
+                    (%s::uuid, 'sector', %s, %s, %s, 'semi', 'Semiconductors', %s::uuid, NULL, NULL, 'active'),
+                    (%s::uuid, 'company', %s, %s, %s, 'msft', 'Microsoft', %s::uuid, 'MSFT', 'MSFT', 'archived')
                 """,
-                (aid, uid, name, f"bf-{label}.json", ws_id, json.dumps(meta), fixed_ts, fixed_ts),
+                (
+                    str(uuid.uuid4()),
+                    uid,
+                    uid,
+                    uid,
+                    ws_unit_sector,
+                    str(uuid.uuid4()),
+                    uid,
+                    uid,
+                    uid,
+                    ws_archived_unit,
+                ),
             )
-            await db_conn.execute(
-                "ALTER TABLE automations DISABLE TRIGGER trg_automations_updated_at"
+        else:
+            await conn.execute(
+                """
+                INSERT INTO dalton_coverage_units (
+                    unit_id, kind, owner_user_id, slug,
+                    display_name, workspace_id, ticker, status
+                )
+                VALUES
+                    (%s::uuid, 'sector', %s, 'semi', 'Semiconductors', %s::uuid, NULL, 'active'),
+                    (%s::uuid, 'company', %s, 'msft', 'Microsoft', %s::uuid, 'MSFT', 'archived')
+                """,
+                (
+                    str(uuid.uuid4()),
+                    uid,
+                    ws_unit_sector,
+                    str(uuid.uuid4()),
+                    uid,
+                    ws_archived_unit,
+                ),
             )
-            await db_conn.execute(
-                "UPDATE automations SET updated_at = %s WHERE automation_id = %s::uuid",
-                (fixed_ts, aid),
-            )
-            await db_conn.execute(
-                "ALTER TABLE automations ENABLE TRIGGER trg_automations_updated_at"
-            )
-
-    await asyncio.to_thread(command.upgrade, dalton_cfg, "head")
 
     # 迁移按冻结谓词回填，与当前分类器对这些异常写法的判定不同（见迁移 docstring）。
     expected_d035_backfill_scope: dict[str, str] = {
@@ -2362,33 +2379,73 @@ async def test_sql_python_create_update_scope_parity_and_null_ws_pm_upsert_real_
         "null-ws-no-kind": "personal",
     }
     assert set(expected_d035_backfill_scope) == {label for label, *_ in shared_matrix}
-    async with au1_live_pool.connection() as db_conn:
-        async with db_conn.cursor(row_factory=dict_row) as cur:
-            for label, orig_name, _ws_id, orig_meta, _exp_scope in shared_matrix:
-                await cur.execute(
-                    """
-                    SELECT a.name, a.metadata, a.scope, a.notify_storage_mode,
-                           a.audit_history, a.updated_at
-                    FROM automations a
-                    WHERE a.automation_id = %s::uuid
-                    """,
-                    (backfill_ids[label],),
-                )
-                r = await cur.fetchone()
-                assert r is not None, label
-                exp_backfill_scope = expected_d035_backfill_scope[label]
-                assert r["scope"] == exp_backfill_scope, (
-                    f"Backfill mismatch {label}: {r['scope']} != {exp_backfill_scope}"
-                )
-                # Stored name, metadata, legacy notify mode, empty history, and updated_at preserved!
-                assert r["name"] == orig_name, label
-                assert r["metadata"] == orig_meta, label
-                assert r["notify_storage_mode"] == "legacy", label
-                assert r["audit_history"] == [], label
-                assert r["updated_at"] == fixed_ts, label
 
-        # Clear backfilled rows so we test create + update + HTTP list totals on the same matrix!
-        await db_conn.execute("DELETE FROM automations WHERE user_id = %s", (uid,))
+    async with async_isolated_dalton_db(test_db_uri, target_revision="d031", prefix="d035_par") as (
+        iso_dsn,
+        iso_cfg,
+    ):
+        backfill_ids: dict[str, str] = {}
+        async with await psycopg.AsyncConnection.connect(iso_dsn, autocommit=True) as iso_conn:
+            await _seed_parity_prereqs(iso_conn)
+            for label, name, ws_id, meta, _exp_scope in shared_matrix:
+                aid = str(uuid.uuid4())
+                backfill_ids[label] = aid
+                await iso_conn.execute(
+                    """
+                    INSERT INTO automations (
+                        automation_id, user_id, name, file_name, trigger_type,
+                        cron_expression, timezone, instruction, workspace_id,
+                        status, metadata, created_at, updated_at
+                    )
+                    VALUES (
+                        %s::uuid, %s, %s, %s, 'cron',
+                        '0 9 * * *', 'Asia/Shanghai', 'Run parity', %s::uuid,
+                        'active', %s::jsonb, %s, %s
+                    )
+                    """,
+                    (aid, uid, name, f"bf-{label}.json", ws_id, json.dumps(meta), fixed_ts, fixed_ts),
+                )
+                await iso_conn.execute(
+                    "ALTER TABLE automations DISABLE TRIGGER trg_automations_updated_at"
+                )
+                await iso_conn.execute(
+                    "UPDATE automations SET updated_at = %s WHERE automation_id = %s::uuid",
+                    (fixed_ts, aid),
+                )
+                await iso_conn.execute(
+                    "ALTER TABLE automations ENABLE TRIGGER trg_automations_updated_at"
+                )
+
+        await asyncio.to_thread(command.upgrade, iso_cfg, "d035")
+
+        async with await psycopg.AsyncConnection.connect(iso_dsn, autocommit=True) as iso_conn:
+            async with iso_conn.cursor(row_factory=dict_row) as cur:
+                for label, orig_name, _ws_id, orig_meta, _exp_scope in shared_matrix:
+                    await cur.execute(
+                        """
+                        SELECT a.name, a.metadata, a.scope, a.notify_storage_mode,
+                               a.audit_history, a.updated_at
+                        FROM automations a
+                        WHERE a.automation_id = %s::uuid
+                        """,
+                        (backfill_ids[label],),
+                    )
+                    r = await cur.fetchone()
+                    assert r is not None, label
+                    exp_backfill_scope = expected_d035_backfill_scope[label]
+                    assert r["scope"] == exp_backfill_scope, (
+                        f"Backfill mismatch {label}: {r['scope']} != {exp_backfill_scope}"
+                    )
+                    # Stored name, metadata, legacy notify mode, empty history, and updated_at preserved!
+                    assert r["name"] == orig_name, label
+                    assert r["metadata"] == orig_meta, label
+                    assert r["notify_storage_mode"] == "legacy", label
+                    assert r["audit_history"] == [], label
+                    assert r["updated_at"] == fixed_ts, label
+
+    # Seed prereqs on the shared head pool for create + update + HTTP list parity checks below.
+    async with au1_live_pool.connection() as db_conn:
+        await _seed_parity_prereqs(db_conn, post_d041=True)
 
     # 3. Create every assignable workspace case via lifecycle.create_automation and verify parity + HTTP totals!
     created_by_label: dict[str, dict[str, Any]] = {}

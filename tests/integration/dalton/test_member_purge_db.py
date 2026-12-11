@@ -29,7 +29,7 @@ criteria against the real migrated schema (upstream 001..head + Dalton d001..d07
      ``users`` / ``dalton_members`` / ``dalton_user_roles`` normally.
    - Preserves ledgers untouched: ``dalton_channel_deliveries``,
      ``dalton_channel_inbound_events``, ``dalton_channel_automation_runs``,
-     ``dalton_channel_weixin_state``, ``workspace_file_blobs`` (``condemned_at IS NULL``;
+     ``workspace_file_blobs`` (``condemned_at IS NULL``;
      the blob GC reclaims them later).
 3. **External Supabase delete failure retries & converges + fenced rollback on ``purge_db``**:
    - Supabase HTTP 503 at ``purge_auth`` leaves ``phase='purging', step='purge_auth'``
@@ -458,7 +458,6 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
     )
     monkeypatch.setattr(purge_mod, "delete_supabase_user", del_sb_mock)
 
-    seeded_wx_singleton = False
     try:
         async with live_conn() as conn:
             async with conn.transaction():
@@ -599,15 +598,6 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                     wx_account_id = str(wx_acct_row["account_id"])
                     await cur.execute(
                         """
-                        INSERT INTO dalton_channel_weixin_context_tokens (
-                            ilink_bot_id, bot_generation, platform_user_id, encrypted_context_token
-                        )
-                        VALUES ('bot-1', 1, %s, '\\x00'::bytea)
-                        """,
-                        (wx_platform_uid,),
-                    )
-                    await cur.execute(
-                        """
                         INSERT INTO dalton_channel_weixin_account_tokens (
                             account_id, ilink_bot_id, bot_generation, platform_user_id, encrypted_context_token
                         )
@@ -615,18 +605,6 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                         """,
                         (wx_account_id, wx_platform_uid),
                     )
-                    await cur.execute("SELECT 1 FROM dalton_channel_weixin_state WHERE singleton_id = 1")
-                    if await cur.fetchone() is None:
-                        await cur.execute(
-                            """
-                            INSERT INTO dalton_channel_weixin_state (
-                                singleton_id, ilink_bot_id, owner_user_id, encrypted_bot_token
-                            )
-                            VALUES (1, %s, %s, E'\\\\x01')
-                            """,
-                            (f"singleton-{wx_bot_id}", target_uid),
-                        )
-                        seeded_wx_singleton = True
 
                     # --- Content & ledgers (MUST ALL BE PRESERVED UNTOUCHED) ---
                     await cur.execute(
@@ -977,12 +955,6 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                 # The uploaded skill's archive object is dropped once its row is gone.
                 assert dropped_archives == [skill_key]
                 await cur.execute(
-                    "SELECT COUNT(*) AS n FROM dalton_channel_weixin_context_tokens WHERE platform_user_id = %s",
-                    (wx_platform_uid,),
-                )
-                # Legacy global table is keyed by WeChat identity (may belong to someone else now): kept.
-                assert (await cur.fetchone())["n"] == 1
-                await cur.execute(
                     "SELECT COUNT(*) AS n FROM dalton_channel_weixin_account_tokens WHERE platform_user_id = %s",
                     (wx_platform_uid,),
                 )
@@ -1113,8 +1085,6 @@ async def test_pg_purge_cleans_identity_and_config_anonymizes_user_and_preserves
                 await cur.execute("DELETE FROM dalton_channel_inbound_events WHERE message_id = %s", (msg_id,))
                 await cur.execute("DELETE FROM dalton_channel_deliveries WHERE delivery_key = %s", (deliv_key,))
                 await cur.execute("DELETE FROM dalton_channel_weixin_accounts WHERE user_id = %s", (target_uid,))
-                if seeded_wx_singleton:
-                    await cur.execute("DELETE FROM dalton_channel_weixin_state WHERE singleton_id = 1")
                 await cur.execute("DELETE FROM dalton_transcription_jobs WHERE job_id = %s", (job_id,))
                 await cur.execute("DELETE FROM dalton_chat_file_uploads WHERE upload_id = %s", (upload_id,))
                 await cur.execute("DELETE FROM chat_attachments WHERE attachment_id = %s::uuid", (att_id,))

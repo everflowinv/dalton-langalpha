@@ -308,34 +308,6 @@ async def _cleanup_test_rows(
             )
             await cur.execute(
                 """
-                DELETE FROM dalton_channel_weixin_context_tokens
-                WHERE ilink_bot_id LIKE %s OR platform_user_id LIKE %s
-                """,
-                (like_pat, like_pat),
-            )
-            await cur.execute(
-                """
-                DELETE FROM dalton_channel_weixin_state
-                WHERE owner_user_id = ANY(%s)
-                   OR ilink_bot_id LIKE %s
-                   OR ilink_user_id LIKE %s
-                   OR login_owner_user_id = ANY(%s)
-                   OR login_session_key LIKE %s
-                   OR login_session_key = ANY(%s)
-                   OR login_qrcode LIKE %s
-                """,
-                (
-                    user_ids,
-                    like_pat,
-                    like_pat,
-                    user_ids,
-                    like_pat,
-                    sess_keys,
-                    like_pat,
-                ),
-            )
-            await cur.execute(
-                """
                 DELETE FROM dalton_channel_thread_watches
                 WHERE dalton_user_id = ANY(%s) OR target_address LIKE %s
                 """,
@@ -6430,17 +6402,9 @@ async def test_d049_copy_only_migration_fk_validate_and_lossless_downgrade_real_
 ) -> None:
     """§7.1 #1: Full d046 -> d049 -> validate_d049_foreign_keys -> downgrade d046 row-by-row equality check."""
     from src.dalton.database import weixin_fk_validate as fk_val
+    from tests.integration.dalton._isolated_migration_db import async_isolated_dalton_db
 
-    dsn = _get_test_dsn()
-    await _ensure_alembic_upgraded_to_head(dsn)
-
-    project_root = Path(__file__).resolve().parents[3]
-    sa_url = dsn.replace("postgresql://", "postgresql+psycopg://", 1).replace("%", "%%")
-    dalton_cfg = Config(str(project_root / "src/dalton/alembic.ini"))
-    dalton_cfg.set_main_option(
-        "script_location", str(project_root / "src" / "dalton" / "migrations")
-    )
-    dalton_cfg.set_main_option("sqlalchemy.url", sa_url)
+    base_dsn = _get_test_dsn()
     enc_key = os.environ.get("BYOK_ENCRYPTION_KEY", "").strip() or "d049-real-pg-test-encryption-key!!"
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", enc_key)
 
@@ -6458,9 +6422,11 @@ async def test_d049_copy_only_migration_fk_validate_and_lossless_downgrade_real_
     dlv_clear = f"dlv:{prefix}:clear"
     dlv_ambig = f"dlv:{prefix}:ambig"
 
-    # Step 1: Ensure we start cleanly at d046 to seed legacy rows (including parent users + workspace for FK)
-    await asyncio.to_thread(command.downgrade, dalton_cfg, "d046")
-    try:
+    # Step 1: Provision an isolated *_test DB cleanly at d046 (avoids crossing irreversible d082 on shared DB)
+    async with async_isolated_dalton_db(base_dsn, target_revision="d046", prefix="d049_mig") as (
+        dsn,
+        dalton_cfg,
+    ):
         with psycopg.connect(dsn, autocommit=False, row_factory=dict_row) as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -6788,22 +6754,6 @@ async def test_d049_copy_only_migration_fk_validate_and_lossless_downgrade_real_
         await asyncio.to_thread(command.downgrade, dalton_cfg, "d046")
         after_snap = _snapshot_legacy()
         assert after_snap == before_snap
-    finally:
-        await asyncio.to_thread(command.upgrade, dalton_cfg, "head")
-        with psycopg.connect(dsn, autocommit=True) as cconn:
-            with cconn.cursor() as ccur:
-                ccur.execute("DELETE FROM dalton_channel_deliveries WHERE delivery_key IN (%s, %s)", (dlv_clear, dlv_ambig))
-                ccur.execute("DELETE FROM dalton_channel_background_runs WHERE run_id IN (%s, %s, %s)", (run_1, run_ambig, run_nullgen))
-                ccur.execute("DELETE FROM dalton_channel_thread_watches WHERE thread_id IN (%s::uuid, %s::uuid)", (tid_1, tid_nullgen))
-                ccur.execute("DELETE FROM dalton_channel_inbound_events WHERE message_id IN (%s, %s)", (in_mid, in_mid_nullgen))
-                ccur.execute("DELETE FROM dalton_channel_weixin_context_tokens WHERE ilink_bot_id = %s", (bot_id,))
-                ccur.execute("DELETE FROM dalton_channel_session_generations WHERE dalton_user_id = %s", (owner_uid,))
-                ccur.execute("DELETE FROM dalton_channel_bind_codes WHERE user_id = %s", (member_uid,))
-                ccur.execute("DELETE FROM dalton_channel_identities WHERE user_id IN (%s, %s)", (owner_uid, member_uid))
-                ccur.execute("DELETE FROM dalton_channel_weixin_accounts WHERE user_id IN (%s, %s)", (owner_uid, member_uid))
-                ccur.execute("DELETE FROM dalton_channel_weixin_state WHERE ilink_bot_id = %s", (bot_id,))
-                ccur.execute("DELETE FROM workspaces WHERE workspace_id = %s::uuid", (ws_id,))
-                ccur.execute("DELETE FROM users WHERE user_id IN (%s, %s)", (owner_uid, member_uid))
 
 
 @pytest.mark.asyncio
