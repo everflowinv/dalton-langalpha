@@ -432,7 +432,6 @@ class ActionTokenMintRequest(BaseModel):
     run_id: str
     interrupt_id: str
     interrupt_value: dict[str, Any]
-    pending_interrupt_count: int = 1
     card_chat_type: str | None = None
     card_delivery_address: str | None = None
     prompt_summary: dict[str, Any] | None = None
@@ -1852,7 +1851,6 @@ async def internal_action_tokens_mint_endpoint(
             run_id=body.run_id,
             interrupt_id=body.interrupt_id,
             interrupt_value=body.interrupt_value,
-            pending_interrupt_count=body.pending_interrupt_count,
             card_chat_type=body.card_chat_type,
             card_delivery_address=body.card_delivery_address,
             prompt_summary=body.prompt_summary,

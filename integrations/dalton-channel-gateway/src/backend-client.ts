@@ -1528,6 +1528,144 @@ export interface UploadWorkspaceFileStreamResult {
   max_total_bytes?: number;
 }
 
+// ---------------------------------------------------------------------------
+// Channel Phase 2 Batch 3: Interactive Action Tokens & Interrupt Resumes
+// ---------------------------------------------------------------------------
+
+export interface ActionTokenMintRequest {
+  platform: ChannelPlatform;
+  dalton_user_id: string;
+  initiator_platform_user_id: string;
+  origin_chat_type: "dm" | "group";
+  origin_chat_address: string;
+  origin_scope_key: string;
+  session_generation: number;
+  thread_id: string;
+  run_id: string;
+  interrupt_id: string;
+  interrupt_value: Record<string, unknown>;
+  card_chat_type?: "dm" | "group" | null;
+  card_delivery_address?: string | null;
+  prompt_summary?: Record<string, unknown> | null;
+  approval_snapshots?: Record<string, unknown> | null;
+}
+
+export interface ActionTokenMintResponse {
+  ok: boolean;
+  interactive_enabled: boolean;
+  effective_tier: "L0" | "L1" | "L2" | "L3" | "credit_pause" | "text_or_web_fallback" | string;
+  risk_tier: "L0" | "L1" | "L2" | "L3" | "credit_pause" | string;
+  action_type?: string | null;
+  action_labels?: Record<string, string> | null;
+  reason?: string | null;
+  token_role?: "direct" | "gate" | "ephemeral_confirm" | string | null;
+  token_hash?: string | null;
+  approval_nonce?: string | null;
+  token: string | null;
+  card_chat_type?: "dm" | "group" | null;
+  card_delivery_address?: string | null;
+  p2p_chat_id?: string | null;
+  client_msg_uuid?: string | null;
+  expires_at?: string | null;
+  ttl_seconds?: number | null;
+}
+
+export interface ActionTokenBindCardRequest {
+  approval_nonce?: string | null;
+  token_hash?: string | null;
+  phase: "prepare_send" | "confirm_bound" | "send_failed" | "send_unknown";
+  platform?: ChannelPlatform | null;
+  card_channel_id?: string | null;
+  card_message_id?: string | null;
+  send_reconcile_meta?: Record<string, unknown> | null;
+}
+
+export interface ActionTokenBindCardResponse {
+  ok: boolean;
+  idempotent?: boolean;
+  abort_card_send?: boolean;
+  bind_status?: string | null;
+  token_hash?: string | null;
+  reason?: string | null;
+  reopen_refused?: boolean;
+  should_patch_terminal_immediately?: boolean;
+  late_patch_queued?: boolean;
+  resume_status?: string | null;
+  settled_via?: string | null;
+}
+
+export interface ActionTokenConsumeRequest {
+  approval_nonce: string;
+  decision: "approve" | "reject" | "reason" | "skip" | string;
+  clicker_platform_user_id: string;
+  platform?: ChannelPlatform | null;
+  channel_id?: string | null;
+  message_id?: string | null;
+  reason?: string | null;
+  answer_text?: string | null;
+  option_index?: number | null;
+}
+
+export interface ActionTokenConsumeResponse {
+  ok: boolean;
+  idempotent_replay?: boolean;
+  outcome?: "claimed" | "in_progress" | "completed" | string;
+  can_patch_terminal: boolean;
+  patch_ack_mode?: "card_results" | "late_card_results" | null;
+  claim_id?: string | null;
+  request_key?: string | null;
+  thread_id?: string | null;
+  run_id?: string | null;
+  interrupt_id?: string | null;
+  resume_status?: string | null;
+  admitted_run_id?: string | null;
+  resume_payload?: Record<string, unknown> | null;
+  prompt_summary?: Record<string, unknown> | null;
+  token_hash?: string | null;
+  card_targets?: Array<Record<string, unknown>> | null;
+  actor_name?: string | null;
+}
+
+export interface InterruptResumeCardAckItem {
+  token_hash: string;
+  patch_status:
+    | "patched"
+    | "deleted"
+    | "uneditable_expired"
+    | "failed_exhausted"
+    | "skipped_platform_disabled"
+    | "retry";
+  error?: string | null;
+}
+
+export interface InterruptResumeAckRequest {
+  thread_id?: string | null;
+  run_id?: string | null;
+  interrupt_id?: string | null;
+  claim_id?: string | null;
+  outcome?:
+    | "retry_scheduled"
+    | "rekey_cancelled_before_consume"
+    | "terminal_failed"
+    | null;
+  settle_delivery?: boolean;
+  error?: string | null;
+  card_results?: InterruptResumeCardAckItem[] | null;
+  late_card_results?: InterruptResumeCardAckItem[] | null;
+}
+
+export interface InterruptResumeAckResponse {
+  ok: boolean;
+  acked?: boolean;
+  resume_status?: string | null;
+  delivery_settled?: boolean;
+  channel_ack_at?: string | null;
+  late_card_results?: Array<{
+    token_hash: string;
+    late_patch_status: string;
+  }>;
+}
+
 export interface BackendClient {
   // Gateway epoch fencing
   setGatewayEpoch?(epoch: number | null): void;
@@ -1650,6 +1788,7 @@ export interface BackendClient {
     userId: string,
     threadId: string,
     payload: ThreadMessageDispatchPayload,
+    options?: { headers?: Record<string, string> },
   ): Promise<SseOrErrorResponse>;
 
   retryThreadTurn(
@@ -1807,6 +1946,27 @@ export interface BackendClient {
     deliveryAttempt?: number | null;
     maxBytes?: number;
   }): Promise<DownloadedChartSnapshot>;
+
+  // Interactive Action Tokens & Interrupt Resumes (§3.1 ~ §3.4)
+  mintActionToken?(
+    req: ActionTokenMintRequest,
+    options?: { timeoutMs?: number },
+  ): Promise<ActionTokenMintResponse>;
+
+  bindActionTokenCard?(
+    req: ActionTokenBindCardRequest,
+    options?: { timeoutMs?: number },
+  ): Promise<ActionTokenBindCardResponse>;
+
+  consumeActionToken?(
+    req: ActionTokenConsumeRequest,
+    options?: { timeoutMs?: number },
+  ): Promise<ActionTokenConsumeResponse>;
+
+  ackInterruptResume?(
+    req: InterruptResumeAckRequest,
+    options?: { timeoutMs?: number },
+  ): Promise<InterruptResumeAckResponse>;
 }
 
 export interface I8FinishingAutomationRunsResponse {
@@ -2829,6 +2989,7 @@ export class HttpBackendClient implements BackendClient {
     userId: string,
     threadId: string,
     payload: ThreadMessageDispatchPayload,
+    options?: { headers?: Record<string, string> },
   ): Promise<SseOrErrorResponse> {
     return await this.sseRequest(
       "POST",
@@ -2836,6 +2997,7 @@ export class HttpBackendClient implements BackendClient {
       {
         userId,
         body: this.normalizeDispatchBody(payload),
+        ...(options?.headers ? { headers: options.headers } : {}),
       },
     );
   }
@@ -3726,5 +3888,78 @@ export class HttpBackendClient implements BackendClient {
       filename,
       sha256Header,
     };
+  }
+
+  async mintActionToken(
+    req: ActionTokenMintRequest,
+    options?: { timeoutMs?: number },
+  ): Promise<ActionTokenMintResponse> {
+    const { data } = await this.jsonRequest<ActionTokenMintResponse>(
+      "POST",
+      "/api/v1/dalton/channels/internal/action-tokens/mint",
+      {
+        userId: req.dalton_user_id,
+        body: req,
+        timeoutMs: options?.timeoutMs ?? 5_000,
+        includeGatewayEpoch: true,
+        strictJson: true,
+        operationLabel: "action-tokens/mint",
+      },
+    );
+    return data;
+  }
+
+  async bindActionTokenCard(
+    req: ActionTokenBindCardRequest,
+    options?: { timeoutMs?: number },
+  ): Promise<ActionTokenBindCardResponse> {
+    const { data } = await this.jsonRequest<ActionTokenBindCardResponse>(
+      "POST",
+      "/api/v1/dalton/channels/internal/action-tokens/bind-card",
+      {
+        body: req,
+        timeoutMs: options?.timeoutMs ?? 5_000,
+        includeGatewayEpoch: true,
+        strictJson: true,
+        operationLabel: "action-tokens/bind-card",
+      },
+    );
+    return data;
+  }
+
+  async consumeActionToken(
+    req: ActionTokenConsumeRequest,
+    options?: { timeoutMs?: number },
+  ): Promise<ActionTokenConsumeResponse> {
+    const { data } = await this.jsonRequest<ActionTokenConsumeResponse>(
+      "POST",
+      "/api/v1/dalton/channels/internal/action-tokens/consume",
+      {
+        body: req,
+        timeoutMs: options?.timeoutMs ?? 2_200,
+        includeGatewayEpoch: true,
+        strictJson: true,
+        operationLabel: "action-tokens/consume",
+      },
+    );
+    return data;
+  }
+
+  async ackInterruptResume(
+    req: InterruptResumeAckRequest,
+    options?: { timeoutMs?: number },
+  ): Promise<InterruptResumeAckResponse> {
+    const { data } = await this.jsonRequest<InterruptResumeAckResponse>(
+      "POST",
+      "/api/v1/dalton/channels/internal/interrupt-resumes/ack",
+      {
+        body: req,
+        timeoutMs: options?.timeoutMs ?? 5_000,
+        includeGatewayEpoch: true,
+        strictJson: true,
+        operationLabel: "interrupt-resumes/ack",
+      },
+    );
+    return data;
   }
 }

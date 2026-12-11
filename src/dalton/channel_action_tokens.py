@@ -103,6 +103,60 @@ NOTIFY_CONFIRM_TOKEN_ACTIONS: frozenset[str] = frozenset(
         "dalton_account_defaults",
     }
 )
+
+# Single source of truth for bilingual action display labels across channel cards
+# and web-fallback prompts (gateway reads `action_labels` returned by `mint`).
+CHANNEL_ACTION_DISPLAY_LABELS: dict[str, dict[str, str]] = {
+    "create_workspace": {"zh": "新建工作区", "en": "Create Workspace"},
+    "archive_workspace": {"zh": "归档工作区", "en": "Archive Workspace"},
+    "delete_workspace": {"zh": "删除工作区", "en": "Delete Workspace"},
+    "delete_thread": {"zh": "删除对话", "en": "Delete Thread"},
+    "ptc_agent": {"zh": "把任务交给工作区分析师", "en": "Delegate to Workspace Analyst"},
+    "dalton_notify_set_route": {"zh": "设置通知去向", "en": "Set Notification Route"},
+    "dalton_notify_add_personal_target": {
+        "zh": "添加个人通知目标",
+        "en": "Add Personal Notification Target",
+    },
+    "dalton_notify_test": {"zh": "发送测试通知", "en": "Send Test Notification"},
+    "dalton_notify_update": {
+        "zh": "修改推送开关或个人推送目标",
+        "en": "Update Notification Settings",
+    },
+    "dalton_company_task_write": {
+        "zh": "管理公司公共任务",
+        "en": "Manage Company Shared Task",
+    },
+    "dalton_workspace_setting": {
+        "zh": "修改自动入库或团队记忆开关",
+        "en": "Update Workspace Settings",
+    },
+    "dalton_account_defaults": {
+        "zh": "修改账户默认模型、后台模型、思考强度或搜索引擎",
+        "en": "Update Account Defaults",
+    },
+}
+
+def resolve_channel_action_display_labels(
+    action_type: str | None,
+    interrupt_value: Mapping[str, Any] | None = None,
+) -> dict[str, str] | None:
+    """Resolve bilingual ``{"zh": ..., "en": ...}`` display labels from an action declaration."""
+    if isinstance(interrupt_value, Mapping):
+        reqs = interrupt_value.get("action_requests")
+        first = reqs[0] if isinstance(reqs, list) and reqs and isinstance(reqs[0], Mapping) else None
+        for source in (first, interrupt_value):
+            if not isinstance(source, Mapping):
+                continue
+            declared = source.get("action_labels")
+            if isinstance(declared, Mapping):
+                zh = str(declared.get("zh") or "").strip()
+                en = str(declared.get("en") or "").strip()
+                if zh or en:
+                    return {"zh": zh or en, "en": en or zh}
+    key = str(action_type or "").strip()
+    if key in CHANNEL_ACTION_DISPLAY_LABELS:
+        return dict(CHANNEL_ACTION_DISPLAY_LABELS[key])
+    return None
 TEXT_CLAIM_ALLOWED_ACTION_TYPES: frozenset[str] = frozenset(
     {"ask_user_question", INTERRUPT_REASON_CREDIT_PAUSE}
 )
@@ -394,25 +448,25 @@ async def _run_interrupt_tx_with_retry(
 async def load_live_pending_interrupts(
     thread_id: str,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-    """Return ``(pending_by_id, approval_snapshots)`` from the thread's newest checkpoint."""
+    """Return ``(pending_by_id, approval_snapshots)`` from the thread's newest checkpoint tuple."""
     from src.server.utils.checkpoint_helpers import (
+        build_checkpoint_config,
         get_checkpointer,
         interrupt_records,
-        newest_checkpoint,
     )
 
     checkpointer = get_checkpointer()
-    newest = await newest_checkpoint(checkpointer, thread_id)
-    if newest is None:
+    cp_tuple = await checkpointer.aget_tuple(build_checkpoint_config(thread_id))
+    if cp_tuple is None:
         return {}, {}
-    pending_list = interrupt_records(newest)
+    pending_list = interrupt_records(cp_tuple.pending_writes)
     pending_by_id: dict[str, dict[str, Any]] = {}
     for rec in pending_list:
         if isinstance(rec, Mapping):
             iid = str(rec.get("id") or "").strip()
             if iid:
                 pending_by_id[iid] = dict(rec)
-    cp_data = newest.checkpoint if isinstance(newest.checkpoint, Mapping) else {}
+    cp_data = cp_tuple.checkpoint if isinstance(cp_tuple.checkpoint, Mapping) else {}
     ch_vals = cp_data.get("channel_values") if isinstance(cp_data.get("channel_values"), Mapping) else {}
     snaps = ch_vals.get("approval_snapshots") if isinstance(ch_vals.get("approval_snapshots"), Mapping) else {}
     return pending_by_id, dict(snaps)
@@ -1400,7 +1454,6 @@ async def mint_channel_action_token(
     run_id: str,
     interrupt_id: str,
     interrupt_value: Mapping[str, Any],
-    pending_interrupt_count: int = 1,
     card_chat_type: str | None = None,
     card_delivery_address: str | None = None,
     prompt_summary: Mapping[str, Any] | None = None,
@@ -1426,13 +1479,27 @@ async def mint_channel_action_token(
         )
     parsed_epoch = _parse_epoch_strict(gateway_epoch, required=require_gateway_epoch)
 
-    # Load live approval_snapshots outside the write transaction if caller did not supply them
+    # Authoritative live checkpoint read outside the write transaction.
+    # On read failure, empty checkpoint, or missing requested interrupt_id,
+    # classify as L3 (web-only fallback) — never default to 1 or trust stale gateway payload.
     eff_snapshots = approval_snapshots
-    if eff_snapshots is None:
-        try:
-            _, eff_snapshots = await load_live_pending_interrupts(norm_tid)
-        except Exception:
+    live_pending_rec: Mapping[str, Any] | None = None
+    try:
+        live_pending_by_id, live_snapshots = await load_live_pending_interrupts(norm_tid)
+        if eff_snapshots is None:
+            eff_snapshots = live_snapshots
+        eff_pending_count = len(live_pending_by_id)
+        live_pending_rec = live_pending_by_id.get(str(interrupt_id).strip())
+    except Exception:
+        logger.warning(
+            "[channel_action_tokens] Failed to read live checkpoint for mint thread=%s; falling back to web confirmation",
+            norm_tid,
+            exc_info=True,
+        )
+        if eff_snapshots is None:
             eff_snapshots = {}
+        eff_pending_count = 0
+        live_pending_rec = None
 
     async with get_db_connection(conn) as owned_conn:
         async with owned_conn.transaction():
@@ -1502,13 +1569,31 @@ async def mint_channel_action_token(
                         "token": None,
                     }
 
+                if live_pending_rec is None:
+                    return {
+                        "ok": True,
+                        "interactive_enabled": True,
+                        "effective_tier": "L3",
+                        "risk_tier": "L3",
+                        "action_type": "interrupt_no_longer_pending",
+                        "reason": "interrupt_no_longer_pending",
+                        "token": None,
+                    }
+                live_val = live_pending_rec.get("value")
+                auth_interrupt_value: Mapping[str, Any] = (
+                    live_val if isinstance(live_val, Mapping) else {}
+                )
+
                 tier, action_type, reason = await classify_interrupt_for_channel(
                     cur,
-                    interrupt_value=interrupt_value,
-                    pending_interrupt_count=pending_interrupt_count,
+                    interrupt_value=auth_interrupt_value,
+                    pending_interrupt_count=eff_pending_count,
                     dalton_user_id=dalton_user_id,
                     approval_snapshots=eff_snapshots,
                     conn=owned_conn,
+                )
+                action_labels = resolve_channel_action_display_labels(
+                    action_type, auth_interrupt_value
                 )
                 if tier == "credit_pause":
                     return {
@@ -1517,6 +1602,7 @@ async def mint_channel_action_token(
                         "effective_tier": "credit_pause",
                         "risk_tier": "credit_pause",
                         "action_type": action_type,
+                        **({"action_labels": action_labels} if action_labels else {}),
                         "reason": reason,
                         "token": None,
                     }
@@ -1527,11 +1613,12 @@ async def mint_channel_action_token(
                         "effective_tier": "L3",
                         "risk_tier": "L3",
                         "action_type": action_type,
+                        **({"action_labels": action_labels} if action_labels else {}),
                         "reason": reason,
                         "token": None,
                     }
 
-                action_req = dict((interrupt_value.get("action_requests") or [{}])[0])
+                action_req = dict((auth_interrupt_value.get("action_requests") or [{}])[0])
                 args_hash = compute_args_sha256(action_req)
                 server_confirm_token: str | None = None
                 if action_type in NOTIFY_CONFIRM_TOKEN_ACTIONS:
@@ -1541,7 +1628,7 @@ async def mint_channel_action_token(
 
                 options_snapshot: Any = None
                 if tier == "L0":
-                    opts = action_req.get("options") or action_req.get("choices") or interrupt_value.get("options")
+                    opts = action_req.get("options") or action_req.get("choices") or auth_interrupt_value.get("options")
                     if isinstance(opts, list):
                         options_snapshot = opts
 
@@ -1598,6 +1685,12 @@ async def mint_channel_action_token(
                 token_hash = hash_approval_nonce(nonce)
                 ttl_seconds = RISK_TIER_TTL_SECONDS[tier]
 
+                stored_prompt_summary = dict(prompt_summary or {})
+                if action_labels and not stored_prompt_summary.get("action_label"):
+                    stored_prompt_summary["action_label"] = action_labels.get("zh") or action_labels.get("en")
+                if action_labels and not stored_prompt_summary.get("action_labels"):
+                    stored_prompt_summary["action_labels"] = action_labels
+
                 await cur.execute(
                     """
                     INSERT INTO dalton_channel_action_tokens (
@@ -1642,7 +1735,7 @@ async def mint_channel_action_token(
                         args_hash,
                         server_confirm_token,
                         Jsonb(options_snapshot) if options_snapshot is not None else None,
-                        Jsonb(dict(prompt_summary or {})),
+                        Jsonb(stored_prompt_summary),
                         str(ttl_seconds),
                     ),
                 )
@@ -1653,6 +1746,7 @@ async def mint_channel_action_token(
                     "effective_tier": tier,
                     "risk_tier": tier,
                     "action_type": action_type,
+                    **({"action_labels": action_labels} if action_labels else {}),
                     "token_role": token_role,
                     "token_hash": token_hash,
                     "approval_nonce": nonce,
@@ -2490,7 +2584,17 @@ async def consume_channel_action_token(
     pre_origin_scope = str(pre.get("origin_scope_key") or "").strip()
 
     # Unlocked checkpoint read outside the write transaction
-    live_pending_by_id, live_snapshots = await load_live_pending_interrupts(thread_id)
+    checkpoint_read_failed = False
+    try:
+        live_pending_by_id, live_snapshots = await load_live_pending_interrupts(thread_id)
+    except Exception:
+        logger.warning(
+            "[channel_action_tokens] Failed to read live checkpoint for consume thread=%s",
+            thread_id,
+            exc_info=True,
+        )
+        live_pending_by_id, live_snapshots = {}, {}
+        checkpoint_read_failed = True
 
     async def _attempt(conn_arg: Any) -> dict[str, Any]:
         preview = await _preview_interrupt_context(
@@ -2885,11 +2989,25 @@ async def consume_channel_action_token(
                                     detail={"code": "session_generation_superseded", "can_patch_terminal": False},
                                 )
 
+                            if checkpoint_read_failed:
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail={
+                                        "code": "checkpoint_unavailable",
+                                        "can_patch_terminal": False,
+                                        "message": "暂时无法校验确认状态，请到网页处理",
+                                    },
+                                )
                             pending_rec = live_pending_by_id.get(interrupt_id)
                             if not pending_rec:
                                 raise HTTPException(
                                     status_code=409,
                                     detail={"code": "interrupt_no_longer_pending", "can_patch_terminal": can_patch},
+                                )
+                            if len(live_pending_by_id) != 1:
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail={"code": "scope_changed", "can_patch_terminal": False},
                                 )
                             live_val = pending_rec.get("value") if isinstance(pending_rec.get("value"), Mapping) else {}
                             live_reqs = live_val.get("action_requests")
@@ -5011,6 +5129,397 @@ async def admit_interrupt_resume_in_start_tx(
                 "message": "该确认请求已被其他操作接管或已过期",
             },
         )
+
+
+CHANNEL_RESUME_CLAIM_META_KEY = "channel_resume_claim"
+_REQUEST_CHANNEL_RESUME_CLAIM_ATTR = "_dalton_channel_resume_claim"
+
+
+class _ChannelResumeHomeProxy:
+    """Thin proxy around ``HomeTurnStart`` that composes channel resume admission into ``in_start``."""
+
+    def __init__(self, inner: Any, claim: Mapping[str, Any]) -> None:
+        self._inner = inner
+        self._claim = claim
+
+    def in_start(self, user_id: str, run_id: str, inner: Any = None) -> Any:
+        base = self._inner.in_start(user_id, run_id, inner)
+        return wrap_start_with_channel_resume_claim(
+            base,
+            run_metadata={CHANNEL_RESUME_CLAIM_META_KEY: self._claim},
+            admitted_run_id=run_id,
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def bind_channel_resume_start(
+    request: Any,
+    run_metadata: dict[str, Any] | None,
+    home: Any,
+) -> tuple[dict[str, Any] | None, Any]:
+    """Stamp verified channel resume claim metadata and compose START admission in one call."""
+    claim = getattr(request, _REQUEST_CHANNEL_RESUME_CLAIM_ATTR, None)
+    if not isinstance(claim, Mapping) and isinstance(run_metadata, Mapping):
+        claim = run_metadata.get(CHANNEL_RESUME_CLAIM_META_KEY)
+    if not isinstance(claim, Mapping):
+        return run_metadata, home
+    updated_meta = {**(run_metadata or {}), CHANNEL_RESUME_CLAIM_META_KEY: dict(claim)}
+    return updated_meta, _ChannelResumeHomeProxy(home, claim)
+
+
+async def admit_channel_resume_claim_in_conn(
+    conn: Any,
+    *,
+    claim: Mapping[str, Any],
+    admitted_run_id: str,
+) -> None:
+    """Adapter for ``begin_run(..., in_start=...)`` to call ``admit_interrupt_resume_in_start_tx``."""
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await admit_interrupt_resume_in_start_tx(
+            cur,
+            thread_id=str(claim["thread_id"]),
+            run_id=str(claim["run_id"]),
+            interrupt_id=str(claim["interrupt_id"]),
+            claim_id=str(claim["claim_id"]),
+            request_key=str(claim["request_key"]),
+            admitted_run_id=str(admitted_run_id),
+        )
+
+
+def wrap_start_with_channel_resume_claim(
+    inner_in_start: Any,
+    *,
+    run_metadata: Mapping[str, Any] | None,
+    admitted_run_id: str,
+) -> Any:
+    """Wrap ``in_start`` to admit a verified channel resume claim inside the START transaction."""
+    claim = (
+        run_metadata.get(CHANNEL_RESUME_CLAIM_META_KEY)
+        if isinstance(run_metadata, Mapping)
+        else None
+    )
+    if not isinstance(claim, Mapping):
+        return inner_in_start
+
+    async def _wrapped(conn: Any) -> None:
+        if inner_in_start is not None:
+            await inner_in_start(conn)
+        await admit_channel_resume_claim_in_conn(
+            conn, claim=claim, admitted_run_id=admitted_run_id
+        )
+
+    return _wrapped
+
+
+def _claim_mismatch_error(message: str = "Channel interrupt resume claim mismatch.") -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={"code": "interrupt_claim_mismatch", "message": message},
+    )
+
+
+def _read_channel_resume_claim_header(raw_request: Any) -> tuple[bool, str]:
+    """Return ``(header_present, stripped_value)`` for ``X-Channel-Resume-Claim-Id``."""
+    headers = getattr(raw_request, "headers", None)
+    if headers is None:
+        return False, ""
+    if "x-channel-resume-claim-id" in headers:
+        raw_val = headers["x-channel-resume-claim-id"]
+    elif "X-Channel-Resume-Claim-Id" in headers:
+        raw_val = headers["X-Channel-Resume-Claim-Id"]
+    else:
+        raw_val = None
+        found = False
+        if hasattr(headers, "items"):
+            for k, v in headers.items():
+                if str(k).lower() == "x-channel-resume-claim-id":
+                    raw_val = v
+                    found = True
+                    break
+        if not found:
+            return False, ""
+    return True, str(raw_val or "").strip()
+
+
+async def resolve_channel_button_resume_claim(
+    *,
+    thread_id: str | None,
+    request: Any,
+    user_id: str,
+    raw_request: Any,
+    service_token_verified: bool,
+    conn: Any = None,
+) -> Any:
+    """Validate ``X-Channel-Resume-Claim-Id`` on ``/messages`` and overwrite ``request.hitl_response``
+    with the server-stored claimed decision (§3.3 #2, channel-phase2.md:532).
+
+    Requests without ``X-Channel-Resume-Claim-Id`` are returned completely unchanged.
+    Explicit blank headers, fork combinations, or any claim mismatch raise ``409 interrupt_claim_mismatch``.
+    Stashes the verified claim on both ``raw_request.state`` (for confirmation bypass) and the
+    returned request (for ``bind_channel_resume_start`` in ``agent_run``).
+    """
+    header_present, raw_claim_id = _read_channel_resume_claim_header(raw_request)
+    if not header_present:
+        return request
+
+    if not raw_claim_id or not service_token_verified or not has_capability(CapabilityId.CHANNEL_GATEWAY):
+        raise _claim_mismatch_error()
+
+    if getattr(request, "fork_from_turn", None) is not None:
+        raise _claim_mismatch_error("Cannot combine fork_from_turn with channel interrupt resume claim.")
+
+    norm_tid = normalize_uuid(thread_id)
+    norm_claim_id = normalize_uuid(raw_claim_id)
+    norm_req_key = normalize_uuid(getattr(request, "request_key", None))
+    if not norm_tid or not norm_claim_id or not norm_req_key:
+        raise _claim_mismatch_error()
+
+    from src.server.models.chat import HITLResponse
+
+    async with get_db_connection(conn) as owned_conn:
+        async with owned_conn.transaction():
+            async with owned_conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute("SET LOCAL lock_timeout = '2s'")
+                await cur.execute(
+                    """
+                    SELECT thread_id::text AS thread_id,
+                           run_id,
+                           interrupt_id,
+                           claim_id::text AS claim_id,
+                           request_key::text AS request_key,
+                           settled_via,
+                           settled_by_user_id,
+                           platform,
+                           resume_status,
+                           resume_payload
+                    FROM dalton_channel_interrupt_resumes
+                    WHERE thread_id = %s::uuid
+                      AND claim_id = %s::uuid
+                    FOR UPDATE
+                    """,
+                    (norm_tid, norm_claim_id),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    raise _claim_mismatch_error()
+                if (
+                    str(row.get("claim_id") or "") != norm_claim_id
+                    or str(row.get("request_key") or "") != norm_req_key
+                    or str(row.get("resume_status") or "").strip().lower() != "pending_dispatch"
+                    or str(row.get("settled_by_user_id") or "") != str(user_id)
+                ):
+                    raise _claim_mismatch_error()
+
+                settled_via = str(row.get("settled_via") or "").strip().lower()
+                allowed_plats = CARD_PLATFORMS if settled_via == "channel_button" else ALL_CHANNEL_PLATFORMS
+                try:
+                    auth_platform = require_known_channel_platform(
+                        row.get("platform"), allowed=allowed_plats, invalid_status=409
+                    )
+                except HTTPException as exc:
+                    raise _claim_mismatch_error() from exc
+
+                payload = row.get("resume_payload")
+                raw_hitl = payload.get("hitl_response") if isinstance(payload, Mapping) else None
+                if not isinstance(raw_hitl, Mapping) or not raw_hitl:
+                    raise _claim_mismatch_error()
+                try:
+                    parsed_hitl = {
+                        str(iid): HITLResponse.model_validate(entry)
+                        for iid, entry in raw_hitl.items()
+                    }
+                except Exception as exc:
+                    raise _claim_mismatch_error() from exc
+
+                await cur.execute(
+                    """
+                    UPDATE dalton_channel_interrupt_resumes
+                    SET lease_expires_at = NOW() + (%s || ' seconds')::interval,
+                        updated_at = NOW()
+                    WHERE thread_id = %s::uuid
+                      AND run_id = %s
+                      AND interrupt_id = %s
+                      AND claim_id = %s::uuid
+                      AND resume_status = 'pending_dispatch'
+                    """,
+                    (
+                        str(DISPATCH_LEASE_SECONDS),
+                        norm_tid,
+                        str(row["run_id"]),
+                        str(row["interrupt_id"]),
+                        norm_claim_id,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise _claim_mismatch_error()
+
+                claim_ctx = {
+                    "thread_id": norm_tid,
+                    "run_id": str(row["run_id"]),
+                    "interrupt_id": str(row["interrupt_id"]),
+                    "claim_id": norm_claim_id,
+                    "request_key": norm_req_key,
+                    "platform": auth_platform,
+                    "settled_via": settled_via,
+                    "settled_by_user_id": str(row["settled_by_user_id"]),
+                }
+
+    req_state = getattr(raw_request, "state", None)
+    if req_state is not None:
+        req_state.dalton_channel_resume_claim = claim_ctx
+
+    updated_request = request.model_copy(update={"hitl_response": parsed_hitl})
+    object.__setattr__(updated_request, _REQUEST_CHANNEL_RESUME_CLAIM_ATTR, claim_ctx)
+    return updated_request
+
+
+async def verify_channel_button_confirm_resume(
+    *,
+    thread_id: str,
+    request: Any,
+    newest: Any,
+    pending_by_id: Mapping[str, dict[str, Any]],
+    guarded_by_id: Mapping[str, dict[str, Any]],
+    principal: Any,
+    raw_request: Any,
+    thread_meta: Mapping[str, Any] | None,
+    conn: Any = None,
+) -> bool:
+    """Verify a pre-validated channel-button resume claim for guarded confirmations (§3.1 #4).
+
+    Reuses the claim already authenticated by ``resolve_channel_button_resume_claim``
+    on ``raw_request.state.dalton_channel_resume_claim`` without re-reading env vars,
+    re-verifying the service token, or re-querying ``dalton_channel_interrupt_resumes``.
+    """
+    header_present, _ = _read_channel_resume_claim_header(raw_request)
+    if not header_present:
+        return False
+
+    req_state = getattr(raw_request, "state", None)
+    claim_ctx = (
+        getattr(req_state, "dalton_channel_resume_claim", None)
+        if req_state is not None
+        else None
+    )
+    if not isinstance(claim_ctx, Mapping):
+        raise _claim_mismatch_error()
+
+    from src.server.database.conversation import senders
+    from src.server.database.shared_workspaces import is_holder
+
+    norm_tid = normalize_uuid(thread_id)
+    norm_req_key = normalize_uuid(getattr(request, "request_key", None))
+    if (
+        not norm_tid
+        or not norm_req_key
+        or str(claim_ctx.get("thread_id") or "") != norm_tid
+        or str(claim_ctx.get("request_key") or "") != norm_req_key
+        or str(claim_ctx.get("settled_via") or "").strip().lower() != "channel_button"
+    ):
+        raise _claim_mismatch_error()
+
+    try:
+        require_known_channel_platform(
+            claim_ctx.get("platform"), allowed=CARD_PLATFORMS, invalid_status=409
+        )
+    except HTTPException as exc:
+        raise _claim_mismatch_error() from exc
+
+    answers = getattr(request, "hitl_response", None) or {}
+    if len(answers) != 1 or len(guarded_by_id) != 1:
+        raise _claim_mismatch_error()
+    iid = next(iter(answers.keys()))
+    if (
+        iid not in pending_by_id
+        or iid not in guarded_by_id
+        or str(claim_ctx.get("interrupt_id") or "") != str(iid)
+    ):
+        raise _claim_mismatch_error()
+
+    if not thread_meta:
+        raise _claim_mismatch_error()
+    owner_id = thread_meta.get("user_id")
+    ws_owner_id = thread_meta.get("workspace_owner_id")
+    is_multi_actor_thread = is_holder(owner_id) or (
+        ws_owner_id is not None and str(ws_owner_id) != str(owner_id)
+    )
+    initiator = (
+        await senders.latest_turn_sender(thread_id)
+        if is_multi_actor_thread
+        else owner_id
+    )
+    if not initiator:
+        raise _claim_mismatch_error()
+    if str(claim_ctx.get("settled_by_user_id") or "") != str(initiator):
+        raise _claim_mismatch_error()
+    if principal is not None and str(getattr(principal, "user_id", "")) != str(initiator):
+        raise _claim_mismatch_error()
+
+    rec = guarded_by_id[iid]
+    val = rec.get("value") if isinstance(rec, Mapping) else None
+    reqs = val.get("action_requests") if isinstance(val, Mapping) else None
+    if not isinstance(reqs, list) or len(reqs) != 1 or not isinstance(reqs[0], Mapping):
+        raise _claim_mismatch_error()
+    action_req = reqs[0]
+    if str(action_req.get("type") or "") != "create_workspace":
+        raise _claim_mismatch_error("Action is not eligible for channel button confirmation.")
+
+    ans = answers[iid]
+    decisions = getattr(ans, "decisions", None)
+    if decisions is None and isinstance(ans, Mapping):
+        decisions = ans.get("decisions")
+    is_reject = bool(
+        isinstance(decisions, list)
+        and decisions
+        and str(
+            getattr(decisions[0], "type", None)
+            or (decisions[0].get("type") if isinstance(decisions[0], Mapping) else "")
+        ).strip().lower()
+        == "reject"
+    )
+    if not is_reject:
+        cp_data = (newest.checkpoint or {}) if newest is not None else {}
+        ch_vals = cp_data.get("channel_values") if isinstance(cp_data, Mapping) else {}
+        snaps = ch_vals.get("approval_snapshots") if isinstance(ch_vals, Mapping) else {}
+        tc_id = action_req.get("tool_call_id")
+        snap = snaps.get(tc_id) if isinstance(snaps, Mapping) and isinstance(tc_id, str) else None
+        if not await is_verified_managed_cloud_create_workspace(
+            action_req, snap, str(initiator), conn=conn
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "scope_changed", "message": "情况已变化，请重新发起"},
+            )
+
+    return True
+
+
+async def mark_channel_resume_consumed_if_needed(
+    *,
+    run_id: str,
+    run_row: Mapping[str, Any] | None,
+) -> int:
+    """Stamp ``run_consumed_at = NOW()`` ONLY when this finalized run carried a channel resume claim."""
+    if not isinstance(run_row, Mapping):
+        return 0
+    meta = run_row.get("metadata")
+    if not isinstance(meta, Mapping) or not meta.get(CHANNEL_RESUME_CLAIM_META_KEY):
+        return 0
+    if str(run_row.get("status") or "").strip().lower() not in ("completed", "interrupted"):
+        return 0
+    if not has_capability(CapabilityId.CHANNEL_GATEWAY):
+        return 0
+    try:
+        return await mark_interrupt_resume_consumed_by_run(admitted_run_id=str(run_id))
+    except Exception:
+        logger.warning(
+            "[channel_action_tokens] Failed to stamp run_consumed_at for run=%s",
+            run_id,
+            exc_info=True,
+        )
+        return 0
 
 
 async def release_unadmitted_interrupt_claim(

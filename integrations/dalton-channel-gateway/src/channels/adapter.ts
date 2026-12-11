@@ -199,6 +199,123 @@ export interface SendCardResult {
   markdownFallbackLinkCount?: number;
 }
 
+export type ApprovalCardLocale = "zh" | "en";
+
+export type ApprovalTerminalStatus =
+  | "approved"
+  | "rejected"
+  | "expired"
+  | "settled_other"
+  | "failed";
+
+/** Channel-agnostic interactive approval card request carrying only an opaque action token. */
+export interface SendApprovalCardOptions {
+  targetAddress: string;
+  recipientPlatformUserId?: string | null;
+  actionLabel: string;
+  summary?: string;
+  /** Opaque approval nonce minted by the backend (never includes business parameters). */
+  token: string;
+  riskTier: "L1" | "L2";
+  webUrl?: string | null;
+  replyToMessageId?: string | null;
+  replyInThread?: boolean;
+  threadId?: string | null;
+  runId?: string | null;
+  interruptId?: string | null;
+  locale?: ApprovalCardLocale;
+  /** Opaque channel-specific metadata returned by backend `mint` (interpreted only inside channel adapters). */
+  mintData?: Record<string, unknown>;
+  /** Adapter-prepared reconcile metadata from `buildApprovalReconcileMeta` so `sendApprovalCard` reuses the single parse. */
+  reconcileMeta?: Record<string, unknown>;
+}
+
+export interface SendApprovalCardResult {
+  messageId: string;
+  channelId?: string | null;
+  resolvedAddress?: string;
+}
+
+export interface PatchApprovalCardTerminalOptions {
+  messageId: string;
+  channelId?: string | null;
+  actionLabel?: string;
+  summary?: string;
+  status: ApprovalTerminalStatus;
+  actorName?: string | null;
+  settledVia?: string | null;
+  webUrl?: string | null;
+  locale?: ApprovalCardLocale;
+}
+
+export interface PatchApprovalCardTerminalResult {
+  patchStatus: "patched" | "deleted" | "uneditable_expired" | "retry";
+  error?: string;
+}
+
+/** Generic claimed approval resume event emitted by interactive channel adapters to core orchestrator. */
+export interface ApprovalResumeClaimEvent {
+  platform: ChannelPlatform;
+  decision: "approve" | "reject";
+  actorPlatformUserId: string;
+  actorName?: string;
+  cardMessageId: string;
+  cardChannelId?: string;
+  claimId: string;
+  requestKey: string;
+  threadId: string;
+  runId: string;
+  interruptId: string;
+  tokenHash: string;
+  resumePayload: Record<string, unknown>;
+  cardTargets?: Array<Record<string, unknown>>;
+}
+
+/**
+ * Single authoritative parser for backend-claimed decisions in `resume_payload.hitl_response`.
+ * Returns `"approve"` or `"reject"` only when explicitly present in the backend payload;
+ * returns `null` otherwise (callers MUST NOT fall back to the raw button click decision).
+ */
+export function extractClaimedApprovalDecision(
+  resumePayload: Record<string, unknown> | null | undefined,
+): "approve" | "reject" | null {
+  if (
+    !resumePayload ||
+    typeof resumePayload !== "object" ||
+    Array.isArray(resumePayload)
+  ) {
+    return null;
+  }
+  const hitl = resumePayload.hitl_response;
+  if (!hitl || typeof hitl !== "object" || Array.isArray(hitl)) {
+    return null;
+  }
+  for (const entry of Object.values(hitl as Record<string, unknown>)) {
+    if (
+      !entry ||
+      typeof entry !== "object" ||
+      Array.isArray(entry) ||
+      !Array.isArray((entry as Record<string, unknown>).decisions)
+    ) {
+      continue;
+    }
+    const first = (entry as { decisions: unknown[] }).decisions[0];
+    if (
+      first &&
+      typeof first === "object" &&
+      !Array.isArray(first) &&
+      typeof (first as Record<string, unknown>).type === "string"
+    ) {
+      const lower = ((first as Record<string, unknown>).type as string)
+        .trim()
+        .toLowerCase();
+      if (lower === "approve") return "approve";
+      if (lower === "reject") return "reject";
+    }
+  }
+  return null;
+}
+
 export interface DownloadedAttachment {
   content: Buffer;
   stream?: ReadableStream<Uint8Array>;
@@ -417,6 +534,33 @@ export interface ChannelAdapter {
 
   /** Optional structured card send (e.g. Feishu Card Schema 2.0 with uploaded images). */
   sendCard?(options: SendCardOptions): Promise<SendCardResult>;
+
+  /**
+   * Optional interactive approval card send (channel-specific implementation lives inside
+   * the channel adapter; core only supplies generic labels and the opaque token).
+   */
+  sendApprovalCard?(options: SendApprovalCardOptions): Promise<SendApprovalCardResult>;
+
+  /**
+   * Optional channel-specific reconciliation metadata builder for `bind-card(prepare_send)`.
+   * Keeps platform-specific fields (e.g. Feishu `p2p_chat_id` / `client_msg_uuid`) inside
+   * the channel module rather than core orchestrator.
+   */
+  buildApprovalReconcileMeta?(params: {
+    cardChatType: "dm" | "group";
+    cardDeliveryAddress: string;
+    mintData?: Record<string, unknown>;
+  }): Record<string, unknown>;
+
+  /** Optional terminal update for an interactive approval card once the patch gate passes. */
+  patchApprovalCardTerminal?(
+    options: PatchApprovalCardTerminalOptions,
+  ): Promise<PatchApprovalCardTerminalResult>;
+
+  /** Register the core orchestrator's handler for claimed button-approval resumes. */
+  onApprovalResumeClaimed?(
+    handler: (claim: ApprovalResumeClaimEvent) => Promise<void>,
+  ): void;
 
   /** Optional Discord message context-menu live REST permission verifier & message re-reader. */
   verifyAndFetchContextMenuSource?(params: {

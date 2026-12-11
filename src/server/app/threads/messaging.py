@@ -762,6 +762,9 @@ async def _handle_send_message(
         # later reader (the truncation, the regenerate's turn, the prior-turn
         # read) takes it from the request, so it is settled here, once, with
         # the branch tip it was read off for START to hold it to.
+        # DALTON-HOOK(channel-button-resume): resolve verified channel-button resume claim before fork/hitl mutual exclusion and branch settle
+        from src.dalton.channel_action_tokens import resolve_channel_button_resume_claim
+        request = await resolve_channel_button_resume_claim(thread_id=thread_id, request=request, user_id=user_id, raw_request=raw_request, service_token_verified=service_token_verified)
         # --- DALTON-HOOK(cos-settings-tools): begin ---
         # Reject requests that combine branch edit/fork with an HITL resume so
         # no caller can bypass settle_resume_request confirmation verification.

@@ -866,6 +866,9 @@ async def astream_agent_workflow(
                     latest_attempt=prior.latest,
                 )
 
+                # DALTON-HOOK(channel-button-resume): stamp claim metadata and admit claimed channel interrupt resume inside START txn
+                from src.dalton.channel_action_tokens import bind_channel_resume_start
+                run_metadata, home = bind_channel_resume_start(request, run_metadata, home)
                 run_handle = await begin_run(
                     request,
                     scope=scope,

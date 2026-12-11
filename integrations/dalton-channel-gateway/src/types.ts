@@ -222,6 +222,7 @@ export interface PendingInterruptState {
   run_id: string;
   turn_index?: number | null;
   action_type?: string;
+  action_labels?: Record<string, string> | null;
   action_requests?: InterruptActionRequest[];
   questions?: AskUserQuestionItem[];
   prompt?: string;

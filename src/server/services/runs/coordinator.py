@@ -496,6 +496,9 @@ class RunCoordinator:
                         exc_info=True,
                     )
             self.post_finalize_tail(handle.thread_id, result.run)
+            # DALTON-HOOK(channel-button-resume): stamp run_consumed_at only when this run carried a channel resume claim
+            from src.dalton.channel_action_tokens import mark_channel_resume_consumed_if_needed
+            await mark_channel_resume_consumed_if_needed(run_id=handle.run_id, run_row=result.run)
             # DALTON-HOOK(agent-switch-model): guardless finalizes also trigger deferred model handoff after terminal commit
             if not had_guard:
                 from src.server.services.llm.thread_model import (

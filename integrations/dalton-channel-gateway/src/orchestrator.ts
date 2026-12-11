@@ -32,7 +32,14 @@ import {
   type UnresolvedCurrentAgentSend,
   type WorkspaceUploadWeixinContext,
 } from "./backend-client.js";
-import type { ChannelAdapter } from "./channels/adapter.js";
+import {
+  type ApprovalCardLocale,
+  type ApprovalResumeClaimEvent,
+  type ApprovalTerminalStatus,
+  type ChannelAdapter,
+  ChannelDeliveryError,
+  extractClaimedApprovalDecision,
+} from "./channels/adapter.js";
 import {
   buildDiscordContextMenuModalPayload,
   buildDiscordWorkspaceSelectComponents,
@@ -236,173 +243,79 @@ function confirmationFields(value: object): {
 }
 
 
-/** Chinese names for the actions that only the web app can confirm. */
-const WEB_ONLY_ACTION_LABELS: Record<string, string> = {
-  create_workspace: "新建工作区",
-  archive_workspace: "归档工作区",
-  delete_workspace: "删除工作区",
-  delete_thread: "删除对话",
-  ptc_agent: "把任务交给工作区分析师",
-  dalton_notify_set_route: "设置通知去向",
-  dalton_notify_add_personal_target: "添加个人通知目标",
-  dalton_notify_test: "发送测试通知",
-  dalton_notify_update: "修改推送开关或个人推送目标",
-  dalton_company_task_write: "管理公司公共任务",
-  dalton_workspace_setting: "修改自动入库或团队记忆开关",
-  dalton_account_defaults: "修改账户默认模型、后台模型、思考强度或搜索引擎",
-  // Order governance & brokerage trading tools (`order_governance.py`, `brokerage_capabilities.py`)
-  order_approval: "订单操作",
-  place_order: "下单",
-  submit_order: "下单",
-  trading_order_place: "下单",
-  place_equity_order: "下单",
-  place_option_order: "下单",
-  place_crypto_order: "下单",
-  place_advanced_order: "下单",
-  crypto_account_create_order: "下单",
-  sim_trade_input_order: "下单",
-  create_order_instruction: "下单",
-  modify_order: "改单",
-  replace_order: "改单",
-  trading_order_replace: "改单",
-  crypto_account_modify_order: "改单",
-  sim_trade_modify_order: "改单",
-  cancel_order: "撤单",
-  trading_order_cancel: "撤单",
-  cancel_equity_order: "撤单",
-  cancel_option_order: "撤单",
-  cancel_crypto_order: "撤单",
-  cancel_advanced_order: "撤单",
-  cancel_option_exercise: "撤单",
-  crypto_account_cancel_order: "撤单",
-  sim_trade_cancel_order: "撤单",
-  delete_order_instruction: "撤单",
-  decline_trade_approval: "撤单",
-  exercise_option: "期权行权",
-  trading_order_confirm: "确认订单",
-  answer_order_question: "确认订单",
-  approval: "一项操作",
+const GROUP_APPROVAL_POINTER_COPY: Readonly<
+  Record<
+    ApprovalCardLocale,
+    {
+      defaultActionLabel: string;
+      notice: (actionLabel: string, webUrl: string) => string;
+      webOnlyPrompt: (actionLabel: string, webUrl: string) => string;
+    }
+  >
+> = {
+  zh: {
+    defaultActionLabel: "确认操作",
+    notice: (actionLabel, webUrl) =>
+      `「${actionLabel}」需要确认，已向发起人发送私聊确认卡片，也可在网页端处理：${webUrl}`,
+    webOnlyPrompt: (actionLabel, webUrl) =>
+      `「${actionLabel}」需要在网页上确认，请打开：${webUrl}`,
+  },
+  en: {
+    defaultActionLabel: "Confirm action",
+    notice: (actionLabel, webUrl) =>
+      `"${actionLabel}" requires confirmation. A confirmation card has been sent to the initiator via DM, or you can confirm in Web: ${webUrl}`,
+    webOnlyPrompt: (actionLabel, webUrl) =>
+      `"${actionLabel}" requires confirmation in Web. Please open: ${webUrl}`,
+  },
 };
 
-const GENERIC_WEB_ONLY_WRAPPER_KINDS = new Set<string>([
-  "web_only_approval",
-  "order_approval",
-  "approval",
-]);
+const CJK_CHAR_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+const LATIN_LETTER_RE = /[A-Za-z]/;
 
-function lookupWebOnlyActionLabel(rawAction: string | undefined): string | null {
-  const cleaned = rawAction?.trim();
-  if (!cleaned) return null;
-  if (WEB_ONLY_ACTION_LABELS[cleaned]) {
-    return WEB_ONLY_ACTION_LABELS[cleaned]!;
+function resolveApprovalCardLocale(
+  ...samples: Array<string | null | undefined>
+): ApprovalCardLocale {
+  for (const sample of samples) {
+    const trimmed = sample?.trim();
+    if (!trimmed) continue;
+    if (CJK_CHAR_RE.test(trimmed)) {
+      return "zh";
+    }
+    if (LATIN_LETTER_RE.test(trimmed)) {
+      return "en";
+    }
   }
-  const lower = cleaned.toLowerCase();
-  if (WEB_ONLY_ACTION_LABELS[lower]) {
-    return WEB_ONLY_ACTION_LABELS[lower]!;
-  }
-  // Handle MCP-namespaced tool names like `ibkr__submit_order` or `broker.cancel_order`.
-  const suffixMatch = /(?:__|[./:])([a-z0-9_]+)$/i.exec(lower);
-  if (suffixMatch?.[1] && WEB_ONLY_ACTION_LABELS[suffixMatch[1]]) {
-    return WEB_ONLY_ACTION_LABELS[suffixMatch[1]]!;
-  }
-  return null;
+  return "zh";
 }
 
-function extractActionNameFromRequest(req: InterruptActionRequest | undefined): string | undefined {
-  if (!req || typeof req !== "object") return undefined;
-  const candidates: string[] = [];
-  for (const candidate of [req.name, req.tool, req.action, req.type]) {
-    if (typeof candidate === "string" && candidate.trim().length > 0) {
-      candidates.push(candidate.trim());
-    }
-  }
-  const known = candidates.find((c) => lookupWebOnlyActionLabel(c) !== null);
-  return known ?? candidates[0];
-}
-
-function resolveWebOnlyApprovalActionType(params: {
-  payloadActionType?: string;
-  rawKind?: string;
-  actionRequests?: InterruptActionRequest[];
-  reviewConfigs?: unknown[];
-}): string | undefined {
-  const payloadActionType = params.payloadActionType?.trim() || undefined;
-  const rawKind = params.rawKind?.trim() || undefined;
-  const requests = params.actionRequests ?? [];
-
-  const requestNames: string[] = [];
-  for (const req of requests) {
-    const name = extractActionNameFromRequest(req);
-    if (name) requestNames.push(name);
-  }
-  if (requestNames.length === 0 && Array.isArray(params.reviewConfigs)) {
-    for (const cfg of params.reviewConfigs) {
-      if (
-        cfg &&
-        typeof cfg === "object" &&
-        typeof (cfg as { action_name?: unknown }).action_name === "string"
-      ) {
-        const name = (cfg as { action_name: string }).action_name.trim();
-        if (name) requestNames.push(name);
-      }
-    }
-  }
-
-  // Prefer explicit non-wrapper `payload.action_type` if provided.
-  if (
-    payloadActionType &&
-    !GENERIC_WEB_ONLY_WRAPPER_KINDS.has(payloadActionType.toLowerCase())
-  ) {
-    return payloadActionType;
-  }
-
-  if (requestNames.length > 0) {
-    const resolvedLabels = requestNames.map((n) => lookupWebOnlyActionLabel(n));
-    const nonNullLabels = resolvedLabels.filter((l): l is string => l !== null);
-    if (nonNullLabels.length === requestNames.length) {
-      const uniqueLabels = new Set(nonNullLabels);
-      if (uniqueLabels.size === 1) {
-        return requestNames[0];
-      }
-      // Multiple distinct actions inside one order_approval batch -> fall back to `order_approval`.
-      if (
-        rawKind?.toLowerCase() === "order_approval" ||
-        payloadActionType?.toLowerCase() === "order_approval"
-      ) {
-        return "order_approval";
-      }
-    }
-    if (resolvedLabels[0] !== null) {
-      return requestNames[0];
-    }
-    // Unknown specific tool inside an `order_approval` interrupt -> show "订单操作".
-    if (
-      rawKind?.toLowerCase() === "order_approval" ||
-      payloadActionType?.toLowerCase() === "order_approval"
-    ) {
-      return "order_approval";
-    }
-    return requestNames[0];
-  }
-
-  return payloadActionType ?? rawKind;
-}
-
-/** The confirmation-only prompt a chat shows: which action, and where to confirm it. */
-export function webOnlyApprovalText(
-  actionType: string | undefined,
-  link: string,
-  actionRequests?: InterruptActionRequest[],
+function resolveLocalizedActionLabel(
+  actionLabels: Record<string, string> | null | undefined,
+  locale: ApprovalCardLocale = "zh",
 ): string {
-  const effectiveActionType = resolveWebOnlyApprovalActionType({
-    payloadActionType: actionType,
-    actionRequests,
-  });
-  const label =
-    lookupWebOnlyActionLabel(effectiveActionType) ??
-    lookupWebOnlyActionLabel(actionType) ??
-    "一项操作";
-  return `「${label}」需要在网页上确认，请打开：${link}`;
+  if (actionLabels && typeof actionLabels === "object" && !Array.isArray(actionLabels)) {
+    const preferred =
+      typeof actionLabels[locale] === "string" ? actionLabels[locale].trim() : "";
+    if (preferred) {
+      return preferred;
+    }
+    const altKey: ApprovalCardLocale = locale === "en" ? "zh" : "en";
+    const alt =
+      typeof actionLabels[altKey] === "string" ? actionLabels[altKey].trim() : "";
+    if (alt) {
+      return alt;
+    }
+  }
+  return GROUP_APPROVAL_POINTER_COPY[locale].defaultActionLabel;
+}
+
+/** The confirmation-only prompt a chat shows: backend-declared label (or generic copy) + web link. */
+export function webOnlyApprovalText(
+  actionLabels: Record<string, string> | null | undefined,
+  link: string,
+  locale: ApprovalCardLocale = "zh",
+): string {
+  const label = resolveLocalizedActionLabel(actionLabels, locale);
+  return GROUP_APPROVAL_POINTER_COPY[locale].webOnlyPrompt(label, link);
 }
 
 export class ChannelGatewayOrchestrator {
@@ -436,6 +349,22 @@ export class ChannelGatewayOrchestrator {
   >();
   private static readonly MAX_SETTLED_DELIVERABLE_KEYS = 2_000;
   private readonly deliveredPersonalFirstTouchThreads = new Set<string>();
+  private readonly inFlightInterruptResumes = new Map<string, Promise<void>>();
+  private readonly pendingApprovalCards = new Map<
+    string,
+    {
+      userId: string;
+      platform: ChannelPlatform;
+      targetAddress: string;
+      scopeKey: string;
+      generation: number | null;
+      actionLabel: string;
+      summary?: string;
+      webUrl: string;
+      locale: ApprovalCardLocale;
+    }
+  >();
+  private static readonly MAX_PENDING_APPROVAL_CARDS = 2_000;
   private readonly contextMenuResponders = new Map<
     string,
     {
@@ -491,6 +420,9 @@ export class ChannelGatewayOrchestrator {
       });
       adapter.onNativeInteraction?.(async (event) => {
         await this.handleNativeInteraction(event);
+      });
+      adapter.onApprovalResumeClaimed?.(async (claim) => {
+        await this.handleApprovalResumeClaimed(claim);
       });
       adapter.onWeixinAccountInvalidated?.(
         ({ accountId, activeBotGeneration, includeSameGeneration }) => {
@@ -3900,9 +3832,9 @@ export class ChannelGatewayOrchestrator {
         target: event.chatAddress,
         inboundMessageId: event.messageId,
         text: webOnlyApprovalText(
-          pendingInterrupt.action_type,
+          pendingInterrupt.action_labels,
           threadUrl,
-          pendingInterrupt.action_requests,
+          resolveApprovalCardLocale(event.text),
         ),
         replyToMessageId: event.messageId,
         threadScopeKey: event.threadScopeKey,
@@ -5918,10 +5850,13 @@ export class ChannelGatewayOrchestrator {
             runId: currentRunId,
             turnIndex: currentTurnIndex,
             platform: event.platform,
+            platformUserId: event.platformUserId,
+            chatType: event.chatType,
             targetAddress: event.chatAddress,
             scopeKey: event.threadScopeKey,
             generation: resolved.generation,
             inboundMessageId: event.messageId,
+            locale: resolveApprovalCardLocale(event.text),
           });
           if (intDelivered) {
             this.processingFeedback.settleMessage(event, "interrupted");
@@ -6712,10 +6647,13 @@ export class ChannelGatewayOrchestrator {
                     ? payload.turn_index
                     : null,
                 platform: event.platform,
+                platformUserId: event.platformUserId,
+                chatType: event.chatType,
                 targetAddress: event.chatAddress,
                 scopeKey: event.threadScopeKey,
                 generation: resolved.generation,
                 inboundMessageId: event.messageId,
+                locale: resolveApprovalCardLocale(event.text),
               });
               if (intOk) {
                 this.processingFeedback.settleMessage(event, "interrupted");
@@ -8862,10 +8800,13 @@ export class ChannelGatewayOrchestrator {
     runId: string;
     turnIndex: number | null;
     platform: ChannelPlatform;
+    platformUserId?: string | null;
+    chatType?: "dm" | "group" | null;
     targetAddress: string;
     scopeKey: string;
     generation?: number | null;
     inboundMessageId?: string;
+    locale?: ApprovalCardLocale;
   }): Promise<boolean> {
     const {
       payload,
@@ -8874,10 +8815,13 @@ export class ChannelGatewayOrchestrator {
       runId,
       turnIndex,
       platform,
+      platformUserId,
+      chatType,
       targetAddress,
       scopeKey,
       generation,
       inboundMessageId,
+      locale: explicitLocale,
     } = params;
 
     const interruptId =
@@ -8938,6 +8882,7 @@ export class ChannelGatewayOrchestrator {
       kind = "ask_user_question";
     } else if (
       normKind === "web_only_approval" ||
+      normKind === "hitl_confirm" ||
       normKind.includes("plan") ||
       normKind.includes("oauth") ||
       normKind.includes("dangerous") ||
@@ -8973,21 +8918,9 @@ export class ChannelGatewayOrchestrator {
                     : undefined;
 
     const resolvedActionType =
-      kind === "web_only_approval"
-        ? resolveWebOnlyApprovalActionType({
-            payloadActionType:
-              typeof payload.action_type === "string"
-                ? payload.action_type
-                : undefined,
-            rawKind,
-            actionRequests,
-            reviewConfigs: Array.isArray(payload.review_configs)
-              ? payload.review_configs
-              : undefined,
-          }) ?? rawKind
-        : typeof payload.action_type === "string"
-          ? payload.action_type
-          : rawKind;
+      typeof payload.action_type === "string"
+        ? payload.action_type
+        : rawKind;
 
     const pendingState: PendingInterruptState = {
       interrupt_id: interruptId,
@@ -9026,9 +8959,58 @@ export class ChannelGatewayOrchestrator {
       : hasKnownGeneration
         ? "conversation"
         : "none";
+
+    const effectiveLocale =
+      explicitLocale ?? resolveApprovalCardLocale(promptTextFromPayload);
+
+    // Channel-agnostic interactive approval card attempt:
+    // Ask backend `mint` to classify the confirmation pause (L1/L2 vs L3).
+    // Channels that don't support interactive cards (e.g. Weixin) omit `sendApprovalCard`
+    // and fall through straight to the standard web link delivery below.
+    // When `mint` returns L3 (no card) or card send fails, preserve any `action_labels`
+    // returned by backend `mint` so the web-fallback prompt uses the same label source.
+    if (kind === "web_only_approval" && !isStaleSessionInterrupt) {
+      const originChatType: "dm" | "group" =
+        chatType === "dm" || chatType === "group"
+          ? chatType
+          : scopeKey.startsWith("dm:") || isDmTargetAddress(targetAddress)
+            ? "dm"
+            : "group";
+      const initiatorPlatformUserId =
+        (typeof platformUserId === "string" && platformUserId.trim()) ||
+        (scopeKey.startsWith("dm:") ? scopeKey.slice(3).trim() : "");
+      if (initiatorPlatformUserId) {
+        const cardAttempt = await this.trySendInteractiveApprovalCard({
+          payload,
+          pendingState,
+          userId,
+          initiatorPlatformUserId,
+          originChatType,
+          targetAddress,
+          scopeKey,
+          generation: hasKnownGeneration ? generation : 1,
+          threadId,
+          runId,
+          interruptId,
+          platform,
+          inboundMessageId,
+          activityOrigin: interruptActivityOrigin,
+          hasKnownGeneration,
+          locale: effectiveLocale,
+        });
+        if (cardAttempt.sent) {
+          return true;
+        }
+        if (cardAttempt.actionLabels) {
+          pendingState.action_labels = cardAttempt.actionLabels;
+        }
+      }
+    }
+
     const promptText = this.formatInterruptPrompt(
       pendingState,
       isStaleSessionInterrupt,
+      effectiveLocale,
     );
     const deliveryRes = await this.deliveryService.executeDelivery({
       deliveryKey: `interrupt:${runId}:${interruptId}`,
@@ -9048,17 +9030,633 @@ export class ChannelGatewayOrchestrator {
     return deliveryRes.status === "sent" || deliveryRes.status === "partial";
   }
 
+  private rememberPendingApprovalCard(
+    keys: readonly string[],
+    entry: {
+      userId: string;
+      platform: ChannelPlatform;
+      targetAddress: string;
+      scopeKey: string;
+      generation: number | null;
+      actionLabel: string;
+      summary?: string;
+      webUrl: string;
+      locale: ApprovalCardLocale;
+    },
+  ): void {
+    for (const rawKey of keys) {
+      const key = rawKey.trim();
+      if (!key) continue;
+      this.pendingApprovalCards.delete(key);
+      if (
+        this.pendingApprovalCards.size >=
+        ChannelGatewayOrchestrator.MAX_PENDING_APPROVAL_CARDS
+      ) {
+        const oldest = this.pendingApprovalCards.keys().next().value;
+        if (oldest !== undefined) {
+          this.pendingApprovalCards.delete(oldest);
+        }
+      }
+      this.pendingApprovalCards.set(key, entry);
+    }
+  }
+
+  private async trySendInteractiveApprovalCard(params: {
+    payload: Record<string, unknown>;
+    pendingState: PendingInterruptState;
+    userId: string;
+    initiatorPlatformUserId: string;
+    originChatType: "dm" | "group";
+    targetAddress: string;
+    scopeKey: string;
+    generation: number;
+    threadId: string;
+    runId: string;
+    interruptId: string;
+    platform: ChannelPlatform;
+    inboundMessageId?: string;
+    activityOrigin: DeliveryActivityOrigin;
+    hasKnownGeneration: boolean;
+    locale: ApprovalCardLocale;
+  }): Promise<{ sent: boolean; actionLabels?: Record<string, string> | null }> {
+    const adapter = this.adapters.get(params.platform);
+    if (
+      typeof adapter?.sendApprovalCard !== "function" ||
+      typeof this.backend.mintActionToken !== "function"
+    ) {
+      return { sent: false };
+    }
+
+    const threadLink = `${this.webBaseUrl}/chat/t/${params.threadId}`;
+    const groupCopy = GROUP_APPROVAL_POINTER_COPY[params.locale];
+    const summaryText = params.pendingState.prompt?.trim() || undefined;
+
+    let mintRes;
+    try {
+      mintRes = await this.backend.mintActionToken({
+        platform: params.platform,
+        dalton_user_id: params.userId,
+        initiator_platform_user_id: params.initiatorPlatformUserId,
+        origin_chat_type: params.originChatType,
+        origin_chat_address: params.targetAddress,
+        origin_scope_key: params.scopeKey,
+        session_generation: params.generation,
+        thread_id: params.threadId,
+        run_id: params.runId,
+        interrupt_id: params.interruptId,
+        interrupt_value: params.payload,
+        prompt_summary: {
+          action_type: params.pendingState.action_type ?? "approval",
+          ...(summaryText ? { summary: summaryText } : {}),
+          web_url: threadLink,
+        },
+      });
+    } catch (err) {
+      this.logger.warn(
+        "action-tokens/mint failed; falling back to web approval link",
+        {
+          platform: params.platform,
+          threadId: params.threadId,
+          runId: params.runId,
+          interruptId: params.interruptId,
+          error: err,
+        },
+      );
+      return { sent: false };
+    }
+
+    const actionLabels =
+      mintRes.action_labels &&
+      typeof mintRes.action_labels === "object" &&
+      !Array.isArray(mintRes.action_labels)
+        ? mintRes.action_labels
+        : null;
+
+    const tier = mintRes.risk_tier;
+    if (
+      !mintRes.ok ||
+      !mintRes.interactive_enabled ||
+      (tier !== "L1" && tier !== "L2") ||
+      !mintRes.token
+    ) {
+      return { sent: false, actionLabels };
+    }
+
+    const actionLabel = resolveLocalizedActionLabel(actionLabels, params.locale);
+
+    const cardChatType = mintRes.card_chat_type ?? params.originChatType;
+    const cardTargetAddress =
+      mintRes.card_delivery_address?.trim() || params.targetAddress;
+    const mintData: Record<string, unknown> = { ...mintRes };
+    const reconcileMeta =
+      typeof adapter.buildApprovalReconcileMeta === "function"
+        ? adapter.buildApprovalReconcileMeta({
+            cardChatType,
+            cardDeliveryAddress: cardTargetAddress,
+            mintData,
+          })
+        : {
+            card_chat_type: cardChatType,
+            card_delivery_address: cardTargetAddress,
+          };
+
+    if (typeof this.backend.bindActionTokenCard === "function") {
+      try {
+        const prep = await this.backend.bindActionTokenCard({
+          approval_nonce: mintRes.token,
+          phase: "prepare_send",
+          platform: params.platform,
+          send_reconcile_meta: reconcileMeta,
+        });
+        if (prep.abort_card_send) {
+          return { sent: false, actionLabels };
+        }
+      } catch (err) {
+        this.logger.warn(
+          "action-tokens/bind-card(prepare_send) failed; falling back to web approval link",
+          {
+            platform: params.platform,
+            threadId: params.threadId,
+            interruptId: params.interruptId,
+            error: err,
+          },
+        );
+        return { sent: false, actionLabels };
+      }
+    }
+
+    const replyToMessageId =
+      params.originChatType === "dm" && cardChatType === "dm"
+        ? (params.inboundMessageId ?? null)
+        : null;
+
+    let cardRes;
+    try {
+      cardRes = await adapter.sendApprovalCard({
+        targetAddress: cardTargetAddress,
+        recipientPlatformUserId: params.initiatorPlatformUserId,
+        actionLabel,
+        summary: summaryText,
+        token: mintRes.token,
+        riskTier: tier,
+        webUrl: threadLink,
+        replyToMessageId,
+        threadId: params.threadId,
+        runId: params.runId,
+        interruptId: params.interruptId,
+        locale: params.locale,
+        mintData,
+        reconcileMeta,
+      });
+    } catch (err) {
+      const isUncertainSend =
+        err instanceof ChannelDeliveryError && err.outcome === "unknown";
+      this.logger.warn(
+        "Interactive approval card send failed; falling back to web approval link",
+        {
+          platform: params.platform,
+          threadId: params.threadId,
+          interruptId: params.interruptId,
+          uncertainSend: isUncertainSend,
+          error: err,
+        },
+      );
+      // Do NOT invalidate token via `send_failed` when send outcome is uncertain (`unknown`):
+      // keep `send_in_flight` so backend/gateway reconciliation or click self-heal can recover.
+      if (
+        !isUncertainSend &&
+        typeof this.backend.bindActionTokenCard === "function"
+      ) {
+        try {
+          await this.backend.bindActionTokenCard({
+            approval_nonce: mintRes.token,
+            phase: "send_failed",
+            platform: params.platform,
+          });
+        } catch {
+          // Best-effort failure report; fallback web link still proceeds.
+        }
+      }
+      return { sent: false, actionLabels };
+    }
+
+    const interruptKey = `${params.threadId}:${params.runId}:${params.interruptId}`;
+    this.rememberPendingApprovalCard(
+      [mintRes.token_hash ?? "", interruptKey],
+      {
+        userId: params.userId,
+        platform: params.platform,
+        targetAddress: params.targetAddress,
+        scopeKey: params.scopeKey,
+        generation: params.hasKnownGeneration ? params.generation : null,
+        actionLabel,
+        summary: summaryText,
+        webUrl: threadLink,
+        locale: params.locale,
+      },
+    );
+
+    if (
+      cardRes.messageId &&
+      typeof this.backend.bindActionTokenCard === "function"
+    ) {
+      try {
+        await this.backend.bindActionTokenCard({
+          approval_nonce: mintRes.token,
+          phase: "confirm_bound",
+          platform: params.platform,
+          card_channel_id: cardRes.channelId ?? null,
+          card_message_id: cardRes.messageId,
+        });
+      } catch (err) {
+        this.logger.warn(
+          "action-tokens/bind-card(confirm_bound) failed; click callback self-heal remains active",
+          {
+            platform: params.platform,
+            messageId: cardRes.messageId,
+            error: err,
+          },
+        );
+      }
+    }
+
+    // Group origin with DM confirm card (§3.1): send sanitized action-label + web link notice in group.
+    if (params.originChatType === "group" && cardChatType === "dm") {
+      try {
+        await this.deliveryService.executeDelivery({
+          deliveryKey: `interrupt:${params.runId}:${params.interruptId}:group_notice`,
+          kind: "interrupt",
+          userId: params.userId,
+          threadId: params.threadId,
+          runId: params.runId,
+          platform: params.platform,
+          target: params.targetAddress,
+          inboundMessageId: params.inboundMessageId ?? null,
+          text: groupCopy.notice(actionLabel, threadLink),
+          threadScopeKey: params.scopeKey,
+          sourceScopeKey: params.scopeKey,
+          sourceGeneration: params.hasKnownGeneration ? params.generation : null,
+          activityOrigin: params.activityOrigin,
+        });
+      } catch (err) {
+        this.logger.warn("Group approval pointer notice delivery failed", {
+          platform: params.platform,
+          threadId: params.threadId,
+          error: err,
+        });
+      }
+    }
+
+    return { sent: true, actionLabels };
+  }
+
+  /**
+   * Executes a claimed channel-button HITL resume in the background, settles
+   * the origin-channel reply, patches the original card to its terminal state,
+   * and reports `interrupt-resumes/ack`. Deduplicated in-process by
+   * `${threadId}:${runId}:${interruptId}:${claimId}` (§3.4(1)).
+   *
+   * Never marks a card as approved/rejected unless the resumed turn actually
+   * ran to a confirmed terminal event (`run_end` completed/interrupted or a new
+   * `interrupt`) AND backend delivery settlement succeeded.
+   */
+  private handleApprovalResumeClaimed(
+    claim: ApprovalResumeClaimEvent,
+  ): Promise<void> {
+    const resumeKey = `${claim.threadId}:${claim.runId}:${claim.interruptId}:${claim.claimId}`;
+    const existing = this.inFlightInterruptResumes.get(resumeKey);
+    if (existing) {
+      return existing;
+    }
+
+    const task = (async () => {
+      const interruptKey = `${claim.threadId}:${claim.runId}:${claim.interruptId}`;
+      const cardCtx =
+        (claim.tokenHash
+          ? this.pendingApprovalCards.get(claim.tokenHash)
+          : undefined) ?? this.pendingApprovalCards.get(interruptKey);
+      const adapter = this.adapters.get(claim.platform);
+
+      const hitlResponse =
+        claim.resumePayload &&
+        typeof claim.resumePayload.hitl_response === "object" &&
+        claim.resumePayload.hitl_response !== null
+          ? (claim.resumePayload.hitl_response as Record<
+              string,
+              { decisions: Array<Record<string, unknown>> }
+            >)
+          : null;
+
+      // Always derive terminal status from backend's claimed `resume_payload`
+      // via the single shared parser — NEVER fall back to `claim.decision`.
+      const claimedDecisionType = extractClaimedApprovalDecision(
+        claim.resumePayload,
+      );
+      let terminalStatus: ApprovalTerminalStatus =
+        claimedDecisionType === "approve"
+          ? "approved"
+          : claimedDecisionType === "reject"
+            ? "rejected"
+            : "failed";
+      let failureError: string | null = null;
+
+      if (!cardCtx || !hitlResponse || !claimedDecisionType) {
+        terminalStatus = "failed";
+        failureError = !cardCtx
+          ? "missing_approval_card_context"
+          : !hitlResponse
+            ? "missing_hitl_response"
+            : "missing_claimed_decision";
+      } else {
+        try {
+          const resp = await this.backend.appendThreadMessages(
+            cardCtx.userId,
+            claim.threadId,
+            {
+              messages: [],
+              platform: claim.platform,
+              request_key: claim.requestKey,
+              hitl_response: hitlResponse,
+            },
+            {
+              headers: {
+                "X-Channel-Resume-Claim-Id": claim.claimId,
+              },
+            },
+          );
+          if (resp.status >= 400 || !resp.isSse || !resp.events) {
+            terminalStatus = "failed";
+            failureError =
+              resp.status >= 400
+                ? `resume_http_${resp.status}`
+                : "resume_non_sse_response";
+          } else {
+            const deliverableAcc = new DeliverableTextAccumulator();
+            let resumedRunId: string | null = null;
+            let resumedTurnIndex: number | null = null;
+            let sawError = false;
+            let sawValidTerminal = false;
+            for await (const sse of resp.events) {
+              const payload = this.safeParseJson(sse.data);
+              if (sse.event === "metadata") {
+                if (typeof payload.run_id === "string") {
+                  resumedRunId = payload.run_id;
+                }
+                if (typeof payload.turn_index === "number") {
+                  resumedTurnIndex = payload.turn_index;
+                }
+                continue;
+              }
+              if (sse.event === "error") {
+                sawError = true;
+                failureError =
+                  typeof payload.error === "string"
+                    ? payload.error
+                    : "resume_stream_error";
+                continue;
+              }
+              if (sse.event === "run_end") {
+                const outcome = String(
+                  payload.outcome ?? payload.status ?? "",
+                )
+                  .trim()
+                  .toLowerCase();
+                if (outcome === "completed" || outcome === "interrupted") {
+                  sawValidTerminal = true;
+                } else {
+                  sawError = true;
+                  failureError = `resume_run_end_${outcome || "unknown"}`;
+                }
+                continue;
+              }
+              if (sse.event === "interrupt") {
+                const deliveredInterrupt = await this.handleInterruptEvent({
+                  payload,
+                  userId: cardCtx.userId,
+                  threadId: claim.threadId,
+                  runId:
+                    typeof payload.run_id === "string"
+                      ? payload.run_id
+                      : (resumedRunId ?? claim.runId),
+                  turnIndex: resumedTurnIndex,
+                  platform: claim.platform,
+                  platformUserId: claim.actorPlatformUserId,
+                  targetAddress: cardCtx.targetAddress,
+                  scopeKey: cardCtx.scopeKey,
+                  generation: cardCtx.generation,
+                  locale: cardCtx.locale,
+                });
+                if (deliveredInterrupt) {
+                  sawValidTerminal = true;
+                } else {
+                  sawError = true;
+                  failureError = "resume_next_interrupt_delivery_failed";
+                }
+                continue;
+              }
+              if (
+                sse.event === "message_chunk" ||
+                sse.event === "text" ||
+                sse.event === "content_block_delta" ||
+                sse.event === "message" ||
+                sse.event === "tool_calls" ||
+                sse.event === "tool_call_start" ||
+                sse.event === "tool_call_result" ||
+                sse.event === "message_discarded"
+              ) {
+                if (this.isMainAgentLane(payload.agent)) {
+                  deliverableAcc.pushEvent(sse.event, payload);
+                }
+              }
+            }
+            if (sawError || !sawValidTerminal) {
+              terminalStatus = "failed";
+              failureError =
+                failureError ?? "resume_stream_ended_without_terminal_event";
+            } else {
+              const finalText = deliverableAcc.result().text.trim();
+              if (finalText) {
+                const deliveryRes = await this.deliveryService.executeDelivery({
+                  deliveryKey: `approval_resume:${claim.claimId}`,
+                  kind: "fallback",
+                  userId: cardCtx.userId,
+                  threadId: claim.threadId,
+                  runId: resumedRunId ?? claim.runId,
+                  platform: claim.platform,
+                  target: cardCtx.targetAddress,
+                  text: finalText,
+                  threadScopeKey: cardCtx.scopeKey,
+                  sourceScopeKey: cardCtx.scopeKey,
+                  sourceGeneration: cardCtx.generation,
+                  activityOrigin: "conversation",
+                });
+                if (
+                  deliveryRes.status !== "sent" &&
+                  deliveryRes.status !== "partial"
+                ) {
+                  terminalStatus = "failed";
+                  failureError = `resume_delivery_${deliveryRes.status}${deliveryRes.code ? `:${deliveryRes.code}` : ""}`;
+                }
+              }
+            }
+          }
+        } catch (err) {
+          terminalStatus = "failed";
+          failureError = err instanceof Error ? err.message : String(err);
+          this.logger.warn("Approval button resume dispatch failed", {
+            threadId: claim.threadId,
+            runId: claim.runId,
+            interruptId: claim.interruptId,
+            claimId: claim.claimId,
+            error: err,
+          });
+        }
+      }
+
+      // Step 1: Settle origin-channel delivery in backend ledger.
+      // If `settle_delivery: true` is rejected (e.g. 409 `resume_not_ready_for_delivery_settle`),
+      // treat as failed and report `terminal_failed` instead of patching "approved".
+      if (typeof this.backend.ackInterruptResume === "function") {
+        if (terminalStatus !== "failed") {
+          try {
+            await this.backend.ackInterruptResume({
+              thread_id: claim.threadId,
+              run_id: claim.runId,
+              interrupt_id: claim.interruptId,
+              claim_id: claim.claimId,
+              settle_delivery: true,
+            });
+          } catch (err) {
+            terminalStatus = "failed";
+            failureError =
+              err instanceof BackendHttpError
+                ? `settle_delivery_http_${err.status}`
+                : err instanceof Error
+                  ? err.message
+                  : String(err);
+            this.logger.warn(
+              "interrupt-resumes/ack (settle_delivery) rejected; reporting terminal_failed",
+              {
+                threadId: claim.threadId,
+                claimId: claim.claimId,
+                error: err,
+              },
+            );
+            try {
+              await this.backend.ackInterruptResume({
+                thread_id: claim.threadId,
+                run_id: claim.runId,
+                interrupt_id: claim.interruptId,
+                claim_id: claim.claimId,
+                outcome: "terminal_failed",
+                error: failureError,
+              });
+            } catch (failAckErr) {
+              this.logger.warn(
+                "interrupt-resumes/ack (terminal_failed fallback) failed",
+                {
+                  threadId: claim.threadId,
+                  claimId: claim.claimId,
+                  error: failAckErr,
+                },
+              );
+            }
+          }
+        } else {
+          try {
+            await this.backend.ackInterruptResume({
+              thread_id: claim.threadId,
+              run_id: claim.runId,
+              interrupt_id: claim.interruptId,
+              claim_id: claim.claimId,
+              outcome: "terminal_failed",
+              error: failureError ?? "approval_resume_failed",
+            });
+          } catch (err) {
+            this.logger.warn(
+              "interrupt-resumes/ack (terminal_failed) failed during approval resume",
+              {
+                threadId: claim.threadId,
+                claimId: claim.claimId,
+                error: err,
+              },
+            );
+          }
+        }
+      }
+
+      // Step 2: Patch original card via REST to terminal state (buttons removed, web link preserved).
+      let patchStatus: "patched" | "deleted" | "uneditable_expired" | "retry" =
+        "patched";
+      let patchError: string | undefined;
+      if (typeof adapter?.patchApprovalCardTerminal === "function") {
+        const patchRes = await adapter.patchApprovalCardTerminal({
+          messageId: claim.cardMessageId,
+          channelId: claim.cardChannelId ?? null,
+          actionLabel: cardCtx?.actionLabel,
+          summary: cardCtx?.summary,
+          status: terminalStatus,
+          actorName: claim.actorName ?? null,
+          webUrl:
+            cardCtx?.webUrl ?? `${this.webBaseUrl}/chat/t/${claim.threadId}`,
+          locale: cardCtx?.locale,
+        });
+        patchStatus = patchRes.patchStatus;
+        patchError = patchRes.error;
+      }
+
+      // Step 3: Report per-card terminal patch ack (`channel-phase2.md` §3.4(1)).
+      if (
+        claim.tokenHash &&
+        typeof this.backend.ackInterruptResume === "function"
+      ) {
+        try {
+          await this.backend.ackInterruptResume({
+            thread_id: claim.threadId,
+            run_id: claim.runId,
+            interrupt_id: claim.interruptId,
+            claim_id: claim.claimId,
+            card_results: [
+              {
+                token_hash: claim.tokenHash,
+                patch_status: patchStatus,
+                ...(patchError ? { error: patchError } : {}),
+              },
+            ],
+          });
+        } catch (err) {
+          this.logger.warn(
+            "interrupt-resumes/ack (card_results) failed during approval resume",
+            {
+              threadId: claim.threadId,
+              claimId: claim.claimId,
+              tokenHash: claim.tokenHash,
+              error: err,
+            },
+          );
+        }
+      }
+
+      if (claim.tokenHash) {
+        this.pendingApprovalCards.delete(claim.tokenHash);
+      }
+      this.pendingApprovalCards.delete(interruptKey);
+    })().finally(() => {
+      this.inFlightInterruptResumes.delete(resumeKey);
+    });
+
+    this.inFlightInterruptResumes.set(resumeKey, task);
+    return task;
+  }
+
   private formatInterruptPrompt(
     state: PendingInterruptState,
     isStaleSessionInterrupt = false,
+    locale: ApprovalCardLocale = "zh",
   ): string {
     const threadLink = `${this.webBaseUrl}/chat/t/${state.thread_id}`;
     if (state.kind === "web_only_approval") {
-      return webOnlyApprovalText(
-        state.action_type,
-        threadLink,
-        state.action_requests,
-      );
+      return webOnlyApprovalText(state.action_labels, threadLink, locale);
     }
     if (state.kind === "credit_pause") {
       const baseText =

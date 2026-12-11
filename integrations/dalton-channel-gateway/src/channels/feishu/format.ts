@@ -20,7 +20,11 @@ import {
   findSpanStraddling,
   type ChunkMode,
 } from "../../shared/text.js";
-import { splitTextByLimit } from "../adapter.js";
+import {
+  type ApprovalCardLocale,
+  type ApprovalTerminalStatus,
+  splitTextByLimit,
+} from "../adapter.js";
 
 export const FEISHU_POST_MAX_BYTES = 30_720;
 export const FEISHU_CARD_MAX_BYTES = 30_720;
@@ -44,7 +48,15 @@ export interface FeishuMarkdownAstNode {
 }
 
 export interface FeishuSchema2CardElement {
-  tag: "markdown" | "hr" | "div" | "button" | "action" | "img" | "__img__";
+  tag:
+    | "markdown"
+    | "hr"
+    | "div"
+    | "button"
+    | "action"
+    | "column_set"
+    | "img"
+    | "__img__";
   content?: string;
   [key: string]: unknown;
 }
@@ -1573,4 +1585,438 @@ export function buildFeishuChartSnapshotCard(params: {
       elements,
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Approval Card (Schema 2.0, `config.update_multi: true`)
+// ---------------------------------------------------------------------------
+
+export type FeishuApprovalDecision = "approve" | "reject";
+
+export interface FeishuApprovalCopySet {
+  defaultActionLabel: string;
+  headerTitle: (actionLabel: string) => string;
+  defaultPromptBody: (actionLabel: string) => string;
+  approveButton: string;
+  rejectButton: string;
+  webLinkButton: string;
+  localWebHint: string;
+  l2ConfirmTitle: string;
+  l2ConfirmText: (actionLabel: string) => string;
+  approvedBy: (actorName: string) => string;
+  approved: string;
+  rejected: string;
+  expired: string;
+  settledWeb: string;
+  settledText: string;
+  settledGeneric: string;
+  failed: string;
+  toastRecordedResuming: string;
+  toastOtherInProgress: string;
+  toastClickerMismatch: string;
+  toastActionsDisabled: string;
+  toastScopeChanged: string;
+  toastInvalidOrStale: string;
+  toastPleaseHandleInWeb: string;
+}
+
+export const FEISHU_APPROVAL_COPY: Readonly<
+  Record<ApprovalCardLocale, FeishuApprovalCopySet>
+> = {
+  zh: {
+    defaultActionLabel: "一项操作",
+    headerTitle: (actionLabel) => `${actionLabel} · 确认`,
+    defaultPromptBody: (actionLabel) => `请确认是否执行「${actionLabel}」。`,
+    approveButton: "批准",
+    rejectButton: "拒绝",
+    webLinkButton: "前往网页端查看",
+    localWebHint: "请在网页端对应会话处理。",
+    l2ConfirmTitle: "确认执行此操作？",
+    l2ConfirmText: (actionLabel) => `确认批准「${actionLabel}」？`,
+    approvedBy: (actorName) => `已由 ${actorName} 批准`,
+    approved: "已批准",
+    rejected: "已拒绝",
+    expired: "已过期，请到网页处理",
+    settledWeb: "已在网页端处理",
+    settledText: "已通过文字回复处理",
+    settledGeneric: "已处理",
+    failed: "处理失败，请到网页处理",
+    toastRecordedResuming: "已记录，正在恢复执行…",
+    toastOtherInProgress: "该请求正在其他入口处理中，请稍候",
+    toastClickerMismatch: "此项操作由发起人本人确认",
+    toastActionsDisabled: "快捷按钮已暂停，请点击卡片下方网页链接处理",
+    toastScopeChanged: "操作已变更，请到网页核对并确认",
+    toastInvalidOrStale: "该确认已失效，请到网页处理",
+    toastPleaseHandleInWeb: "请到网页处理",
+  },
+  en: {
+    defaultActionLabel: "an action",
+    headerTitle: (actionLabel) => `Confirm · ${actionLabel}`,
+    defaultPromptBody: (actionLabel) =>
+      `Please confirm whether to proceed with "${actionLabel}".`,
+    approveButton: "Approve",
+    rejectButton: "Reject",
+    webLinkButton: "Open in Web",
+    localWebHint: "Please open this conversation in the web app.",
+    l2ConfirmTitle: "Confirm this action?",
+    l2ConfirmText: (actionLabel) => `Approve "${actionLabel}"?`,
+    approvedBy: (actorName) => `Approved by ${actorName}`,
+    approved: "Approved",
+    rejected: "Rejected",
+    expired: "Expired — please handle in Web",
+    settledWeb: "Already handled in Web",
+    settledText: "Already handled via text reply",
+    settledGeneric: "Already settled",
+    failed: "Failed — please handle in Web",
+    toastRecordedResuming: "Recorded, resuming...",
+    toastOtherInProgress:
+      "This request is being processed elsewhere, please wait",
+    toastClickerMismatch: "Only the initiator can confirm this action",
+    toastActionsDisabled:
+      "Quick buttons are paused; please use the web link below",
+    toastScopeChanged: "Action details changed; please confirm in Web",
+    toastInvalidOrStale: "This confirmation is no longer valid; handle in Web",
+    toastPleaseHandleInWeb: "Please handle in Web",
+  },
+};
+
+export function getFeishuApprovalCopy(
+  locale?: ApprovalCardLocale,
+): FeishuApprovalCopySet {
+  return locale === "en" ? FEISHU_APPROVAL_COPY.en : FEISHU_APPROVAL_COPY.zh;
+}
+
+const FEISHU_APPROVAL_ACTION_ID_RE =
+  /^dlt:apv:([A-Za-z0-9_-]{6,64}):(approve|reject)$/;
+
+/**
+ * Encodes a client callback identifier carrying ONLY the opaque approval token
+ * and generic decision enum (no business parameters, per channel-phase2 §3.2).
+ */
+export function buildFeishuApprovalActionId(
+  token: string,
+  decision: FeishuApprovalDecision,
+): string {
+  const cleanToken = token.trim();
+  if (!cleanToken) {
+    throw new Error("Feishu approval action token cannot be empty");
+  }
+  return `dlt:apv:${cleanToken}:${decision}`;
+}
+
+export function parseFeishuApprovalActionId(raw: string): {
+  token: string;
+  decision: FeishuApprovalDecision;
+} | null {
+  const match = FEISHU_APPROVAL_ACTION_ID_RE.exec(raw.trim());
+  if (!match || !match[1] || !match[2]) {
+    return null;
+  }
+  return {
+    token: match[1],
+    decision: match[2] as FeishuApprovalDecision,
+  };
+}
+
+export function formatFeishuApprovalTerminalStatusText(params: {
+  status: ApprovalTerminalStatus;
+  actorName?: string | null;
+  settledVia?: string | null;
+  locale?: ApprovalCardLocale;
+}): string {
+  const copy = getFeishuApprovalCopy(params.locale);
+  const cleanActor = params.actorName?.trim();
+  switch (params.status) {
+    case "approved":
+      return cleanActor ? copy.approvedBy(cleanActor) : copy.approved;
+    case "rejected":
+      return copy.rejected;
+    case "expired":
+      return copy.expired;
+    case "failed":
+      return copy.failed;
+    case "settled_other": {
+      const via = params.settledVia?.trim().toLowerCase();
+      if (via === "web") {
+        return copy.settledWeb;
+      }
+      if (via === "channel_text" || via === "text_reply") {
+        return copy.settledText;
+      }
+      return copy.settledGeneric;
+    }
+  }
+}
+
+export interface FeishuApprovalCardParams {
+  actionLabel: string;
+  summary?: string;
+  token: string;
+  riskTier: "L1" | "L2";
+  webUrl?: string | null;
+  locale?: ApprovalCardLocale;
+}
+
+/**
+ * Builds a Feishu Schema 2.0 interactive confirmation card (`config.update_multi: true`)
+ * with Approve / Reject callback buttons carrying only the opaque token.
+ * L2 actions attach a native Feishu secondary `confirm` dialog on the Approve button.
+ */
+export function buildFeishuApprovalCard(
+  params: FeishuApprovalCardParams,
+): FeishuSchema2Card {
+  const copy = getFeishuApprovalCopy(params.locale);
+  const rawLabel = params.actionLabel.trim() || copy.defaultActionLabel;
+  const safeLabel = escapeFeishuCardPlainText(rawLabel);
+  const summaryText = params.summary?.trim() || copy.defaultPromptBody(rawLabel);
+  const approveActionId = buildFeishuApprovalActionId(params.token, "approve");
+  const rejectActionId = buildFeishuApprovalActionId(params.token, "reject");
+
+  const approveButton: Record<string, unknown> = {
+    tag: "button",
+    type: "primary",
+    text: {
+      tag: "plain_text",
+      content: copy.approveButton,
+    },
+    behaviors: [
+      {
+        type: "callback",
+        value: {
+          action_id: approveActionId,
+        },
+      },
+    ],
+    ...(params.riskTier === "L2"
+      ? {
+          confirm: {
+            title: {
+              tag: "plain_text",
+              content: copy.l2ConfirmTitle,
+            },
+            text: {
+              tag: "plain_text",
+              content: escapeFeishuCardPlainText(copy.l2ConfirmText(rawLabel)),
+            },
+          },
+        }
+      : {}),
+  };
+
+  const rejectButton: Record<string, unknown> = {
+    tag: "button",
+    type: "danger",
+    text: {
+      tag: "plain_text",
+      content: copy.rejectButton,
+    },
+    behaviors: [
+      {
+        type: "callback",
+        value: {
+          action_id: rejectActionId,
+        },
+      },
+    ],
+  };
+
+  const elements: FeishuSchema2CardElement[] = [
+    {
+      tag: "markdown",
+      content: escapeFeishuCardMarkdownText(summaryText),
+    },
+    {
+      tag: "column_set",
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: [
+        {
+          tag: "column",
+          width: "auto",
+          elements: [approveButton],
+        },
+        {
+          tag: "column",
+          width: "auto",
+          elements: [rejectButton],
+        },
+      ],
+    },
+  ];
+
+  const cleanUrl = (params.webUrl ?? "").trim();
+  if (cleanUrl) {
+    elements.push({
+      tag: "button",
+      type: "default",
+      text: {
+        tag: "plain_text",
+        content: copy.webLinkButton,
+      },
+      behaviors: [
+        {
+          type: "open_url",
+          default_url: cleanUrl,
+        },
+      ],
+    });
+  } else {
+    elements.push({
+      tag: "markdown",
+      content: escapeFeishuCardMarkdownText(copy.localWebHint),
+    });
+  }
+
+  return {
+    schema: "2.0",
+    config: {
+      width_mode: "fill",
+      wide_screen_mode: true,
+      update_multi: true,
+    },
+    header: {
+      title: {
+        tag: "plain_text",
+        content: escapeFeishuCardPlainText(copy.headerTitle(safeLabel)),
+      },
+      template: params.riskTier === "L2" ? "orange" : "blue",
+    },
+    body: {
+      elements,
+    },
+  };
+}
+
+export interface FeishuApprovalTerminalCardParams {
+  actionLabel?: string;
+  summary?: string;
+  status: ApprovalTerminalStatus;
+  actorName?: string | null;
+  settledVia?: string | null;
+  webUrl?: string | null;
+  locale?: ApprovalCardLocale;
+}
+
+/**
+ * Builds the terminal Schema 2.0 card patched via REST `im.message.patch` once
+ * the unified terminal patch gate passes (all interactive approval buttons removed).
+ */
+export function buildFeishuApprovalTerminalCard(
+  params: FeishuApprovalTerminalCardParams,
+): FeishuSchema2Card {
+  const copy = getFeishuApprovalCopy(params.locale);
+  const rawLabel = params.actionLabel?.trim() || copy.defaultActionLabel;
+  const safeLabel = escapeFeishuCardPlainText(rawLabel);
+  const statusLine = formatFeishuApprovalTerminalStatusText({
+    status: params.status,
+    actorName: params.actorName,
+    settledVia: params.settledVia,
+    locale: params.locale,
+  });
+
+  const elements: FeishuSchema2CardElement[] = [];
+  if (params.summary?.trim()) {
+    elements.push({
+      tag: "markdown",
+      content: escapeFeishuCardMarkdownText(params.summary.trim()),
+    });
+  }
+  elements.push({
+    tag: "markdown",
+    content: `**${escapeFeishuCardMarkdownText(statusLine)}**`,
+  });
+
+  const cleanUrl = (params.webUrl ?? "").trim();
+  if (cleanUrl) {
+    elements.push({
+      tag: "button",
+      type: "default",
+      text: {
+        tag: "plain_text",
+        content: copy.webLinkButton,
+      },
+      behaviors: [
+        {
+          type: "open_url",
+          default_url: cleanUrl,
+        },
+      ],
+    });
+  }
+
+  const headerTemplate =
+    params.status === "approved"
+      ? "green"
+      : params.status === "failed"
+        ? "red"
+        : "grey";
+
+  return {
+    schema: "2.0",
+    config: {
+      width_mode: "fill",
+      wide_screen_mode: true,
+      update_multi: true,
+    },
+    header: {
+      title: {
+        tag: "plain_text",
+        content: escapeFeishuCardPlainText(copy.headerTitle(safeLabel)),
+      },
+      template: headerTemplate,
+    },
+    body: {
+      elements,
+    },
+  };
+}
+
+/**
+ * Extracts the first `open_url` button link from a raw Feishu Schema 2.0 card
+ * JSON string (e.g. read back via `im.message.get` after a gateway restart so
+ * an expired terminal card preserves its original web link entry).
+ */
+export function extractFeishuCardOpenUrl(rawCardJson: string): string | null {
+  if (!rawCardJson || !rawCardJson.trim()) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawCardJson) as unknown;
+  } catch {
+    return null;
+  }
+  const stack: unknown[] = [parsed];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") {
+      continue;
+    }
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i -= 1) {
+        stack.push(node[i]);
+      }
+      continue;
+    }
+    const rec = node as Record<string, unknown>;
+    if (rec.tag === "button" && Array.isArray(rec.behaviors)) {
+      for (const b of rec.behaviors) {
+        if (!isRecord(b)) continue;
+        if (b.type === "open_url") {
+          for (const key of ["default_url", "url", "pc_url", "ios_url", "android_url"]) {
+            const candidate = b[key];
+            if (typeof candidate === "string" && /^https?:\/\//i.test(candidate.trim())) {
+              return candidate.trim();
+            }
+          }
+        }
+      }
+    }
+    for (const val of Object.values(rec)) {
+      if (val && typeof val === "object") {
+        stack.push(val);
+      }
+    }
+  }
+  return null;
 }

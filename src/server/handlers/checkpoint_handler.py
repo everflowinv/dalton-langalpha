@@ -494,6 +494,10 @@ async def _verify_web_confirm_resume(
     def _forbid(code: str, message: str) -> HTTPException:
         return HTTPException(status_code=403, detail={"code": code, "message": message})
 
+    # DALTON-HOOK(channel-button-resume): allow pre-verified channel-button resume claims to bypass browser session check
+    from src.dalton.channel_action_tokens import verify_channel_button_confirm_resume
+    if await verify_channel_button_confirm_resume(thread_id=thread_id, request=request, newest=newest, pending_by_id=pending_by_id, guarded_by_id=guarded_by_id, principal=principal, raw_request=raw_request, thread_meta=thread_meta):
+        return None
     # 1. First-party web session check (rejects service, oauth, pat, computer, channel).
     if principal is None or raw_request is None:
         raise _forbid(
