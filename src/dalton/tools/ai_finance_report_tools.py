@@ -33,8 +33,10 @@ from src.dalton.settings import (
     get_ai_finance_owner_user_id,
     resolve_fund_automation_internal_target,
 )
+from src.dalton.automations.report_continuation import (
+    extract_automation_turn_identity,
+)
 from src.dalton.tools.automation_report_tools import (
-    _server_identity,
     create_automation_report_tools,
 )
 
@@ -140,7 +142,7 @@ def create_ai_finance_report_tools() -> list[BaseTool]:
 
 
 async def _gate(action: str, config: RunnableConfig) -> tuple[dict[str, str] | None, str | None]:
-    identity = _server_identity(config)
+    identity = extract_automation_turn_identity(config)
     if identity is None:
         return None, _refuse(action, "not_automation_run", "This turn is not a server-started automation run.")
     owner = get_ai_finance_owner_user_id()
@@ -439,7 +441,7 @@ async def _finish(action: str, config: RunnableConfig, saved: Mapping[str, Any])
         if saved["seen_status"] == "complete":
             return _model(action, saved, delivery_confirmed=True, code="ok", status="sent", ok=True, done=True)
         return _model(action, saved, delivery_confirmed=True, code="seen_pending", status="sent", ok=True)
-    identity = _server_identity(config)
+    identity = extract_automation_turn_identity(config)
     if identity is None:
         return _refuse(action, "not_automation_run", "This turn is not a server-started automation run.")
     canonical = _canonical_identity(identity)

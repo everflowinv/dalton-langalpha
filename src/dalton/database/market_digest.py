@@ -16,7 +16,7 @@ from psycopg.rows import dict_row
 from src.dalton.database.automation_reports import (
     _clean_identity,
     _early_identity_code,
-    _identity_code,
+    check_execution_identity,
     lock_report_execution,
     parse_report_profile,
 )
@@ -89,7 +89,7 @@ async def authorize_market_digest_execution(
                     identity["execution_id"],
                     for_update=False,
                 )
-                code = _identity_code(row, identity)
+                code = check_execution_identity(row, identity)
                 if code:
                     return _deny(code)
                 assert row is not None

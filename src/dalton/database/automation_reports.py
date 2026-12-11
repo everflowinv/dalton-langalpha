@@ -1007,7 +1007,7 @@ async def submit_automation_report(
     The same body submitted by a later running execution of the same task
     returns the first payload and the first target snapshot.
     ``continues_run_id`` is the execution's recorded run when this turn is a
-    retry or approval resume of it (``_identity_code``).
+    retry or approval resume of it (``check_execution_identity``).
     """
     action = "submit"
     identity = _clean_identity(
@@ -1046,7 +1046,7 @@ async def submit_automation_report(
                     row = await lock_report_execution(
                         cur, identity["execution_id"], for_update=True
                     )
-                    code = _identity_code(row, identity)
+                    code = check_execution_identity(row, identity)
                     if code:
                         return _error(action, code, "Server run identity does not match this execution.")
                     assert row is not None
@@ -1378,7 +1378,7 @@ async def read_automation_report_status(
                 row = await lock_report_execution(
                     cur, identity["execution_id"], for_update=False
                 )
-                code = _identity_code(row, identity)
+                code = check_execution_identity(row, identity)
                 if code:
                     return _error(action, code, "Server run identity does not match this execution.")
                 assert row is not None
@@ -1682,7 +1682,10 @@ def _early_identity_code(identity: Mapping[str, str]) -> str | None:
     return None
 
 
-def _identity_code(row: Mapping[str, Any] | None, identity: Mapping[str, str]) -> str | None:
+def check_execution_identity(
+    row: Mapping[str, Any] | None,
+    identity: Mapping[str, str],
+) -> str | None:
     if row is None:
         return "invalid_execution"
     if str(row.get("user_id") or "").strip() != identity["user_id"]:
@@ -1705,6 +1708,57 @@ def _identity_code(row: Mapping[str, Any] | None, identity: Mapping[str, str]) -
     if not continues and str(row.get("status") or "").strip().lower() != "running":
         return "execution_not_running"
     return None
+
+
+async def verify_automation_execution_identity(
+    *,
+    user_id: str,
+    workspace_id: str,
+    thread_id: str,
+    run_id: str,
+    automation_id: str,
+    execution_id: str,
+    continues_run_id: str | None = None,
+    conn: Any = None,
+) -> dict[str, Any] | None:
+    """Verify server run identity against ``automations`` + ``automation_executions``.
+
+    Returns the locked execution/task row dict when ``check_execution_identity``
+    passes, or ``None`` on any mismatch, invalid UUID, or lookup error.
+    """
+    identity = _clean_identity(
+        user_id=user_id,
+        workspace_id=workspace_id,
+        thread_id=thread_id,
+        run_id=run_id,
+        automation_id=automation_id,
+        execution_id=execution_id,
+        continues_run_id=continues_run_id,
+    )
+    if _early_identity_code(identity) is not None:
+        return None
+    if not _UUID_RE.fullmatch(identity["automation_id"]):
+        return None
+    try:
+        async with get_db_connection(conn) as owned:
+            async with owned.transaction():
+                async with owned.cursor(row_factory=dict_row) as cur:
+                    row = await lock_report_execution(
+                        cur,
+                        identity["execution_id"],
+                        for_update=False,
+                    )
+                    if check_execution_identity(row, identity) is not None:
+                        return None
+                    return row
+    except Exception as exc:
+        logger.warning(
+            "Could not verify automation execution %s for automation %s: %s",
+            execution_id,
+            automation_id,
+            exc,
+        )
+        return None
 
 
 def _automation_view(row: Mapping[str, Any]) -> dict[str, Any]:

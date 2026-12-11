@@ -1441,7 +1441,7 @@ async def test_market_digest_tools_prepare_legacy_vs_v2_and_read_epoch_check(
     ident = _sample_owner_identity(owner_id, exec_id)
 
     with (
-        patch.object(md_tools, "_server_identity", create_autospec(md_tools._server_identity, return_value=ident)),
+        patch.object(md_tools, "extract_automation_turn_identity", create_autospec(md_tools.extract_automation_turn_identity, return_value=ident)),
         patch.object(md_tools, "is_internal_or_admin", create_autospec(md_tools.is_internal_or_admin, return_value=True)),
         patch.object(
             md_tools,
@@ -4908,7 +4908,7 @@ async def test_s2_r6_item2_tool_prepare_reuses_batch_after_disconnect_and_saves_
         side_effect=md_mail.MailExchangeError("feishu_mail_auth_unavailable", "Owner disconnected."),
     )
     with (
-        patch.object(md_tools, "_server_identity", create_autospec(md_tools._server_identity, return_value=ident_2)),
+        patch.object(md_tools, "extract_automation_turn_identity", create_autospec(md_tools.extract_automation_turn_identity, return_value=ident_2)),
         patch.object(md_tools, "is_internal_or_admin", create_autospec(md_tools.is_internal_or_admin, return_value=True)),
         patch.object(
             md_tools,
@@ -4964,7 +4964,7 @@ async def test_s2_r6_item2_tool_prepare_reuses_batch_after_disconnect_and_saves_
     # Step D: PM shift has NO reusable batch -> reuse check returns mail_fetch_required ->
     # tool calls build_market_digest_mail_bundle -> disconnected error refuses fetch!
     with (
-        patch.object(md_tools, "_server_identity", create_autospec(md_tools._server_identity, return_value=ident_3)),
+        patch.object(md_tools, "extract_automation_turn_identity", create_autospec(md_tools.extract_automation_turn_identity, return_value=ident_3)),
         patch.object(md_tools, "is_internal_or_admin", create_autospec(md_tools.is_internal_or_admin, return_value=True)),
         patch.object(
             md_tools,
@@ -5845,8 +5845,8 @@ async def test_cutover_item1_reuse_only_reuses_persisted_mail_missing_tmtb_after
     with (
         patch.object(
             md_tools,
-            "_server_identity",
-            create_autospec(md_tools._server_identity, return_value=_sample_owner_identity(owner_id, exec_bound_am)),
+            "extract_automation_turn_identity",
+            create_autospec(md_tools.extract_automation_turn_identity, return_value=_sample_owner_identity(owner_id, exec_bound_am)),
         ),
         patch.object(md_tools, "is_internal_or_admin", create_autospec(md_tools.is_internal_or_admin, return_value=True)),
         patch.object(
@@ -5881,8 +5881,8 @@ async def test_cutover_item1_reuse_only_reuses_persisted_mail_missing_tmtb_after
     with (
         patch.object(
             md_tools,
-            "_server_identity",
-            create_autospec(md_tools._server_identity, return_value=_sample_owner_identity(owner_id, exec_new_am)),
+            "extract_automation_turn_identity",
+            create_autospec(md_tools.extract_automation_turn_identity, return_value=_sample_owner_identity(owner_id, exec_new_am)),
         ),
         patch.object(md_tools, "is_internal_or_admin", create_autospec(md_tools.is_internal_or_admin, return_value=True)),
         patch.object(
@@ -7681,7 +7681,7 @@ async def test_r3_legacy_gws_matches_main_branch_call_sequence_and_output(
 
         tool_fn = mod.create_market_digest_tools()[0]
         ctx_patches = [
-            patch.object(mod, "_server_identity", create_autospec(mod._server_identity, return_value=ident)),
+            patch.object(mod, "extract_automation_turn_identity", create_autospec(mod.extract_automation_turn_identity, return_value=ident)),
             patch.object(mod, "is_internal_or_admin", create_autospec(mod.is_internal_or_admin, return_value=True)),
             patch.object(
                 mod,
@@ -8084,7 +8084,7 @@ async def test_r3_shadow_modes_gmail_first_deadline_and_persisted_failure_state(
 
         tool_fn = md_tools.create_market_digest_tools()[0]
         with (
-            patch.object(md_tools, "_server_identity", create_autospec(md_tools._server_identity, return_value=ident)),
+            patch.object(md_tools, "extract_automation_turn_identity", create_autospec(md_tools.extract_automation_turn_identity, return_value=ident)),
             patch.object(md_tools, "is_internal_or_admin", create_autospec(md_tools.is_internal_or_admin, return_value=True)),
             patch.object(
                 md_tools,
@@ -9005,7 +9005,7 @@ async def test_r4_shadow_separate_process_no_new_emails_tmtb_unaffected_and_toke
         tool_obj = md_tools.create_market_digest_tools()[0]
         ident = _sample_owner_identity(owner_id, exec_id)
         with (
-            patch.object(md_tools, "_server_identity", create_autospec(md_tools._server_identity, return_value=ident)),
+            patch.object(md_tools, "extract_automation_turn_identity", create_autospec(md_tools.extract_automation_turn_identity, return_value=ident)),
             patch.object(md_tools, "is_internal_or_admin", create_autospec(md_tools.is_internal_or_admin, return_value=True)),
             patch.object(md_tools, "authorize_market_digest_execution", create_autospec(md_tools.authorize_market_digest_execution, return_value={"ok": True})),
             patch.object(md_tools, "build_market_digest_mail_bundle", create_autospec(md_tools.build_market_digest_mail_bundle, side_effect=_build_shadow_bundle)),
@@ -10523,7 +10523,7 @@ async def test_r5_shadow_tool_returns_immediately_and_never_holds_formal_locks(
             patch.object(bridge_mod, "_load_market_digest_prepare_config", create_autospec(bridge_mod._load_market_digest_prepare_config, return_value=prep_cfg)),
             patch.object(bridge_mod, "_call_prepare_execution_inputs", create_autospec(bridge_mod._call_prepare_execution_inputs, side_effect=_bridge_prep)),
             patch.object(bridge_mod, "_call_run_shadow_compare_inputs", create_autospec(bridge_mod._call_run_shadow_compare_inputs, side_effect=_bridge_shadow)),
-            patch.object(md_tools, "_server_identity", create_autospec(md_tools._server_identity, return_value=ident)),
+            patch.object(md_tools, "extract_automation_turn_identity", create_autospec(md_tools.extract_automation_turn_identity, return_value=ident)),
             patch.object(md_tools, "is_internal_or_admin", create_autospec(md_tools.is_internal_or_admin, return_value=True)),
             patch.object(md_tools, "authorize_market_digest_execution", create_autospec(md_tools.authorize_market_digest_execution, return_value={"ok": True})),
             patch.object(md_tools, "build_market_digest_mail_bundle", create_autospec(md_tools.build_market_digest_mail_bundle, side_effect=_slow_token)),

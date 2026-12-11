@@ -12,6 +12,12 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 
 from src.dalton.auth import verify_workspace_access
+from src.dalton.automations.report_continuation import (
+    extract_automation_turn_identity,
+)
+from src.dalton.database.automation_reports import (
+    verify_automation_execution_identity,
+)
 from src.dalton.database import knowledge as db_knowledge
 from src.dalton.database import verdicts as db_verdicts
 from src.dalton.knowledge.paths import ALL_DOC_KEYS, data_path
@@ -19,6 +25,7 @@ from src.dalton.knowledge.reconcile import apply_pending
 from src.dalton.knowledge.scenario_math import evaluate_underwriting, format_hurdle_pct
 from src.dalton.knowledge.service import append_verdict, apply_update
 from src.server.database.pool import get_db_connection
+from src.server.utils.pg_sanitize import normalize_uuid
 from src.tools.secretary._commands import InjectedToolCallId
 
 logger = logging.getLogger(__name__)
@@ -428,6 +435,21 @@ def _format_underwriting_summary(
 
 
 _INITIAL_FILE_NOTE = "工作区已有初始文件，首次更新传 base_version=null 即可"
+_ANALYST_CROSS_WS_REFUSAL = (
+    "ERROR: 工作区分析师只能更新当前工作区的知识库，不能写入其他工作区。"
+)
+_ANALYST_CROSS_WS_VERDICT_REFUSAL = (
+    "ERROR: 工作区分析师只能更新当前工作区的知识库，不能写入其他工作区。"
+    "需要由研究总监写入，或在任务声明里打开跨工作区写日志。"
+)
+
+
+def _canonical_workspace_id(value: str | None) -> str:
+    """Normalize UUID workspace IDs the same way ``workspace.get_workspace`` does."""
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        return ""
+    return normalize_uuid(cleaned) or cleaned
 
 
 async def _initial_workspace_file_note(backend: Any, doc_key: str) -> str | None:
@@ -467,6 +489,102 @@ def create_knowledge_tools(
     is_analyst = str(role or "").strip().lower() == "analyst"
     reconciled_workspaces: set[str] = set()
 
+    async def _verify_cross_workspace_verdict_proxy(
+        *,
+        user_id: str,
+        target_ws_id: str,
+        w_cur: str,
+        config: RunnableConfig,
+    ) -> tuple[str | None, dict[str, Any] | None, str | None]:
+        from src.dalton.report_skills import (
+            automation_allows_cross_workspace_journal,
+        )
+        from src.server.database.automation import (
+            get_automation as db_get_automation,
+        )
+        from src.server.database.home_workspace import (
+            is_home_id,
+            is_home_stand_in_id,
+            is_reserved_row,
+        )
+        from src.server.database.workspace import (
+            get_workspace as db_get_workspace,
+        )
+
+        canonical_target = _canonical_workspace_id(target_ws_id)
+        if not w_cur or not canonical_target or canonical_target.lower() == "home":
+            return _ANALYST_CROSS_WS_VERDICT_REFUSAL, None, None
+        if canonical_target == w_cur:
+            return _ANALYST_CROSS_WS_VERDICT_REFUSAL, None, None
+
+        identity = extract_automation_turn_identity(config)
+        if identity is None or identity["user_id"] != user_id:
+            return _ANALYST_CROSS_WS_VERDICT_REFUSAL, None, None
+        if _canonical_workspace_id(identity["workspace_id"]) != w_cur:
+            return _ANALYST_CROSS_WS_VERDICT_REFUSAL, None, None
+
+        automation_id = identity["turn_origin_automation_id"]
+        execution_id = identity["automation_execution_id"]
+        verified_row = await verify_automation_execution_identity(
+            user_id=user_id,
+            workspace_id=w_cur,
+            thread_id=identity["thread_id"],
+            run_id=identity["run_id"],
+            automation_id=automation_id,
+            execution_id=execution_id,
+            continues_run_id=identity.get("continues_run_id"),
+        )
+        if verified_row is None:
+            return _ANALYST_CROSS_WS_VERDICT_REFUSAL, None, None
+
+        automation = await db_get_automation(automation_id, user_id)
+        if not automation or not automation_allows_cross_workspace_journal(automation):
+            return _ANALYST_CROSS_WS_VERDICT_REFUSAL, None, None
+
+        task_owner_id = str(automation.get("user_id") or "").strip()
+        if not task_owner_id or task_owner_id != user_id:
+            return _ANALYST_CROSS_WS_VERDICT_REFUSAL, None, None
+
+        if is_home_id(task_owner_id, canonical_target) or is_home_stand_in_id(
+            task_owner_id, canonical_target
+        ):
+            return _ANALYST_CROSS_WS_VERDICT_REFUSAL, None, None
+
+        target_ws = await db_get_workspace(canonical_target)
+        if (
+            not target_ws
+            or target_ws.get("status") in ("deleted", "unbound")
+            or is_reserved_row(target_ws)
+            or bool(target_ws.get("is_home"))
+        ):
+            return _ANALYST_CROSS_WS_VERDICT_REFUSAL, None, None
+
+        target_owner_id = str(target_ws.get("user_id") or "").strip()
+        if target_owner_id != task_owner_id:
+            return _ANALYST_CROSS_WS_VERDICT_REFUSAL, None, None
+
+        await verify_workspace_access(
+            canonical_target, task_owner_id, need="write", channel="cos"
+        )
+
+        proxy_from: dict[str, Any] = {
+            "workspace_id": w_cur,
+            "automation_id": automation_id,
+        }
+        auto_name = str(automation.get("name") or "").strip()
+        if auto_name:
+            proxy_from["automation_name"] = auto_name
+        try:
+            src_ws = await db_get_workspace(w_cur)
+            src_ws_name = str((src_ws or {}).get("name") or "").strip()
+            if src_ws_name:
+                proxy_from["workspace_name"] = src_ws_name
+        except Exception as exc:
+            logger.debug(
+                "Could not resolve source workspace name for %s: %s", w_cur, exc
+            )
+        return None, proxy_from, execution_id
+
     async def _verify_analyst_write(
         *,
         user_id: str,
@@ -474,24 +592,57 @@ def create_knowledge_tools(
         explicit_workspace_id: str | None,
         cfg: dict[str, Any],
         cfg_workspace_id: str | None,
-    ) -> str | None:
+        config: RunnableConfig,
+        allow_cross_workspace_verdict: bool = False,
+    ) -> tuple[str | None, dict[str, Any] | None, str | None]:
         from src.dalton.settings import is_dalton_sharing_auth_enabled
 
+        w_cur = _canonical_workspace_id(
+            cfg.get("turn_admitted_workspace_id") or cfg_workspace_id
+        )
+        canonical_target = _canonical_workspace_id(target_ws_id)
+        canonical_explicit = (
+            _canonical_workspace_id(explicit_workspace_id)
+            if explicit_workspace_id
+            else ""
+        )
+        is_cross_ws = bool(
+            (canonical_explicit and canonical_explicit != w_cur)
+            or (w_cur and canonical_target != w_cur)
+        )
+
         if not is_dalton_sharing_auth_enabled():
-            admitted_ws_id = str(cfg.get("turn_admitted_workspace_id") or "")
-            already_admitted = bool(admitted_ws_id and target_ws_id == admitted_ws_id)
+            if allow_cross_workspace_verdict and is_cross_ws:
+                if (
+                    extract_automation_turn_identity(config) is not None
+                    or str(cfg.get("turn_origin_automation_id") or "").strip()
+                ):
+                    return await _verify_cross_workspace_verdict_proxy(
+                        user_id=user_id,
+                        target_ws_id=canonical_target,
+                        w_cur=w_cur,
+                        config=config,
+                    )
+            admitted_ws_id = _canonical_workspace_id(
+                cfg.get("turn_admitted_workspace_id")
+            )
+            already_admitted = bool(
+                admitted_ws_id and canonical_target == admitted_ws_id
+            )
             if not already_admitted:
                 await verify_workspace_access(
-                    target_ws_id, user_id, need="write", channel="cos"
+                    canonical_target, user_id, need="write", channel="cos"
                 )
-            return None
-        w_cur = str(
-            cfg.get("turn_admitted_workspace_id") or cfg_workspace_id or ""
-        ).strip()
-        if explicit_workspace_id and str(explicit_workspace_id).strip() != w_cur:
-            return "ERROR: 工作区分析师只能更新当前工作区的知识库，不能写入其他工作区。"
-        if w_cur and target_ws_id != w_cur:
-            return "ERROR: 工作区分析师只能更新当前工作区的知识库，不能写入其他工作区。"
+            return None, None, None
+        if is_cross_ws:
+            if allow_cross_workspace_verdict:
+                return await _verify_cross_workspace_verdict_proxy(
+                    user_id=user_id,
+                    target_ws_id=canonical_target,
+                    w_cur=w_cur,
+                    config=config,
+                )
+            return _ANALYST_CROSS_WS_REFUSAL, None, None
         workspace_owner_id = str(cfg.get("workspace_owner_id") or "").strip()
         is_cross_user = bool(workspace_owner_id and workspace_owner_id != user_id)
         origin_channel = str(cfg.get("origin_channel") or "web").strip().lower()
@@ -500,13 +651,16 @@ def create_knowledge_tools(
         if is_cross_user:
             try:
                 await verify_workspace_access(
-                    target_ws_id, user_id, need="write", channel=origin_channel
+                    canonical_target, user_id, need="write", channel=origin_channel
                 )
             except HTTPException as exc:
                 if exc.status_code == 403:
                     try:
                         await verify_workspace_access(
-                            target_ws_id, user_id, need="read", channel=origin_channel
+                            canonical_target,
+                            user_id,
+                            need="read",
+                            channel=origin_channel,
                         )
                     except HTTPException:
                         raise HTTPException(
@@ -518,14 +672,14 @@ def create_knowledge_tools(
                         status_code=404, detail="Workspace not found"
                     ) from None
                 raise
-            return None
-        admitted_ws_id = str(cfg.get("turn_admitted_workspace_id") or "")
-        already_admitted = bool(admitted_ws_id and target_ws_id == admitted_ws_id)
+            return None, None, None
+        admitted_ws_id = _canonical_workspace_id(cfg.get("turn_admitted_workspace_id"))
+        already_admitted = bool(admitted_ws_id and canonical_target == admitted_ws_id)
         if not already_admitted:
             await verify_workspace_access(
-                target_ws_id, user_id, need="write", channel="cos"
+                canonical_target, user_id, need="write", channel="cos"
             )
-        return None
+        return None, None, None
 
     async def _verify_read_or_not_found(
         target_ws_id: str,
@@ -672,10 +826,11 @@ def create_knowledge_tools(
         """
         user_id, cfg_workspace_id, thread_id, run_id = _extract_run_identity(config)
         cfg = (config or {}).get("configurable") or {}
-        admitted_ws_id = str(cfg.get("turn_admitted_workspace_id") or "")
-        target_ws_id = (str(workspace_id).strip() if workspace_id else "") or (
-            cfg_workspace_id or ""
-        )
+        admitted_ws_id = _canonical_workspace_id(cfg.get("turn_admitted_workspace_id"))
+        canonical_cfg_ws = _canonical_workspace_id(cfg_workspace_id)
+        target_ws_id = (
+            _canonical_workspace_id(workspace_id) if workspace_id else ""
+        ) or canonical_cfg_ws
         if not user_id or not target_ws_id or target_ws_id.lower() == "home":
             return "ERROR: user_id and workspace_id are required in RunnableConfig."
 
@@ -683,12 +838,13 @@ def create_knowledge_tools(
         # inner access checks so a mid-turn revocation does not break an in-flight
         # turn; cross-workspace writes (e.g. from Home) still check channel="cos".
         if is_analyst:
-            refusal = await _verify_analyst_write(
+            refusal, _, _ = await _verify_analyst_write(
                 user_id=user_id,
                 target_ws_id=target_ws_id,
                 explicit_workspace_id=workspace_id,
                 cfg=cfg,
                 cfg_workspace_id=cfg_workspace_id,
+                config=config,
             )
             if refusal:
                 return refusal
@@ -699,7 +855,7 @@ def create_knowledge_tools(
                     target_ws_id, user_id, need="write", channel="cos"
                 )
         eff_backend = (
-            filesystem_backend if target_ws_id == cfg_workspace_id else None
+            filesystem_backend if target_ws_id == canonical_cfg_ws else None
         )
         if not dry_run:
             await _maybe_reconcile(
@@ -782,20 +938,29 @@ def create_knowledge_tools(
         """
         user_id, cfg_workspace_id, thread_id, run_id = _extract_run_identity(config)
         cfg = (config or {}).get("configurable") or {}
-        admitted_ws_id = str(cfg.get("turn_admitted_workspace_id") or "")
-        target_ws_id = (str(workspace_id).strip() if workspace_id else "") or (
-            cfg_workspace_id or ""
-        )
-        if not user_id or not target_ws_id or target_ws_id.lower() == "home":
+        admitted_ws_id = _canonical_workspace_id(cfg.get("turn_admitted_workspace_id"))
+        canonical_cfg_ws = _canonical_workspace_id(cfg_workspace_id)
+        target_ws_id = (
+            _canonical_workspace_id(workspace_id) if workspace_id else ""
+        ) or canonical_cfg_ws
+        if not user_id or not target_ws_id:
+            return "ERROR: user_id and workspace_id are required in RunnableConfig."
+        if target_ws_id.lower() == "home":
+            if is_analyst and workspace_id and str(workspace_id).strip().lower() == "home":
+                return _ANALYST_CROSS_WS_VERDICT_REFUSAL
             return "ERROR: user_id and workspace_id are required in RunnableConfig."
 
+        proxy_from: dict[str, Any] | None = None
+        verified_exec_id: str | None = None
         if is_analyst:
-            refusal = await _verify_analyst_write(
+            refusal, proxy_from, verified_exec_id = await _verify_analyst_write(
                 user_id=user_id,
                 target_ws_id=target_ws_id,
                 explicit_workspace_id=workspace_id,
                 cfg=cfg,
                 cfg_workspace_id=cfg_workspace_id,
+                config=config,
+                allow_cross_workspace_verdict=True,
             )
             if refusal:
                 return refusal
@@ -812,12 +977,19 @@ def create_knowledge_tools(
             await watch_db.verify_signal_refs_in_workspace(refs, target_ws_id)
 
         eff_backend = (
-            filesystem_backend if target_ws_id == cfg_workspace_id else None
+            filesystem_backend if target_ws_id == canonical_cfg_ws else None
         )
         await _maybe_reconcile(
             target_ws_id, user_id, eff_backend, skip_access_check=True
         )
         origin_type, auto_exec_id = await _resolve_thread_origin(thread_id)
+        if verified_exec_id is not None:
+            effective_exec_id: str | None = verified_exec_id
+        else:
+            auto_ident = extract_automation_turn_identity(config)
+            effective_exec_id = (
+                auto_ident["automation_execution_id"] if auto_ident else None
+            ) or auto_exec_id
         # DALTON-HOOK(payoff-assessment): reject at save time where the caller
         # is reliably identifiable (price_move trigger, or THIS TURN stamped as
         # sent by a stock-move / thesis-delta automation) — a fieldless verdict
@@ -855,15 +1027,16 @@ def create_knowledge_tools(
             run_id=run_id,
             tool_call_id=tool_call_id or None,
             origin_type=origin_type,
-            automation_execution_id=auto_exec_id,
+            automation_execution_id=effective_exec_id,
             skip_access_check=True,
+            proxy_from=proxy_from,
         )
         if res.get("ok"):
             await resolve_verdict_signals(
                 workspace_id=target_ws_id,
                 verdict=verdict,
                 verdict_id=str(res.get("verdict_id") or "") or None,
-                execution_id=auto_exec_id,
+                execution_id=effective_exec_id,
             )
             if res.get("agenda_update") == "failed":
                 # Partial success the model must not read as done: the verdict

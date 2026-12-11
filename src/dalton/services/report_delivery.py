@@ -62,6 +62,7 @@ from src.dalton.notify.dispatch import (
 )
 from src.dalton.report_skills import (
     ReportProfilesUnavailable,
+    ReportSkill,
     report_skills,
     shared_helper_script_paths,
 )
@@ -197,11 +198,17 @@ def allowed_profiles_for_instruction(instruction: str | None) -> list[str]:
     skills = extract_report_skills(instruction)
     if not skills:
         return sorted(REPORT_PROFILES)
+    return sorted(_profile_owners(skills))
+
+
+def _profile_owners(skills: Sequence[str]) -> dict[str, ReportSkill]:
+    """``{profile: owning ReportSkill}`` over the named report skills (first owner wins)."""
     declared = report_skills()
-    profiles: set[str] = set()
-    for skill in skills:
-        profiles.update(declared[skill].profiles())
-    return sorted(profiles)
+    owners: dict[str, ReportSkill] = {}
+    for name in skills:
+        for profile in declared[name].profiles():
+            owners.setdefault(profile, declared[name])
+    return owners
 
 
 def _skills_with_inference(skills: Sequence[str], inference: str) -> bool:
@@ -308,17 +315,36 @@ def infer_report_profile(
     return None, candidates
 
 
+def _owner_skill_for_profile(
+    profile: str,
+    owners: Mapping[str, ReportSkill] | None,
+) -> ReportSkill | None:
+    """Return the ``ReportSkill`` owning ``profile``; ``owners`` is None when the instruction names no skill."""
+    if profile == GENERAL_CARD_REPORT_PROFILE:
+        return None
+    if owners is not None:
+        return owners.get(profile)
+    for skill in report_skills().values():
+        try:
+            if profile in skill.profiles():
+                return skill
+        except ReportProfilesUnavailable:
+            continue
+    return None
+
+
 @_profiles_available()
-def resolve_report_profile_id(
+def resolve_report_profile_and_skill(
     instruction: str | None,
     *,
     requested_profile: str | None = None,
     metadata: Mapping[str, Any] | None = None,
     name: str | None = None,
-) -> str:
-    """Resolve and validate ``profile`` against ``REPORT_PROFILES`` and the task's skill."""
-    allowed_for_skill = allowed_profiles_for_instruction(instruction)
+) -> tuple[str, ReportSkill | None]:
+    """Resolve and validate ``profile`` and its owning ``ReportSkill`` (None for general card)."""
     skills = extract_report_skills(instruction)
+    owners = _profile_owners(skills) if skills else None
+    allowed_for_skill = sorted(owners) if owners is not None else sorted(REPORT_PROFILES)
     cleaned = str(requested_profile or "").strip()
     if cleaned:
         if cleaned == GENERAL_CARD_REPORT_PROFILE and not is_general_card_report_enabled():
@@ -340,7 +366,7 @@ def resolve_report_profile_id(
                 f"profile {cleaned!r} 与任务指令中的技能 ({', '.join(skills)}) 不匹配，应为: {', '.join(allowed_for_skill)}",
                 code="profile_skill_mismatch",
             )
-        return cleaned
+        return cleaned, _owner_skill_for_profile(cleaned, owners)
 
     ticker_profiles = _ticker_profiles(skills)
     if ticker_profiles or _skills_with_inference(skills, "ticker"):
@@ -353,7 +379,7 @@ def resolve_report_profile_id(
 
     inferred, candidates = infer_report_profile(instruction, metadata=metadata, name=name)
     if inferred:
-        return inferred
+        return inferred, _owner_skill_for_profile(inferred, owners)
     if skills:
         raise ReportDeliveryError(
             f"无法从任务指令唯一推断 profile（匹配到技能 {', '.join(skills)}），请显式传入 profile，可选值: {', '.join(candidates)}",
@@ -368,6 +394,23 @@ def resolve_report_profile_id(
         f"任务指令未引用已知报告技能，请显式传入 profile（{general_hint}可选值如 {', '.join(candidates[:6])} ... 共 {len(candidates)} 个）",
         code="profile_required",
     )
+
+
+def resolve_report_profile_id(
+    instruction: str | None,
+    *,
+    requested_profile: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    name: str | None = None,
+) -> str:
+    """Resolve and validate ``profile`` against ``REPORT_PROFILES`` and the task's skill."""
+    profile, _ = resolve_report_profile_and_skill(
+        instruction,
+        requested_profile=requested_profile,
+        metadata=metadata,
+        name=name,
+    )
+    return profile
 
 
 def report_skill_sql_regex() -> str:

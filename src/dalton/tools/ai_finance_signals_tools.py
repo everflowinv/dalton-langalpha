@@ -27,7 +27,9 @@ from src.dalton.settings import (
     get_ai_finance_owner_user_id,
     resolve_fund_automation_internal_target,
 )
-from src.dalton.tools.automation_report_tools import _server_identity
+from src.dalton.automations.report_continuation import (
+    extract_automation_turn_identity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +163,7 @@ def create_ai_finance_signals_tools() -> list[BaseTool]:
 
 
 async def _gate(config: RunnableConfig) -> tuple[dict[str, str] | None, str | None]:
-    identity = _server_identity(config)
+    identity = extract_automation_turn_identity(config)
     if identity is None:
         return None, _refuse("not_automation_run", "This turn is not a server-started automation run.")
     owner = get_ai_finance_owner_user_id()

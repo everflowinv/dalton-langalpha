@@ -36,8 +36,10 @@ from src.dalton.settings import (
     get_market_digest_owner_user_id,
     resolve_fund_automation_internal_target,
 )
+from src.dalton.automations.report_continuation import (
+    extract_automation_turn_identity,
+)
 from src.dalton.tools.automation_report_tools import (
-    _server_identity,
     create_automation_report_tools,
 )
 
@@ -1227,7 +1229,7 @@ def create_market_digest_output_tools() -> list[BaseTool]:
         if isinstance(parsed, str):
             return parsed
         chosen, selected, provided = parsed
-        identity = _server_identity(config)
+        identity = extract_automation_turn_identity(config)
         if identity is None:
             return _refuse(chosen, "not_automation_run", period=selected)
         owner = get_market_digest_owner_user_id()
