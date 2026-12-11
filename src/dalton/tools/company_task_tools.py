@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping, Sequence
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import HTTPException
 from langchain_core.messages import ToolMessage
@@ -31,6 +31,11 @@ from pydantic import BaseModel, ValidationError
 from src.dalton.company_identity import is_company_system_user
 from src.dalton.confirm_tokens import verify_confirm_token
 from src.dalton.services import company_agent_writes as writes
+from src.dalton.services.company_automations import (
+    ALLOWED_APPROVED_VIA,
+    ApprovedVia,
+    automation_history_context,
+)
 from src.dalton.services.company_task_approval import (
     AUTOMATION_TURN_READ_ONLY_MESSAGE,
     COMPANY_TASK_TOOL_NAME,
@@ -167,6 +172,7 @@ async def _execute_frozen_plan(
     frozen_plan: Mapping[str, Any],
     *,
     tool_call_id: str,
+    approved_via: ApprovedVia = "web",
 ) -> Command:
     """Execute one approved write strictly from the server-frozen ``frozen_plan``."""
     plan_action = str(frozen_plan.get("action") or "").strip().lower()
@@ -174,147 +180,148 @@ async def _execute_frozen_plan(
     target_id = str(frozen_plan.get("automation_id") or "").strip()
 
     try:
-        if plan_action == "create":
-            row = await writes.create_company_agent_for_admin(
-                actor_uid,
-                name=str(frozen_plan["name"]),
-                instruction=str(frozen_plan["instruction"]),
-                trigger_type=str(frozen_plan.get("trigger_type") or "cron"),
-                cron_expression=frozen_plan.get("cron_expression"),
-                next_run_at=frozen_plan.get("next_run_at"),
-                timezone=frozen_plan.get("timezone"),
-                description=frozen_plan.get("description"),
-                llm_model=frozen_plan.get("llm_model"),
-                reasoning_effort=frozen_plan.get("reasoning_effort"),
-                notify_enabled=bool(frozen_plan.get("notify_enabled", True)),
-                notify_routes=frozen_plan.get("notify_routes"),
-                watchlist_owner_user_id=frozen_plan.get("watchlist_owner_user_id"),
-                workspace_id=frozen_plan.get("workspace_id"),
-                planned_automation_id=target_id,
-                planned_workspace_name=frozen_plan.get("planned_workspace_name"),
-            )
-            data = _serialize_automation(row)
-            return _tool_command(
-                {
-                    "ok": True,
-                    "success": True,
-                    "action": "create",
-                    "automation": data,
-                    "automation_id": data.get("automation_id") or target_id,
-                    "config_version": data.get("config_version"),
-                },
-                tool_call_id,
-            )
+        with automation_history_context(approved_via=approved_via):
+            if plan_action == "create":
+                row = await writes.create_company_agent_for_admin(
+                    actor_uid,
+                    name=str(frozen_plan["name"]),
+                    instruction=str(frozen_plan["instruction"]),
+                    trigger_type=str(frozen_plan.get("trigger_type") or "cron"),
+                    cron_expression=frozen_plan.get("cron_expression"),
+                    next_run_at=frozen_plan.get("next_run_at"),
+                    timezone=frozen_plan.get("timezone"),
+                    description=frozen_plan.get("description"),
+                    llm_model=frozen_plan.get("llm_model"),
+                    reasoning_effort=frozen_plan.get("reasoning_effort"),
+                    notify_enabled=bool(frozen_plan.get("notify_enabled", True)),
+                    notify_routes=frozen_plan.get("notify_routes"),
+                    watchlist_owner_user_id=frozen_plan.get("watchlist_owner_user_id"),
+                    workspace_id=frozen_plan.get("workspace_id"),
+                    planned_automation_id=target_id,
+                    planned_workspace_name=frozen_plan.get("planned_workspace_name"),
+                )
+                data = _serialize_automation(row)
+                return _tool_command(
+                    {
+                        "ok": True,
+                        "success": True,
+                        "action": "create",
+                        "automation": data,
+                        "automation_id": data.get("automation_id") or target_id,
+                        "config_version": data.get("config_version"),
+                    },
+                    tool_call_id,
+                )
 
-        expected_cv = frozen_plan.get("expected_config_version")
-        if (
-            not isinstance(expected_cv, int)
-            or isinstance(expected_cv, bool)
-            or expected_cv < 1
-        ):
-            return _error_command(
-                "scope_changed",
-                _SCOPE_CHANGED_MESSAGE,
-                tool_call_id,
-                message_status="error",
-            )
-
-        if plan_action == "update":
-            raw_updates = frozen_plan.get("updates")
-            if not isinstance(raw_updates, Mapping) or not raw_updates:
+            expected_cv = frozen_plan.get("expected_config_version")
+            if (
+                not isinstance(expected_cv, int)
+                or isinstance(expected_cv, bool)
+                or expected_cv < 1
+            ):
                 return _error_command(
                     "scope_changed",
                     _SCOPE_CHANGED_MESSAGE,
                     tool_call_id,
                     message_status="error",
                 )
-            update_kwargs = {
-                key: value
-                for key, value in raw_updates.items()
-                if key in _ALLOWED_UPDATE_FIELDS
-            }
-            if not update_kwargs:
-                return _error_command(
-                    "scope_changed",
-                    _SCOPE_CHANGED_MESSAGE,
-                    tool_call_id,
-                    message_status="error",
+
+            if plan_action == "update":
+                raw_updates = frozen_plan.get("updates")
+                if not isinstance(raw_updates, Mapping) or not raw_updates:
+                    return _error_command(
+                        "scope_changed",
+                        _SCOPE_CHANGED_MESSAGE,
+                        tool_call_id,
+                        message_status="error",
+                    )
+                update_kwargs = {
+                    key: value
+                    for key, value in raw_updates.items()
+                    if key in _ALLOWED_UPDATE_FIELDS
+                }
+                if not update_kwargs:
+                    return _error_command(
+                        "scope_changed",
+                        _SCOPE_CHANGED_MESSAGE,
+                        tool_call_id,
+                        message_status="error",
+                    )
+                row = await writes.update_company_agent_for_admin(
+                    actor_uid,
+                    target_id,
+                    expected_config_version=expected_cv,
+                    **update_kwargs,
                 )
-            row = await writes.update_company_agent_for_admin(
-                actor_uid,
-                target_id,
-                expected_config_version=expected_cv,
-                **update_kwargs,
-            )
-            data = _serialize_automation(row)
-            return _tool_command(
-                {
-                    "ok": True,
-                    "success": True,
-                    "action": "update",
-                    "automation": data,
-                    "automation_id": data.get("automation_id") or target_id,
-                    "config_version": data.get("config_version"),
-                },
-                tool_call_id,
-            )
+                data = _serialize_automation(row)
+                return _tool_command(
+                    {
+                        "ok": True,
+                        "success": True,
+                        "action": "update",
+                        "automation": data,
+                        "automation_id": data.get("automation_id") or target_id,
+                        "config_version": data.get("config_version"),
+                    },
+                    tool_call_id,
+                )
 
-        if plan_action == "pause":
-            row = await writes.pause_company_agent_for_admin(
-                actor_uid,
-                target_id,
-                expected_config_version=expected_cv,
-            )
-            data = _serialize_automation(row)
-            return _tool_command(
-                {
-                    "ok": True,
-                    "success": True,
-                    "action": "pause",
-                    "automation": data,
-                    "automation_id": data.get("automation_id") or target_id,
-                    "config_version": data.get("config_version"),
-                },
-                tool_call_id,
-            )
+            if plan_action == "pause":
+                row = await writes.pause_company_agent_for_admin(
+                    actor_uid,
+                    target_id,
+                    expected_config_version=expected_cv,
+                )
+                data = _serialize_automation(row)
+                return _tool_command(
+                    {
+                        "ok": True,
+                        "success": True,
+                        "action": "pause",
+                        "automation": data,
+                        "automation_id": data.get("automation_id") or target_id,
+                        "config_version": data.get("config_version"),
+                    },
+                    tool_call_id,
+                )
 
-        if plan_action == "resume":
-            row = await writes.resume_company_agent_for_admin(
-                actor_uid,
-                target_id,
-                expected_config_version=expected_cv,
-            )
-            data = _serialize_automation(row)
-            return _tool_command(
-                {
-                    "ok": True,
-                    "success": True,
-                    "action": "resume",
-                    "automation": data,
-                    "automation_id": data.get("automation_id") or target_id,
-                    "config_version": data.get("config_version"),
-                },
-                tool_call_id,
-            )
+            if plan_action == "resume":
+                row = await writes.resume_company_agent_for_admin(
+                    actor_uid,
+                    target_id,
+                    expected_config_version=expected_cv,
+                )
+                data = _serialize_automation(row)
+                return _tool_command(
+                    {
+                        "ok": True,
+                        "success": True,
+                        "action": "resume",
+                        "automation": data,
+                        "automation_id": data.get("automation_id") or target_id,
+                        "config_version": data.get("config_version"),
+                    },
+                    tool_call_id,
+                )
 
-        if plan_action == "delete":
-            deleted = await writes.delete_company_agent_for_admin(
-                actor_uid,
-                target_id,
-                expected_config_version=expected_cv,
-            )
-            data = _serialize_automation(deleted)
-            return _tool_command(
-                {
-                    "ok": True,
-                    "success": True,
-                    "action": "delete",
-                    "automation": data,
-                    "automation_id": data.get("automation_id") or target_id,
-                    "config_version": data.get("config_version"),
-                },
-                tool_call_id,
-            )
+            if plan_action == "delete":
+                deleted = await writes.delete_company_agent_for_admin(
+                    actor_uid,
+                    target_id,
+                    expected_config_version=expected_cv,
+                )
+                data = _serialize_automation(deleted)
+                return _tool_command(
+                    {
+                        "ok": True,
+                        "success": True,
+                        "action": "delete",
+                        "automation": data,
+                        "automation_id": data.get("automation_id") or target_id,
+                        "config_version": data.get("config_version"),
+                    },
+                    tool_call_id,
+                )
     except HTTPException as exc:
         code, msg = extract_http_error(exc)
         if code == "reasoning_effort_unavailable":
@@ -661,7 +668,21 @@ def create_company_task_tools() -> list[BaseTool]:
                     message_status="error",
                 )
 
-            return await _execute_frozen_plan(frozen_plan, tool_call_id=tool_call_id)
+            raw_approved_via = (
+                hitl_response.get("approved_via")
+                if isinstance(hitl_response, Mapping)
+                else None
+            )
+            approved_via: ApprovedVia = (
+                cast(ApprovedVia, raw_approved_via)
+                if raw_approved_via in ALLOWED_APPROVED_VIA
+                else "web"
+            )
+            return await _execute_frozen_plan(
+                frozen_plan,
+                tool_call_id=tool_call_id,
+                approved_via=approved_via,
+            )
         except GraphBubbleUp:
             raise
         except NeedsComputer:

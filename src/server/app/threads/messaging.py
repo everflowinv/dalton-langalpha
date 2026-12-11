@@ -776,15 +776,15 @@ async def _handle_send_message(
                     "message": "Cannot combine branch edit/fork with hitl_response.",
                 },
             )
-        # Always clear server-only scope_changed before settle_resume_request.
+        # Always clear server-only scope_changed and approved_via before settle_resume_request.
         if request.hitl_response and any(
-            getattr(entry, "scope_changed", False)
+            getattr(entry, "scope_changed", False) or getattr(entry, "approved_via", None) is not None
             for entry in request.hitl_response.values()
         ):
             request = request.model_copy(
                 update={
                     "hitl_response": {
-                        iid: entry.model_copy(update={"scope_changed": False})
+                        iid: entry.model_copy(update={"scope_changed": False, "approved_via": None})
                         for iid, entry in request.hitl_response.items()
                     }
                 }
@@ -1190,6 +1190,10 @@ async def _handle_send_message(
                     )
             raise
 
+        # DALTON-HOOK(company-task-channel-approval): acquire shared web/channel interrupt resume claim after all pre-stream gates pass
+        from src.dalton.channel_action_tokens import claim_web_interrupt_resume_for_request
+        request = await claim_web_interrupt_resume_for_request(thread_id=thread_id, request=request, user_id=user_id, raw_request=raw_request)
+
     except BaseException:
         # DALTON-HOOK(budget-gate): release pre-acquired unattended cash fallback lease on pre-START abort
         _pre_ucash = getattr(config, "_dalton_unattended_cash_fallback", None) if "config" in locals() and config is not None else None
@@ -1211,6 +1215,9 @@ async def _handle_send_message(
                     exc_info=True,
                 )
         await scope.release_slot()
+        # DALTON-HOOK(company-task-channel-approval): release unadmitted web resume claim on pre-stream abort (after the slot, so a cancel here cannot skip it)
+        from src.dalton.channel_action_tokens import release_unadmitted_web_resume_claim_if_needed
+        await asyncio.shield(release_unadmitted_web_resume_claim_if_needed(request))
         raise
 
     # Resolve model name for observability labels (bounded by models.json keys).
@@ -1307,6 +1314,7 @@ async def _handle_send_message(
                 request_key=request.request_key,
                 additional_context=request.additional_context,
                 release_slot=scope.release_slot,
+                request=request,  # DALTON-HOOK(company-task-channel-approval)
             ),
         )
         live_stream, _live_media_cookies = wrap_owner_live_sse_media(

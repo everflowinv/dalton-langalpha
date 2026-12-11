@@ -820,6 +820,7 @@ async def build_create_history_columns(
 ) -> dict[str, Any]:
     """Build initial ``config_version=1``, ``active_version=1``, and ``v1`` ``audit_history``."""
     from src.dalton.services.company_automations import (
+        ALLOWED_APPROVED_VIA,
         build_automation_config_snapshot,
         get_current_history_context,
     )
@@ -850,6 +851,8 @@ async def build_create_history_columns(
         "snapshot": snapshot,
     }
     hist_ctx = get_current_history_context()
+    if hist_ctx is not None and hist_ctx.approved_via in ALLOWED_APPROVED_VIA:
+        v1_entry["approved_via"] = hist_ctx.approved_via
     if hist_ctx is not None and hist_ctx.report_delivery_audit is not None:
         audit_copy = copy.deepcopy(dict(hist_ctx.report_delivery_audit))
         audit_copy.setdefault("actor_user_id", actor_user_id)
@@ -889,6 +892,7 @@ async def prepare_update_history_columns(
     """
     from src.dalton.notify.dispatch import is_excluded_automation_for_notify
     from src.dalton.services.company_automations import (
+        ALLOWED_APPROVED_VIA,
         AutomationVersionConflictError,
         build_automation_config_snapshot,
         compute_snapshot_changes,
@@ -1059,6 +1063,8 @@ async def prepare_update_history_columns(
         "changes": changes,
         "snapshot": post_snapshot,
     }
+    if hist_ctx is not None and hist_ctx.approved_via in ALLOWED_APPROVED_VIA:
+        new_entry["approved_via"] = hist_ctx.approved_via
     if has_report_audit:
         assert hist_ctx is not None and hist_ctx.report_delivery_audit is not None
         audit_copy = copy.deepcopy(dict(hist_ctx.report_delivery_audit))

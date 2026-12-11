@@ -12,6 +12,8 @@ import { claudeCodeRefusal } from '@/lib/claudeCode';
 import { holdsDraft, othersTurnWords, readTurnRefusal } from '@/lib/turnRefusal';
 import { buildRateLimitError, type PageLinkSpec, type StructuredError } from '@/utils/rateLimitError';
 import { BUSY_REFUSAL_KEYS, isBusyCode } from '../hooks/utils/forkRefusal';
+// DALTON-HOOK(company-task-channel-approval): localize channel-settled HITL refusal by error code
+import { channelSettledRefusalNotice } from '@/lib/dalton/channelApproval';
 import { isNeedsComputer, needsBackupError, needsBackupOf, needsComputerError } from '../utils/needsComputer';
 
 type Translate = (key: string, options?: Record<string, unknown>) => string;
@@ -121,6 +123,9 @@ export function readTurnFailure(err: unknown, { t, standing, workspaceId }: {
   if (isBusyCode(errorInfo?.code)) {
     return answer({ message: t(BUSY_REFUSAL_KEYS[errorInfo.code]), kind: 'notice' }, false);
   }
+  // DALTON-HOOK(company-task-channel-approval): localize already_settled_in_channel / already_settled by code
+  const channelSettled = channelSettledRefusalNotice(errorInfo, t);
+  if (channelSettled) return answer({ message: channelSettled, kind: 'notice' }, true);
   const worded = typeof errorInfo?.message === 'string' && errorInfo.message ? errorInfo.message : null;
   // DALTON-HOOK(team-model-catalog): surface compare-and-reject resume refusal as a clear notice banner
   // so the user can send a fresh message under the updated team model catalog configuration.

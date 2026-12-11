@@ -388,6 +388,30 @@ describe('modification history and rollback', () => {
     expect(items[3]).toHaveTextContent('custom_action');
   });
 
+  it('shows channel button approval source in modification history only when approved_via is channel_button', async () => {
+    const desk = agent({ automation_id: 'co-agent', name: 'Desk brief', scope: 'company', config_version: 3, active_version: 3 });
+    const page = historyFor('co-agent', 3, 3, [
+      entry({ version: 3, action: 'update', prev_version: 2, approved_via: 'channel_button' }),
+      entry({ version: 2, action: 'pause', prev_version: 1, approved_via: 'web' }),
+      entry({ version: 1, action: 'create', prev_version: null }),
+    ]);
+    vi.mocked(api.listAutomationReads).mockImplementation(async (params) => {
+      if (params?.includeDeleted || params?.scope !== 'company') return emptyPage();
+      return { data: { automations: [desk], total: 1 } } as never;
+    });
+    vi.mocked(api.getAutomationRead).mockResolvedValue({ data: desk } as never);
+    vi.mocked(api.listAutomationHistory).mockResolvedValue({ data: page } as never);
+    renderAt('/automations?view=manage&id=co-agent');
+    expect(await screen.findByRole('heading', { level: 2, name: 'Desk brief' })).toBeInTheDocument();
+    const pane = inspector('Desk brief');
+    fireEvent.click(await pane.findByRole('tab', { name: label('automation:modificationHistory') }));
+    const list = await pane.findByRole('list', { name: label('automation:modificationHistory') });
+    const items = versionRows(list);
+    expect(items[0]).toHaveTextContent(label('automation:historyApprovedViaChannelButton'));
+    expect(items[1]).not.toHaveTextContent(label('automation:historyApprovedViaChannelButton'));
+    expect(items[2]).not.toHaveTextContent(label('automation:historyApprovedViaChannelButton'));
+  });
+
   it('keeps rollback disabled until the target snapshot loads from a later page', async () => {
     const desk = agent({ automation_id: 'co-agent', name: 'Desk brief', scope: 'company', config_version: 6, active_version: 80 });
     const first = historyFor('co-agent', 80, 6, [

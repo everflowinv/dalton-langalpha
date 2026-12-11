@@ -34,10 +34,12 @@ from src.dalton.services.company_agent_writes import (
     company_migration_stage,
 )
 from src.dalton.services.company_automations import (
+    ALLOWED_APPROVED_VIA,
     ALLOWED_AUTOMATION_SNAPSHOT_FIELDS,
     AutomationVersionConflictError,
     build_automation_config_snapshot,
     compute_snapshot_changes,
+    get_current_history_context,
     require_company_scope_read_access,
     resolve_desired_status_for_snapshot,
     validate_existing_history_state,
@@ -384,18 +386,20 @@ async def _append_agent_history(
         old_version = int(row["config_version"])
         old_active = int(row["active_version"])
     new_version = old_version + 1
-    history.append(
-        {
-            "version": new_version,
-            "prev_version": old_active if prev_version is _KEEP_PREV else prev_version,
-            "restored_from_version": restored_from_version,
-            "actor_user_id": actor_user_id,
-            "changed_at": now_iso,
-            "action": action,
-            "changes": changes,
-            "snapshot": post_snapshot,
-        }
-    )
+    new_entry: dict[str, Any] = {
+        "version": new_version,
+        "prev_version": old_active if prev_version is _KEEP_PREV else prev_version,
+        "restored_from_version": restored_from_version,
+        "actor_user_id": actor_user_id,
+        "changed_at": now_iso,
+        "action": action,
+        "changes": changes,
+        "snapshot": post_snapshot,
+    }
+    hist_ctx = get_current_history_context()
+    if hist_ctx is not None and hist_ctx.approved_via in ALLOWED_APPROVED_VIA:
+        new_entry["approved_via"] = hist_ctx.approved_via
+    history.append(new_entry)
     return history, new_version
 
 

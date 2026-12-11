@@ -1927,6 +1927,10 @@ async def astream_agent_workflow(
         # Backstop for any error path that bypassed the normal release
         # (e.g., exception before start_run); idempotent on the scope.
         scope.release_admission()
+        # DALTON-HOOK(company-task-channel-approval): release unadmitted web interrupt resume claim if aborted before START (after the sync unlock, so a cancel here cannot skip it)
+        if run_handle is None:
+            from src.dalton.channel_action_tokens import release_unadmitted_web_resume_claim_if_needed
+            await asyncio.shield(release_unadmitted_web_resume_claim_if_needed(request))
 
 
 def _announced_model(name: str | None, effort: str | None = None) -> dict[str, str]:

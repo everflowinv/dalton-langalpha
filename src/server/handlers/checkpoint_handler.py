@@ -496,8 +496,9 @@ async def _verify_web_confirm_resume(
 
     # DALTON-HOOK(channel-button-resume): allow pre-verified channel-button resume claims to bypass browser session check
     from src.dalton.channel_action_tokens import verify_channel_button_confirm_resume
-    if await verify_channel_button_confirm_resume(thread_id=thread_id, request=request, newest=newest, pending_by_id=pending_by_id, guarded_by_id=guarded_by_id, principal=principal, raw_request=raw_request, thread_meta=thread_meta):
-        return None
+    ch_verified, ch_rewritten = await verify_channel_button_confirm_resume(thread_id=thread_id, request=request, newest=newest, pending_by_id=pending_by_id, guarded_by_id=guarded_by_id, principal=principal, raw_request=raw_request, thread_meta=thread_meta)
+    if ch_verified:
+        return ch_rewritten
     # 1. First-party web session check (rejects service, oauth, pat, computer, channel).
     if principal is None or raw_request is None:
         raise _forbid(
@@ -655,6 +656,7 @@ async def _verify_web_confirm_resume(
         if action_req.get("type") == "dalton_company_task_write":
             # DALTON-HOOK(company-tasks-cos): verify web login session, frozen snapshot & decisions[0].confirm_token
             from src.dalton.services.company_task_approval import (
+                stamp_company_task_approved_via,
                 verify_company_task_interrupt_resume,
             )
 
@@ -680,6 +682,8 @@ async def _verify_web_confirm_resume(
                 )
             elif isinstance(snap, dict) and isinstance(tool_call_id, str):
                 consumed_company_snaps.append((tool_call_id, snap, iid))
+                # DALTON-HOOK(company-task-channel-approval): stamp server-verified web approval source
+                rewritten = stamp_company_task_approved_via(answers, iid, approved_via="web", rewritten=rewritten)
             continue
         tool_call_id = action_req.get("tool_call_id")
         snap = (

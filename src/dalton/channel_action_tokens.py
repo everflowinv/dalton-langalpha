@@ -101,6 +101,7 @@ NOTIFY_CONFIRM_TOKEN_ACTIONS: frozenset[str] = frozenset(
         "dalton_notify_update",
         "dalton_workspace_setting",
         "dalton_account_defaults",
+        "dalton_company_task_write",
     }
 )
 
@@ -655,6 +656,11 @@ async def classify_interrupt_for_channel(
     pending_interrupt_count: int,
     dalton_user_id: str,
     approval_snapshots: Mapping[str, Any] | None = None,
+    origin_chat_type: str | None = None,
+    card_chat_type: str | None = None,
+    card_delivery_address: str | None = None,
+    platform: str | None = None,
+    initiator_platform_user_id: str | None = None,
     conn: Any = None,
 ) -> tuple[str, str, str | None]:
     """Return ``(risk_tier, action_type, reason)`` for a channel HITL interrupt.
@@ -717,6 +723,44 @@ async def classify_interrupt_for_channel(
             cur, dalton_user_id=dalton_user_id, action_req=first_action
         )
         return ("L1" if self_only else "L2"), first_type, None
+
+    if first_type == "dalton_company_task_write":
+        eff_origin_ct = str(origin_chat_type or "").strip().lower()
+        eff_card_ct = str(card_chat_type or eff_origin_ct).strip().lower()
+        if eff_origin_ct != "dm" or eff_card_ct != "dm":
+            return "L3", "dalton_company_task_write", "dm_only"
+        if card_delivery_address is not None:
+            raw_addr = str(card_delivery_address or "").strip()
+            eff_plat = str(platform or "").strip().lower()
+            if not eff_plat and ":" in raw_addr:
+                eff_plat = raw_addr.split(":", 1)[0].strip().lower()
+            if (
+                not raw_addr
+                or not eff_plat
+                or not cg_db._is_bt2_dm_address(
+                    eff_plat,
+                    raw_addr,
+                    pinned_recipient=initiator_platform_user_id,
+                )
+            ):
+                return "L3", "dalton_company_task_write", "dm_only"
+        tool_call_id = first_action.get("tool_call_id")
+        snap = (
+            approval_snapshots.get(tool_call_id)
+            if isinstance(approval_snapshots, Mapping) and isinstance(tool_call_id, str)
+            else None
+        )
+        from src.dalton.services import company_task_approval as company_approval
+
+        ok_plan, plan_reason = company_approval.validate_company_task_frozen_plan(
+            first_action,
+            snapshot=snap,
+            caller_user_id=dalton_user_id,
+            require_answer_token=False,
+        )
+        if not ok_plan:
+            return "L3", "dalton_company_task_write", plan_reason or "snapshot_mismatch"
+        return "L2", "dalton_company_task_write", None
 
     if first_type in (
         "delete_thread",
@@ -1584,12 +1628,26 @@ async def mint_channel_action_token(
                     live_val if isinstance(live_val, Mapping) else {}
                 )
 
+                preview_card_ct = str(card_chat_type or cleaned_origin_ct).strip().lower()
+                preview_card_addr = str(
+                    card_delivery_address
+                    or (
+                        f"feishu:user:{initiator_platform_user_id}"
+                        if cleaned_plat == "feishu" and preview_card_ct == "dm"
+                        else origin_chat_address
+                    )
+                ).strip()
                 tier, action_type, reason = await classify_interrupt_for_channel(
                     cur,
                     interrupt_value=auth_interrupt_value,
                     pending_interrupt_count=eff_pending_count,
                     dalton_user_id=dalton_user_id,
                     approval_snapshots=eff_snapshots,
+                    origin_chat_type=cleaned_origin_ct,
+                    card_chat_type=card_chat_type,
+                    card_delivery_address=preview_card_addr,
+                    platform=cleaned_plat,
+                    initiator_platform_user_id=initiator_platform_user_id,
                     conn=owned_conn,
                 )
                 action_labels = resolve_channel_action_display_labels(
@@ -1622,7 +1680,20 @@ async def mint_channel_action_token(
                 args_hash = compute_args_sha256(action_req)
                 server_confirm_token: str | None = None
                 if action_type in NOTIFY_CONFIRM_TOKEN_ACTIONS:
-                    raw_ct = action_req.get("confirm_token")
+                    if action_type == "dalton_company_task_write":
+                        tc_id = action_req.get("tool_call_id")
+                        snap = (
+                            eff_snapshots.get(tc_id)
+                            if isinstance(eff_snapshots, Mapping) and isinstance(tc_id, str)
+                            else None
+                        )
+                        raw_ct = (
+                            snap.get("confirm_token")
+                            if isinstance(snap, Mapping)
+                            else action_req.get("confirm_token")
+                        )
+                    else:
+                        raw_ct = action_req.get("confirm_token")
                     if isinstance(raw_ct, str) and raw_ct.strip():
                         server_confirm_token = raw_ct.strip()
 
@@ -2541,6 +2612,9 @@ async def consume_channel_action_token(
     eff_hash = hash_approval_nonce(approval_nonce)
 
     # Read-only lookup of authoritative platform & immutable origin session/group keys BEFORE epoch parsing
+    pre_db_now: datetime | None = None
+    pre_identity_ok: bool = False
+    pre_admin_tier_ok: bool = False
     async with get_db_connection(conn) as owned_conn:
         async with owned_conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
@@ -2548,19 +2622,50 @@ async def consume_channel_action_token(
                 SELECT token_hash,
                        platform,
                        dalton_user_id,
+                       initiator_platform_user_id,
+                       action_type,
                        origin_chat_type,
+                       card_chat_type,
+                       card_delivery_address,
                        origin_chat_address,
                        origin_scope_key,
                        session_generation,
                        thread_id::text AS thread_id,
                        run_id,
-                       interrupt_id
+                       interrupt_id,
+                       args_sha256,
+                       server_confirm_token,
+                       consumed_at,
+                       expires_at
                 FROM dalton_channel_action_tokens
                 WHERE token_hash = %s
                 """,
                 (eff_hash,),
             )
             pre = await cur.fetchone()
+            if pre and str(pre.get("action_type") or "") == "dalton_company_task_write":
+                pre_db_now = await cg_db._fetch_db_now(cur)
+                pre_uid_check = str(pre.get("dalton_user_id") or "").strip()
+                pre_plat_check = str(pre.get("platform") or "").strip().lower()
+                if pre_uid_check and pre_plat_check:
+                    await cur.execute(
+                        """
+                        SELECT platform_user_id
+                        FROM dalton_channel_identities
+                        WHERE user_id = %s AND platform = %s
+                        """,
+                        (pre_uid_check, pre_plat_check),
+                    )
+                    pre_id_row = await cur.fetchone()
+                    pre_identity_ok = bool(
+                        pre_id_row
+                        and str(pre_id_row.get("platform_user_id") or "")
+                        == str(clicker_platform_user_id).strip()
+                    )
+                if pre_identity_ok:
+                    pre_admin_tier_ok = (
+                        await get_user_tier(pre_uid_check, conn=owned_conn) == "admin"
+                    )
     if not pre:
         raise HTTPException(
             status_code=404,
@@ -2579,7 +2684,10 @@ async def consume_channel_action_token(
     run_id = str(pre["run_id"])
     interrupt_id = str(pre["interrupt_id"])
     pre_uid = str(pre.get("dalton_user_id") or "").strip()
+    pre_action_type = str(pre.get("action_type") or "").strip()
     pre_origin_ct = str(pre.get("origin_chat_type") or "").strip().lower()
+    pre_card_ct = str(pre.get("card_chat_type") or pre_origin_ct).strip().lower()
+    pre_card_addr = str(pre.get("card_delivery_address") or "").strip()
     pre_origin_addr = str(pre.get("origin_chat_address") or "").strip()
     pre_origin_scope = str(pre.get("origin_scope_key") or "").strip()
 
@@ -2595,6 +2703,51 @@ async def consume_channel_action_token(
         )
         live_pending_by_id, live_snapshots = {}, {}
         checkpoint_read_failed = True
+
+    # Pre-lock live admin standing check for company task approvals (never holds DB locks across network I/O).
+    if (
+        pre_action_type == "dalton_company_task_write"
+        and str(decision or "").strip().lower() == "approve"
+        and pre_origin_ct == "dm"
+        and pre_card_ct == "dm"
+        and cg_db._is_bt2_dm_address(
+            auth_platform,
+            pre_card_addr,
+            pinned_recipient=str(pre.get("initiator_platform_user_id") or "").strip(),
+        )
+        and pre.get("consumed_at") is None
+        and str(clicker_platform_user_id).strip()
+        == str(pre.get("initiator_platform_user_id") or "").strip()
+        and pre_identity_ok
+        and pre_admin_tier_ok
+        and not checkpoint_read_failed
+    ):
+        pre_exp_dt = _coerce_utc(pre.get("expires_at"))
+        if pre_exp_dt is None or pre_db_now is None or pre_exp_dt > pre_db_now:
+            pre_pending = live_pending_by_id.get(interrupt_id)
+            pre_val = (
+                pre_pending.get("value")
+                if isinstance(pre_pending, Mapping) and isinstance(pre_pending.get("value"), Mapping)
+                else None
+            )
+            pre_reqs = pre_val.get("action_requests") if isinstance(pre_val, Mapping) else None
+            if (
+                len(live_pending_by_id) == 1
+                and isinstance(pre_reqs, list)
+                and len(pre_reqs) == 1
+                and isinstance(pre_reqs[0], Mapping)
+                and compute_args_sha256(pre_reqs[0]) == str(pre.get("args_sha256") or "")
+            ):
+                pre_tcid = pre_reqs[0].get("tool_call_id")
+                pre_snap = (
+                    live_snapshots.get(pre_tcid)
+                    if isinstance(live_snapshots, Mapping) and isinstance(pre_tcid, str)
+                    else None
+                )
+                if isinstance(pre_snap, Mapping) and pre_snap.get("consumed") is not True:
+                    from src.dalton.services import company_agent_writes as _company_writes
+
+                    await _company_writes.verify_admin_account_standing(pre_uid)
 
     async def _attempt(conn_arg: Any) -> dict[str, Any]:
         preview = await _preview_interrupt_context(
@@ -2831,6 +2984,24 @@ async def consume_channel_action_token(
                         )
 
                     # Step 3: re-verify group tier and group target deliverable
+                    if str(tok_dict["action_type"]) == "dalton_company_task_write" and (
+                        str(tok_dict["origin_chat_type"]).strip().lower() != "dm"
+                        or str(tok_dict.get("card_chat_type") or tok_dict["origin_chat_type"]).strip().lower()
+                        != "dm"
+                        or not cg_db._is_bt2_dm_address(
+                            auth_platform,
+                            str(tok_dict.get("card_delivery_address") or "").strip(),
+                            pinned_recipient=str(tok_dict.get("initiator_platform_user_id") or "").strip(),
+                        )
+                    ):
+                        raise HTTPException(
+                            status_code=403,
+                            detail={
+                                "code": "dm_only",
+                                "can_patch_terminal": False,
+                                "message": "公司公共任务仅支持在私聊中确认，请前往网页处理",
+                            },
+                        )
                     if str(tok_dict["origin_chat_type"]) == "group":
                         tier = await get_user_tier(uid, conn=owned_conn)
                         if tier not in ("admin", "internal"):
@@ -2936,6 +3107,7 @@ async def consume_channel_action_token(
                                 detail={
                                     "code": "already_settled",
                                     "settled_via": str(resume_row["settled_via"]) if resume_row else cv,
+                                    "message": "已在另一端处理",
                                     "can_patch_terminal": eff_can_patch,
                                     "patch_ack_mode": ack_mode,
                                     "token_hash": eff_hash,
@@ -3050,6 +3222,53 @@ async def consume_channel_action_token(
                                 answer_text=answer_text,
                                 option_index=option_index,
                             )
+                            resume_payload["clicker_platform_user_id"] = clean_clicker
+                            if str(tok_dict["action_type"]) == "dalton_company_task_write":
+                                from src.dalton.services import (
+                                    company_task_approval as company_approval,
+                                )
+
+                                tcid = live_action.get("tool_call_id")
+                                snap = (
+                                    live_snapshots.get(tcid)
+                                    if isinstance(live_snapshots, Mapping) and isinstance(tcid, str)
+                                    else None
+                                )
+                                if str(decision or "").strip().lower() == "approve":
+                                    ok_plan = company_approval.verify_company_task_interrupt_resume_common(
+                                        live_action,
+                                        resume_payload["hitl_response"][interrupt_id],
+                                        snapshot=snap,
+                                        caller_user_id=uid,
+                                    )
+                                    if not ok_plan:
+                                        raise HTTPException(
+                                            status_code=409,
+                                            detail={
+                                                "code": "scope_changed",
+                                                "can_patch_terminal": False,
+                                                "message": "情况已变化，请重新发起",
+                                            },
+                                        )
+                                    cur_tier = await get_user_tier(uid, conn=owned_conn)
+                                    if cur_tier != "admin":
+                                        raise HTTPException(
+                                            status_code=403,
+                                            detail={
+                                                "code": "forbidden_admin_only",
+                                                "can_patch_terminal": False,
+                                                "message": "仅管理员可创建或修改公司公共任务",
+                                            },
+                                        )
+                                elif isinstance(snap, Mapping) and snap.get("consumed") is True:
+                                    raise HTTPException(
+                                        status_code=409,
+                                        detail={
+                                            "code": "scope_changed",
+                                            "can_patch_terminal": False,
+                                            "message": "情况已变化，请重新发起",
+                                        },
+                                    )
                             new_claim_id = str(uuid4())
                             new_request_key = derive_hitl_resume_request_key(
                                 thread_id, run_id, interrupt_id, new_claim_id
@@ -3148,6 +3367,7 @@ async def consume_channel_action_token(
                                         detail={
                                             "code": "already_settled",
                                             "settled_via": str(resume_row["settled_via"]),
+                                            "message": "已在另一端处理",
                                             "can_patch_terminal": can_patch,
                                             "patch_ack_mode": "card_results" if can_patch else None,
                                         },
@@ -4893,6 +5113,7 @@ async def claim_web_interrupt_resume(
                                 detail={
                                     "code": "already_settled_in_channel",
                                     "settled_via": str(resume_row["settled_via"]),
+                                    "message": "已在另一端处理",
                                 },
                             )
 
@@ -5355,6 +5576,11 @@ async def resolve_channel_button_resume_claim(
                 if cur.rowcount != 1:
                     raise _claim_mismatch_error()
 
+                clicker_puid = (
+                    str(payload.get("clicker_platform_user_id") or "").strip()
+                    if isinstance(payload, Mapping)
+                    else ""
+                )
                 claim_ctx = {
                     "thread_id": norm_tid,
                     "run_id": str(row["run_id"]),
@@ -5364,6 +5590,7 @@ async def resolve_channel_button_resume_claim(
                     "platform": auth_platform,
                     "settled_via": settled_via,
                     "settled_by_user_id": str(row["settled_by_user_id"]),
+                    **({"clicker_platform_user_id": clicker_puid} if clicker_puid else {}),
                 }
 
     req_state = getattr(raw_request, "state", None)
@@ -5371,6 +5598,79 @@ async def resolve_channel_button_resume_claim(
         req_state.dalton_channel_resume_claim = claim_ctx
 
     updated_request = request.model_copy(update={"hitl_response": parsed_hitl})
+    object.__setattr__(updated_request, _REQUEST_CHANNEL_RESUME_CLAIM_ATTR, claim_ctx)
+    return updated_request
+
+
+async def claim_web_interrupt_resume_for_request(
+    *,
+    thread_id: str | None,
+    request: Any,
+    user_id: str,
+    raw_request: Any,
+    conn: Any = None,
+) -> Any:
+    """Acquire the shared ``dalton_channel_interrupt_resumes`` claim for a web HITL resume.
+
+    Contends on the same ``(thread_id, run_id, interrupt_id)`` row as channel buttons so
+    whichever side (approve or reject) arrives first wins and the loser receives ``409``
+    ("已在另一端处理"). Returns ``request`` unchanged when the request is not a web HITL
+    resume, already holds a channel claim, or the channel gateway / ledger is disabled.
+    """
+    if not thread_id or not getattr(request, "hitl_response", None):
+        return request
+    if getattr(request, _REQUEST_CHANNEL_RESUME_CLAIM_ATTR, None) is not None:
+        return request
+    header_present, _ = _read_channel_resume_claim_header(raw_request)
+    if header_present:
+        return request
+    if getattr(request, "platform", None) or getattr(request, "external_thread_id", None):
+        return request
+    if not has_capability(CapabilityId.CHANNEL_GATEWAY):
+        return request
+    if not read_interrupt_runtime_flags()["interrupt_ledger_enabled"]:
+        return request
+
+    answers = request.hitl_response
+    if not isinstance(answers, Mapping) or len(answers) != 1:
+        return request
+    interrupt_id = str(next(iter(answers.keys())))
+
+    from src.server.handlers.checkpoint_handler import resolve_checkpoint_resume_run_id
+    from src.server.models.chat import serialize_hitl_response_map
+
+    run_id = await resolve_checkpoint_resume_run_id(
+        thread_id, getattr(request, "checkpoint_id", None)
+    )
+    if not run_id:
+        return request
+
+    resume_payload = {"hitl_response": serialize_hitl_response_map(answers)}
+    claim_res = await claim_web_interrupt_resume(
+        thread_id=thread_id,
+        run_id=str(run_id),
+        interrupt_id=interrupt_id,
+        user_id=user_id,
+        resume_payload=resume_payload,
+        request_key=getattr(request, "request_key", None),
+        conn=conn,
+    )
+    norm_tid = normalize_uuid(thread_id)
+    claim_ctx = {
+        "thread_id": norm_tid or str(thread_id),
+        "run_id": str(run_id),
+        "interrupt_id": interrupt_id,
+        "claim_id": str(claim_res["claim_id"]),
+        "request_key": str(claim_res["request_key"]),
+        "platform": None,
+        "settled_via": "web",
+        "settled_by_user_id": str(user_id),
+    }
+    updated_request = (
+        request.model_copy(update={"request_key": str(claim_res["request_key"])})
+        if not getattr(request, "request_key", None) and hasattr(request, "model_copy")
+        else request
+    )
     object.__setattr__(updated_request, _REQUEST_CHANNEL_RESUME_CLAIM_ATTR, claim_ctx)
     return updated_request
 
@@ -5386,16 +5686,18 @@ async def verify_channel_button_confirm_resume(
     raw_request: Any,
     thread_meta: Mapping[str, Any] | None,
     conn: Any = None,
-) -> bool:
+) -> tuple[bool, dict[str, Any] | None]:
     """Verify a pre-validated channel-button resume claim for guarded confirmations (§3.1 #4).
 
     Reuses the claim already authenticated by ``resolve_channel_button_resume_claim``
     on ``raw_request.state.dalton_channel_resume_claim`` without re-reading env vars,
     re-verifying the service token, or re-querying ``dalton_channel_interrupt_resumes``.
+
+    Returns ``(verified, rewritten_hitl)``.
     """
     header_present, _ = _read_channel_resume_claim_header(raw_request)
     if not header_present:
-        return False
+        return False, None
 
     req_state = getattr(raw_request, "state", None)
     claim_ctx = (
@@ -5421,7 +5723,7 @@ async def verify_channel_button_confirm_resume(
         raise _claim_mismatch_error()
 
     try:
-        require_known_channel_platform(
+        auth_platform = require_known_channel_platform(
             claim_ctx.get("platform"), allowed=CARD_PLATFORMS, invalid_status=409
         )
     except HTTPException as exc:
@@ -5463,7 +5765,8 @@ async def verify_channel_button_confirm_resume(
     if not isinstance(reqs, list) or len(reqs) != 1 or not isinstance(reqs[0], Mapping):
         raise _claim_mismatch_error()
     action_req = reqs[0]
-    if str(action_req.get("type") or "") != "create_workspace":
+    action_type = str(action_req.get("type") or "")
+    if action_type not in ("create_workspace", "dalton_company_task_write"):
         raise _claim_mismatch_error("Action is not eligible for channel button confirmation.")
 
     ans = answers[iid]
@@ -5479,21 +5782,107 @@ async def verify_channel_button_confirm_resume(
         ).strip().lower()
         == "reject"
     )
-    if not is_reject:
-        cp_data = (newest.checkpoint or {}) if newest is not None else {}
-        ch_vals = cp_data.get("channel_values") if isinstance(cp_data, Mapping) else {}
-        snaps = ch_vals.get("approval_snapshots") if isinstance(ch_vals, Mapping) else {}
-        tc_id = action_req.get("tool_call_id")
-        snap = snaps.get(tc_id) if isinstance(snaps, Mapping) and isinstance(tc_id, str) else None
-        if not await is_verified_managed_cloud_create_workspace(
-            action_req, snap, str(initiator), conn=conn
-        ):
+    cp_data = (newest.checkpoint or {}) if newest is not None else {}
+    ch_vals = cp_data.get("channel_values") if isinstance(cp_data, Mapping) else {}
+    snaps = ch_vals.get("approval_snapshots") if isinstance(ch_vals, Mapping) else {}
+    tc_id = action_req.get("tool_call_id")
+    snap = snaps.get(tc_id) if isinstance(snaps, Mapping) and isinstance(tc_id, str) else None
+
+    if action_type == "create_workspace":
+        if not is_reject:
+            if not await is_verified_managed_cloud_create_workspace(
+                action_req, snap, str(initiator), conn=conn
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "scope_changed", "message": "情况已变化，请重新发起"},
+                )
+        return True, None
+
+    # action_type == "dalton_company_task_write"
+    from src.dalton.services import (
+        company_agent_writes as _company_writes,
+        company_task_approval as company_approval,
+    )
+
+    expected_clicker = str(claim_ctx.get("clicker_platform_user_id") or "").strip()
+    if not expected_clicker:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "clicker_mismatch",
+                "message": "此项操作由发起人本人确认",
+            },
+        )
+
+    if is_reject:
+        if isinstance(snap, Mapping) and snap.get("consumed") is True:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "scope_changed", "message": "情况已变化，请重新发起"},
+            )
+    else:
+        ok_common = company_approval.verify_company_task_interrupt_resume_common(
+            action_req,
+            ans,
+            snapshot=snap,
+            caller_user_id=str(initiator),
+        )
+        if not ok_common:
             raise HTTPException(
                 status_code=409,
                 detail={"code": "scope_changed", "message": "情况已变化，请重新发起"},
             )
 
-    return True
+    async with get_db_connection(conn) as owned_conn:
+        async with owned_conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT platform_user_id
+                FROM dalton_channel_identities
+                WHERE user_id = %s AND platform = %s
+                """,
+                (str(initiator), auth_platform),
+            )
+            id_row = await cur.fetchone()
+        live_puid = str(id_row.get("platform_user_id") or "").strip() if id_row else ""
+        if not live_puid or live_puid != expected_clicker:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "clicker_mismatch",
+                    "message": "此项操作由发起人本人确认",
+                },
+            )
+        if not is_reject:
+            cur_tier = await get_user_tier(str(initiator), conn=owned_conn)
+            if cur_tier != "admin":
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "forbidden_admin_only",
+                        "message": "仅管理员可创建或修改公司公共任务",
+                    },
+                )
+
+    if is_reject:
+        if isinstance(snaps, dict) and isinstance(snap, dict) and isinstance(tc_id, str):
+            snaps[tc_id] = company_approval.mark_company_task_snapshot_consumed(
+                snap, interrupt_id=iid
+            )
+        return True, None
+
+    await _company_writes.verify_admin_account_standing(str(initiator))
+
+    if isinstance(snaps, dict) and isinstance(snap, dict) and isinstance(tc_id, str):
+        snaps[tc_id] = company_approval.mark_company_task_snapshot_consumed(
+            snap, interrupt_id=iid
+        )
+
+    rewritten = company_approval.stamp_company_task_approved_via(
+        answers, iid, approved_via="channel_button"
+    )
+    return True, rewritten
 
 
 async def mark_channel_resume_consumed_if_needed(
@@ -5520,6 +5909,40 @@ async def mark_channel_resume_consumed_if_needed(
             exc_info=True,
         )
         return 0
+
+
+async def release_unadmitted_web_resume_claim_if_needed(
+    request: Any,
+    *,
+    conn: Any = None,
+) -> bool:
+    """Best-effort release of an unadmitted web interrupt resume claim stamped on ``request``.
+
+    Only releases ``settled_via == "web"`` claims (channel button claims belong to the gateway
+    retry/reconciler lifecycle). Restores still-valid channel button tokens via
+    ``release_unadmitted_interrupt_claim``.
+    """
+    claim = getattr(request, _REQUEST_CHANNEL_RESUME_CLAIM_ATTR, None)
+    if not isinstance(claim, Mapping):
+        return False
+    if str(claim.get("settled_via") or "").strip().lower() != "web":
+        return False
+    try:
+        res = await release_unadmitted_interrupt_claim(
+            thread_id=str(claim["thread_id"]),
+            run_id=str(claim["run_id"]),
+            interrupt_id=str(claim["interrupt_id"]),
+            claim_id=str(claim["claim_id"]),
+            conn=conn,
+        )
+        return bool(res.get("released"))
+    except Exception:
+        logger.warning(
+            "[channel_action_tokens] Failed to release unadmitted web resume claim %s",
+            claim.get("claim_id"),
+            exc_info=True,
+        )
+        return False
 
 
 async def release_unadmitted_interrupt_claim(

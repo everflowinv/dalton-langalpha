@@ -7,16 +7,19 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.dalton.access_tiers import is_internal_or_admin
+from src.dalton.approved_via import ALLOWED_APPROVED_VIA, ApprovedVia  # noqa: F401 - re-exported
 from src.dalton.autonomy.classification import AUTOMATION_SCOPES, AutomationScope
 from src.dalton.company_identity import is_company_system_user
 from src.dalton.database import company_automations as company_auto_db
-from src.server.dependencies.principal import Principal
+
+if TYPE_CHECKING:
+    from src.server.dependencies.principal import Principal
 
 
 class AutomationVersionConflictError(ValueError):
@@ -49,6 +52,7 @@ class AutomationHistoryContext:
     prelocked_pref_row: dict[str, Any] | None = None
     report_delivery_audit: dict[str, Any] | None = None
     post_save_notify_routes: Mapping[str, Sequence[str]] | None = None
+    approved_via: ApprovedVia | None = None
 
     @property
     def has_explicit_actor(self) -> bool:
@@ -104,6 +108,7 @@ def automation_history_context(
     prelocked_pref_row: dict[str, Any] | None = None,
     report_delivery_audit: dict[str, Any] | None = None,
     post_save_notify_routes: Mapping[str, Sequence[str]] | None = None,
+    approved_via: ApprovedVia | None = None,
 ) -> Iterator[AutomationHistoryContext]:
     """Bind history recording parameters for the enclosed automation write call."""
     parent = _HISTORY_CTX_VAR.get()
@@ -142,6 +147,11 @@ def automation_history_context(
         if post_save_notify_routes is not None
         else (parent.post_save_notify_routes if parent is not None else None)
     )
+    eff_approved_via = (
+        approved_via
+        if approved_via is not None
+        else (parent.approved_via if parent is not None else None)
+    )
     parent_reconciler = parent.locked_row_reconciler if parent is not None else None
     if parent_reconciler is not None and locked_row_reconciler is not None:
         inner_reconciler = locked_row_reconciler
@@ -173,6 +183,7 @@ def automation_history_context(
         prelocked_pref_row=eff_prelocked_pref,
         report_delivery_audit=eff_report_audit,
         post_save_notify_routes=eff_post_save_routes,
+        approved_via=eff_approved_via,
     )
     token = _HISTORY_CTX_VAR.set(ctx)
     try:
@@ -347,6 +358,7 @@ class AutomationHistoryEntryResponse(BaseModel):
     actor_user_id: str | None = None
     changed_at: str | None = None
     action: str
+    approved_via: ApprovedVia | None = None
     changes: dict[str, AutomationFieldChangeResponse] = Field(default_factory=dict)
     snapshot: dict[str, Any] = Field(default_factory=dict)
 
@@ -702,6 +714,12 @@ def _parse_history_entry(raw_entry: Any) -> AutomationHistoryEntryResponse | Non
     actor_raw = raw_entry.get("actor_user_id")
     actor_user_id = str(actor_raw) if actor_raw is not None else None
     action = str(raw_entry.get("action") or "update")
+    raw_approved_via = raw_entry.get("approved_via")
+    approved_via_val: ApprovedVia | None = None
+    if isinstance(raw_approved_via, str):
+        cleaned_via = raw_approved_via.strip()
+        if cleaned_via in ALLOWED_APPROVED_VIA:
+            approved_via_val = cast(ApprovedVia, cleaned_via)
 
     return AutomationHistoryEntryResponse(
         version=version,
@@ -710,6 +728,7 @@ def _parse_history_entry(raw_entry: Any) -> AutomationHistoryEntryResponse | Non
         actor_user_id=actor_user_id,
         changed_at=changed_at,
         action=action,
+        approved_via=approved_via_val,
         changes=sanitize_automation_changes(raw_entry.get("changes")),
         snapshot=sanitize_automation_snapshot(raw_entry.get("snapshot")),
     )

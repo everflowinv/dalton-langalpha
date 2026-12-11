@@ -7,6 +7,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { HeaderButton, ListSkeleton } from '@/components/mcp/McpPrimitives';
 import { useLocale } from '@/hooks/useLocale';
 import type { AutomationHistory } from '@/types/automation';
+// DALTON-HOOK(company-task-channel-approval): approval source label helper
+import { formatHistoryApprovalSource } from '@/lib/dalton/channelApproval';
 import { changeLines, historyActionKey, historyEntriesDesc, snapshotLines } from '../utils/historyView';
 import { formatDateTimeShort } from '../utils/time';
 
@@ -72,6 +74,8 @@ export function ModificationHistory({
           {entries.map((entry) => {
             const actionKey = historyActionKey(entry.action);
             const lines = changeLines(entry.changes);
+            // DALTON-HOOK(company-task-channel-approval): render channel button approval source via Dalton helper
+            const approvalSource = formatHistoryApprovalSource(entry, t);
             return (
               <li key={entry.version} className="automation-mod-row">
                 <div>
@@ -84,6 +88,7 @@ export function ModificationHistory({
                   {actionKey ? t(actionKey) : entry.action}
                   {' · '}
                   {t('automation:historyActor', { actor: entry.actor_user_id || t('automation:unknownActor') })}
+                  {approvalSource ? ` · ${approvalSource}` : ''}
                   {entry.changed_at ? ` · ${formatDateTimeShort(entry.changed_at, locale)}` : ''}
                 </div>
                 {lines.length > 0 && (
