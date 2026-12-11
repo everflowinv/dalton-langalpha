@@ -1388,3 +1388,143 @@ async def test_ai_finance_finish_confirms_sent_when_card_contains_inline_code_nu
     assert out["status"] == "sent"
     assert out["delivery_confirmed"] is True
     assert out["code"] == "seen_pending"
+
+
+@pytest.mark.asyncio
+async def test_ai_finance_oversized_legacy_card_status_uses_report_card_sender_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oversized legacy card status checks digest against split cards via report_card_sender."""
+    from src.dalton.channels.feishu import FeishuCardSender
+    from src.dalton.database.automation_reports import report_card_sender
+
+    filler_lines = [
+        f"{idx}. 补充跟踪条目：AI 金融大模型推理成本下降、云厂资本开支上行与风控系统改造分析详情。"
+        for idx in range(1, 280)
+    ]
+    oversized_md = MARKDOWN.replace(
+        "### 来源说明",
+        "#### 补充产业细节（折叠）\n" + "\n".join(filler_lines) + "\n\n### 来源说明",
+    )
+    oversized_single = reports.render_daily_card(oversized_md, DATE)
+    legacy_sha = reports.card_content_sha256([oversized_single])
+    saved_stub = {
+        "batch_id": DATE,
+        "report_run_id": f"ai-finance:{DATE}",
+        "body_sha256": hashlib.sha256(oversized_md.encode("utf-8")).hexdigest(),
+        "content_sha256": legacy_sha,
+        "seen_status": "pending",
+        "reused": False,
+        "card": oversized_single,
+        "cards": [oversized_single],
+    }
+
+    # Reading/splitting saved legacy cards works even when the channel send switch is off.
+    monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "false")
+    split_cards = report_tools._cards_to_submit(saved_stub)
+    assert len(split_cards) >= 2
+    split_sha = report_tools._official_hash(split_cards)
+    assert split_sha is not None and split_sha != legacy_sha
+
+    status_responses: list[dict[str, Any]] = [
+        {
+            "ok": True,
+            "found": True,
+            "profile": reports.PROFILE,
+            "content_kind": "cards",
+            "report_run_id": f"ai-finance:{DATE}",
+            "content_sha256": legacy_sha,
+            "status": "sent",
+            "delivery_confirmed": True,
+        },
+        {
+            "ok": True,
+            "found": True,
+            "profile": reports.PROFILE,
+            "content_kind": "cards",
+            "report_run_id": f"ai-finance:{DATE}",
+            "content_sha256": split_sha,
+            "status": "sent",
+            "delivery_confirmed": True,
+        },
+    ]
+    call_report_mock = create_autospec(
+        report_tools._call_report,
+        side_effect=lambda **_kwargs: status_responses.pop(0),
+    )
+    monkeypatch.setattr(report_tools, "_call_report", call_report_mock)
+
+    unmatched = json.loads(await report_tools._finish("status", _config(), saved_stub))
+    assert unmatched["ok"] is True
+    assert unmatched["delivery_confirmed"] is False
+    assert unmatched["code"] == "report_unconfirmed"
+    assert unmatched["status"] == "sent"
+    assert unmatched["content_sha256"] == legacy_sha
+
+    confirmed = json.loads(await report_tools._finish("status", _config(), saved_stub))
+    assert confirmed["ok"] is True
+    assert confirmed["delivery_confirmed"] is True
+    assert confirmed["code"] == "seen_pending"
+    assert confirmed["status"] == "sent"
+    assert confirmed["content_sha256"] == legacy_sha
+    assert call_report_mock.await_count == 2
+
+    # Sender split failure surfaces the sender's error code without touching delivery.
+    failing_sender = create_autospec(FeishuCardSender, instance=True)
+    failing_sender.fits_one_message.return_value = False
+    failing_sender.split_card.return_value = ([], "card_limit_exceeded")
+    monkeypatch.setattr(
+        report_tools,
+        "report_card_sender",
+        create_autospec(report_card_sender, return_value=failing_sender),
+    )
+    split_failed = json.loads(await report_tools._finish("status", _config(), saved_stub))
+    assert split_failed["ok"] is False
+    assert split_failed["delivery_confirmed"] is False
+    assert split_failed["code"] == "card_limit_exceeded"
+    assert "status" not in split_failed
+    assert call_report_mock.await_count == 2
+
+    # Missing report card sender is handled the same way as an unsplittable card.
+    monkeypatch.setattr(
+        report_tools,
+        "report_card_sender",
+        create_autospec(report_card_sender, return_value=None),
+    )
+    no_sender = json.loads(await report_tools._finish("status", _config(), saved_stub))
+    assert no_sender["ok"] is False
+    assert no_sender["delivery_confirmed"] is False
+    assert no_sender["code"] == "card_limit_exceeded"
+    assert "status" not in no_sender
+    assert call_report_mock.await_count == 2
+
+
+def test_ai_finance_mixed_batch_sends_every_card_through_the_splitter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A batch with one oversized card splits every card in order, small ones included (same bytes as before the channel move)."""
+    from src.dalton.data_jobs.notification_payloads import split_feishu_card_to_chunks
+
+    filler = "\n".join(
+        f"{idx}. 补充跟踪条目：AI 金融大模型推理成本下降、云厂资本开支上行与风控系统改造分析详情。"
+        for idx in range(1, 280)
+    )
+    oversized_md = MARKDOWN.replace(
+        "### 来源说明", "#### 补充产业细节（折叠）\n" + filler + "\n\n### 来源说明"
+    )
+    small = reports.render_daily_card(MARKDOWN, DATE)
+    big = reports.render_daily_card(oversized_md, DATE)
+    saved = {"batch_id": DATE, "card": small, "cards": [small, big]}
+
+    sender = report_tools.report_card_sender()
+    assert sender is not None
+    spy = create_autospec(type(sender).split_card, side_effect=type(sender).split_card)
+    monkeypatch.setattr(type(sender), "split_card", spy)
+
+    got = report_tools._cards_to_submit(saved)
+
+    assert [call.args[1] for call in spy.call_args_list] == [small, big]
+
+    expected = [*split_feishu_card_to_chunks(small), *split_feishu_card_to_chunks(big)]
+    assert report_tools._official_hash(got) == report_tools._official_hash(expected)
+    assert len(got) >= 3

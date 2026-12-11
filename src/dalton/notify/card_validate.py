@@ -19,6 +19,10 @@ import logging
 import re
 from typing import Any
 
+from src.dalton.channels.feishu.cards import (
+    FEISHU_CARD_MAX_BYTES,
+    FEISHU_CARD_MAX_ELEMENTS,
+)
 from src.dalton.notify.card_normalize import (
     normalize_feishu_card,
     normalize_feishu_cards,
@@ -26,9 +30,6 @@ from src.dalton.notify.card_normalize import (
 
 logger = logging.getLogger(__name__)
 
-# Feishu Card JSON 2.0 public ceilings (kept aligned with gateway format.ts)
-FEISHU_CARD_MAX_BYTES = 30_720
-FEISHU_CARD_MAX_ELEMENTS = 200
 MAX_RAW_REJECTION_CHARS = 300
 
 # Tags allowed as top-level body elements in Feishu Card JSON 2.0.
