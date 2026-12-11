@@ -6,10 +6,13 @@ from __future__ import annotations
 import ast
 import base64
 import importlib.util
+import io
 import json
+import sqlite3
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec
 
@@ -519,6 +522,42 @@ def test_utf8_corrupt_formal_with_backup_commits_new_mail_on_top_of_backup(
         vec_conn.close()
 
 
+def test_feishu_production_entry_refuses_undecodable_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """L708: the Feishu production digest keeps an undecodable formal snapshot and fails the shift."""
+    cli = _setup_cli(tmp_path, monkeypatch, "test_cli_l487_feishu_corrupt")
+    monkeypatch.setattr(cli, "JSON_MODE", True)
+    fmi = cli.feishu_ingest_helpers()
+    proxy = create_autospec(fmi.FeishuMailProxyClient, instance=True)
+    proxy.production_source = "feishu_user_only"
+    proxy.shadow_source = None
+    proxy.ingest_backend = "feishu_user_only"
+    proxy.execution_id = "exec-l487-corrupt"
+    monkeypatch.setattr(fmi, "FeishuMailProxyClient", create_autospec(fmi.FeishuMailProxyClient, return_value=proxy))
+    desc = {
+        "uds_socket_path": "/tmp/fake-l487.sock",
+        "ingest_backend": "feishu_user_only",
+        "mode": "user_only",
+        "run_mode": "production",
+        "production_source": "feishu_user_only",
+        "shadow_source": None,
+        "has_user_mailbox": True,
+        "has_public_mailbox": False,
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(desc) + "\n"))
+    date_str = datetime.now(cli.timezone(cli.timedelta(hours=8))).strftime("%Y-%m-%d")
+    out_file = cli.DIGEST_OUTPUT_DIR / f"digest_{date_str}_AM.json"
+    out_file.write_text('{"emails": [ truncated', encoding="utf-8")
+
+    with pytest.raises(SystemExit) as ei:
+        cli.cmd_digest(SimpleNamespace(period="AM", mail_proxy_stdin=True), {"email_sources": {"domains": ["gs.com"]}})
+    assert ei.value.code == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "formal_snapshot_undecodable"
+    assert proxy.list_messages.call_count == 0
+    assert out_file.read_text(encoding="utf-8") == '{"emails": [ truncated'
+
+
 # ---------------------------------------------------------------------------
 # 3. #16: already-paired older-than-floor message with a differing second copy
 # ---------------------------------------------------------------------------
@@ -960,3 +999,89 @@ def test_backup_write_failure_after_promotion_warns_and_skips_slot(
         assert f"WARNING: could not restore, promote or back up {old.name}" in capsys.readouterr().err
     finally:
         vec_conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Lane 487: back on Gmail, mail a Feishu run already ingested is only labelled
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("with_table", [True, False])
+def test_gmail_path_only_labels_mail_already_ingested_from_feishu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], with_table: bool
+) -> None:
+    cli = _setup_cli(tmp_path, monkeypatch, f"test_cli_l487_gmail_dedupe_{with_table}")
+    monkeypatch.setattr(cli, "JSON_MODE", True)
+    fmi = cli.feishu_ingest_helpers()
+    if with_table:
+        vec_conn = cli.init_feishu_db()
+        try:
+            date_str = datetime.now(cli.timezone(cli.timedelta(hours=8))).strftime("%Y-%m-%d")
+            _commit(fmi, vec_conn, "b_fs", date_str=date_str)
+            fmi.mark_batch_snapshot_published(vec_conn, "b_fs", commit=True)
+            dkey, norm_rfc, body_sha = fmi.compute_mail_dedupe_key("<seen@gs.com>", "SEEN")
+            fmi.record_ingested_dedupe(
+                vec_conn,
+                dedupe_key=dkey,
+                gmail_email_id=None,
+                rfc_message_id=norm_rfc,
+                body_sha256=body_sha,
+                source_channel="feishu_user",
+                source_msg_id="fs-1",
+                batch_id="b_fs",
+            )
+        finally:
+            vec_conn.close()
+
+    def _mail(mid: str, rfc: str, body: str) -> dict[str, Any]:
+        return {
+            "id": mid,
+            "from": "analyst@gs.com",
+            "subject": "Note",
+            "date": "2026-12-10",
+            "body": body,
+            "_mime_payload": {"payload": {"headers": [{"name": "Message-ID", "value": rfc}]}},
+        }
+
+    monkeypatch.setattr(
+        cli,
+        "fetch_new_emails",
+        create_autospec(cli.fetch_new_emails, return_value=[_mail("g-seen", "<seen@gs.com>", "SEEN"), _mail("g-new", "<new@gs.com>", "NEW")]),
+    )
+    index = create_autospec(cli.index_raw_emails, return_value=1)
+    label = create_autospec(cli.label_emails, return_value=None)
+    monkeypatch.setattr(cli, "index_raw_emails", index)
+    monkeypatch.setattr(cli, "label_emails", label)
+    monkeypatch.setattr(cli, "queue_email_images", create_autospec(cli.queue_email_images, return_value=None))
+    monkeypatch.setattr(cli, "ingest_funda_emails", create_autospec(cli.ingest_funda_emails, return_value={}))
+    monkeypatch.setattr(cli, "process_image_queue", create_autospec(cli.process_image_queue, return_value={}))
+
+    cli._run_gmail_formal_digest_and_output(
+        "AM", {"email_sources": {"domains": ["gs.com"], "priority_senders": []}, "gmail": {"label_id": "L1"}}
+    )
+    out = json.loads(capsys.readouterr().out)
+    digest_ids = [e["id"] for e in json.loads(Path(out["output_file"]).read_text(encoding="utf-8"))["emails"]]
+    indexed_ids = [e["id"] for e in index.call_args.args[0]]
+    labelled_ids = [i for c in label.call_args_list for i in c.args[0]]
+    if with_table:
+        assert digest_ids == ["g-new"] and indexed_ids == ["g-new"]
+        assert sorted(labelled_ids) == ["g-new", "g-seen"]
+    else:
+        assert digest_ids == ["g-seen", "g-new"] and indexed_ids == ["g-seen", "g-new"]
+        assert labelled_ids == ["g-seen", "g-new"]
+        assert not cli.DB_PATH.exists()
+
+
+def test_gmail_dedupe_lookup_failure_keeps_all_mail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli = _setup_cli(tmp_path, monkeypatch, "test_cli_l487_dedupe_fail")
+    cli.init_feishu_db().close()
+    monkeypatch.setattr(
+        cli,
+        "_filter_gmail_dedupe",
+        create_autospec(cli._filter_gmail_dedupe, side_effect=sqlite3.OperationalError("readonly")),
+    )
+    emails = [{"id": "g-1", "body": "B"}]
+    assert cli._drop_feishu_ingested_gmail(emails) == (emails, [])
+    assert "WARNING: Feishu dedupe lookup failed (OperationalError)" in capsys.readouterr().err

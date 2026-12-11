@@ -2995,6 +2995,35 @@ def _filter_gmail_dedupe(emails, vec_conn, *, unpublished_batch_ids=()):
     return new_emails, relabel_ids
 
 
+def _drop_feishu_ingested_gmail(emails):
+    """Gmail path: split off mail already ingested from Feishu, read-only (``(emails, relabel_ids)``).
+
+    Without ``vectors.db`` or its ``ingested_mail_dedupe`` table, or when the lookup fails, every
+    email is kept.
+    """
+    vec_conn = _readonly_vec_conn()
+    if vec_conn is None or not emails:
+        if vec_conn is not None:
+            vec_conn.close()
+        return emails, []
+    try:
+        has_table = vec_conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ingested_mail_dedupe'"
+        ).fetchone()
+        if has_table is None:
+            return emails, []
+        return _filter_gmail_dedupe(
+            emails,
+            vec_conn,
+            unpublished_batch_ids=_collect_unpublished_candidate_batch_ids(DIGEST_OUTPUT_DIR),
+        )
+    except Exception as exc:
+        print(f"WARNING: Feishu dedupe lookup failed ({type(exc).__name__}); keeping all Gmail emails", file=sys.stderr)
+        return emails, []
+    finally:
+        vec_conn.close()
+
+
 def _shadow_failure_reason(prefix, exc):
     """``prefix:ExcType`` plus the mail proxy's safe ``reason_code`` / ``reason_note`` when present."""
     reason = f"{prefix}:{type(exc).__name__}"
@@ -3539,9 +3568,10 @@ def _run_gmail_formal_digest_and_output(period, config):
 def _run_gmail_formal_digest_core(period, config):
     """Verbatim main-branch (legacy_gws) Gmail production digest flow.
 
-    Does NOT touch Feishu tokens, shadow sampling, shadow sidecar files, candidate snapshots,
-    or ``ingested_mail_dedupe``. Only an undecodable formal snapshot reads ``.last_committed.json``
-    (and ``email_batch_commits`` read-only) to restore it; without a valid backup the shift fails.
+    Does NOT touch Feishu tokens, shadow sampling, shadow sidecar files or candidate snapshots.
+    Reads ``ingested_mail_dedupe`` read-only so mail a Feishu run already ingested is only
+    labelled. Only an undecodable formal snapshot reads ``.last_committed.json`` (and
+    ``email_batch_commits`` read-only) to restore it; without a valid backup the shift fails.
     Returns ``(date_str, out_payload)``.
     """
     hkt = timezone(timedelta(hours=8))
@@ -3582,8 +3612,11 @@ def _run_gmail_formal_digest_core(period, config):
         except OSError as e:
             log(f"Existing {out_file.name} unreadable ({e}); treating as empty")
 
-    # Fetch emails
+    # Fetch emails; mail a Feishu run already ingested is only labelled (no re-index, not in the digest).
     emails = fetch_new_emails(config)
+    emails, dedupe_relabel_ids = _drop_feishu_ingested_gmail(emails)
+    if dedupe_relabel_ids:
+        label_emails(dedupe_relabel_ids, config["gmail"]["label_id"])
     funda_ingestion = ingest_funda_emails(emails, config)
 
     if not emails:
@@ -3854,7 +3887,7 @@ def cmd_shadow_compare(args, config):
 
 def cmd_digest(args, config, *, inject_fault_fn=None):
     """Fetch new emails and output structured digest data across 3 strictly separated modes:
-    1. ``legacy_gws``: verbatim main-branch Gmail flow (zero Feishu state/candidates/dedupe).
+    1. ``legacy_gws``: main-branch Gmail flow (no Feishu state or candidates; reads ``ingested_mail_dedupe`` only).
     2. ``shadow_compare`` / ``shadow_compare_user_only``: identical verbatim Gmail formal flow ONLY
        in this process (zero shadow sampling or shadow file writes); Feishu shadow scan runs in its
        own separate ``shadow-compare`` subprocess AFTER formal Gmail + TMTB have completed and
