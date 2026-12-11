@@ -14,7 +14,7 @@ import shutil
 import socket
 import time
 from typing import Any, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from croniter import croniter
@@ -22,6 +22,13 @@ import httpx
 import psycopg
 from psycopg.rows import dict_row
 
+from src.dalton.automations.execution_data_gaps import (
+    evaluator_warnings_to_data_gaps,
+)
+from src.dalton.automations.execution_data_gaps_types import (
+    merge_data_gaps,
+    validate_data_gaps_input,
+)
 from src.dalton.data_jobs.container_runner import (
     ContainerInspectionOutcome,
     DataTaskDockerClient,
@@ -33,6 +40,7 @@ from src.dalton.data_jobs.container_runner import (
     is_container_not_found_error,
     read_run_artifacts,
     read_validated_run_json_metadata,
+    resolve_run_metadata_target,
     write_run_secrets_dir,
 )
 from src.dalton.data_jobs.evaluators import (
@@ -70,11 +78,17 @@ from src.dalton.data_jobs.runner_wrapper import (
     DEFAULT_WORKSPACE_DIR,
     EXIT_CODE_NO_OUTPUT_TIMEOUT,
     EXIT_CODE_TOTAL_TIMEOUT,
+    SecretRedactor,
     atomic_write_json,
     extract_last_json_object,
+    load_secrets_from_dir,
     resolve_task_payload_source,
 )
-from src.dalton.data_jobs.safe_fs import SafeFsError
+from src.dalton.data_jobs.safe_fs import (
+    MAX_RUN_METADATA_BYTES,
+    SafeFsError,
+    safe_read_contained_regular_bytes,
+)
 from src.dalton.notify.channel_transport import (
     extract_target_uncertain_code,
     is_uncertain_notify_error_code,
@@ -2362,6 +2376,140 @@ async def _enqueue_data_task_failure_notice_in_tx(
     )
 
 
+DATA_GAPS_FILENAME = "data_gaps.json"
+
+
+def _has_invalid_utf8_or_nul(value: Any) -> bool:
+    """True when ``value`` contains a NUL byte or lone surrogate unencodable as UTF-8."""
+    stack: list[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if "\x00" in cur:
+                return True
+            try:
+                cur.encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+        elif isinstance(cur, Mapping):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return False
+
+
+def read_run_data_gaps(
+    run_id: str | UUID,
+    *,
+    path_map: DataTaskPathMap | None = None,
+    secret_values: Sequence[str] = (),
+) -> list[dict[str, str]]:
+    """Read, validate, and redact optional ``.dalton-runs/<run_id>/data_gaps.json``.
+
+    Missing or empty files return ``[]`` quietly. Malformed files, NUL/lone-surrogate
+    strings, or unsafe paths log one WARNING and return ``[]`` so the task run still
+    completes normally.
+    """
+    try:
+        paths, art_dir, leaf = resolve_run_metadata_target(
+            run_id, DATA_GAPS_FILENAME, path_map=path_map
+        )
+        raw_bytes = safe_read_contained_regular_bytes(
+            art_dir,
+            leaf,
+            max_bytes=MAX_RUN_METADATA_BYTES,
+            anchor_dir=paths.backend_data_root,
+            reject_base_symlink=True,
+            allow_missing=True,
+        )
+    except SafeFsError as exc:
+        if exc.code == "artifact_empty":
+            return []
+        logger.warning(
+            "Ignoring unreadable %s for data task run %s (%s: %s)",
+            DATA_GAPS_FILENAME,
+            run_id,
+            exc.code,
+            exc,
+        )
+        return []
+    except Exception as exc:
+        logger.warning(
+            "Ignoring unreadable %s for data task run %s: %s",
+            DATA_GAPS_FILENAME,
+            run_id,
+            exc,
+        )
+        return []
+
+    if raw_bytes is None or not raw_bytes.strip():
+        return []
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        logger.warning(
+            "Ignoring invalid JSON in %s for data task run %s: %s",
+            DATA_GAPS_FILENAME,
+            run_id,
+            exc,
+        )
+        return []
+    if parsed == []:
+        return []
+    if _has_invalid_utf8_or_nul(parsed):
+        logger.warning(
+            "Ignoring malformed %s for data task run %s: contains NUL or invalid UTF-8 surrogate",
+            DATA_GAPS_FILENAME,
+            run_id,
+        )
+        return []
+    if not isinstance(parsed, list):
+        logger.warning(
+            "Ignoring malformed %s for data task run %s: expected list of {item, reason, source?}",
+            DATA_GAPS_FILENAME,
+            run_id,
+        )
+        return []
+    _, dir_redactor = load_secrets_from_dir(paths.backend_run_secrets_dir(run_id))
+    redactor = SecretRedactor([*dir_redactor.patterns, *(secret_values or ())])
+    redacted_raw: list[Any] = []
+    for raw_entry in parsed:
+        if not isinstance(raw_entry, Mapping):
+            redacted_raw.append(raw_entry)
+            continue
+        redacted_raw.append(
+            {k: redactor.redact_text(v) if isinstance(v, str) else v for k, v in raw_entry.items()}
+        )
+    entries, err = validate_data_gaps_input(redacted_raw)
+    if err or not entries:
+        logger.warning(
+            "Ignoring malformed %s for data task run %s: expected list of {item, reason, source?}",
+            DATA_GAPS_FILENAME,
+            run_id,
+        )
+        return []
+    return merge_data_gaps([], entries)
+
+
+def collect_data_task_run_gaps(
+    run_id: str | UUID,
+    *,
+    warnings: Sequence[str] = (),
+    path_map: DataTaskPathMap | None = None,
+    secret_values: Sequence[str] = (),
+) -> list[dict[str, str]]:
+    """Combine run ``data_gaps.json`` and evaluator ``warnings`` into canonical ``data_gaps``."""
+    file_gaps = read_run_data_gaps(
+        run_id, path_map=path_map, secret_values=secret_values
+    )
+    warning_gaps = evaluator_warnings_to_data_gaps(warnings)
+    if not file_gaps and not warning_gaps:
+        return []
+    return merge_data_gaps(file_gaps, warning_gaps)
+
+
 async def finalize_task_run(
     conn: Any,
     *,
@@ -2374,6 +2522,7 @@ async def finalize_task_run(
     outbox_payload: dict[str, Any] | None = None,
     frozen_manifest: dict[str, Any] | None = None,
     path_map: DataTaskPathMap | None = None,
+    secret_values: Sequence[str] = (),
 ) -> tuple[bool, int | None]:
     """Persist terminal status and ``notify_status`` in a single transaction, then clean up (§3.4.1).
 
@@ -2493,6 +2642,20 @@ async def finalize_task_run(
     serialized_manifest = (
         json.dumps(frozen_manifest, ensure_ascii=False) if frozen_manifest is not None else None
     )
+    serialized_data_gaps: str | None = None
+    if terminal_status == "succeeded":
+        effective_secret_values = (
+            *(claimed.resolved_secrets.values() if claimed.resolved_secrets else ()),
+            *(secret_values or ()),
+        )
+        run_data_gaps = collect_data_task_run_gaps(
+            claimed.run_id,
+            warnings=evaluation.warnings,
+            path_map=paths,
+            secret_values=effective_secret_values,
+        )
+        if run_data_gaps:
+            serialized_data_gaps = json.dumps(run_data_gaps, ensure_ascii=False)
 
     from src.dalton.capabilities import CapabilityId, has_capability
     from src.dalton.monitors.data_job_registry import get_registered_monitor_bindings
@@ -2594,6 +2757,7 @@ async def finalize_task_run(
                         notify_preview  = %(notify_preview)s::jsonb,
                         notify_status   = %(notify_status)s,
                         frozen_manifest = %(frozen_manifest)s::jsonb,
+                        data_gaps       = %(data_gaps)s::jsonb,
                         monitor_publish_status        = %(monitor_publish_status)s,
                         monitor_publish_next_retry_at = CASE WHEN %(monitor_publish_schedule_now)s THEN NOW() ELSE NULL END,
                         monitor_publish_detail        = %(monitor_publish_detail)s::jsonb,
@@ -2612,6 +2776,7 @@ async def finalize_task_run(
                         "notify_preview": serialized_outbox,
                         "notify_status": notify_status,
                         "frozen_manifest": serialized_manifest,
+                        "data_gaps": serialized_data_gaps,
                         "monitor_publish_status": mp_status,
                         "monitor_publish_schedule_now": mp_schedule_now,
                         "monitor_publish_detail": serialized_mp_detail,
@@ -5470,6 +5635,7 @@ async def execute_claimed_host_run(
         outbox_payload=outbox_payload,
         frozen_manifest=frozen_manifest,
         path_map=paths,
+        secret_values=host_secret_values,
     )
 
 

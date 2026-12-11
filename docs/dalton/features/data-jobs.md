@@ -62,3 +62,36 @@
 1. 任务跑完成功后，把状态写进 `dalton_data_task_runs`。
 2. 调度器立刻调用 `maybe_publish_data_job_monitor(job_key)`，查这个 `job_key` 有没有在 `src/dalton/monitors/data_job_registry.py:MONITOR_DATA_JOB_REGISTRY` 登记面板绑定。
 3. 只要有绑定且 `DALTON_ARTIFACT_PUBLISHING_ENABLED` 开着，就自动校验目标 HTML 和静态文件，把新版本发到对应监控面板（见 [monitors.md](./monitors.md)），一条龙完成发布。
+
+## 5. 数据缺口上报（`data_gaps.json`）
+
+任务脚本执行成功但部分数据缺失或降级时，可在当次运行目录写出 `data_gaps.json`，让运行记录保留缺口明细而状态仍记为成功（所有数据任务通用，清单里无需声明）。
+
+- **位置**：`<数据目录>/.dalton-runs/<run_id>/data_gaps.json`（与 `outbox.json` 同目录）：
+  - 容器任务脚本使用 `$OPENCLAW_WORKSPACE/.dalton-runs/$DALTON_RUN_ID/data_gaps.json`；
+  - 宿主机任务脚本使用已注入的环境变量 `$DALTON_RUN_DIR/data_gaps.json`。
+- **字段**：UTF-8 编码的 JSON 数组，最多保留 20 条，每个字符串字段最多保留 200 字：
+
+| 字段 | 必填 | 类型 | 说明 |
+|---|---|---|---|
+| `item` | 是 | `string` | 缺失或降级的数据项短句 |
+| `reason` | 是 | `string` | 缺失或降级原因短句 |
+| `source` | 否 | `string` | 数据来源或脚本标识 |
+
+- **示例**：
+
+```json
+[
+  {
+    "item": "韩国信用余额",
+    "reason": "接口超时",
+    "source": "kr-leverage"
+  },
+  {
+    "item": "北向资金",
+    "reason": "最新交易日尚未发布"
+  }
+]
+```
+
+- **读取与合并**：运行以 `succeeded` 结束时，调度器读取 `data_gaps.json` 并与评估器的 `warnings` 一并写入 `dalton_data_task_runs.data_gaps`。文件缺失、为空或为空数组时运行照常完成，若评估器有 `warnings` 仍会写入 `data_gaps`，两者均为空时 `data_gaps` 保持为空（`NULL`）；文件格式无效时记录一条 `WARNING` 日志并跳过文件内容，评估器 `warnings`（如有）照常写入，运行照常完成。运行以失败或超时结束时仅记录失败原因，`data_gaps` 保持为空。

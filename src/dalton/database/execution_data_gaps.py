@@ -8,7 +8,7 @@ Both ``automation_executions`` and ``dalton_data_task_runs`` carry a nullable
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from psycopg.rows import dict_row
@@ -25,6 +25,43 @@ from src.dalton.database.automation_reports import (
     lock_report_execution,
 )
 from src.server.database.pool import get_db_connection
+
+
+async def merge_automation_execution_data_gaps_in_tx(
+    cur: Any,
+    execution_id: str,
+    incoming: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, str]], int]:
+    """Read, merge, and persist ``data_gaps`` on an already-locked execution row.
+
+    Returns ``(merged_gaps, added_count)``. Leaves the column untouched when
+    ``incoming`` adds nothing.
+    """
+    await cur.execute(
+        """
+        SELECT data_gaps
+        FROM automation_executions
+        WHERE automation_execution_id = %s::uuid
+        """,
+        (execution_id,),
+    )
+    gap_row = await cur.fetchone()
+    existing_raw = (
+        gap_row.get("data_gaps") if isinstance(gap_row, Mapping) else None
+    )
+    existing = parse_stored_data_gaps(existing_raw)
+    merged = merge_data_gaps(existing, incoming)
+    added = len(merged) - len(existing)
+    if added > 0:
+        await cur.execute(
+            """
+            UPDATE automation_executions
+            SET data_gaps = %s::jsonb
+            WHERE automation_execution_id = %s::uuid
+            """,
+            (json.dumps(merged, ensure_ascii=False), execution_id),
+        )
+    return merged, added
 
 
 async def append_automation_execution_data_gaps(
@@ -86,31 +123,10 @@ async def append_automation_execution_data_gaps(
                         "code": code,
                         "error": "Server run identity does not match a running automation execution.",
                     }
-                await cur.execute(
-                    """
-                    SELECT data_gaps
-                    FROM automation_executions
-                    WHERE automation_execution_id = %s::uuid
-                    """,
-                    (identity["execution_id"],),
+                merged, added = await merge_automation_execution_data_gaps_in_tx(
+                    cur, identity["execution_id"], normalized_incoming
                 )
-                gap_row = await cur.fetchone()
-                existing_raw = (
-                    gap_row.get("data_gaps") if isinstance(gap_row, Mapping) else None
-                )
-                existing = parse_stored_data_gaps(existing_raw)
-                merged = merge_data_gaps(existing, normalized_incoming)
-                added = len(merged) - len(existing)
                 truncated = len(normalized_incoming) - added
-                if added > 0:
-                    await cur.execute(
-                        """
-                        UPDATE automation_executions
-                        SET data_gaps = %s::jsonb
-                        WHERE automation_execution_id = %s::uuid
-                        """,
-                        (json.dumps(merged, ensure_ascii=False), identity["execution_id"]),
-                    )
                 return {
                     "ok": True,
                     "action": action,
