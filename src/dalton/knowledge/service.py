@@ -1419,6 +1419,105 @@ def _verdict_rejection_message(errors: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _normalize_proxy_from(proxy_from: Any) -> dict[str, str] | None:
+    if not isinstance(proxy_from, dict):
+        return None
+    src_ws_id = str(proxy_from.get("workspace_id") or "").strip()
+    src_auto_id = str(proxy_from.get("automation_id") or "").strip()
+    if not src_ws_id or not src_auto_id:
+        return None
+    out: dict[str, str] = {
+        "workspace_id": src_ws_id,
+        "automation_id": src_auto_id,
+    }
+    src_ws_name = str(proxy_from.get("workspace_name") or "").strip()
+    src_auto_name = str(proxy_from.get("automation_name") or "").strip()
+    if src_ws_name:
+        out["workspace_name"] = src_ws_name
+    if src_auto_name:
+        out["automation_name"] = src_auto_name
+    return out
+
+
+def _cos_write_succeeded(cmd: Any) -> bool:
+    update = getattr(cmd, "update", None)
+    if not isinstance(update, dict):
+        return False
+    messages = update.get("messages")
+    if not messages:
+        return False
+    content = getattr(messages[0], "content", None)
+    if not isinstance(content, str):
+        return False
+    try:
+        payload = json.loads(content)
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and payload.get("success") is True
+
+
+async def _render_workspace_verdicts_md(workspace_id: str) -> str:
+    recent = await db_verdicts.list_verdicts(workspace_id, limit=60)
+    company_row = await db_knowledge.latest_valid_version(
+        workspace_id, "company"
+    )
+    ticker = (
+        ((company_row or {}).get("content") or {}).get("ticker") or ""
+    ).upper()
+    if not ticker:
+        # A sector workspace has no ticker; the log header names the
+        # sector. Only the sector profile looks: a company workspace
+        # keeps the old "COMPANY" header and makes no extra query.
+        try:
+            verdict_profile = await resolve_workspace_profile(workspace_id)
+        except Exception:
+            verdict_profile = PROFILE_COMPANY
+        if verdict_profile == PROFILE_SECTOR:
+            sector_row = await db_knowledge.latest_valid_version(
+                workspace_id, "sector"
+            )
+            ticker = str(
+                ((sector_row or {}).get("content") or {}).get("name") or ""
+            ).strip()
+    return render_verdicts_md(recent, ticker=ticker)
+
+
+async def _refresh_target_verdicts_md(
+    *,
+    user_id: str,
+    workspace_id: str,
+    content: str,
+    tool_call_id: str,
+) -> bool:
+    """Refresh ``verdicts.md`` in a remote target workspace via CoS write."""
+    from src.tools.secretary.tools import workspace_file_write_cos
+
+    try:
+        cmd = await workspace_file_write_cos(
+            user_id=user_id,
+            workspace_id=workspace_id,
+            path=VERDICTS_MD,
+            content=content,
+            tool_call_id=tool_call_id,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to refresh %s for target workspace %s via CoS write: %s",
+            VERDICTS_MD,
+            workspace_id,
+            exc,
+        )
+        return False
+    if _cos_write_succeeded(cmd):
+        return True
+    logger.warning(
+        "Could not refresh %s for target workspace %s via CoS write (target may not be running)",
+        VERDICTS_MD,
+        workspace_id,
+    )
+    return False
+
+
 async def append_verdict(
     *,
     user_id: str,
@@ -1432,11 +1531,34 @@ async def append_verdict(
     origin_type: str | None = None,
     automation_execution_id: str | None = None,
     skip_access_check: bool = False,
+    proxy_from: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate and record an event verdict, update agenda, and render ``verdicts.md`` (PK.4)."""
     if not skip_access_check:
         await verify_workspace_access(workspace_id, user_id, need="write", channel="cos")
     v_copy = copy.deepcopy(verdict)
+    normalized_proxy_from = _normalize_proxy_from(proxy_from)
+    if normalized_proxy_from is not None:
+        if agenda_ops:
+            return {
+                "ok": False,
+                "error": "proxy_agenda_ops_forbidden",
+                "message": (
+                    "ERROR: 跨工作区代写判断日志仅支持追加判断，"
+                    "不支持通过 agenda_ops 修改目标工作区的 agenda。请去掉 agenda_ops 后重试。"
+                ),
+            }
+        origin_type = "director_proxy"
+        v_copy["proxy_from"] = normalized_proxy_from
+        trig_obj = v_copy.get("trigger")
+        if isinstance(trig_obj, dict):
+            trig_obj["kind"] = "director"
+            if automation_execution_id:
+                trig_obj["automation_execution_id"] = str(automation_execution_id)
+            else:
+                trig_obj.pop("automation_execution_id", None)
+    else:
+        v_copy.pop("proxy_from", None)
     consumed_signal_fields: list[str] = []
     for extra_sig_key in ("trigger_signal", "trigger_signals", "signal_id", "signal_ids", "signal_key", "signals"):
         if extra_sig_key in v_copy:
@@ -1509,12 +1631,17 @@ async def append_verdict(
         payload_at = (verdict_row.get("payload") or {}).get("at")
         verdict_at_iso = str(payload_at or "")
 
-    # Automatically update agenda if an agenda document exists or agenda_ops were passed
-    agenda_row = await db_knowledge.latest_version(workspace_id, "agenda")
+    # Automatically update agenda if an agenda document exists or agenda_ops were passed.
+    # Director-proxy cross-workspace writes only append verdicts and never mutate target agenda.
     agenda_version_no: int | None = None
     agenda_error: str | None = None
     agenda_problems: list[dict[str, Any]] = []
-    if agenda_row is not None or agenda_ops:
+    agenda_row = (
+        None
+        if normalized_proxy_from is not None
+        else await db_knowledge.latest_version(workspace_id, "agenda")
+    )
+    if normalized_proxy_from is None and (agenda_row is not None or agenda_ops):
         combined_ops: list[dict[str, Any]] = []
         if agenda_row is not None:
             combined_ops.append(
@@ -1598,34 +1725,26 @@ async def append_verdict(
                     raw_ag_msg = f"{raw_ag_msg}\n\n{ag_hint}"
             agenda_error = raw_ag_msg
 
-    # Render verdicts.md in sandbox if backend is present
+    # Render verdicts.md in sandbox if backend is present, or remotely for director proxy writes
+    verdicts_md_rendered = True
     if backend is not None:
         try:
-            recent = await db_verdicts.list_verdicts(workspace_id, limit=60)
-            company_row = await db_knowledge.latest_valid_version(
-                workspace_id, "company"
-            )
-            ticker = (
-                ((company_row or {}).get("content") or {}).get("ticker") or ""
-            ).upper()
-            if not ticker:
-                # A sector workspace has no ticker; the log header names the
-                # sector. Only the sector profile looks: a company workspace
-                # keeps the old "COMPANY" header and makes no extra query.
-                try:
-                    verdict_profile = await resolve_workspace_profile(workspace_id)
-                except Exception:
-                    verdict_profile = PROFILE_COMPANY
-                if verdict_profile == PROFILE_SECTOR:
-                    sector_row = await db_knowledge.latest_valid_version(
-                        workspace_id, "sector"
-                    )
-                    ticker = str(
-                        ((sector_row or {}).get("content") or {}).get("name") or ""
-                    ).strip()
-            v_md = render_verdicts_md(recent, ticker=ticker)
+            v_md = await _render_workspace_verdicts_md(workspace_id)
             await backend.awrite_text(VERDICTS_MD, v_md)
         except Exception as e:
+            verdicts_md_rendered = False
+            logger.warning("Failed to render verdicts.md for %s: %s", workspace_id, e)
+    elif normalized_proxy_from is not None:
+        try:
+            v_md = await _render_workspace_verdicts_md(workspace_id)
+            verdicts_md_rendered = await _refresh_target_verdicts_md(
+                user_id=user_id,
+                workspace_id=workspace_id,
+                content=v_md,
+                tool_call_id=tool_call_id or f"verdict:{verdict_id}",
+            )
+        except Exception as e:
+            verdicts_md_rendered = False
             logger.warning("Failed to render verdicts.md for %s: %s", workspace_id, e)
 
     zh = VERDICT_ZH.get(word, word)
@@ -1639,7 +1758,12 @@ async def append_verdict(
         )
     else:
         ag_note = ""
-    msg = f"Recorded verdict {verdict_id} ({word} / {zh}){ag_note}. Rendered {VERDICTS_MD}.{warn_note}"
+    render_note = (
+        f" Rendered {VERDICTS_MD}."
+        if verdicts_md_rendered
+        else f" {VERDICTS_MD} 未刷新（目标工作区未运行或写入失败，判断已入库）。"
+    )
+    msg = f"Recorded verdict {verdict_id} ({word} / {zh}){ag_note}.{render_note}{warn_note}"
     result: dict[str, Any] = {
         "ok": True,
         "verdict_id": verdict_id,

@@ -15,7 +15,7 @@ from psycopg.adapt import Transformer
 
 from src.dalton.database import ai_finance as ai_finance_db
 from src.dalton.database import automation_reports as reports_db
-from src.dalton.tools import automation_report_tools as report_tools
+from src.dalton.automations.report_continuation import extract_automation_turn_identity
 from src.server.database import automation_executions as exec_db
 from src.server.database.runs import lifecycle as tl_db
 from src.server.handlers.chat import agent_run as ptc_run, request_prep
@@ -409,7 +409,7 @@ async def test_continuation_turn_inherits_identity_and_passes_delivery_tool_chec
     assert cfg["automation_execution_id"] == _EXECUTION
 
     # Delivery tools (automation_report & ai_finance) read configurable and verify DB row
-    tool_ident = report_tools._server_identity(graph_config)
+    tool_ident = extract_automation_turn_identity(graph_config)
     assert tool_ident is not None
     db_ident = reports_db._clean_identity(
         user_id=tool_ident["user_id"],
@@ -439,7 +439,7 @@ async def test_continuation_turn_inherits_identity_and_passes_delivery_tool_chec
             }
         },
     }
-    assert reports_db._identity_code(locked_exec_row, db_ident) is None
+    assert reports_db.check_execution_identity(locked_exec_row, db_ident) is None
 
     cur = _CapturingCursor(fetchone_value=locked_exec_row)
     with patch("src.dalton.database.ai_finance.lock_report_execution", AsyncMock(return_value=locked_exec_row)):
@@ -483,7 +483,7 @@ async def test_manual_user_message_on_open_thread_gets_no_automation_identity():
     cfg = graph_config["configurable"]
     assert "turn_origin_automation_id" not in cfg
     assert "automation_execution_id" not in cfg
-    assert report_tools._server_identity(graph_config) is None
+    assert extract_automation_turn_identity(graph_config) is None
 
 
 @pytest.mark.asyncio

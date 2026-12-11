@@ -28,7 +28,7 @@ from src.dalton.database.user_integrations import IntegrationStatus
 from src.dalton.database.automation_reports import (
     _clean_identity,
     _early_identity_code,
-    _identity_code,
+    check_execution_identity,
     lock_report_execution,
 )
 from src.dalton.integrations.constants import (
@@ -406,7 +406,7 @@ async def authorize_tracker_calendar_execution(
                     identity["execution_id"],
                     for_update=False,
                 )
-                code = _identity_code(row, identity)
+                code = check_execution_identity(row, identity)
                 if code:
                     return {"ok": False, "code": code}
                 assert row is not None

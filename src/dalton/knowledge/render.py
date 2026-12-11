@@ -498,6 +498,33 @@ def render_document_md(
     return rendered
 
 
+def _clean_md_inline(text: Any) -> str:
+    return " ".join(str(text or "").replace("|", "｜").split())
+
+
+def format_director_proxy_label(item: dict[str, Any]) -> str:
+    """Return the director-proxy badge for a verdict entry, or ``""`` when not proxied."""
+    proxy = item.get("proxy_from")
+    is_proxy = item.get("origin_type") == "director_proxy" or isinstance(proxy, dict)
+    if not is_proxy:
+        return ""
+    if not isinstance(proxy, dict):
+        return "研究总监代写"
+    ws_label = _clean_md_inline(
+        proxy.get("workspace_name") or proxy.get("workspace_id") or ""
+    )
+    auto_label = _clean_md_inline(
+        proxy.get("automation_name") or proxy.get("automation_id") or ""
+    )
+    if ws_label and auto_label:
+        return f"研究总监代写 · 来自{ws_label}的{auto_label}"
+    if ws_label:
+        return f"研究总监代写 · 来自{ws_label}"
+    if auto_label:
+        return f"研究总监代写 · 来自{auto_label}"
+    return "研究总监代写"
+
+
 def render_verdicts_md(
     verdicts: list[dict[str, Any]],
     *,
@@ -513,9 +540,12 @@ def render_verdicts_md(
             item.setdefault("id", row.get("verdict_id"))
             item.setdefault("verdict", row.get("word"))
             item.setdefault("at", _format_iso(row.get("verdict_at")))
-            normalized.append(item)
+            if row.get("origin_type") is not None:
+                item.setdefault("origin_type", row.get("origin_type"))
         else:
-            normalized.append(row)
+            item = dict(row)
+        item["director_proxy_label"] = format_director_proxy_label(item)
+        normalized.append(item)
     tmpl = _jinja_env().get_template("verdicts.md.j2")
     out = tmpl.render(
         ticker=ticker or "COMPANY",

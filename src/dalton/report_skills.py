@@ -23,6 +23,9 @@ A report skill declares, in its frontmatter:
 - ``report_radar: industry_weekly`` (optional) — the app offers one-click Radar
   adds from this skill's reports. Skills with ``reads_owner_watchlist`` count
   as ``owner_watchlist``.
+- ``journal_cross_workspace: true`` (optional) — automations running this skill
+  may append verdicts into the task owner's other workspaces through the
+  director proxy path.
 
 Core code only reads these fields; it never lists report skills by name. Only
 skills the registry currently exposes count: a skill stripped from the core
@@ -62,6 +65,7 @@ class ReportSkill:
     unsupported_ticker_explainer: str | None = None
     profile_labels: Mapping[str, Mapping[str, str]] = MappingProxyType({})
     radar: str | None = None
+    journal_cross_workspace: bool = False
 
     @property
     def declares_profiles(self) -> bool:
@@ -117,12 +121,14 @@ def _build(skills_dir: Path) -> Mapping[str, ReportSkill]:
             profile_labels=_labels(meta.get("report_profile_labels")),
             radar=str(meta.get("report_radar") or "").strip()
             or ("owner_watchlist" if meta.get("reads_owner_watchlist") is True else None),
+            journal_cross_workspace=meta.get("journal_cross_workspace") is True,
         )
         if (
             skill.declares_profiles
             or skill.helper_report_profiles
             or skill.shared_helper_scripts
             or skill.radar
+            or skill.journal_cross_workspace
         ):
             skills[name] = skill
     return MappingProxyType(skills)
@@ -233,6 +239,53 @@ def _catalog_entry(skill: ReportSkill, profile: str, radar: str | None) -> dict[
         "label": dict(label) if label else None,
         "radar": radar,
     }
+
+
+def automation_allows_cross_workspace_journal(
+    automation: Mapping[str, object] | None,
+) -> bool:
+    """Whether *automation* may append verdicts to the task owner's other workspaces.
+
+    True when either ``automation["metadata"]["journal_cross_workspace"]`` is
+    ``True`` or the task's validated ``metadata["report_profile"]`` resolves to
+    an exposed report skill that declares ``journal_cross_workspace: true`` in
+    its ``SKILL.md`` frontmatter.
+    """
+    if not isinstance(automation, Mapping):
+        return False
+    metadata = automation.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return False
+    if metadata.get("journal_cross_workspace") is True:
+        return True
+
+    from src.dalton.database.automation_reports import parse_report_profile
+    from src.dalton.services.report_delivery import (
+        ReportDeliveryError,
+        resolve_report_profile_and_skill,
+    )
+
+    try:
+        parsed, err = parse_report_profile(metadata)
+    except ReportProfilesUnavailable:
+        return False
+    if err is not None or parsed is None:
+        return False
+
+    raw_instruction = automation.get("instruction")
+    instruction = str(raw_instruction) if raw_instruction is not None else None
+    raw_name = automation.get("name")
+    name = str(raw_name) if raw_name is not None else None
+    try:
+        _, skill = resolve_report_profile_and_skill(
+            instruction,
+            requested_profile=parsed["profile"],
+            metadata=metadata,
+            name=name,
+        )
+    except (ReportDeliveryError, ReportProfilesUnavailable):
+        return False
+    return bool(skill is not None and skill.journal_cross_workspace)
 
 
 def clear_report_skills_cache() -> None:

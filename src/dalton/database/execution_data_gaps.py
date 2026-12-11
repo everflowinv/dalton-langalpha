@@ -21,7 +21,7 @@ from src.dalton.automations.execution_data_gaps_types import (
 from src.dalton.database.automation_reports import (
     _clean_identity,
     _early_identity_code,
-    _identity_code,
+    check_execution_identity,
     lock_report_execution,
 )
 from src.server.database.pool import get_db_connection
@@ -115,7 +115,7 @@ async def append_automation_execution_data_gaps(
                 row = await lock_report_execution(
                     cur, identity["execution_id"], for_update=True
                 )
-                code = _identity_code(row, identity)
+                code = check_execution_identity(row, identity)
                 if code:
                     return {
                         "ok": False,

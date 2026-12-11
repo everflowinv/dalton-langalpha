@@ -18,8 +18,7 @@ from langchain_core.tools import BaseTool, tool
 
 from src.dalton.access_tiers import is_internal_or_admin
 from src.dalton.automations.report_continuation import (
-    REPORT_CONTINUATION_KEY,
-    read_report_continuation,
+    extract_automation_turn_identity,
 )
 from src.dalton.channels.outbound_gate import outbound_refusal
 from src.dalton.company_identity import is_company_system_user
@@ -38,15 +37,6 @@ logger = logging.getLogger(__name__)
 ReportAction = Literal["submit", "status", "gaps"]
 _DISPATCH_PENDING = "dispatch_pending"
 _UNCONFIRMED_STATUSES = frozenset({"pending", "unknown", "failed"})
-
-_IDENTITY_FIELDS = (
-    "user_id",
-    "workspace_id",
-    "thread_id",
-    "run_id",
-    "turn_origin_automation_id",
-    "automation_execution_id",
-)
 
 
 def create_automation_report_tools() -> list[BaseTool]:
@@ -83,7 +73,7 @@ def create_automation_report_tools() -> list[BaseTool]:
         When status is "card_invalid", nothing was saved or sent; fix the reported elements and resubmit with the same report_run_id. Commit seen-state only when delivery_confirmed is true.
         """
         chosen = str(action or "").strip()
-        identity = _server_identity(config)
+        identity = extract_automation_turn_identity(config)
         if identity is None:
             return _refuse(
                 chosen or "submit",
@@ -264,41 +254,6 @@ def create_automation_report_tools() -> list[BaseTool]:
         )
 
     return [automation_report]
-
-
-def _server_identity(config: RunnableConfig | None) -> dict[str, str] | None:
-    """Return the six server fields, or None when any one is missing.
-
-    ``run_id`` may also be carried as ``response_id``. A retry or approval
-    resume of an automation turn names the execution it continues
-    (``REPORT_CONTINUATION_KEY``) and adds ``continues_run_id``. Nothing is
-    read from the database, and caller arguments are not consulted.
-    """
-    raw_config = config if isinstance(config, Mapping) else {}
-    configurable = raw_config.get("configurable")
-    cfg = configurable if isinstance(configurable, Mapping) else {}
-    continuation = read_report_continuation(cfg.get(REPORT_CONTINUATION_KEY))
-    identity: dict[str, str] = {}
-    for key in _IDENTITY_FIELDS:
-        value = cfg.get(key)
-        if key == "run_id" and not str(value or "").strip():
-            value = cfg.get("response_id")
-        text = str(value or "").strip()
-        if not text and continuation is not None:
-            if key == "turn_origin_automation_id":
-                text = continuation["automation_id"]
-            elif key == "automation_execution_id":
-                text = continuation["execution_id"]
-        if not text:
-            return None
-        identity[key] = text
-    if (
-        continuation is not None
-        and identity["automation_execution_id"] == continuation["execution_id"]
-        and identity["turn_origin_automation_id"] == continuation["automation_id"]
-    ):
-        identity["continues_run_id"] = continuation["run_id"]
-    return identity
 
 
 def _continuation_kwargs(identity: Mapping[str, str]) -> dict[str, str]:

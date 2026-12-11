@@ -122,7 +122,7 @@ def test_other_turns_carry_nothing(request_ns: Any, prior_ns: Any) -> None:
     assert carried_report_continuation(request_ns, prior_ns) is None
 
 
-# --- _identity_code ------------------------------------------------------------
+# --- check_execution_identity --------------------------------------------------
 
 
 def _settled_row(status: str = "failed") -> dict[str, Any]:
@@ -149,17 +149,17 @@ def _identity(continues: str | None) -> dict[str, str]:
 
 
 def test_continuation_reports_for_the_settled_execution_it_continues() -> None:
-    assert reports_db._identity_code(_settled_row(), _identity(_ROOT_RUN)) is None
+    assert reports_db.check_execution_identity(_settled_row(), _identity(_ROOT_RUN)) is None
 
 
 def test_continuation_of_another_run_is_refused() -> None:
-    assert reports_db._identity_code(_settled_row(), _identity(_RETRY_RUN)) == "run_mismatch"
+    assert reports_db.check_execution_identity(_settled_row(), _identity(_RETRY_RUN)) == "run_mismatch"
 
 
 def test_without_continuation_a_settled_execution_is_still_refused() -> None:
     row = _settled_row()
     row["conversation_response_id"] = _RETRY_RUN
-    assert reports_db._identity_code(row, _identity(None)) == "execution_not_running"
+    assert reports_db.check_execution_identity(row, _identity(None)) == "execution_not_running"
 
 
 # --- automation_report tool ------------------------------------------------------
