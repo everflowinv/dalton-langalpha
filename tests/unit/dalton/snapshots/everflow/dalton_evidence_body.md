@@ -10,7 +10,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - `.agents/skills/dalton-conventions/SKILL.md`
    - `.agents/skills/dalton-conventions/references/evidence-and-sources.md`
    - 任务提示词中指定的支线规则文件（如 `branch-common.md`、`branch-a-industry.md` 等）与问题清单（如 `questions.md`）。
-2. 每个线程第一次调用内部研究库前，先在沙箱代码中调用一次 `researchdata.catalog()` 了解可用路由与参数。
+2. 每个线程第一次调用研究连接器前，先查看 `<mcp-servers>`、`<data_map>` 与 `.agents/tools/docs/<server>/` 了解可用工具与参数。
 
 ## 2. 来源层级、去重与合规纪律
 
@@ -32,7 +32,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ## 3. 数字底表纪律与期间标注
 
 1. **目标公司数字**：凡涉及目标公司的历史财务、净现金、隐含资产、股东回报或盈利质量数字，**只取任务给出的数字底表（如 `facts.md`）**。若底表缺少某项数据，在支线文件中明确写“底表缺 X”，绝不自行用第三方缓存或临时算出的数字顶替。
-2. **同业与竞对数字**：由本支线通过 `dalton_sec.get_company_facts`、`researchdata` 或行情工具现取，落盘时必须写明期间（如 `FY2025`、`3Q26`、`LTM-2026-09`）、单位、会计口径（GAAP / non-GAAP）与来源。
+2. **同业与竞对数字**：由本支线通过 `dalton_sec.get_company_facts`、`dalton_cnhk` / `dalton_estimates` 或行情工具现取，落盘时必须写明期间（如 `FY2025`、`3Q26`、`LTM-2026-09`）、单位、会计口径（GAAP / non-GAAP）与来源。
 3. **yfinance 定位**：yfinance 仅用于行情与交叉核对，不得冒充一手 filing 数据。
 
 ## 4. “本轮未取得”的三种状态区分
