@@ -26,6 +26,7 @@ import pytest
 from src.dalton.app.transcriptions import router as transcriptions_router
 from src.dalton.database import transcriptions as db_transcriptions
 from src.dalton.services import transcriptions as svc_transcriptions
+from src.dalton.transcription_service import jobs as ts_jobs
 from src.server.utils.api import get_current_user_id
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -33,7 +34,6 @@ BRIDGE_DIR = REPO_ROOT / "scripts" / "dalton"
 if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
-import asr_jobs  # noqa: E402
 import asr_usage_report  # noqa: E402
 
 from tests.unit.dalton.test_transcriptions import (  # noqa: E402
@@ -986,7 +986,7 @@ async def test_cancel_semantics_bridge_backend_and_cli(
 
     # 2. Verify bridge `AsrJobManager.cancel_job` on a multi-segment job state
     jobs_dir = tmp_path / "bridge_cancel_jobs"
-    mgr = asr_jobs.AsrJobManager(jobs_dir)
+    mgr = ts_jobs.AsrJobManager(jobs_dir, worker=ts_jobs.FakeAsrWorker())
     multi_job_id = "asr_multicancel_01"
     job_dir = jobs_dir / multi_job_id
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -2434,7 +2434,7 @@ async def test_fix8_cancelled_attempt_with_submitted_segments_recorded_and_dedup
     - `cancelled_attempts` is counted separately in usage summaries.
     """
     jobs_dir = tmp_path / "bridge_cancel_acct"
-    mgr = asr_jobs.AsrJobManager(jobs_dir)
+    mgr = ts_jobs.AsrJobManager(jobs_dir, worker=ts_jobs.FakeAsrWorker())
     job_id = "asr_cancel_acct_01"
     job_dir = jobs_dir / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -3441,9 +3441,9 @@ async def test_fix2_item6_cancel_after_failed_attempt_next_day_preserves_attempt
 ) -> None:
     """Fix2 Item 6: The first usage record for `(job_id, attempt)` is final. Cancelling a job the day after attempt 1 failed updates job status & cancellation metadata but preserves attempt 1's `failed` status, date, and counts across bridge state, bridge JSONL, and backend DB."""
     jobs_dir = tmp_path / "asr_jobs_fix2_item6"
-    mgr = asr_jobs.AsrJobManager(
+    mgr = ts_jobs.AsrJobManager(
         jobs_dir,
-        worker=asr_jobs.FakeAsrWorker(asr_jobs.FakeAsrWorkerConfig(duration_seconds=300.0)),
+        worker=ts_jobs.FakeAsrWorker(ts_jobs.FakeAsrWorkerConfig(duration_seconds=300.0)),
     )
     job_id = "asr_fix2_failed_then_cancel_01"
     job_dir = jobs_dir / job_id
@@ -3468,7 +3468,7 @@ async def test_fix2_item6_cancel_after_failed_attempt_next_day_preserves_attempt
         "provider_request_ids": ["req-fail-day1"],
         "recorded_at": day1_ts,
     }
-    asr_jobs.append_bridge_usage_jsonl(mgr.usage_ledger_path, failed_attempt_1)
+    ts_jobs.append_usage_jsonl(mgr.usage_ledger_path, failed_attempt_1)
     bridge_state = {
         "job_id": job_id,
         "status": "failed",

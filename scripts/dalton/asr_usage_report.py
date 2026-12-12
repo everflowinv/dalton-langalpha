@@ -25,10 +25,13 @@ if str(SCRIPT_DIR) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from asr_jobs import build_attempt_usage_record, read_bridge_usage_jsonl  # noqa: E402
 from src.dalton.database.transcriptions import (  # noqa: E402
     reconcile_transcription_usage,
     summarize_transcription_usage,
+)
+from src.dalton.transcription_service.jobs import (  # noqa: E402
+    build_attempt_usage_record,
+    read_usage_jsonl,
 )
 
 DEFAULT_JOBS_DIR = REPO_ROOT / "var" / "dalton" / "asr_jobs"
@@ -54,7 +57,7 @@ def load_bridge_usage_records(
             eff_jsonl = DEFAULT_USAGE_JSONL
 
     if eff_jsonl is not None and eff_jsonl.is_file():
-        for rec in read_bridge_usage_jsonl(eff_jsonl):
+        for rec in read_usage_jsonl(eff_jsonl):
             jid = str(rec.get("job_id") or "").strip()
             att = int(rec.get("attempt") or 0)
             if jid and att >= 1:

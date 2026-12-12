@@ -10,7 +10,7 @@ Private / commercial workers (such as Volcengine Seed-ASR 2.0) plug in via:
    where ``factory_fn(jobs_dir=..., atomic_write_fn=..., environ=...)`` returns
    an :class:`AsrWorkerProtocol` instance.
 3. Built-in lazy host adapter (``seed_asr``): loads
-   ``scripts/dalton/asr_jobs.RealAsrWorker`` on demand ONLY when the script
+   ``scripts/dalton/seed_asr_worker.RealAsrWorker`` on demand ONLY when the script
    exists on disk (absent in Standalone Core release packages) and
    ``SEED_ASR_*`` / ``VOLC_TOS_*`` credentials are configured.
 """
@@ -209,7 +209,7 @@ _is_valid_tos_endpoint = is_valid_tos_endpoint
 
 def _has_builtin_seed_asr_script() -> bool:
     repo_root = Path(__file__).resolve().parents[3]
-    return (repo_root / "scripts" / "dalton" / "asr_jobs.py").is_file()
+    return (repo_root / "scripts" / "dalton" / "seed_asr_worker.py").is_file()
 
 
 def _check_binary_available(
@@ -517,9 +517,9 @@ def _try_build_builtin_seed_asr_worker(
     atomic_write_fn: Callable[..., bool] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> AsrWorkerProtocol | None:
-    """Lazy host adapter loading ``scripts/dalton/asr_jobs.RealAsrWorker`` if present.
+    """Lazy host adapter loading ``scripts/dalton/seed_asr_worker.RealAsrWorker`` if present.
 
-    Returns ``None`` in Standalone Core installations where ``scripts/dalton/asr_jobs.py``
+    Returns ``None`` in Standalone Core installations where ``scripts/dalton/seed_asr_worker.py``
     is excluded from the release package.
     """
     env = os.environ if environ is None else environ
@@ -527,13 +527,13 @@ def _try_build_builtin_seed_asr_worker(
         return None
     repo_root = Path(__file__).resolve().parents[3]
     bridge_dir = repo_root / "scripts" / "dalton"
-    asr_jobs_file = bridge_dir / "asr_jobs.py"
-    if not asr_jobs_file.is_file():
+    seed_asr_worker_file = bridge_dir / "seed_asr_worker.py"
+    if not seed_asr_worker_file.is_file():
         return None
     if str(bridge_dir) not in sys.path:
         sys.path.insert(0, str(bridge_dir))
-    asr_jobs_mod = importlib.import_module("asr_jobs")
-    real_worker_cls = getattr(asr_jobs_mod, "RealAsrWorker")
+    seed_asr_worker_mod = importlib.import_module("seed_asr_worker")
+    real_worker_cls = getattr(seed_asr_worker_mod, "RealAsrWorker")
     worker = real_worker_cls(
         jobs_dir,
         atomic_write_fn=atomic_write_fn or atomic_write_json_locked,
