@@ -6,8 +6,9 @@ Implements §2.3 & Lead Pre-Dev Decisions #1 and #2:
   commits the chart layers (both synchronous ``layers.py::_publish`` and background command
   ``command_runs.py::finalize``).
 - Prefetches OHLCV bars on the backend's main asyncio event loop for the turn owner's ``user_id``
-  via ``DailyCacheService`` / ``IntradayCacheService`` and supplies a pure in-memory synchronous
-  closure ``backend_market_bars_tool`` to ``chartkit``'s single-thread ``RENDERER``.
+  via ``DailyCacheService`` / ``IntradayCacheService``, supplies a pure in-memory synchronous
+  closure ``backend_market_bars_tool`` to ``ChartBars``, and renders charts asynchronously through
+  the shared ``src.server.services.headless_browser`` (``use_browser`` + ``gated_context``).
 - Enforces deployment-wide Chromium concurrency via ``acquire_snapshot_render_slot`` (process-local
   semaphore + Postgres advisory lock slots, default max 2, 25s per-chart timeout, max 4 per turn).
 - Cleans up stale ``pending`` snapshots left by crashed render workers after 10 minutes (600s).
@@ -26,9 +27,11 @@ import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import tempfile
-import threading
+import time
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -59,6 +62,7 @@ from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import weixin_multi_account as wx_db
 from src.server.database.pool import get_db_connection
 from src.server.models.chart_layer import LayerRef
+from src.server.services import headless_browser as _headless_browser
 
 logger = logging.getLogger(__name__)
 
@@ -1239,6 +1243,216 @@ def make_backend_market_bars_tool(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_chart_render_dir() -> Path:
+    """Resolve the chart render page directory, preferring ``CHARTKIT_RENDER_DIR`` over the package dir."""
+    from chartkit import _renderer as ck_renderer
+
+    env_dir = os.environ.get("CHARTKIT_RENDER_DIR", "").strip()
+    if env_dir:
+        candidate = Path(env_dir)
+        if (candidate / ck_renderer.ENTRY).is_file():
+            return candidate
+    return ck_renderer.RENDER_DIR
+
+
+async def _apply_chart_frame_async(
+    page: Any,
+    job: Any,
+    *,
+    deadline: float,
+) -> str:
+    """Frame the drawn chart on its layer using ``chartkit._renderer._FRAME_JS``."""
+    from chartkit import _renderer as ck_renderer
+
+    frame = job.frame
+    if frame.kind != "layer":
+        raise ck_renderer.SnapshotUnavailable(
+            f"unsupported chart snapshot frame kind: {frame.kind!r}"
+        )
+    target: dict[str, Any] = {"kind": "layer", "layerId": frame.layer_id}
+    stop = min(time.monotonic() + 3.0, deadline)
+    while True:
+        status = await page.evaluate(ck_renderer._FRAME_JS, target)
+        if status != "pending" or time.monotonic() > stop:
+            return status
+        await page.wait_for_timeout(50)
+
+
+async def _render_chart_in_headless_browser(
+    job: Any,
+    *,
+    timeout_s: float | None = None,
+) -> Any:
+    """Render one ``SnapshotJob`` PNG in the shared ``headless_browser`` without any network access."""
+    from chartkit import _renderer as ck_renderer
+    from chartkit._util import first_line
+
+    root = _resolve_chart_render_dir().resolve()
+    if not (root / ck_renderer.ENTRY).is_file():
+        raise ck_renderer.SnapshotUnavailable(
+            "this computer has no chart renderer installed. Publish without a snapshot."
+        )
+
+    try:
+        from playwright.async_api import Error as PlaywrightError
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+    except ImportError:
+        raise ck_renderer.SnapshotUnavailable(
+            "it needs Playwright with Chromium, which this computer does not have."
+        ) from None
+
+    unanswered: list[str] = []
+    page_errors: list[str] = []
+    last_api = [time.monotonic()]
+    api_inflight = [0]
+    api_lock = asyncio.Lock()
+    effective_timeout = (
+        float(timeout_s)
+        if timeout_s is not None and timeout_s > 0
+        else ck_renderer.TIMEOUT_S
+    )
+    deadline = time.monotonic() + effective_timeout
+
+    async def own(route: Any, request: Any) -> bool:
+        url = urlsplit(request.url)
+        if url.hostname != ck_renderer.HOST:
+            unanswered.append(f"{request.method} {url.scheme}://{url.netloc}{url.path}")
+            await route.abort()
+            return True
+        if url.path.startswith("/api/"):
+            # Counted from arrival until the reply is sent, so ``quiet`` never reads a
+            # backfill still queued or answering as a settled chart.
+            api_inflight[0] += 1
+            try:
+                async with api_lock:
+                    status, body = await asyncio.to_thread(
+                        ck_renderer.api,
+                        job,
+                        url.path,
+                        parse_qs(url.query),
+                        unanswered,
+                    )
+                await route.fulfill(
+                    status=status,
+                    content_type="application/json",
+                    body=json.dumps(body),
+                )
+            finally:
+                api_inflight[0] -= 1
+                last_api[0] = time.monotonic()
+            return True
+        rel_path = unquote(url.path).lstrip("/")
+        file_path = (root / rel_path).resolve()
+        if rel_path and file_path.is_file() and file_path.is_relative_to(root):
+            await route.fulfill(path=str(file_path))
+        else:
+            unanswered.append(f"{request.method} {url.path}")
+            await route.fulfill(status=404, body="")
+        return True
+
+    async def quiet(page: Any, limit: float) -> None:
+        stop = min(time.monotonic() + limit, deadline)
+        while time.monotonic() < stop:
+            await page.wait_for_timeout(100)
+            # Query the page first: a request can arrive while this await runs,
+            # so the counter and timestamp are read only after it returns.
+            loading = await page.locator(".chart-loading").count()
+            if not loading and not api_inflight[0] and time.monotonic() - last_api[0] >= ck_renderer._QUIET_S:
+                return
+
+    payload = {
+        "symbol": job.symbol,
+        "timeframe": job.timeframe,
+        "theme": job.theme,
+        "locale": job.locale,
+        "workspaceId": ck_renderer.WORKSPACE_ID,
+        "width": job.width,
+        "height": job.height,
+    }
+
+    try:
+        async with asyncio.timeout(effective_timeout):
+            async with _headless_browser.use_browser(
+                launch_timeout_s=max(deadline - time.monotonic(), 0.05)
+            ) as browser:
+                async with _headless_browser.gated_context(
+                    browser,
+                    _headless_browser.RequestGate(None, _headless_browser.Budget()),
+                    own=own,
+                    viewport={"width": job.width, "height": job.height + 200},
+                    device_scale_factor=1,
+                    color_scheme=job.theme,
+                    # Without it Chromium takes the container's C locale ("en-US@posix"),
+                    # which the chart page's Intl formatting rejects and never draws.
+                    locale=job.locale,
+                ) as context:
+                    page = await context.new_page()
+                    page.set_default_timeout(max(deadline - time.monotonic(), 0.05) * 1000)
+                    page.on("pageerror", lambda e: page_errors.append(first_line(e)))
+                    await page.add_init_script(
+                        f"window.__LA_CHART_RENDER__ = {json.dumps(payload)};"
+                    )
+                    await page.goto(
+                        f"{ck_renderer.ORIGIN}/{ck_renderer.ENTRY}",
+                        wait_until="load",
+                        timeout=max(deadline - time.monotonic(), 0.05) * 1000,
+                    )
+                    layer_id = job.layer["id"] if job.layer else None
+                    ready_handle = await page.wait_for_function(
+                        ck_renderer._READY_JS,
+                        arg=layer_id,
+                        polling="raf",
+                        timeout=max(deadline - time.monotonic(), 0.05) * 1000,
+                    )
+                    state = await ready_handle.json_value()
+                    bars = job.bars
+                    if bars.failure and not bars.served:
+                        gap = f", and {bars.df_gap}" if bars.df_gap else ""
+                        raise ck_renderer.SnapshotUnavailable(
+                            f"no bars to draw: the market-data tool failed: {bars.failure}{gap}"
+                        )
+                    if isinstance(state, Mapping) and state.get("error"):
+                        raise ck_renderer.SnapshotUnavailable(
+                            f"the chart could not draw: {state['error']}"
+                        )
+                    await quiet(page, 4.0)
+                    framed = await _apply_chart_frame_async(page, job, deadline=deadline)
+                    if framed == "ok":
+                        await quiet(page, 6.0)
+                    report = await page.evaluate(ck_renderer._SETTLE_JS)
+                    view = await page.evaluate(ck_renderer._VIEW_JS)
+                    region = page.locator(".charts-container").first
+                    box = await region.bounding_box() or {}
+                    await region.screenshot(
+                        path=job.path,
+                        animations="disabled",
+                        caret="hide",
+                        timeout=max(deadline - time.monotonic(), 0.05) * 1000,
+                    )
+                    return ck_renderer.Rendered(
+                        report=report if isinstance(report, dict) else None,
+                        view=view if isinstance(view, dict) else None,
+                        framed=framed,
+                        size=(round(box.get("width", 0)), round(box.get("height", 0))),
+                        unanswered=unanswered,
+                        page_errors=page_errors,
+                    )
+    except (TimeoutError, PlaywrightTimeoutError):
+        why = f"; page error: {page_errors[0]}" if page_errors else ""
+        why += f"; unanswered: {', '.join(unanswered[:3])}" if unanswered else ""
+        raise ck_renderer.SnapshotUnavailable(
+            f"the chart did not finish drawing within {effective_timeout:.0f}s{why}"
+        ) from None
+    except _headless_browser.BrowserError as exc:
+        raise ck_renderer.SnapshotUnavailable(
+            f"Chromium did not start ({first_line(exc)})"
+        ) from None
+    except PlaywrightError as exc:
+        raise ck_renderer.SnapshotUnavailable(
+            f"the renderer failed ({type(exc).__name__}: {first_line(exc)})"
+        ) from None
+
+
 def _build_snapshot_job(
     *,
     ref: LayerRef,
@@ -1337,32 +1551,16 @@ async def render_and_store_chart_snapshot(
 
         async with slot_cm(timeout_s=lock_wait_timeout_s):
             if render_fn is not None:
-                render_task = asyncio.create_task(
-                    render_fn(
-                        ref=ref,
-                        layer_body=layer_body,
-                        out_path=tmp_path,
-                        prefetched=prefetched,
-                        width=width,
-                        height=height,
-                        timeout_s=render_timeout_s,
-                    )
+                render_coro = render_fn(
+                    ref=ref,
+                    layer_body=layer_body,
+                    out_path=tmp_path,
+                    prefetched=prefetched,
+                    width=width,
+                    height=height,
+                    timeout_s=render_timeout_s,
                 )
-                try:
-                    rendered = await asyncio.shield(render_task)
-                except asyncio.CancelledError:
-                    render_task.cancel()
-                    while not render_task.done():
-                        try:
-                            await asyncio.shield(render_task)
-                        except asyncio.CancelledError:
-                            continue
-                        except Exception:
-                            break
-                    raise
             else:
-                from chartkit._renderer import RENDERER
-
                 job = _build_snapshot_job(
                     ref=ref,
                     layer_body=layer_body,
@@ -1371,27 +1569,23 @@ async def render_and_store_chart_snapshot(
                     width=width,
                     height=height,
                 )
-                cancel_event = threading.Event()
-                render_task = asyncio.create_task(
-                    asyncio.to_thread(
-                        RENDERER.run,
-                        job,
-                        timeout_s=render_timeout_s,
-                        cancel_event=cancel_event,
-                    )
+                render_coro = _render_chart_in_headless_browser(
+                    job,
+                    timeout_s=render_timeout_s,
                 )
-                try:
-                    rendered = await asyncio.shield(render_task)
-                except asyncio.CancelledError:
-                    cancel_event.set()
-                    while not render_task.done():
-                        try:
-                            await asyncio.shield(render_task)
-                        except asyncio.CancelledError:
-                            continue
-                        except Exception:
-                            break
-                    raise
+            render_task = asyncio.create_task(render_coro)
+            try:
+                rendered = await asyncio.shield(render_task)
+            except asyncio.CancelledError:
+                render_task.cancel()
+                while not render_task.done():
+                    try:
+                        await asyncio.shield(render_task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                raise
 
         if not tmp_path or not os.path.isfile(tmp_path):
             raise RuntimeError("snapshot PNG file was not written by renderer")
