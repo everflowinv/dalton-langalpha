@@ -4734,6 +4734,7 @@ async def run_check_done(
     run_id: str | None = None,
     thread_id: str | None = None,
     conversation_run_id: str | None = None,
+    mcp_registry: Any | None = None,
 ) -> dict[str, Any]:
     """The whole read-only check; returns ``{done, missing, warnings, checked}``.
 
@@ -4748,7 +4749,12 @@ async def run_check_done(
     }
 
     try:
-        contract = load_contract(workflow)
+        from src.dalton.content_assembly import resolve_discovered_servers_for_assembly
+
+        contract = load_contract(
+            workflow,
+            discovered_servers=resolve_discovered_servers_for_assembly(mcp_registry),
+        )
         signed_run_args, resolved_run_dir = (
             await _load_run_args_with_dir(backend, workflow, run_id, thread_id)
             if backend is not None
@@ -4986,7 +4992,10 @@ _ROLE_WORKFLOWS: dict[str, frozenset[str]] = {
 
 
 def create_check_done_tools(
-    filesystem_backend: Any = None, *, role: str = "analyst"
+    filesystem_backend: Any = None,
+    *,
+    role: str = "analyst",
+    mcp_registry: Any | None = None,
 ) -> list[BaseTool]:
     """Build ``[dalton_check_done]`` bound to ``filesystem_backend``; a role
     listed in ``_ROLE_WORKFLOWS`` may only check those workflows."""
@@ -5033,6 +5042,7 @@ def create_check_done_tools(
                 run_id=run_id,
                 thread_id=thread_id,
                 conversation_run_id=conversation_run_id,
+                mcp_registry=mcp_registry,
             )
         except Exception as error:
             result = {

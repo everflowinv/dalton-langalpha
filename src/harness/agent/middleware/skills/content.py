@@ -8,7 +8,7 @@ appended to the user message when a skill is activated. Lives in ``harness``
 
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping  # DALTON-HOOK(standalone-core)
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -120,11 +120,10 @@ def resolve_skill_dir(
     return found
 
 
-def read_assembled_skill_file(path: Path) -> str:
+def read_assembled_skill_file(path: Path, *, discovered_servers: Mapping[str, Any] | Iterable[str] | None = None) -> str:  # DALTON-HOOK(standalone-core)
     """Read a skill markdown/text/JSON file with capability-aware assembly (DALTON-HOOK(standalone-core))."""
     from src.dalton.content_assembly import read_assembled_text
-
-    return read_assembled_text(path)
+    return read_assembled_text(path, discovered_servers=discovered_servers)  # DALTON-HOOK(standalone-core)
 
 
 def load_skill_content(
@@ -132,6 +131,7 @@ def load_skill_content(
     skill_dirs: Optional[list[str]] = None,
     *,
     registry: Optional[dict[str, SkillDefinition]] = None,
+    discovered_servers: Mapping[str, Any] | Iterable[str] | None = None,  # DALTON-HOOK(standalone-core)
 ) -> Optional[str]:
     """Load SKILL.md content for a skill from local file system.
 
@@ -150,8 +150,7 @@ def load_skill_content(
         return None
     skill_md_path = skill_dir / "SKILL.md"
     try:
-        # DALTON-HOOK(standalone-core): assemble capability-gated fragments at read time.
-        content = read_assembled_skill_file(skill_md_path)
+        content = read_assembled_skill_file(skill_md_path, discovered_servers=discovered_servers)  # DALTON-HOOK(standalone-core)
     except OSError as e:
         logger.warning(
             f"Failed to read SKILL.md for '{skill_name}' from {skill_md_path}: {e}"
@@ -168,6 +167,7 @@ def build_skill_content(
     message_id: Optional[str] = None,
     *,
     registry: Optional[dict[str, SkillDefinition]] = None,
+    discovered_servers: Mapping[str, Any] | Iterable[str] | None = None,  # DALTON-HOOK(standalone-core)
 ) -> Optional[SkillPrefixResult]:
     """Build skill content for inline injection into the user message.
 
@@ -227,7 +227,7 @@ def build_skill_content(
                 instructions.append((skill_ctx.name, skill_ctx.instruction))
             continue
 
-        content = load_skill_content(skill_ctx.name, skill_dirs, registry=registry)
+        content = load_skill_content(skill_ctx.name, skill_dirs, registry=registry, discovered_servers=discovered_servers)  # DALTON-HOOK(standalone-core)
         if not content:
             logger.warning(f"Skipping skill '{skill_ctx.name}': SKILL.md not found")
             continue

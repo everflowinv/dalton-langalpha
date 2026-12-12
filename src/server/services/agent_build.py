@@ -227,6 +227,7 @@ async def build_agent_graph_with_session(
     mcp_registry = (
         tool_view.mcp_registry if tool_view is not None else session.mcp_registry
     )
+    workspace_mcp_registry = mcp_registry  # DALTON-HOOK(standalone-core)
     tool_summary = (
         tool_view.mcp_tool_summary
         if tool_view is not None
@@ -345,6 +346,7 @@ async def build_agent_graph_with_session(
     inner_agent = builder.build(
         sandbox=session.sandbox,
         mcp_registry=mcp_registry,
+        workspace_mcp_registry=workspace_mcp_registry,  # DALTON-HOOK(standalone-core)
         disable_subagents=disable_subagents,
         operation_callback=operation_callback,
         checkpointer=checkpointer,

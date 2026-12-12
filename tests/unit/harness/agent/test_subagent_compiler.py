@@ -7,10 +7,12 @@ reaches the compiled SubAgent dict that subagent.py:432 consumes.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from unittest.mock import create_autospec
 
 import pytest
 
 # DALTON-HOOK(user-visible-text): builtin_subagents imported for the rule-reaches-subagents tests
+from harness.agent.middleware.skills.content import load_skill_content
 from harness.agent.subagents import builtin_subagents
 from harness.agent.subagents.compiler import SubagentCompiler
 from harness.agent.subagents.definition import SubagentDefinition
@@ -230,7 +232,10 @@ class TestSubagentPreloadedSkills:
     def test_a_preloaded_skill_closes_the_prompt(self, monkeypatch, prompt):
         monkeypatch.setattr(
             "harness.agent.subagents.compiler.load_skill_content",
-            lambda name, dirs=None, registry=None: f"{name} body",
+            create_autospec(
+                load_skill_content,
+                side_effect=lambda name, dirs=None, *, registry=None, discovered_servers=None: f"{name} body",
+            ),
         )
         defn = SubagentDefinition(name="ops", description="d", preload_skills=["dcf"], **prompt)
 
@@ -450,3 +455,104 @@ class TestSubagentOmitsTeamMemory:
             assert "conversation_search" not in prompt
             assert "归档统计：" not in prompt
             assert "团队记忆开启时可用" not in prompt
+
+    # DALTON-HOOK(standalone-core): verify preloaded skill assembly receives workspace discovery view
+    def test_preloaded_skill_receives_discovered_servers_from_mcp_registry(self, monkeypatch):
+        from harness.core.mcp_registry import MCPRegistry
+        from harness.core.mcp_schema import MCPToolInfo
+
+        fake_tool = MCPToolInfo(
+            name="search",
+            description="wiki",
+            input_schema={},
+            server_name="dalton_company_wiki",
+        )
+        registry = create_autospec(MCPRegistry, instance=True)
+        registry.config = None
+        registry.tools_by_server = {"dalton_company_wiki": [fake_tool]}
+        registry.get_all_tools.return_value = {"dalton_company_wiki": [fake_tool]}
+        registry.server_configs = {}
+
+        spy = create_autospec(load_skill_content, return_value="assembled body")
+        monkeypatch.setattr("harness.agent.subagents.compiler.load_skill_content", spy)
+
+        defn = SubagentDefinition(
+            name="ops",
+            description="d",
+            role_prompt="Do ops.",
+            preload_skills=["dalton-thesis-delta"],
+        )
+        _compiler(mcp_registry=registry).compile(defn)
+        assert spy.call_count == 1
+        assert spy.call_args.kwargs["discovered_servers"] == {
+            "dalton_company_wiki": {"enabled": True, "tools": ["search"]}
+        }
+
+    # DALTON-HOOK(standalone-core): external member turn preloads thesis-delta from workspace view while tool binding stays member-filtered
+    def test_external_member_subagent_preload_matches_main_agent_workspace_view(self, monkeypatch):
+        from harness.agent.middleware.skills.dalton_registry import DALTON_SKILLS_DIR
+        from harness.core.mcp_registry import MCPRegistry
+        from harness.core.mcp_schema import MCPToolInfo
+        from src.dalton.content_assembly import resolve_discovered_servers_for_assembly
+
+        monkeypatch.setenv("APP_ENV", "dalton")
+        monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")
+        monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "discord_only")
+
+        wiki_tool = MCPToolInfo(
+            name="search",
+            description="wiki",
+            input_schema={},
+            server_name="dalton_company_wiki",
+        )
+        public_tool = MCPToolInfo(
+            name="list_filings",
+            description="sec",
+            input_schema={},
+            server_name="dalton_sec",
+        )
+        # External member's filtered registry only sees public SEC; workspace view sees company_wiki.
+        member_reg = create_autospec(MCPRegistry, instance=True)
+        member_reg.config = None
+        member_reg.tools_by_server = {"dalton_sec": [public_tool]}
+        member_reg.get_all_tools.return_value = {"dalton_sec": [public_tool]}
+        member_reg.server_configs = {}
+
+        workspace_reg = create_autospec(MCPRegistry, instance=True)
+        workspace_reg.config = None
+        workspace_reg.tools_by_server = {
+            "dalton_sec": [public_tool],
+            "dalton_company_wiki": [wiki_tool],
+        }
+        workspace_reg.get_all_tools.return_value = workspace_reg.tools_by_server
+        workspace_reg.server_configs = {}
+
+        defn = SubagentDefinition(
+            name="ops",
+            description="d",
+            role_prompt="Do ops.",
+            tools=["execute_code"],
+            preload_skills=["dalton-thesis-delta"],
+        )
+        compiler = _compiler(
+            mcp_registry=member_reg,
+            skill_assembly_mcp_registry=workspace_reg,
+            skill_dirs=[str(DALTON_SKILLS_DIR)],
+        )
+        tool_summary = compiler._build_tool_summary(defn)
+        assert tool_summary is not None
+        # Tool binding / guide uses member-filtered registry (no dalton_company_wiki exposed)
+        assert "dalton_sec" in tool_summary
+        assert "dalton_company_wiki" not in tool_summary
+
+        compiled = compiler.compile(defn)
+        prompt = compiled["system_prompt"]
+
+        # Preloaded thesis-delta body matches main agent's workspace-level assembly (collect.py branch)
+        main_body = load_skill_content(
+            "dalton-thesis-delta",
+            [str(DALTON_SKILLS_DIR)],
+            discovered_servers=resolve_discovered_servers_for_assembly(workspace_reg),
+        )
+        assert main_body is not None and "scripts/collect.py" in main_body
+        assert main_body in prompt

@@ -35,6 +35,7 @@ def subagent_compiler(
     *,
     sandbox: Any,
     mcp_registry: Any,
+    skill_assembly_mcp_registry: Any | None = None,  # DALTON-HOOK(standalone-core)
     execute_code: Any,
     bash: Any,
     filesystem: list[Any],
@@ -96,6 +97,7 @@ def subagent_compiler(
     return SubagentCompiler(
         sandbox=sandbox,
         mcp_registry=mcp_registry,
+        skill_assembly_mcp_registry=skill_assembly_mcp_registry,  # DALTON-HOOK(standalone-core)
         tool_sets=tool_sets,
         user_profile=user_profile,
         current_time=current_time,

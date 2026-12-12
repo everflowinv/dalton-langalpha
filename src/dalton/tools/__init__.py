@@ -63,6 +63,7 @@ class DaltonToolRegistration:
     setting_gate: str | None = None
     swallow_errors: bool = True
     automation_only: bool = False
+    pass_mcp_registry: bool = False
 
 
 # Canonical ordered registry of every Dalton tool factory under `src/dalton/tools/`.
@@ -359,6 +360,7 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         capability=CORE_CAPABILITY,
         description="核心：研究总监工作流闭环检查",
         kwarg_mode="fs_and_cos_role",
+        pass_mcp_registry=True,
     ),
     # --- Analyst role tools ---
     DaltonToolRegistration(
@@ -392,6 +394,7 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         capability=CORE_CAPABILITY,
         description="核心：分析师工作流闭环检查",
         kwarg_mode="filesystem",
+        pass_mcp_registry=True,
     ),
     DaltonToolRegistration(
         id="publish_tools_analyst",
@@ -555,6 +558,7 @@ def _invoke_tool_builder(
     *,
     role: str,
     filesystem_backend: Any,
+    mcp_registry: Any | None = None,
 ) -> list[BaseTool]:
     builder = _resolve_builder(entry)
     allow_home = role == "chief_of_staff"
@@ -562,7 +566,10 @@ def _invoke_tool_builder(
     if entry.kwarg_mode == "none":
         built = builder()
     elif entry.kwarg_mode == "filesystem":
-        built = builder(filesystem_backend=filesystem_backend)
+        if entry.pass_mcp_registry:
+            built = builder(filesystem_backend=filesystem_backend, mcp_registry=mcp_registry)
+        else:
+            built = builder(filesystem_backend=filesystem_backend)
     elif entry.kwarg_mode == "allow_home":
         built = builder(allow_home_workspace=allow_home)
     elif entry.kwarg_mode == "fs_and_allow_home":
@@ -575,7 +582,14 @@ def _invoke_tool_builder(
     elif entry.kwarg_mode == "role":
         built = builder(role=role)
     elif entry.kwarg_mode == "fs_and_cos_role":
-        built = builder(filesystem_backend=filesystem_backend, role="chief_of_staff")
+        if entry.pass_mcp_registry:
+            built = builder(
+                filesystem_backend=filesystem_backend,
+                role="chief_of_staff",
+                mcp_registry=mcp_registry,
+            )
+        else:
+            built = builder(filesystem_backend=filesystem_backend, role="chief_of_staff")
     else:
         raise ValueError(f"Unknown kwarg_mode: {entry.kwarg_mode!r}")
 
@@ -592,6 +606,7 @@ def build_dalton_tools(
     team_memory_enabled: bool = False,
     allow_personal_watchlist: bool = True,
     is_automation_turn: bool = False,
+    mcp_registry: Any | None = None,
 ) -> list[BaseTool]:
     """Return role- and capability-appropriate Dalton tools for the main agent (`DALTON-HOOK(dalton-tools)`).
 
@@ -653,6 +668,7 @@ def build_dalton_tools(
                         entry,
                         role=role,
                         filesystem_backend=filesystem_backend,
+                        mcp_registry=mcp_registry,
                     )
                 )
             except Exception as e:
@@ -663,6 +679,7 @@ def build_dalton_tools(
                     entry,
                     role=role,
                     filesystem_backend=filesystem_backend,
+                    mcp_registry=mcp_registry,
                 )
             )
 

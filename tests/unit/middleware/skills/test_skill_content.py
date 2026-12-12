@@ -13,7 +13,7 @@ one module identity (a ``src.``-prefixed import would create a distinct module
 object whose patches never reach production code; ruff TID251 bans it).
 """
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch  # DALTON-HOOK(standalone-core)
 
 import pytest
 
@@ -24,6 +24,7 @@ from harness.agent.middleware.skills.content import (
     SkillRequest,
     build_skill_content,
     compute_already_loaded,
+    load_skill_content,
 )
 
 MOD = "harness.agent.middleware.skills.content"
@@ -139,11 +140,15 @@ def test_already_loaded_skill_without_instruction_returns_none():
 
 
 def test_mixed_fresh_and_already_loaded():
-    def fake_load(name, skill_dirs=None, registry=None):
+    # DALTON-HOOK(standalone-core): keep autospec aligned with discovered_servers kwarg
+    def fake_load(name, skill_dirs=None, *, registry=None, discovered_servers=None):
         return f"BODY:{name}"
 
     with (
-        patch(f"{MOD}.load_skill_content", side_effect=fake_load),
+        patch(
+            f"{MOD}.load_skill_content",
+            create_autospec(load_skill_content, side_effect=fake_load),
+        ),
     ):
         result = build_skill_content(
             [

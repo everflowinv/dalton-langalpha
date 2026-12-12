@@ -8769,3 +8769,141 @@ async def test_p0b_r6_full_coverage_manual_requires_explicit_mode_and_fails_clos
     res_update, cmds_update = await _run_manual({"mode": "update"})
     assert cmds_update and "--expected-mode update" in cmds_update[0]
     assert res_update["done"] is True, res_update["missing"]
+
+
+def _make_mcp_registry_spec(tools_by_server: dict[str, list[str]]) -> Any:
+    from harness.core.mcp_registry import MCPRegistry
+    from harness.core.mcp_schema import MCPToolInfo
+
+    reg = create_autospec(MCPRegistry, instance=True)
+    reg.config = None
+    reg.get_all_tools.return_value = {
+        srv: [
+            MCPToolInfo(name=t, description="", input_schema={}, server_name=srv)
+            for t in tool_names
+        ]
+        for srv, tool_names in tools_by_server.items()
+    }
+    return reg
+
+
+@pytest.mark.asyncio
+async def test_build_dalton_tools_check_done_uses_workspace_discovery_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`build_dalton_tools` threads `mcp_registry` into `dalton_check_done` on both
+    `analyst` (`filesystem`) and `chief_of_staff` (`fs_and_cos_role`) branches:
+    - Discovered connector -> `dalton-thesis-delta` & `dalton-sector-delta` enforce commit state (`last_run.json` / `updates.log`).
+    - Empty discovery `{}` -> filters out undiscovered connector capabilities and passes on public-only closing contract without commit files.
+    - `mcp_registry=None` -> falls back to process-level capabilities.
+    """
+    from src.dalton.tools import build_dalton_tools
+
+    for var in (
+        "APP_ENV",
+        "DALTON_PROFILE",
+        "DALTON_CAP_COMPANY_WIKI",
+        "DALTON_CAP_SALES_NOTES",
+        "DALTON_CAP_ALPHAENGINE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("APP_ENV", "dalton")
+    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "discord_only")
+
+    _patch_knowledge(monkeypatch, [])
+    _patch_verdicts(
+        monkeypatch,
+        [
+            _verdict_row(
+                "NO_CHANGE",
+                "agenda",
+                payoff={"changed": False, "reason": "none"},
+            )
+        ],
+    )
+
+    empty_backend = _make_backend({})
+    cfg = {"configurable": {"workspace_id": WS, "user_id": "u-1", "thread_id": "short-1"}}
+
+    def _delta_call(wf: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "name": "dalton_check_done",
+            "args": {"workflow": wf, "params": params},
+            "id": "call-disc",
+            "type": "tool_call",
+        }
+
+    # 1) Analyst + discovered connectors -> requires commit artifacts (last_run.json / updates.log)
+    reg_discovered = _make_mcp_registry_spec(
+        {
+            "dalton_company_wiki": ["search", "read"],
+            "dalton_sales_notes": ["search", "read"],
+        }
+    )
+    analyst_discovered = {
+        t.name: t
+        for t in build_dalton_tools("analyst", empty_backend, mcp_registry=reg_discovered)
+    }["dalton_check_done"]
+    for wf, params in (
+        ("dalton-thesis-delta", {"ticker": "META", "as_of": "2026-10-23"}),
+        ("thesis-delta", {"ticker": "META", "as_of": "2026-10-23"}),
+        ("dalton-sector-delta", {"sector": "semi", "as_of": "2026-10-23"}),
+    ):
+        res = json.loads((await analyst_discovered.ainvoke(_delta_call(wf, params), config=cfg)).content)
+        assert res["done"] is False
+        assert any("last_run.json" in m for m in res["missing"]), (wf, res["missing"])
+
+    # 2) Analyst + empty discovery `{}` -> filters connectors out; public-only NO_CHANGE passes without commit files
+    reg_empty = _make_mcp_registry_spec({})
+    analyst_empty = {
+        t.name: t
+        for t in build_dalton_tools("analyst", empty_backend, mcp_registry=reg_empty)
+    }["dalton_check_done"]
+    for wf, params in (
+        ("dalton-thesis-delta", {"ticker": "META", "as_of": "2026-10-23"}),
+        ("dalton-sector-delta", {"sector": "semi", "as_of": "2026-10-23"}),
+    ):
+        res = json.loads((await analyst_empty.ainvoke(_delta_call(wf, params), config=cfg)).content)
+        assert res["done"] is True, (wf, res["missing"])
+
+    # 3) Analyst + mcp_registry=None -> falls back to process-level Everflow capabilities (requires commit files)
+    analyst_none = {
+        t.name: t
+        for t in build_dalton_tools("analyst", empty_backend, mcp_registry=None)
+    }["dalton_check_done"]
+    res_none = json.loads(
+        (
+            await analyst_none.ainvoke(
+                _delta_call("dalton-thesis-delta", {"ticker": "META", "as_of": "2026-10-23"}),
+                config=cfg,
+            )
+        ).content
+    )
+    assert res_none["done"] is False
+    assert any("last_run.json" in m for m in res_none["missing"]), res_none["missing"]
+
+    # 4) Chief of Staff (`fs_and_cos_role` branch) also receives `mcp_registry` from `build_dalton_tools`
+    spy_create = create_autospec(
+        check_done_tools.create_check_done_tools,
+        wraps=check_done_tools.create_check_done_tools,
+    )
+    monkeypatch.setattr(check_done_tools, "create_check_done_tools", spy_create)
+    cos_tools = {
+        t.name: t
+        for t in build_dalton_tools("chief_of_staff", empty_backend, mcp_registry=reg_empty)
+    }
+    assert "dalton_check_done" in cos_tools
+    assert spy_create.call_count == 1
+    assert spy_create.call_args.kwargs["role"] == "chief_of_staff"
+    assert spy_create.call_args.kwargs["mcp_registry"] is reg_empty
+    cos_res = json.loads(
+        (
+            await cos_tools["dalton_check_done"].ainvoke(
+                _tool_call("dalton-earnings-calendar"),
+                config=cfg,
+            )
+        ).content
+    )
+    assert cos_res["done"] is False
+    assert all("该角色" not in m for m in cos_res["missing"])

@@ -38,6 +38,7 @@ class ExtraResearchConnectorSpec:
     label_en: str = ""
     description_zh: str = ""
     description_en: str = ""
+    supplemental: bool = False
 
 
 @dataclass(frozen=True)
@@ -308,6 +309,7 @@ def _parse_extra_plugin_spec(plugin_dir: Path) -> ExtraPluginDaltonSpec | None:
                 label_en=str(raw_rc.get("label_en") or "").strip(),
                 description_zh=str(raw_rc.get("description_zh") or "").strip(),
                 description_en=str(raw_rc.get("description_en") or "").strip(),
+                supplemental=bool(raw_rc.get("supplemental", False)),
             )
 
     dm_spec: ExtraDataMapSpec | None = None

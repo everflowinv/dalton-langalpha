@@ -237,9 +237,23 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
     assert "短路前必须核对价格与价带（不得跳过）" in td_all
     assert "公众号文章库的命中结果见数据包、失败记入 `warnings`，均不影响短路），满足时：" in td_all
     assert "原有来源 `ok: false`" in td_all
-    assert "原有六个内部研究来源" in td_all
+    assert (
+        "每日由 `dalton-thesis-delta`（`collect.py`）统一扫描一次已启用的内部研究来源，并在其后按需补充扫描可选来源 `wechat-mp`"
+        in td_all
+    )
     assert td_all.index("AlphaEngine 新研报与机构会议纪要") < td_all.index("SEC / 港股与 A 股新公告")
     assert td_all.index("SEC / 港股与 A 股新公告") < td_all.index("公众号文章库（可选来源 `wechat-mp`，按需补充）")
+
+    # Supplemental wechat_mp alone never activates collect.py / commit branch in dalton-thesis-delta
+    td_only_wx = assemble_markdown_text(
+        td_path.read_text(encoding="utf-8"),
+        path=td_path,
+        capabilities=no_internal_caps,
+        runtime_flags={"research_all": False},
+    )
+    assert "采集公开增量信息" in td_only_wx
+    assert "scripts/collect.py" not in td_only_wx
+    assert "collect.py commit" not in td_only_wx
 
     sd_path = REPO_ROOT / "plugins/dalton/skills/dalton-sector-delta/SKILL.md"
     sd_all = assemble_markdown_text(
@@ -340,6 +354,146 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
     core_line = next(line for line in bbt_rules.splitlines() if "内部研究（" in line)
     assert "dalton_wechat_mp" not in core_line
     assert "公众号文章库（`dalton_wechat_mp`）作为可选来源，在全部原有来源之后按需补充采集" in bbt_rules
+
+
+def test_thesis_delta_skill_config_contract_consistency_with_wechat_mp_supplemental(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """In Everflow `b4_discord_only` with supplemental `dalton-wechat-mp` enabled:
+    - `{}` empty discovery -> skill, collect config, and completion contract all take public branch.
+    - Only `dalton_wechat_mp` discovered -> supplemental source does NOT satisfy `internal_research`;
+      skill, collect config, and completion contract all take public branch.
+    - Full connectors discovered -> all three take the `collect.py` + `commit` branch.
+    - Non-supplemental extra research plugin (`supplemental: false`) satisfies `internal_research`
+      ONLY when actually discovered (not on `{}`).
+    """
+    from harness.agent.middleware.skills.content import load_skill_content
+    from harness.agent.middleware.skills.dalton_registry import DALTON_SKILLS_DIR
+    from src.dalton.capabilities import effective_capabilities
+    from src.dalton.workflows.contracts import load_contract
+
+    _enable_wechat_mp_env(monkeypatch)
+    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "discord_only")
+
+    td_dir = REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-thesis-delta"
+    skill_path = td_dir / "SKILL.md"
+    thr_path = td_dir / "config" / "default-thresholds.json"
+    skill_raw = skill_path.read_text(encoding="utf-8")
+    thr_raw = thr_path.read_text(encoding="utf-8")
+    ev_caps = effective_capabilities()
+
+    only_wechat = {
+        "dalton_wechat_mp": {"enabled": True, "tools": ["search", "read", "list"]},
+    }
+    all_discovered = {
+        "dalton_company_wiki": {"enabled": True, "tools": ["search", "read", "list"]},
+        "dalton_guidepoint": {"enabled": True, "tools": ["search_library"]},
+        "dalton_funda_ai": {"enabled": True, "tools": ["search", "read", "list"]},
+        "dalton_sales_notes": {"enabled": True, "tools": ["search", "read", "list"]},
+        "dalton_tmtb": {"enabled": True, "tools": ["search", "read", "list"]},
+        "dalton_alphaengine": {"enabled": True, "tools": ["search_library", "get_document"]},
+        "dalton_wechat_mp": {"enabled": True, "tools": ["search", "read", "list"]},
+    }
+
+    # 1) `{}` and 2) only supplemental `dalton_wechat_mp`: all three surfaces stay on public branch
+    for label, discovered in (("empty", {}), ("only_wechat_mp", only_wechat)):
+        sandbox_md = assemble_text(
+            skill_raw, path=skill_path, capabilities=ev_caps, discovered_servers=discovered
+        )
+        host_md = load_skill_content(
+            "dalton-thesis-delta",
+            [str(DALTON_SKILLS_DIR)],
+            discovered_servers=discovered,
+        )
+        assert host_md == sandbox_md, label
+        assert "采集公开增量信息" in sandbox_md, label
+        assert "scripts/collect.py" not in sandbox_md, label
+        assert "collect.py commit" not in sandbox_md, label
+
+        thr_doc = json.loads(
+            assemble_text(thr_raw, path=thr_path, capabilities=ev_caps, discovered_servers=discovered)
+        )
+        assert thr_doc["_skip_sellside_library"] is True, label
+        assert thr_doc["_enabled_internal_routes"] == [], label
+
+        contract = load_contract("dalton-thesis-delta", discovered_servers=discovered)
+        contract_text = json.dumps(contract, ensure_ascii=False)
+        assert "last_run.json" not in contract_text, label
+        assert "updates.log" not in contract_text, label
+        assert "material_verdict_requires" in contract["closing"], label
+
+    # 3) Full connectors discovered: all three surfaces stay on collect.py + commit branch
+    full_sandbox_md = assemble_text(
+        skill_raw, path=skill_path, capabilities=ev_caps, discovered_servers=all_discovered
+    )
+    full_host_md = load_skill_content(
+        "dalton-thesis-delta",
+        [str(DALTON_SKILLS_DIR)],
+        discovered_servers=all_discovered,
+    )
+    assert full_host_md == full_sandbox_md
+    assert "运行 `collect.py` 补齐增量包" in full_sandbox_md
+    assert "scripts/collect.py" in full_sandbox_md
+    assert "collect.py commit" in full_sandbox_md
+
+    full_thr_text = assemble_text(
+        thr_raw, path=thr_path, capabilities=ev_caps, discovered_servers=all_discovered
+    )
+    assert full_thr_text == thr_raw
+
+    full_contract = load_contract("dalton-thesis-delta", discovered_servers=all_discovered)
+    full_contract_text = json.dumps(full_contract, ensure_ascii=False)
+    assert "last_run.json" in full_contract_text
+    assert "updates.log" in full_contract_text
+    assert "knowledge_docs_if_json" in full_contract["closing"]
+
+    # 4) Extra research plugins (even non-supplemental ones) never satisfy `internal_research`
+    #    on their own — `internal_research` depends strictly on built-in research capabilities.
+    extra_dir = tmp_path / "extra_plugins"
+    acme_dir = extra_dir / "acme-notes"
+    acme_dir.mkdir(parents=True)
+    (acme_dir / "plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "acme-notes",
+                "version": "0.1.0",
+                "extensions": {
+                    "ai.dalton": {
+                        "everflow_default": True,
+                        "research_connector": {
+                            "route_id": "acme-notes",
+                            "server_name": "dalton_acme_notes",
+                            "role": "internal_library",
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (acme_dir / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"dalton_acme_notes": {"url": "http://127.0.0.1:9999/mcp"}}}),
+        encoding="utf-8",
+    )
+    (acme_dir / "connector.py").write_text("# stub connector entrypoint\n", encoding="utf-8")
+    monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(extra_dir))
+
+    for discovered in ({}, {"dalton_acme_notes": {"enabled": True, "tools": ["search", "read"]}}):
+        acme_md = assemble_text(
+            skill_raw, path=skill_path, capabilities=ev_caps, discovered_servers=discovered
+        )
+        assert "scripts/collect.py" not in acme_md
+        assert "采集公开增量信息" in acme_md
+        acme_thr = json.loads(
+            assemble_text(thr_raw, path=thr_path, capabilities=ev_caps, discovered_servers=discovered)
+        )
+        assert acme_thr["_skip_sellside_library"] is True
+        assert acme_thr["_enabled_internal_routes"] == []
+        assert "last_run.json" not in json.dumps(
+            load_contract("dalton-thesis-delta", discovered_servers=discovered), ensure_ascii=False
+        )
 
 
 @pytest.mark.parametrize("rel_path", TARGET_WORKFLOW_JS_FILES)

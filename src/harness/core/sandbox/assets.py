@@ -358,13 +358,8 @@ def _compute_user_mcp_config_hash(sandbox: "Sandbox") -> str:
 def _discovered_servers_for_skills(
     sandbox: "Sandbox",
 ) -> dict[str, dict[str, Any]] | None:
-    registry = sync_registry(sandbox)
-    if registry is None:
-        return None
-    from src.dalton.content_assembly import build_minimal_discovered_mcp_servers
-
-    discovered, status = build_minimal_discovered_mcp_servers(registry)
-    return discovered if status == "ok" else None
+    from src.dalton.content_assembly import resolve_discovered_servers_for_assembly
+    return resolve_discovered_servers_for_assembly(sync_registry(sandbox))
 
 
 async def _compute_skills_module(
