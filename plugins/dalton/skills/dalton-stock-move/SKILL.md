@@ -93,15 +93,11 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
 锁定窗口后，排查一手基本面公告与交易所披露：
 - **美股本土公司**：调用 `dalton_sec.list_filings(ticker=TICKER, forms="8-K,10-Q,10-K,S-3ASR,424B2,424B5,4,SC 13D,SC 13G", limit=10, as_of=SEARCH_END)`（`forms` 为逗号分隔字符串，无 `since`/`until` 参数，用 `as_of` 指定截止日，返回后按 `filing_date` 过滤 `[SEARCH_START, SEARCH_END]` 窗口内的公告）。
 - **在美上市外国私人发行人（ADR）**：`forms` 额外包含 `,6-K,20-F`。
-<!-- DALTON_CAP:batch4_connectors -->- 若有新 filing，用 `dalton_sec`（如 `dalton_sec.read_filing_item(ticker=TICKER, form="8-K", item="2.02")`、`dalton_sec.list_eight_k_events(ticker=TICKER)`）或 `get_sec_filing` 读取对应 Item / 附件正文（如 8-K EX-99.1），列出 filing 类型、提交日期、Item 号、accession 与链接。
+- 若有新 filing，用 `dalton_sec`（如 `dalton_sec.read_filing_item(ticker=TICKER, form="8-K", item="2.02")`、`dalton_sec.list_eight_k_events(ticker=TICKER)`）或 `get_sec_filing` 读取对应 Item / 附件正文（如 8-K EX-99.1），列出 filing 类型、提交日期、Item 号、accession 与链接。
 <!-- DALTON_CAP:cn_hk -->- **港股与 A 股公司（`dalton_cnhk`）**：
   1. **法定公告检索（`dalton_cnhk.filings`）**：在 PTC 中调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=SEARCH_START, end=min(SEARCH_END, TODAY), limit=20)`（`end` 不得晚于当天 `TODAY`，否则整次调用失败；港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`，不带 `.HK`/`.SS`/`.SZ` 后缀），调取巨潮资讯（cninfo）公告标题、日期、类别与 `pdf_link` 原文链接；查不到，或者需要仅英文版的公告时，再用 `WebSearch(query=f"site:hkexnews.hk {TICKER}", start_date=SEARCH_START, end_date=SEARCH_END)`。
   2. **场内资金流、两融、龙虎榜、回购与 AH 溢价核查（`dalton_cnhk.ask`）**：每次调用只查**单一意图**（严禁把多个意图拼成一条 query）：资金流类查询必须带上具体异动日/窗口日期（例如 `dalton_cnhk.ask(query="宁德时代 300750 2026-10-21 主力资金净流入和成交额", limit=20)`）；两融（`query=f"{code_or_name} {event_date} 两融"`）、龙虎榜（`query=f"{code_or_name} {event_date} 龙虎榜"`）、回购（`query=f"{code_or_name} 回购"`）、AH 溢价（`query="AH溢价"`）各自单独调用一条 `ask`。必须检查返回的 `summary` 与实际来源：若东财接口失败回退至同花顺当日即时口径，成稿必须标明口径，拿不到指定历史日数据则如实写明缺口，不得把即时/最新值当作窗口内历史日终数。若涉及财务数字，平台返回表仅作二手初值线索，核心财务数字必须回法定公告原文核实；回报计算须核对复权、分红、拆股与交易/报表币种（完整细则见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12）。<!-- DALTON_CAP_ELSE -->- **港股与 A 股公司**：通过 `WebSearch` 与 `WebFetch` 检索港交所披露易（`site:hkexnews.hk`）、巨潮资讯网及公司 IR 官网在 `[SEARCH_START, SEARCH_END]` 窗口内的法定公告原文（含业绩、回购、股东增减持、重大合同及监管披露），结合公开行情与资金面报道核查成交量与资金流向变化；核心财务数字必须回法定公告原文核实，回报计算须核对复权、分红、拆股与交易/报表币种（完整细则见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12）。<!-- /DALTON_CAP -->
-<!-- DALTON_CAP_ELSE -->- 若有新 filing，用 <!-- DALTON_CAP:researchdata_bridge -->`researchdata.finance(route="sec", ...)`（如 `finance(route="sec", operation="read-item", ticker=TICKER, form="8-K", item="2.02")`、`finance(route="sec", operation="eight-k", ticker=TICKER)`）或 <!-- /DALTON_CAP -->`get_sec_filing` 读取对应 Item / 附件正文（如 8-K EX-99.1），列出 filing 类型、提交日期、Item 号、accession 与链接。
-<!-- DALTON_CAP:researchdata_bridge -->- **港股与 A 股公司（`route="cn-hk"`）**：
-  1. **法定公告检索（`operation="filings"`）**：在 PTC 中调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=SEARCH_START, end=min(SEARCH_END, TODAY), limit=20)`（`end` 不得晚于当天 `TODAY`，否则整次调用失败；港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`，不带 `.HK`/`.SS`/`.SZ` 后缀），调取巨潮资讯（cninfo）公告标题、日期、类别与 `pdf_link` 原文链接；查不到，或者需要仅英文版的公告时，再用 `WebSearch(query=f"site:hkexnews.hk {TICKER}", start_date=SEARCH_START, end_date=SEARCH_END)`。
-  2. **场内资金流、两融、龙虎榜、回购与 AH 溢价核查（`operation="ask"`）**：每次调用只查**单一意图**（严禁把多个意图拼成一条 query）：资金流类查询必须带上具体异动日/窗口日期（例如 `researchdata.finance(route="cn-hk", operation="ask", query="宁德时代 300750 2026-10-21 主力资金净流入和成交额", limit=20)`）；两融（`query=f"{code_or_name} {event_date} 两融"`）、龙虎榜（`query=f"{code_or_name} {event_date} 龙虎榜"`）、回购（`query=f"{code_or_name} 回购"`）、AH 溢价（`query="AH溢价"`）各自单独调用一条 `ask`。必须检查返回的 `summary` 与实际来源：若东财接口失败回退至同花顺当日即时口径，成稿必须标明口径，拿不到指定历史日数据则如实写明缺口，不得把即时/最新值当作窗口内历史日终数。若涉及财务数字，平台返回表仅作二手初值线索，核心财务数字必须回法定公告原文核实；回报计算须核对复权、分红、拆股与交易/报表币种（完整细则见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12）。<!-- DALTON_CAP_ELSE -->- **港股与 A 股公司**：通过 `WebSearch` 与 `WebFetch` 检索港交所披露易（`site:hkexnews.hk`）、巨潮资讯网及公司 IR 官网在 `[SEARCH_START, SEARCH_END]` 窗口内的法定公告原文（含业绩、回购、股东增减持、重大合同及监管披露），结合公开行情与资金面报道核查成交量与资金流向变化；核心财务数字必须回法定公告原文核实，回报计算须核对复权、分红、拆股与交易/报表币种（完整细则见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12）。<!-- /DALTON_CAP -->
-<!-- /DALTON_CAP -->- 若窗口内无新公告，明确写“窗口内无新 filing / 公告”。
+- 若窗口内无新公告，明确写“窗口内无新 filing / 公告”。
 
 ### 第 2 步：新闻、同业与卖方研报 / 销售台点评（sales color）
 
@@ -120,12 +116,11 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
    - 每条保留的新闻必须附上标题、来源媒体、发布日期、原始链接，并标明是**一手报道**（公司新闻稿、路透/彭博首发、监管原文）还是**二手转载**。
 
 2. **市场状态与同业联动**：
-<!-- DALTON_CAP:batch4_connectors -->   - <!-- DALTON_CAP:data_jobs -->**读市场状态快照（`dalton_market_regime`）**：在沙箱中调用 `dalton_market_regime.snapshot()` 读取最新市场状态（美股顶部/底部框架 `stage` 与 `summary`、`put_hedge` 提醒、动量 `momentum.reading`、A 股/港股/亚洲读数及 `as_of` 日期），把当前所处的市场阶段与情绪/拥挤度读数写进“大盘/板块 beta”的判断依据；若返回 `stale=true`，必须在归因中显式注明数据滞后及 `as_of` / `warnings` 说明。**历史异动归因只能用事件时点附近的市场状态快照**（当时的读数或报告记录）；拿不到就把“当时市场状态”列为缺口，**当前快照只能另列为“当前背景”，不得用来解释历史异动**。<!-- /DALTON_CAP -->
-<!-- DALTON_CAP_ELSE -->   - **读市场状态快照（`market-regime`）**：在沙箱中调用 `macro(route="market-regime", operation="snapshot")` 读取最新市场状态（美股顶部/底部框架 `stage` 与 `summary`、`put_hedge` 提醒、动量 `momentum.reading`、A 股/港股/亚洲读数及 `as_of` 日期），把当前所处的市场阶段与情绪/拥挤度读数写进“大盘/板块 beta”的判断依据；若返回 `stale=true`，必须在归因中显式注明数据滞后及 `as_of` / `warnings` 说明。**历史异动归因只能用事件时点附近的市场状态快照**（当时的读数或报告记录）；拿不到就把“当时市场状态”列为缺口，**当前快照只能另列为“当前背景”，不得用来解释历史异动**。
+<!-- DALTON_CAP:data_jobs -->   - **读市场状态快照（`dalton_market_regime`）**：在沙箱中调用 `dalton_market_regime.snapshot()` 读取最新市场状态（美股顶部/底部框架 `stage` 与 `summary`、`put_hedge` 提醒、动量 `momentum.reading`、A 股/港股/亚洲读数及 `as_of` 日期），把当前所处的市场阶段与情绪/拥挤度读数写进“大盘/板块 beta”的判断依据；若返回 `stale=true`，必须在归因中显式注明数据滞后及 `as_of` / `warnings` 说明。**历史异动归因只能用事件时点附近的市场状态快照**（当时的读数或报告记录）；拿不到就把“当时市场状态”列为缺口，**当前快照只能另列为“当前背景”，不得用来解释历史异动**。
 <!-- /DALTON_CAP -->   - **排查同组同行财报与公告联动**：按上文“盘前 / 盘后 / 盘中异动的取证方法与去 Beta 方法”第 3 点核查同组核心公司前晚至当日的财报/8-K 与股价联动。
 
 <!-- DALTON_CAP:alphaengine|sales_notes|tmtb|guidepoint|research_all -->3. **卖方观点、专家访谈与内部研究库**（通过 PTC，在沙箱代码中调用对应研究连接器）：
-<!-- DALTON_CAP:batch4_connectors -->   1. <!-- DALTON_CAP:alphaengine -->**AlphaEngine 卖方研报、点评与机构会议**：
+   1. <!-- DALTON_CAP:alphaengine -->**AlphaEngine 卖方研报、点评与机构会议**：
       卖方研报/点评/纪要可传 `params={"document_categories": ["sell_side_report", "sell_side_comment", "foreign_report", "meeting_minutes"], "sort": "relevance"}`，本机构录制会议必须拆成独立调用 `params={"meeting_scope": "institution", "sort": "relevance"}`（`institution_meetings` / `personal_meetings` 不能与卖方研报等非会议分类混在同一调用里，否则触发 `E_SCOPE_CONFLICT`）；若需细粒度 `type_ids`，必须显式调 `dalton_alphaengine.list_filters(params={"filter_type": "document_types", "document_code": "summary"})`（无参 `list_filters()` 只返回友好 `categories`，不返回 `type_ids`）：
       ```python
       dalton_alphaengine.search_library(
@@ -152,38 +147,7 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
       对解释本次异动最相关的研报或会议纪要调用 `dalton_alphaengine.get_document(params={"doc_id": DOC_ID, "content_field": "auto", "offset": 0, "max_chars": 30000})` 读取正文（`DOC_ID` 原样保留完整字符串含 `_inst_` 后缀；`content_field` 仅接受 `"auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer"`，若所选字段为空且返回 `available_content_fields`，改读 `original_text`、`digest` 或 `question_answer`，按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空）。<!-- /DALTON_CAP -->
    2. <!-- DALTON_CAP:sales_notes|tmtb|research_all -->**<!-- DALTON_CAP:sales_notes -->卖方销售邮件<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb -->与<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb --> TMTB<!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,research_all -->跨库研究连接器<!-- /DALTON_CAP -->**：
       同一时间窗口检索 <!-- DALTON_CAP:sales_notes -->`dalton_sales_notes.search(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb --> 与 <!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb.search(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)`<!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,research_all -->`dalton_research_all.search(query=f"{COMPANY_NAME} {TICKER}", ticker=TICKER, start=SEARCH_START, end=SEARCH_END, limit=10)`<!-- /DALTON_CAP -->，提取买方持仓、买方预期（whisper）、资金流或大行销售台（desk）点评；**搜索命中后必须用 <!-- DALTON_CAP:tmtb -->`dalton_tmtb.read(document=DOC_ID)`<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,sales_notes --> 或 <!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->`dalton_sales_notes.read(document=DOC_ID)`<!-- /DALTON_CAP --><!-- DALTON_CAP:!tmtb,!sales_notes,research_all -->`dalton_research_all.read(document=DOC_ID)`<!-- /DALTON_CAP --> 完整读取正文，以正文全文为判断依据**。<!-- /DALTON_CAP -->
-<!-- DALTON_CAP_ELSE -->   1. <!-- DALTON_CAP:alphaengine -->**AlphaEngine 卖方研报、点评与机构会议**：
-      卖方研报/点评/纪要可传 `params={"document_categories": ["sell_side_report", "sell_side_comment", "foreign_report", "meeting_minutes"], "sort": "relevance"}`，本机构录制会议必须拆成独立调用 `params={"meeting_scope": "institution", "sort": "relevance"}`（`institution_meetings` / `personal_meetings` 不能与卖方研报等非会议分类混在同一调用里，否则触发 `E_SCOPE_CONFLICT`）；若需细粒度 `type_ids`，必须显式调 `research(route="alphaengine", operation="list_filters", params={"filter_type": "document_types", "document_code": "summary"})`（无参 `list_filters()` 只返回友好 `categories`，不返回 `type_ids`）：
-      ```python
-      research(
-          route="alphaengine",
-          operation="search_library",
-          query=f"{COMPANY_NAME} {TICKER}",
-          start=SEARCH_START,
-          end=SEARCH_END,
-          limit=20,
-          params={
-              "document_categories": ["sell_side_report", "sell_side_comment", "foreign_report", "meeting_minutes"],
-              "sort": "relevance",
-          },
-      )
-      research(
-          route="alphaengine",
-          operation="search_library",
-          query=f"{COMPANY_NAME} {TICKER}",
-          start=SEARCH_START,
-          end=SEARCH_END,
-          limit=20,
-          params={
-              "meeting_scope": "institution",
-              "sort": "relevance",
-          },
-      )
-      ```
-      对解释本次异动最相关的研报或会议纪要调用 `research(route="alphaengine", operation="get_document", params={"doc_id": DOC_ID, "content_field": "auto", "offset": 0, "max_chars": 30000})` 读取正文（`DOC_ID` 原样保留完整字符串含 `_inst_` 后缀；`content_field` 仅接受 `"auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer"`，若所选字段为空且返回 `available_content_fields`，改读 `original_text`、`digest` 或 `question_answer`，按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空）。<!-- /DALTON_CAP -->
-   2. <!-- DALTON_CAP:sales_notes|tmtb|research_all -->**<!-- DALTON_CAP:sales_notes -->卖方销售邮件<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb -->与<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb --> TMTB<!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,research_all -->跨库研究连接器<!-- /DALTON_CAP -->**：
-      同一时间窗口检索 <!-- DALTON_CAP:sales_notes -->`dalton_sales_notes.search(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)`<!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes,tmtb --> 与 <!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb -->`dalton_tmtb.search(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)`<!-- /DALTON_CAP --><!-- DALTON_CAP:!sales_notes,!tmtb,research_all -->`dalton_research_all.search(query=f"{COMPANY_NAME} {TICKER}", ticker=TICKER, start=SEARCH_START, end=SEARCH_END, limit=10)`<!-- /DALTON_CAP -->，提取买方持仓、买方预期（whisper）、资金流或大行销售台（desk）点评；**搜索命中后必须用 <!-- DALTON_CAP:tmtb -->`dalton_tmtb.read(document=DOC_ID)`<!-- /DALTON_CAP --><!-- DALTON_CAP:tmtb,sales_notes --> 或 <!-- /DALTON_CAP --><!-- DALTON_CAP:sales_notes -->`dalton_sales_notes.read(document=DOC_ID)`<!-- /DALTON_CAP --><!-- DALTON_CAP:!tmtb,!sales_notes,research_all -->`dalton_research_all.read(document=DOC_ID)`<!-- /DALTON_CAP --> 完整读取正文，以正文全文为判断依据**。<!-- /DALTON_CAP -->
-<!-- /DALTON_CAP -->   3. <!-- DALTON_CAP:guidepoint -->**Guidepoint 专家访谈与一线反馈**：
+   3. <!-- DALTON_CAP:guidepoint -->**Guidepoint 专家访谈与一线反馈**：
       同一时间窗口检索 `dalton_guidepoint.search_library(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)`<!-- DALTON_CAP:research_all -->（或用 `dalton_research_all.search(query=f"{COMPANY_NAME} {TICKER}", ticker=TICKER, start=SEARCH_START, end=SEARCH_END, limit=10)` 一次跨库检索本地库<!-- DALTON_CAP:alphaengine -->、AlphaEngine<!-- /DALTON_CAP --> 与 Guidepoint）<!-- /DALTON_CAP -->，核查供应链、渠道、客户或竞品的一线变化；写作前先读 `.agents/skills/dalton-conventions/SKILL.md` §5 与 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §11 并按其执行，满足专家署名合规、原文词数上限与单一来源标注要求。<!-- /DALTON_CAP -->
    4. **身份与状态纪律**：<!-- DALTON_CAP_ELSE -->3. **公开卖方观点与机构点评**：
    1. **公开卖方研报与评级变动**：使用 `WebSearch`（限定 `start_date=SEARCH_START, end_date=SEARCH_END`）与 `WebFetch` 检索主流券商与外资行针对本次异动的点评、评级与目标价调整、盈利预测修正及产业链一线反馈，并读取关键报道全文，不得只凭标题或摘要下判断。
@@ -192,8 +156,8 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
 
 ### 第 3 步：社媒与社区讨论（最后辅助）
 
-1. **X（推特）讨论检索（`x_search`<!-- DALTON_CAP:researchdata_bridge --> 及 PTC `x-timeline`<!-- /DALTON_CAP -->，限定事件窗口 `[NEWS_START, NEWS_END]`）**：
-<!-- DALTON_CAP:batch4_connectors -->   调用直连工具 `x_search`（定义见 `src/dalton/web_search/x_search_direct.py`）：
+1. **X（推特）讨论检索（`x_search`<!-- DALTON_CAP:community_sources --> 及 PTC `x-timeline`<!-- /DALTON_CAP -->，限定事件窗口 `[NEWS_START, NEWS_END]`）**：
+   调用直连工具 `x_search`（定义见 `src/dalton/web_search/x_search_direct.py`）：
    ```python
    x_search(
        query=f"{TICKER} OR {COMPANY_NAME}",
@@ -213,31 +177,9 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
    )
    ```<!-- /DALTON_CAP -->
    - 只保留有实质内容的帖子（管理层/官方账号表态、具体业务数据拆解、行业上下游交叉验证、知名机构/基本面投资人分析、突发事件一线反应），过滤纯情绪宣泄与 meme。
-<!-- DALTON_CAP_ELSE -->   调用直连工具 `x_search`（定义见 `src/dalton/web_search/x_search_direct.py`）：
-   ```python
-   x_search(
-       query=f"{TICKER} OR {COMPANY_NAME}",
-       from_date=NEWS_START,
-       to_date=NEWS_END,
-       handles=HANDLES,
-   )
-   ```<!-- DALTON_CAP:researchdata_bridge -->
-   或在 PTC 沙箱中调用 `researchdata.community` 的 `x-timeline` 路由（定义见 `scripts/dalton/researchdata_bridge.py`）：
-   ```python
-   community(
-       route="x-timeline",
-       operation="search",
-       query=f"{TICKER} {COMPANY_NAME}",
-       since=NEWS_START,
-       until=NEWS_END,
-       count=20,
-   )
-   ```<!-- /DALTON_CAP -->
-   - 只保留有实质内容的帖子（管理层/官方账号表态、具体业务数据拆解、行业上下游交叉验证、知名机构/基本面投资人分析、突发事件一线反应），过滤纯情绪宣泄与 meme。
-<!-- /DALTON_CAP -->   - 附上作者 handle、帖子链接（及发帖时间，如有），明确区分**有信息量的专业观点（informed opinion）**与**散户情绪**。
-<!-- DALTON_CAP:batch4_connectors -->   - 若目标公司为港股、A 股或中概股，<!-- DALTON_CAP:community_sources -->同步调用 `dalton_community.xueqiu(operation="posts", ticker=CODE, pages=2)`（港股传 5 位代码如 `"00700"`、`"06181"`，A 股传 `"SH600519"` / `"SZ300750"`；如需全文或评论可追加 `operation="post"` / `"comments"`）拉取异动日前后的讨论流，<!-- DALTON_CAP_ELSE -->同步通过 `WebSearch` 检索雪球及中文投资社区在异动日前后的深度讨论帖，<!-- /DALTON_CAP -->区分中文 KOL 深度拆解与散户情绪，且只引用带原帖链接（`url`）和发帖时间（`created_at`）的帖子。
-<!-- DALTON_CAP_ELSE -->   - 若目标公司为港股、A 股或中概股，<!-- DALTON_CAP:researchdata_bridge -->同步调用 `researchdata.community(route="xueqiu", operation="posts", ticker=CODE, pages=2)`（港股传 5 位代码如 `"00700"`、`"06181"`，A 股传 `"SH600519"` / `"SZ300750"`；如需全文或评论可追加 `operation="post"` / `"comments"`）拉取异动日前后的讨论流，<!-- DALTON_CAP_ELSE -->同步通过 `WebSearch` 检索雪球及中文投资社区在异动日前后的深度讨论帖，<!-- /DALTON_CAP -->区分中文 KOL 深度拆解与散户情绪，且只引用带原帖链接（`url`）和发帖时间（`created_at`）的帖子。
-<!-- /DALTON_CAP -->2. **社媒纪律**：社媒与社区讨论只能作辅助线索，必须在报告中明确标为“市场传闻 / 未经证实”，不得与一手公告、权威新闻、卖方研报等硬证据混为一谈；`x_search` 的综合摘要可能编造事实（例：把未发布的财报说成已发布），只能当线索，结论只引用有链接的具体帖子，并用公告、新闻或研究库核实。
+   - 附上作者 handle、帖子链接（及发帖时间，如有），明确区分**有信息量的专业观点（informed opinion）**与**散户情绪**。
+   - 若目标公司为港股、A 股或中概股，<!-- DALTON_CAP:community_sources -->同步调用 `dalton_community.xueqiu(operation="posts", ticker=CODE, pages=2)`（港股传 5 位代码如 `"00700"`、`"06181"`，A 股传 `"SH600519"` / `"SZ300750"`；如需全文或评论可追加 `operation="post"` / `"comments"`）拉取异动日前后的讨论流，<!-- DALTON_CAP_ELSE -->同步通过 `WebSearch` 检索雪球及中文投资社区在异动日前后的深度讨论帖，<!-- /DALTON_CAP -->区分中文 KOL 深度拆解与散户情绪，且只引用带原帖链接（`url`）和发帖时间（`created_at`）的帖子。
+2. **社媒纪律**：社媒与社区讨论只能作辅助线索，必须在报告中明确标为“市场传闻 / 未经证实”，不得与一手公告、权威新闻、卖方研报等硬证据混为一谈；`x_search` 的综合摘要可能编造事实（例：把未发布的财报说成已发布），只能当线索，结论只引用有链接的具体帖子，并用公告、新闻或研究库核实。
 
 ### 第 4 步：跨资产时间线、去 Beta 持续性检验与历史窗口补检
 

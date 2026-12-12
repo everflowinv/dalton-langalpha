@@ -20000,7 +20000,7 @@ depends_on_skills: [dalton-conventions]
 
 本技能把基金的三把核心“财务镜头”（净现金双口径、隐含资产、股东回报 R1/R2/R3）及完整覆盖 Stage 0 所需的盈利质量指标（Sloan 比率、CFO/NI、CCC）统一在同一家公司、同一报告期、同一汇率和同一美元市值锚点下完成。它既可通过 `/dalton-financial-lenses` 独立触发，也被 `dalton-company-background`、`dalton-bullbear`、`initial-coverage` 和 `full-coverage`（数字底表 `facts.md`）复用。
 
-**市场范围**：支持**美股（含美股上市 ADR）、港股（HKEX）与 A 股（上交所/深交所/北交所）**。美股走 `dalton_sec` 与 `researchdata.finance(route="sec")`；港股与 A 股走 `researchdata.finance(route="cn-hk", operation="ask"|"filings", ...)`（未覆盖时用 `WebSearch` 查 `site:hkexnews.hk`），并通过 `anchors.py` 锁定交易币种（`listing_currency`）、报表币种（`financial_currency`）、汇率及复权/股本口径（港股与 A 股二手初值核实与币种复权规则，取数与写作前先读 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12 并按其执行）。
+**市场范围**：支持**美股（含美股上市 ADR）、港股（HKEX）与 A 股（上交所/深交所/北交所）**。美股走 `dalton_sec` 与 `get_sec_filing`；港股与 A 股走 `dalton_cnhk`（`ask` / `filings`，未覆盖时用 `WebSearch` 查 `site:hkexnews.hk`），并通过 `anchors.py` 锁定交易币种（`listing_currency`）、报表币种（`financial_currency`）、汇率及复权/股本口径（港股与 A 股二手初值核实与币种复权规则，取数与写作前先读 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12 并按其执行）。
 
 ---
 
@@ -20026,31 +20026,29 @@ python3 .agents/skills/dalton-financial-lenses/scripts/anchors.py \
 
 #### 3.1 美股（含美股上市 ADR）
 1. 用 `dalton_sec.get_company_facts(ticker=..., concepts=..., period=...)` 获取最新 10-Q/10-K/20-F 资产负债表、利润表、现金流量表科目（单季须取 3 个月口径，仅披露累计期间时按 `Q2 = H1 − Q1`、`Q3 = 9M − H1`、`Q4 = FY − 9M` 推导并标为 `Derived filing actual`〔由法定申报累计值推导的单季实际值〕，带齐单位、期间与 accession〔SEC 申报受理号〕；一手 Filing〔监管申报文件〕来源台账、累计拆单季与期间单位完整细则见 `.agents/skills/dalton-conventions/references/model-standards.md` §2、§3、§8）。
-2. 用 `researchdata.finance(route="sec", ...)` 的 `read-item` / `search-text`（或自带 `get_sec_filing`）读取资产负债表附注（现金及短期投资构成、受限资金、有息债务明细、合同负债/递延收入、联营合营与股权投资、回购授权与执行 `share repurchase program`）。
+2. 用 `dalton_sec`（`read_filing_item` / `search_filing_text` / `list_filings`）或自带 `get_sec_filing` 读取资产负债表附注（现金及短期投资构成、受限资金、有息债务明细、合同负债/递延收入、联营合营与股权投资、回购授权与执行 `share repurchase program`）。
 
-#### 3.2 港股与 A 股（`route="cn-hk"`：平台初值 + 法定公告核实）
-1. **平台三表与分红回购初值提取（`operation="ask"`，仅作二手初值线索）**：
-   - 在 PTC（程序化工具调用，`execute_code`）中按单一意图分别调用 `researchdata.finance(route="cn-hk", operation="ask", ...)`（港股传 **5 位纯数字代码**如 `"00700"` 或中文简称，A 股传 **6 位纯数字代码**如 `"600519"` 或中文简称；`cn-hk` 只用 `operation`、`ticker`、`query`、`start`、`end`、`limit`）：
+#### 3.2 港股与 A 股（`dalton_cnhk`：平台初值 + 法定公告核实）
+1. **平台三表与分红回购初值提取（`dalton_cnhk.ask`，仅作二手初值线索）**：
+   - 在 PTC（程序化工具调用，`execute_code`）中按单一意图分别调用 `dalton_cnhk.ask(...)`（港股传 **5 位纯数字代码**如 `"00700"` 或中文简称，A 股传 **6 位纯数字代码**如 `"600519"` 或中文简称）：
    ```python
    # 1) 资产负债表、利润表、现金流量表初值（各自单独调用一条 ask；港股加“港股”前缀，A 股直接传代码/名称）
-   researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 港股资产负债表", limit=50)
-   researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 港股利润表", limit=50)
-   researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 港股现金流", limit=50)
+   dalton_cnhk.ask(query=f"{code_or_name} 港股资产负债表", limit=50)
+   dalton_cnhk.ask(query=f"{code_or_name} 港股利润表", limit=50)
+   dalton_cnhk.ask(query=f"{code_or_name} 港股现金流", limit=50)
    # A 股示例：分别查 query="600519 资产负债表"、query="600519 利润表"、query="600519 现金流"
 
    # 2) 历史分红、股份回购、十大股东初值（各自单独调用一条 ask）
-   researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 分红", limit=50)
-   researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 回购", limit=50)
-   researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 十大股东", limit=50)
+   dalton_cnhk.ask(query=f"{code_or_name} 分红", limit=50)
+   dalton_cnhk.ask(query=f"{code_or_name} 回购", limit=50)
+   dalton_cnhk.ask(query=f"{code_or_name} 十大股东", limit=50)
    ```
-2. **回法定公告原文核实核心数字与附注拆细（`operation="filings"` + 披露易退路，必做）**：
-   - 进入三把镜头与 `facts.md` 的核心数字与附注拆细（受限资金、定期存款期限、理财底层性质、联营公司市值、实际注销股数），调用 `operation="filings"` 检索巨潮资讯（cninfo）法定公告原文（`pdf_link`）逐项核实；港股未被覆盖时用 `WebSearch` 查披露易（`site:hkexnews.hk`）或公司 IR 官网：
+2. **回法定公告原文核实核心数字与附注拆细（`dalton_cnhk.filings` + 披露易退路，必做）**：
+   - 进入三把镜头与 `facts.md` 的核心数字与附注拆细（受限资金、定期存款期限、理财底层性质、联营公司市值、实际注销股数），调用 `dalton_cnhk.filings` 检索巨潮资讯（cninfo）法定公告原文（`pdf_link`）逐项核实；港股未被覆盖时用 `WebSearch` 查披露易（`site:hkexnews.hk`）或公司 IR 官网：
    ```python
    # ticker 必传 5 位（港股，如 "00700"）或 6 位（A 股，如 "600519"）纯数字，不带 .HK/.SS/.SZ 后缀
    # as_of 是估值基准日（而非报告期截止日 period_end，且不得晚于当天 TODAY），确保报告期后才发布的年报/中报及期后公告也在检索窗口内
-   researchdata.finance(
-       route="cn-hk",
-       operation="filings",
+   dalton_cnhk.filings(
        ticker=code_5_or_6,
        start=search_start,
        end=min(as_of, TODAY),
@@ -20142,13 +20140,13 @@ python3 .agents/skills/dalton-financial-lenses/scripts/anchors.py \
 - 普通品牌价值、客户关系、自研软件等无独立变现市场的无形资产
 - 缺乏可靠独立估值依据的经营性资源
 
-### 港股与 A 股科目映射及取数核实（`route="cn-hk"`）
-1. **初值线索（`operation="ask"`）**：
-   - 调用 `researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 港股资产负债表", limit=50)`（港股）或 `query=f"{code_or_name} 资产负债表"`（A 股），提取长期股权投资（`LONG_EQUITY_INVEST` / 于联营公司及合营企业之投资）、其他权益工具投资、其他非流动金融资产、按公允价值计入损益/其他全面收益之非流动金融资产、投资性房地产（`INVEST_REALESTATE`）等科目初值。
-2. **回法定公告附注核实（`operation="filings"` + 披露易退路，必做）**：
-   - 必须调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=code_5_or_6, start=..., end=..., limit=20)` 查阅最新年报/中报附注（港股未覆盖时用 `WebSearch` 查 `site:hkexnews.hk` 原文链接），确认重要的被投上市联营公司名称、持股比例、账面价值及公允价值披露，并与第一把镜头已纳入净现金端的短期银行理财/货币基金严格去重。
+### 港股与 A 股科目映射及取数核实（`dalton_cnhk`）
+1. **初值线索（`dalton_cnhk.ask`）**：
+   - 调用 `dalton_cnhk.ask(query=f"{code_or_name} 港股资产负债表", limit=50)`（港股）或 `query=f"{code_or_name} 资产负债表"`（A 股），提取长期股权投资（`LONG_EQUITY_INVEST` / 于联营公司及合营企业之投资）、其他权益工具投资、其他非流动金融资产、按公允价值计入损益/其他全面收益之非流动金融资产、投资性房地产（`INVEST_REALESTATE`）等科目初值。
+2. **回法定公告附注核实（`dalton_cnhk.filings` + 披露易退路，必做）**：
+   - 必须调用 `dalton_cnhk.filings(ticker=code_5_or_6, start=..., end=..., limit=20)` 查阅最新年报/中报附注（港股未覆盖时用 `WebSearch` 查 `site:hkexnews.hk` 原文链接），确认重要的被投上市联营公司名称、持股比例、账面价值及公允价值披露，并与第一把镜头已纳入净现金端的短期银行理财/货币基金严格去重。
 3. **跨市场被投股权估值与币种换算**：
-   - 当被投上市公司在 A 股或港股上市且账面值 ≥ 目标公司美元市值的 0.5% 时，可通过 `researchdata.finance(route="cn-hk", operation="ask", query=f"{被投公司代码或简称} 行情", limit=5)` 或 `yfinance` 获取最新市值（注意核对复权与总股本口径），按被投公司交易币种汇率折算为美元后乘以持股比例作为折前估值（`gross_estimated_value_usd`），再按 §3.2 标准折扣率打折。
+   - 当被投上市公司在 A 股或港股上市且账面值 ≥ 目标公司美元市值的 0.5% 时，可通过 `dalton_cnhk.ask(query=f"{被投公司代码或简称} 行情", limit=5)` 或 `yfinance` 获取最新市值（注意核对复权与总股本口径），按被投公司交易币种汇率折算为美元后乘以持股比例作为折前估值（`gross_estimated_value_usd`），再按 §3.2 标准折扣率打折。
 
 ---
 
@@ -20246,11 +20244,11 @@ Implied Operating Assets (Basic)  = Market Cap − Basic Net Cash  − Hidden As
 基础净现金占市值比 (%) = 基础净现金 / 美元市值基准 × 100%
 ```
 
-### 1.4 港股与 A 股取数及公告核实规范（`route="cn-hk"`）
-1. **初值提取（`operation="ask"`，二手线索）**：
-   - 调用 `researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 港股资产负债表", limit=50)`（港股，如 `"00700 港股资产负债表"`）或 `query=f"{code_or_name} 资产负债表"`（A 股，如 `"600519 资产负债表"`）拉取货币资金（`MONETARYFUNDS` / 现金及现金等价物）、交易性金融资产（`TRAD_FIN_ASSET` / 按公允价值计入损益的金融资产）、短期借款（`SHORT_LOAN`）、一年内到期的非流动负债（`NONCURRENT_LIAB_1YEAR`）、长期借款（`LONG_LOAN`）、应付债券（`BOND_PAYABLE`）、租赁负债（`LEASE_LIAB`）、应付票据（`NOTE_PAYABLE`）、合同负债（`CONTRACT_LIAB`）、其他应收款与流动资产/流动负债合计作为初值。
-2. **回法定公告附注核实（`operation="filings"` + 披露易退路，必做）**：
-   - 平台标准化资产负债表不区分受限资金、定期存款期限与理财底层资产。必须调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=code_5_or_6, start=..., end=..., limit=20)` 读取最新年报/中报/季报 PDF（`pdf_link`）的财务报表附注（港股若 `cn-hk filings` 未覆盖则用 `WebSearch` 查披露易 `site:hkexnews.hk` 原文链接），逐项核实：
+### 1.4 港股与 A 股取数及公告核实规范（`dalton_cnhk`）
+1. **初值提取（`dalton_cnhk.ask`，二手线索）**：
+   - 调用 `dalton_cnhk.ask(query=f"{code_or_name} 港股资产负债表", limit=50)`（港股，如 `"00700 港股资产负债表"`）或 `query=f"{code_or_name} 资产负债表"`（A 股，如 `"600519 资产负债表"`）拉取货币资金（`MONETARYFUNDS` / 现金及现金等价物）、交易性金融资产（`TRAD_FIN_ASSET` / 按公允价值计入损益的金融资产）、短期借款（`SHORT_LOAN`）、一年内到期的非流动负债（`NONCURRENT_LIAB_1YEAR`）、长期借款（`LONG_LOAN`）、应付债券（`BOND_PAYABLE`）、租赁负债（`LEASE_LIAB`）、应付票据（`NOTE_PAYABLE`）、合同负债（`CONTRACT_LIAB`）、其他应收款与流动资产/流动负债合计作为初值。
+2. **回法定公告附注核实（`dalton_cnhk.filings` + 披露易退路，必做）**：
+   - 平台标准化资产负债表不区分受限资金、定期存款期限与理财底层资产。必须调用 `dalton_cnhk.filings(ticker=code_5_or_6, start=..., end=..., limit=20)` 读取最新年报/中报/季报 PDF（`pdf_link`）的财务报表附注（港股若 `dalton_cnhk.filings` 未覆盖则用 `WebSearch` 查披露易 `site:hkexnews.hk` 原文链接），逐项核实：
      - **A 股附注核查点**：“货币资金”附注中的银行承兑汇票保证金、信用证保证金、履约保证金、诉讼冻结资金等**受限货币资金**（基础口径纳入、严格口径全额作为不自由现金扣除）与大额存单/定期存款；“交易性金融资产 / 其他流动资产”附注中的结构性存款与银行理财；“应付票据”附注中的银行承兑汇票与商业承兑汇票。
      - **港股附注核查点**：财报附注中的“受限制银行结余及已抵押存款（Restricted bank balances and pledged deposits）”、“原到期日超过三个月的定期存款（Term deposits with initial terms of over three months）”、“按公允价值计入损益之金融资产（FVPL）”中的短期理财/货币基金部分（须与隐含资产中的非流动战略投资严格区分）。
 3. **币种换算纪律**：
@@ -20684,9 +20682,9 @@ Implied Operating Assets (Basic)  = Market Cap − Basic Net Cash  − Hidden As
   - 现金流量表：`PaymentsForRepurchaseOfCommonStock`（回购现金支出）、`PaymentsOfDividends` 或 `PaymentsOfDividendsCommonStock`（分红现金支出）、`ShareBasedCompensation`（SBC 费用）；
   - 股本变化：资产负债表封面股数、股东权益变动表（发行新股、员工计划行权/RSU 归属、回购注销/库存股变动）；
   - 正文检索：10-K/10-Q 中检索 `"share repurchase"`、`"repurchase program"`、`"dividend"` 核查剩余授权额度与最新一季执行节奏。同一份 filing 内交叉核对单位。
-- **港股与 A 股一手取数线索（`route="cn-hk"`）**：
-  - **初值提取（`operation="ask"`，二手线索）**：按单一意图分别调用 `researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 分红", limit=50)` 与 `researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 回购", limit=50)` 获取分红送转汇总（`fhps` / `fhps_detail`）与股份回购记录（`repurchase`），并结合现金流量表（`query=f"{code_or_name} 现金流"` / `"{code_or_name} 港股现金流"`）中的“分配股利、利润或偿付利息支付的现金”与“回购股份支付的现金 / 支付其他与筹资活动有关的现金”提取初值。
-  - **回法定公告原文核实（`operation="filings"` + 披露易退路，必做）**：平台汇总表属二手初值，必须调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=code_5_or_6, start=..., end=..., limit=20)` 调取巨潮资讯（cninfo）的年报/中报附注（股本变动表、股息附注、股份支付 SBC 附注）、权益分派实施公告及回购进展/实施结果公告核实；港股若 `cn-hk filings` 未覆盖某份业绩公告或“翌日披露报表（Next Day Disclosure Return）”，必须用 `WebSearch` 查港交所披露易（`site:hkexnews.hk`）核对原文链接。
+- **港股与 A 股一手取数线索（`dalton_cnhk`）**：
+  - **初值提取（`dalton_cnhk.ask`，二手线索）**：按单一意图分别调用 `dalton_cnhk.ask(query=f"{code_or_name} 分红", limit=50)` 与 `dalton_cnhk.ask(query=f"{code_or_name} 回购", limit=50)` 获取分红送转汇总（`fhps` / `fhps_detail`）与股份回购记录（`repurchase`），并结合现金流量表（`query=f"{code_or_name} 现金流"` / `"{code_or_name} 港股现金流"`）中的“分配股利、利润或偿付利息支付的现金”与“回购股份支付的现金 / 支付其他与筹资活动有关的现金”提取初值。
+  - **回法定公告原文核实（`dalton_cnhk.filings` + 披露易退路，必做）**：平台汇总表属二手初值，必须调用 `dalton_cnhk.filings(ticker=code_5_or_6, start=..., end=..., limit=20)` 调取巨潮资讯（cninfo）的年报/中报附注（股本变动表、股息附注、股份支付 SBC 附注）、权益分派实施公告及回购进展/实施结果公告核实；港股若 `dalton_cnhk.filings` 未覆盖某份业绩公告或“翌日披露报表（Next Day Disclosure Return）”，必须用 `WebSearch` 查港交所披露易（`site:hkexnews.hk`）核对原文链接。
   - **A/H 回购、分红、币种与复权细则**：
     1. **实际执行 vs 方案授权**：A 股回购方案公告中的“拟回购资金总额上下限”属于授权额度，严禁计入已实现回报；只计回购进展/实施结果公告或现金流量表确认的**实际已支付回购总金额**。港股以财报附注或披露易“翌日披露报表”中实际在场内买回的累计金额为准。
     2. **回购用途与真实回报比例**：A 股公司回购常用于“员工持股计划或股权激励”（存放于回购专用证券账户未注销），该部分必须归入 `dilution_offset`，仅明确用于“注销并减少注册资本”的部分计入 `true_return`；港股场内回购通常注销（或在新规下转入库存股），须核对期初期末已发行股份总数及员工购股权/奖励股份（RSU）新发股数以计算 `true_return_share`。
@@ -31361,7 +31359,7 @@ description: "四维做空风险初筛：核查会计红旗 10 项、高管薪�
 4. **边际变化比绝对值更重要**：重点跟踪最近 2–3 个报告期的会计指标、合同资产/负债与资本化趋势变化。
 5. **外国私人发行人适配**：使用 `20-F` 替代 `10-K`、`6-K` 替代 `10-Q`；无 `DEF 14A` 时，直接审阅 `20-F` 的 `Item 6.B`（Compensation）获取高管薪酬与激励条款。
 6. **诚实标注数据缺口**：拿不到的数据写「本轮未取得」并说明原因；通路受限或无覆盖的平台直接写「未覆盖」（例如 Reddit 当前无通路，报告里必须明确写明「Reddit 未覆盖」，严禁写成「查过没有」或尝试伪造 UA/代理/cookie 绕过）。
-7. **多源交叉验证**：社交与职场负面评价须多平台交叉印证；单一来源不足以下定论；`researchdata` 返回 `ok: false` 时按 `hint` 调整重试，仍失败则如实标注未取得。
+7. **多源交叉验证**：社交与职场负面评价须多平台交叉印证；单一来源不足以下定论；连接器返回 `ok: false` 时按 `hint` 调整重试，仍失败则如实标注未取得。
 
 ---
 
@@ -31373,24 +31371,24 @@ description: "四维做空风险初筛：核查会计红旗 10 项、高管薪�
 - **Dalton 取数调用**：
 
 ```python
-# 1. 检索监管申报列表（美股本土 10-K/10-Q；外国发行人改传 form="20-F" / form="6-K"）
-researchdata.finance(route="sec", operation="list-filings", ticker="{TICKER}", form="10-K", limit=2)
-researchdata.finance(route="sec", operation="list-filings", ticker="{TICKER}", form="10-Q", limit=3)
+# 1. 检索监管申报列表（美股本土 10-K/10-Q；外国发行人改传 forms="20-F,6-K"）
+dalton_sec.list_filings(ticker="{TICKER}", forms="10-K,10-Q", limit=10)
 
-# 2. 结构化三表与财务比率
-researchdata.finance(route="sec", operation="financials", ticker="{TICKER}", form="10-K", limit=5, params={"statement": "all"})
-researchdata.finance(route="sec", operation="ratios", ticker="{TICKER}")
+# 2. 结构化三表、财务比率与 XBRL 事实
+dalton_sec.get_company_facts(ticker="{TICKER}")
+dalton_sec.get_financials(ticker="{TICKER}", form="10-K", limit=5, statement="all")
+dalton_sec.get_ratios(ticker="{TICKER}")
 
 # 3. 分 Item 读取正文（10-K Item 7 MD&A / Item 8 附注；10-Q Part I Item 2）
-researchdata.finance(route="sec", operation="read-item", ticker="{TICKER}", form="10-K", item="7", params={"max_chars": 40000})
-researchdata.finance(route="sec", operation="read-item", ticker="{TICKER}", form="10-Q", item="2", params={"max_chars": 40000})
+dalton_sec.read_filing_item(ticker="{TICKER}", form="10-K", item="7", max_chars=40000)
+dalton_sec.read_filing_item(ticker="{TICKER}", form="10-Q", item="2", max_chars=40000)
 
-# 4. 全文关键词定位（收入确认、资本化、关联方、审计师等；可按需配 params 里的 window 与 max_matches）
-researchdata.finance(route="sec", operation="search-text", ticker="{TICKER}", form="10-K", query="revenue recognition")
-researchdata.finance(route="sec", operation="search-text", ticker="{TICKER}", form="10-K", query="capitalized")
+# 4. 全文关键词定位（收入确认、资本化、关联方、审计师等）
+dalton_sec.search_filing_text(ticker="{TICKER}", form="10-K", query="revenue recognition")
+dalton_sec.search_filing_text(ticker="{TICKER}", form="10-K", query="capitalized")
 
-# 5. 自然语言事实检索（替代旧 ask 路由）
-researchdata.finance(route="sec", operation="smart-facts", ticker="{TICKER}", query="contract assets and contract liabilities", limit=10)
+# 5. 自然语言事实检索
+dalton_sec.search_smart_facts(ticker="{TICKER}", query="contract assets and contract liabilities", limit=10)
 ```
 
 - **10 项必查清单**（完整细则见 [`references/four-dimensions.md`](references/four-dimensions.md)）：
@@ -31411,11 +31409,11 @@ researchdata.finance(route="sec", operation="smart-facts", ticker="{TICKER}", qu
 - **Dalton 取数调用**：
 
 ```python
-researchdata.finance(route="sec", operation="list-filings", ticker="{TICKER}", form="DEF 14A", limit=2)
-researchdata.finance(route="sec", operation="search-text", ticker="{TICKER}", form="DEF 14A", query="Summary Compensation Table")
-researchdata.finance(route="sec", operation="search-text", ticker="{TICKER}", form="DEF 14A", query="threshold")
+dalton_sec.list_filings(ticker="{TICKER}", forms="DEF 14A", limit=2)
+dalton_sec.search_filing_text(ticker="{TICKER}", form="DEF 14A", query="Summary Compensation Table")
+dalton_sec.search_filing_text(ticker="{TICKER}", form="DEF 14A", query="threshold")
 # 外国发行人无 DEF 14A 时读 20-F（先取完整 Item 6，再在正文内定位 6.B Compensation 小节）：
-researchdata.finance(route="sec", operation="read-item", ticker="{TICKER}", form="20-F", item="6", params={"max_chars": 40000})
+dalton_sec.read_filing_item(ticker="{TICKER}", form="20-F", item="6", max_chars=40000)
 ```
 
 - **必查内容**：CEO/CFO 总薪酬结构及比例；短期/长期激励挂钩的**全部财务与经营 KPI、权重、考核周期、threshold / target / maximum 门槛及对应 payout 倍数、peer group 与 Non-GAAP 调整项具体定义**（不可概括）；红旗信号（过度挂钩收入、大额 discretionary bonus、宽泛 Non-GAAP、绝对股价替代相对 TSR、加速 vesting / golden parachute）；过去 3 年 realized pay 与股价对齐度及 Say-on-Pay 投票结果（详情见 [`references/four-dimensions.md`](references/four-dimensions.md)）。
@@ -31426,8 +31424,8 @@ researchdata.finance(route="sec", operation="read-item", ticker="{TICKER}", form
 - **Dalton 取数调用**：
 
 ```python
-researchdata.finance(route="sec", operation="eight-k", ticker="{TICKER}", limit=20)
-researchdata.finance(route="sec", operation="list-filings", ticker="{TICKER}", form="8-K", limit=20)
+dalton_sec.list_eight_k_events(ticker="{TICKER}", limit=20)
+dalton_sec.list_filings(ticker="{TICKER}", forms="8-K", limit=20)
 WebSearch(query='"{COMPANY}" executive departure OR "CFO change" OR "board change"', start_date="<YYYY-MM-DD(两年前)>", end_date="<YYYY-MM-DD(今天)>")
 ```
 
@@ -31439,10 +31437,10 @@ WebSearch(query='"{COMPANY}" executive departure OR "CFO change" OR "board chang
 
 | 来源 | Dalton 调用 | 关键规则 |
 |---|---|---|
-| Blind（免费） | `researchdata.community(route="employee", operation="blind", company="{COMPANY}", pages=2)`<br>`researchdata.community(route="employee", operation="summary", company="{COMPANY}", pages=40)` | Blind 第 31 条起正文为锁死占位文本（`body_locked: true`），只信评分与前 30 条；附原帖/聚合来源 URL |
+| Blind（免费） | `dalton_community.employee(operation="blind", company="{COMPANY}", pages=2)`<br>`dalton_community.employee(operation="summary", company="{COMPANY}", pages=40)` | Blind 第 31 条起正文为锁死占位文本（`body_locked: true`），只信评分与前 30 条；附原帖/聚合来源 URL |
 | Indeed / Glassdoor（付费） | **默认不开启** | 仅当用户明确要求时才可传 `allow_paid=True` 调用 `operation="indeed"` 或 `operation="glassdoor"`；否则可先用 `WebSearch` 查公开可见评分与公司主页 URL |
-| X / Twitter | `researchdata.community(route="x-timeline", operation="search", query='"{COMPANY}" (fraud OR short OR "red flag")', since="<两年前>", until="<今天>", count=25)`<br>辅以 `WebSearch(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前>", end_date="<今天>")` | 按原帖 status URL 去重，记录发布时间；不依赖 `last30days` 替代 X 检索 |
-| 投资者社区（StockTwits / HN / YouTube / 新闻） | `researchdata.community(route="last30days", operation="search", query="{COMPANY} {TICKER}", days=30, quick=True)` | 仅作近 30 天社区情绪与焦点证据 |
+| X / Twitter | `dalton_community.x_timeline(operation="search", query='"{COMPANY}" (fraud OR short OR "red flag")', since="<两年前>", until="<今天>", count=25)`<br>辅以 `WebSearch(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前>", end_date="<今天>")` | 按原帖 status URL 去重，记录发布时间；不依赖 `last30days` 替代 X 检索 |
+| 投资者社区（StockTwits / HN / YouTube / 新闻） | `dalton_community.last30days(operation="search", query="{COMPANY} {TICKER}", days=30, quick=True)` | 仅作近 30 天社区情绪与焦点证据 |
 | Reddit | **当前无通路** | 报告中**必须明写「Reddit 未覆盖」**，严禁伪造 UA/代理/cookie/RSS |
 | 新闻 / 监管 / 诉讼 / 做空报告 | `WebSearch(query='"{COMPANY}" ("SEC investigation" OR restatement OR whistleblower OR "auditor resigned" OR "short report")', start_date="<两年前>", end_date="<今天>")`<br>需要读报告或公告全文时调用 `WebFetch(url="<具体URL>", prompt="提取核心指控、诉讼进展或薪酬评价")` | 必须核对结果发布日期；所有 URL 均须来自搜索或工具返回 |
 | Guidepoint 专家访谈 | `dalton_guidepoint.search_library(query="{COMPANY} competitive position customer churn management execution", limit=8, params={"keywords": ["{TICKER}"]})` | 重点查客户流失/砍单、渠道压货、管理层与财务文化、份额变化；verbatim 引文 ≤20 词并附 `source_attribution.markdown`；无结果时放宽到行业/竞品查 1 次，仍无则写「Guidepoint 无覆盖」 |
@@ -31481,27 +31479,26 @@ WebSearch(query='"{COMPANY}" executive departure OR "CFO change" OR "board chang
 
 ```python
 # 美股本土公司
-researchdata.finance(route="sec", operation="list-filings", ticker="{TICKER}", form="10-K", limit=2)
-researchdata.finance(route="sec", operation="list-filings", ticker="{TICKER}", form="10-Q", limit=3)
+dalton_sec.list_filings(ticker="{TICKER}", forms="10-K,10-Q", limit=10)
 
 # 外国私人发行人（BABA, PDD, JD, TCOM, BIDU 等）
-researchdata.finance(route="sec", operation="list-filings", ticker="{TICKER}", form="20-F", limit=2)
-researchdata.finance(route="sec", operation="list-filings", ticker="{TICKER}", form="6-K", limit=3)
+dalton_sec.list_filings(ticker="{TICKER}", forms="20-F,6-K", limit=10)
 
-# 结构化三表与财务比率
-researchdata.finance(route="sec", operation="financials", ticker="{TICKER}", form="10-K", limit=5, params={"statement": "all"})
-researchdata.finance(route="sec", operation="ratios", ticker="{TICKER}")
+# 结构化三表、财务比率与 XBRL 事实
+dalton_sec.get_company_facts(ticker="{TICKER}")
+dalton_sec.get_financials(ticker="{TICKER}", form="10-K", limit=5, statement="all")
+dalton_sec.get_ratios(ticker="{TICKER}")
 
 # 按 Item 读正文（10-K Item 7 MD&A / Item 8 附注；10-Q Part I Item 2）
-researchdata.finance(route="sec", operation="read-item", ticker="{TICKER}", form="10-K", item="7", params={"max_chars": 40000})
-researchdata.finance(route="sec", operation="read-item", ticker="{TICKER}", form="10-Q", item="2", params={"max_chars": 40000})
+dalton_sec.read_filing_item(ticker="{TICKER}", form="10-K", item="7", max_chars=40000)
+dalton_sec.read_filing_item(ticker="{TICKER}", form="10-Q", item="2", max_chars=40000)
 
-# 全文关键词定位（可按需配 params 里的 window 与 max_matches）
-researchdata.finance(route="sec", operation="search-text", ticker="{TICKER}", form="10-K", query="revenue recognition")
-researchdata.finance(route="sec", operation="search-text", ticker="{TICKER}", form="10-K", query="capitalized")
+# 全文关键词定位
+dalton_sec.search_filing_text(ticker="{TICKER}", form="10-K", query="revenue recognition")
+dalton_sec.search_filing_text(ticker="{TICKER}", form="10-K", query="capitalized")
 
 # 自然语言结构化事实补充
-researchdata.finance(route="sec", operation="smart-facts", ticker="{TICKER}", query="contract assets and contract liabilities last 3 years", limit=10)
+dalton_sec.search_smart_facts(ticker="{TICKER}", query="contract assets and contract liabilities last 3 years", limit=10)
 ```
 
 ### 1. 收入确认政策
@@ -31569,11 +31566,11 @@ researchdata.finance(route="sec", operation="smart-facts", ticker="{TICKER}", qu
 **数据源**：最新 `DEF 14A`；外国私人发行人无 `DEF 14A` 时，查最新 `20-F` 的 `Item 6.B`（Compensation）。
 
 ```python
-researchdata.finance(route="sec", operation="list-filings", ticker="{TICKER}", form="DEF 14A", limit=2)
-researchdata.finance(route="sec", operation="search-text", ticker="{TICKER}", form="DEF 14A", query="Summary Compensation Table")
-researchdata.finance(route="sec", operation="search-text", ticker="{TICKER}", form="DEF 14A", query="threshold")
+dalton_sec.list_filings(ticker="{TICKER}", forms="DEF 14A", limit=2)
+dalton_sec.search_filing_text(ticker="{TICKER}", form="DEF 14A", query="Summary Compensation Table")
+dalton_sec.search_filing_text(ticker="{TICKER}", form="DEF 14A", query="threshold")
 # 外国发行人备用（读取完整 Item 6，再在正文内查找 6.B Compensation 小节）
-researchdata.finance(route="sec", operation="read-item", ticker="{TICKER}", form="20-F", item="6", params={"max_chars": 40000})
+dalton_sec.read_filing_item(ticker="{TICKER}", form="20-F", item="6", max_chars=40000)
 ```
 
 ### 必查项目
@@ -31604,8 +31601,8 @@ researchdata.finance(route="sec", operation="read-item", ticker="{TICKER}", form
 **数据源**：最近 2 份 Proxy Statement 董事/高管名单对比 + `8-K`（Item 5.02）+ 两年窗口新闻检索。
 
 ```python
-researchdata.finance(route="sec", operation="eight-k", ticker="{TICKER}", limit=20)
-researchdata.finance(route="sec", operation="list-filings", ticker="{TICKER}", form="8-K", limit=20)
+dalton_sec.list_eight_k_events(ticker="{TICKER}", limit=20)
+dalton_sec.list_filings(ticker="{TICKER}", forms="8-K", limit=20)
 WebSearch(query='"{COMPANY}" ("executive departure" OR "CFO change" OR "board change" OR "resigned")', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```
 
@@ -31623,8 +31620,8 @@ WebSearch(query='"{COMPANY}" ("executive departure" OR "CFO change" OR "board ch
 ### 1. 员工口碑
 ```python
 # 默认只调用免费源
-researchdata.community(route="employee", operation="blind", company="{COMPANY}", pages=2)
-researchdata.community(route="employee", operation="summary", company="{COMPANY}", pages=40)
+dalton_community.employee(operation="blind", company="{COMPANY}", pages=2)
+dalton_community.employee(operation="summary", company="{COMPANY}", pages=40)
 # 仅在用户明确要求开启付费源时，才可加 allow_paid=True 调用 indeed / glassdoor
 # 公开补充：PayScale / Levels.fyi / WARN 裁员记录
 WebSearch(query='"{COMPANY}" (Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs)', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
@@ -31634,9 +31631,9 @@ WebSearch(query='"{COMPANY}" (Glassdoor OR PayScale OR Levels.fyi OR WARN layoff
 
 ### 2. 投资者社区与做空机构报告
 ```python
-researchdata.community(route="x-timeline", operation="search", query='"{COMPANY}" (fraud OR short OR "red flag")', since="<两年前 YYYY-MM-DD>", until="<今天 YYYY-MM-DD>", count=25)
+dalton_community.x_timeline(operation="search", query='"{COMPANY}" (fraud OR short OR "red flag")', since="<两年前 YYYY-MM-DD>", until="<今天 YYYY-MM-DD>", count=25)
 WebSearch(query='"{COMPANY}" (fraud OR short OR "red flag") site:x.com', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
-researchdata.community(route="last30days", operation="search", query="{COMPANY} {TICKER}", days=30, quick=True)
+dalton_community.last30days(operation="search", query="{COMPANY} {TICKER}", days=30, quick=True)
 WebSearch(query='"{COMPANY}" ("short report" OR "short thesis") OR "${TICKER}" "short"', start_date="<两年前 YYYY-MM-DD>", end_date="<今天 YYYY-MM-DD>")
 ```
 - X 平台按原帖 status URL 去重并注明发帖日期。
@@ -31858,10 +31855,10 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
 锁定窗口后，排查一手基本面公告与交易所披露：
 - **美股本土公司**：调用 `dalton_sec.list_filings(ticker=TICKER, forms="8-K,10-Q,10-K,S-3ASR,424B2,424B5,4,SC 13D,SC 13G", limit=10, as_of=SEARCH_END)`（`forms` 为逗号分隔字符串，无 `since`/`until` 参数，用 `as_of` 指定截止日，返回后按 `filing_date` 过滤 `[SEARCH_START, SEARCH_END]` 窗口内的公告）。
 - **在美上市外国私人发行人（ADR）**：`forms` 额外包含 `,6-K,20-F`。
-- 若有新 filing，用 `researchdata.finance(route="sec", ...)`（如 `finance(route="sec", operation="read-item", ticker=TICKER, form="8-K", item="2.02")`、`finance(route="sec", operation="eight-k", ticker=TICKER)`）或 `get_sec_filing` 读取对应 Item / 附件正文（如 8-K EX-99.1），列出 filing 类型、提交日期、Item 号、accession 与链接。
-- **港股与 A 股公司（`route="cn-hk"`）**：
-  1. **法定公告检索（`operation="filings"`）**：在 PTC 中调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=SEARCH_START, end=min(SEARCH_END, TODAY), limit=20)`（`end` 不得晚于当天 `TODAY`，否则整次调用失败；港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`，不带 `.HK`/`.SS`/`.SZ` 后缀），调取巨潮资讯（cninfo）公告标题、日期、类别与 `pdf_link` 原文链接；查不到，或者需要仅英文版的公告时，再用 `WebSearch(query=f"site:hkexnews.hk {TICKER}", start_date=SEARCH_START, end_date=SEARCH_END)`。
-  2. **场内资金流、两融、龙虎榜、回购与 AH 溢价核查（`operation="ask"`）**：每次调用只查**单一意图**（严禁把多个意图拼成一条 query）：资金流类查询必须带上具体异动日/窗口日期（例如 `researchdata.finance(route="cn-hk", operation="ask", query="宁德时代 300750 2026-10-21 主力资金净流入和成交额", limit=20)`）；两融（`query=f"{code_or_name} {event_date} 两融"`）、龙虎榜（`query=f"{code_or_name} {event_date} 龙虎榜"`）、回购（`query=f"{code_or_name} 回购"`）、AH 溢价（`query="AH溢价"`）各自单独调用一条 `ask`。必须检查返回的 `summary` 与实际来源：若东财接口失败回退至同花顺当日即时口径，成稿必须标明口径，拿不到指定历史日数据则如实写明缺口，不得把即时/最新值当作窗口内历史日终数。若涉及财务数字，平台返回表仅作二手初值线索，核心财务数字必须回法定公告原文核实；回报计算须核对复权、分红、拆股与交易/报表币种（完整细则见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12）。
+- 若有新 filing，用 `dalton_sec`（如 `dalton_sec.read_filing_item(ticker=TICKER, form="8-K", item="2.02")`、`dalton_sec.list_eight_k_events(ticker=TICKER)`）或 `get_sec_filing` 读取对应 Item / 附件正文（如 8-K EX-99.1），列出 filing 类型、提交日期、Item 号、accession 与链接。
+- **港股与 A 股公司（`dalton_cnhk`）**：
+  1. **法定公告检索（`dalton_cnhk.filings`）**：在 PTC 中调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=SEARCH_START, end=min(SEARCH_END, TODAY), limit=20)`（`end` 不得晚于当天 `TODAY`，否则整次调用失败；港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`，不带 `.HK`/`.SS`/`.SZ` 后缀），调取巨潮资讯（cninfo）公告标题、日期、类别与 `pdf_link` 原文链接；查不到，或者需要仅英文版的公告时，再用 `WebSearch(query=f"site:hkexnews.hk {TICKER}", start_date=SEARCH_START, end_date=SEARCH_END)`。
+  2. **场内资金流、两融、龙虎榜、回购与 AH 溢价核查（`dalton_cnhk.ask`）**：每次调用只查**单一意图**（严禁把多个意图拼成一条 query）：资金流类查询必须带上具体异动日/窗口日期（例如 `dalton_cnhk.ask(query="宁德时代 300750 2026-10-21 主力资金净流入和成交额", limit=20)`）；两融（`query=f"{code_or_name} {event_date} 两融"`）、龙虎榜（`query=f"{code_or_name} {event_date} 龙虎榜"`）、回购（`query=f"{code_or_name} 回购"`）、AH 溢价（`query="AH溢价"`）各自单独调用一条 `ask`。必须检查返回的 `summary` 与实际来源：若东财接口失败回退至同花顺当日即时口径，成稿必须标明口径，拿不到指定历史日数据则如实写明缺口，不得把即时/最新值当作窗口内历史日终数。若涉及财务数字，平台返回表仅作二手初值线索，核心财务数字必须回法定公告原文核实；回报计算须核对复权、分红、拆股与交易/报表币种（完整细则见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12）。
 - 若窗口内无新公告，明确写“窗口内无新 filing / 公告”。
 
 ### 第 2 步：新闻、同业与卖方研报 / 销售台点评（sales color）
@@ -31881,16 +31878,14 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
    - 每条保留的新闻必须附上标题、来源媒体、发布日期、原始链接，并标明是**一手报道**（公司新闻稿、路透/彭博首发、监管原文）还是**二手转载**。
 
 2. **市场状态与同业联动**：
-   - **读市场状态快照（`market-regime`）**：在沙箱中调用 `macro(route="market-regime", operation="snapshot")` 读取最新市场状态（美股顶部/底部框架 `stage` 与 `summary`、`put_hedge` 提醒、动量 `momentum.reading`、A 股/港股/亚洲读数及 `as_of` 日期），把当前所处的市场阶段与情绪/拥挤度读数写进“大盘/板块 beta”的判断依据；若返回 `stale=true`，必须在归因中显式注明数据滞后及 `as_of` / `warnings` 说明。**历史异动归因只能用事件时点附近的市场状态快照**（当时的读数或报告记录）；拿不到就把“当时市场状态”列为缺口，**当前快照只能另列为“当前背景”，不得用来解释历史异动**。
+   - **读市场状态快照（`dalton_market_regime`）**：在沙箱中调用 `dalton_market_regime.snapshot()` 读取最新市场状态（美股顶部/底部框架 `stage` 与 `summary`、`put_hedge` 提醒、动量 `momentum.reading`、A 股/港股/亚洲读数及 `as_of` 日期），把当前所处的市场阶段与情绪/拥挤度读数写进“大盘/板块 beta”的判断依据；若返回 `stale=true`，必须在归因中显式注明数据滞后及 `as_of` / `warnings` 说明。**历史异动归因只能用事件时点附近的市场状态快照**（当时的读数或报告记录）；拿不到就把“当时市场状态”列为缺口，**当前快照只能另列为“当前背景”，不得用来解释历史异动**。
    - **排查同组同行财报与公告联动**：按上文“盘前 / 盘后 / 盘中异动的取证方法与去 Beta 方法”第 3 点核查同组核心公司前晚至当日的财报/8-K 与股价联动。
 
 3. **卖方观点、专家访谈与内部研究库**（通过 PTC，在沙箱代码中调用对应研究连接器）：
    1. **AlphaEngine 卖方研报、点评与机构会议**：
-      卖方研报/点评/纪要可传 `params={"document_categories": ["sell_side_report", "sell_side_comment", "foreign_report", "meeting_minutes"], "sort": "relevance"}`，本机构录制会议必须拆成独立调用 `params={"meeting_scope": "institution", "sort": "relevance"}`（`institution_meetings` / `personal_meetings` 不能与卖方研报等非会议分类混在同一调用里，否则触发 `E_SCOPE_CONFLICT`）；若需细粒度 `type_ids`，必须显式调 `research(route="alphaengine", operation="list_filters", params={"filter_type": "document_types", "document_code": "summary"})`（无参 `list_filters()` 只返回友好 `categories`，不返回 `type_ids`）：
+      卖方研报/点评/纪要可传 `params={"document_categories": ["sell_side_report", "sell_side_comment", "foreign_report", "meeting_minutes"], "sort": "relevance"}`，本机构录制会议必须拆成独立调用 `params={"meeting_scope": "institution", "sort": "relevance"}`（`institution_meetings` / `personal_meetings` 不能与卖方研报等非会议分类混在同一调用里，否则触发 `E_SCOPE_CONFLICT`）；若需细粒度 `type_ids`，必须显式调 `dalton_alphaengine.list_filters(params={"filter_type": "document_types", "document_code": "summary"})`（无参 `list_filters()` 只返回友好 `categories`，不返回 `type_ids`）：
       ```python
-      research(
-          route="alphaengine",
-          operation="search_library",
+      dalton_alphaengine.search_library(
           query=f"{COMPANY_NAME} {TICKER}",
           start=SEARCH_START,
           end=SEARCH_END,
@@ -31900,9 +31895,7 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
               "sort": "relevance",
           },
       )
-      research(
-          route="alphaengine",
-          operation="search_library",
+      dalton_alphaengine.search_library(
           query=f"{COMPANY_NAME} {TICKER}",
           start=SEARCH_START,
           end=SEARCH_END,
@@ -31913,7 +31906,7 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
           },
       )
       ```
-      对解释本次异动最相关的研报或会议纪要调用 `research(route="alphaengine", operation="get_document", params={"doc_id": DOC_ID, "content_field": "auto", "offset": 0, "max_chars": 30000})` 读取正文（`DOC_ID` 原样保留完整字符串含 `_inst_` 后缀；`content_field` 仅接受 `"auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer"`，若所选字段为空且返回 `available_content_fields`，改读 `original_text`、`digest` 或 `question_answer`，按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空）。
+      对解释本次异动最相关的研报或会议纪要调用 `dalton_alphaengine.get_document(params={"doc_id": DOC_ID, "content_field": "auto", "offset": 0, "max_chars": 30000})` 读取正文（`DOC_ID` 原样保留完整字符串含 `_inst_` 后缀；`content_field` 仅接受 `"auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer"`，若所选字段为空且返回 `available_content_fields`，改读 `original_text`、`digest` 或 `question_answer`，按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空）。
    2. **卖方销售邮件与 TMTB**：
       同一时间窗口检索 `dalton_sales_notes.search(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)` 与 `dalton_tmtb.search(query=f"{COMPANY_NAME} {TICKER}", start=SEARCH_START, end=SEARCH_END, limit=10)`，提取买方持仓、买方预期（whisper）、资金流或大行销售台（desk）点评；**搜索命中后必须用 `dalton_tmtb.read(document=DOC_ID)` 或 `dalton_sales_notes.read(document=DOC_ID)` 完整读取正文，以正文全文为判断依据**。
    3. **Guidepoint 专家访谈与一线反馈**：
@@ -31933,10 +31926,9 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
        handles=HANDLES,
    )
    ```
-   或在 PTC 沙箱中调用 `researchdata.community` 的 `x-timeline` 路由（定义见 `scripts/dalton/researchdata_bridge.py`）：
+   或在 PTC 沙箱中调用 `dalton_community.x_timeline`：
    ```python
-   community(
-       route="x-timeline",
+   dalton_community.x_timeline(
        operation="search",
        query=f"{TICKER} {COMPANY_NAME}",
        since=NEWS_START,
@@ -31946,7 +31938,7 @@ python3 .agents/skills/dalton-stock-move/scripts/move_quant.py analyze \
    ```
    - 只保留有实质内容的帖子（管理层/官方账号表态、具体业务数据拆解、行业上下游交叉验证、知名机构/基本面投资人分析、突发事件一线反应），过滤纯情绪宣泄与 meme。
    - 附上作者 handle、帖子链接（及发帖时间，如有），明确区分**有信息量的专业观点（informed opinion）**与**散户情绪**。
-   - 若目标公司为港股、A 股或中概股，同步调用 `researchdata.community(route="xueqiu", operation="posts", ticker=CODE, pages=2)`（港股传 5 位代码如 `"00700"`、`"06181"`，A 股传 `"SH600519"` / `"SZ300750"`；如需全文或评论可追加 `operation="post"` / `"comments"`）拉取异动日前后的讨论流，区分中文 KOL 深度拆解与散户情绪，且只引用带原帖链接（`url`）和发帖时间（`created_at`）的帖子。
+   - 若目标公司为港股、A 股或中概股，同步调用 `dalton_community.xueqiu(operation="posts", ticker=CODE, pages=2)`（港股传 5 位代码如 `"00700"`、`"06181"`，A 股传 `"SH600519"` / `"SZ300750"`；如需全文或评论可追加 `operation="post"` / `"comments"`）拉取异动日前后的讨论流，区分中文 KOL 深度拆解与散户情绪，且只引用带原帖链接（`url`）和发帖时间（`created_at`）的帖子。
 2. **社媒纪律**：社媒与社区讨论只能作辅助线索，必须在报告中明确标为“市场传闻 / 未经证实”，不得与一手公告、权威新闻、卖方研报等硬证据混为一谈；`x_search` 的综合摘要可能编造事实（例：把未发布的财报说成已发布），只能当线索，结论只引用有链接的具体帖子，并用公告、新闻或研究库核实。
 
 ### 第 4 步：跨资产时间线、去 Beta 持续性检验与历史窗口补检
@@ -34573,7 +34565,7 @@ ASR 转写、飞书文档写入或 `ingest_research` 入库遇到边界问题时
   2. 仅港股/A股上市且有公认英文品牌名的用大写英文品牌名：`MEITUAN`、`POPMART`、`MIXUE`、`HKEX`；
   3. 都没有的用中文公司名：`字节跳动`、`快手`、`菜鸟`；
   4. **禁止用纯数字股票代码建目录**。若 `ingest_research` 返回 `needs_alias`（附 `existing_targets` 候选），改用已有英文目录名或新建英文目录名重新调用，同时把原中文名和股票代码传入 `aliases`（如 `aliases=["002271.SZ", "东方雨虹"]`），写入成功后会自动登记别名。
-- **`content_type` 使用规范类型**：从 `管理层会议纪要`、`专家访谈`、`NDR纪要`、`Fireside Chat`、`买方交流`、`行业趋势`（行业讨论用）、`研究笔记` 中选择，不要自创类型；完整允许值以桥的允许列表 `WIKI_INGEST_ALLOWED_CONTENT_TYPES`（`scripts/dalton/researchdata_bridge.py`）为准，不在列表内的类型会被 400 拒绝；卖方电话会与券商研报走 `speaker="sell_side"`。
+- **`content_type` 使用规范类型**：从 `管理层会议纪要`、`专家访谈`、`NDR纪要`、`Fireside Chat`、`买方交流`、`行业趋势`（行业讨论用）、`研究笔记` 中选择，不要自创类型；完整允许值见 `.agents/skills/dalton-conventions/references/wiki-ingest.md` §2.2；卖方电话会与券商研报走 `speaker="sell_side"`。
 - **自动入库开关（`dalton_auto_ingest`）**：
   - 工作区未开启自动入库（`get_workspace_auto_ingest` 为 `False`，默认）时，必须分两步：先 `confirm=False` 预览并向用户展示目标库与元数据，用户确认后再 `confirm=True` 正式写入。
   - 工作区已开启自动入库（`workspaces.config["dalton_auto_ingest"] = True`）时，分类明确且库内无重复嫌疑会直接写入并返回单行回执（`已入库 <library>；编号 <id>；<title>`）；若命中疑似重复（返回 `duplicate_suspected`）或未传 `speaker`，工具仍会暂停并要求先问用户（用户确认强制写入相似稿件时传 `confirm=True` 与 `allow_similar=True`）。

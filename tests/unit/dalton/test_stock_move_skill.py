@@ -50,7 +50,7 @@ def test_stock_move_skill_quant_freeze_first_filings_before_news_social_last() -
     assert "WebSearch(" in step2
     assert "start_date=NEWS_START" in step2
     assert "end_date=NEWS_END" in step2
-    assert 'route="alphaengine"' in step2
+    assert "dalton_alphaengine.search_library(" in step2
 
     # Step 3: social media last, flagged as unverified.
     step3 = _step_text(md_text, 3)
@@ -69,8 +69,8 @@ def test_stock_move_skill_quant_freeze_first_filings_before_news_social_last() -
     pos_lock = wf_text.index("禁止先搜今天")
     pos_filings = wf_text.index("dalton_sec.list_filings(")
     pos_news = wf_text.index("start_date=NEWS_START")
-    pos_regime = wf_text.index('macro(route="market-regime"')
-    pos_sellside = wf_text.index('route="alphaengine"')
+    pos_regime = wf_text.index("dalton_market_regime.snapshot()")
+    pos_sellside = wf_text.index("dalton_alphaengine.search_library(")
     pos_x = wf_text.index("x_search(")
     pos_xueqiu = wf_text.index("xueqiu")
 

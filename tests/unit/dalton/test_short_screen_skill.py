@@ -72,8 +72,10 @@ def test_skill_tool_calls_and_refs_valid() -> None:
         all_calls.extend(calls)
 
     tool_names = {c["tool_name"] for c in all_calls}
-    assert "researchdata.finance" in tool_names
-    assert "researchdata.community" in tool_names
+    assert "dalton_sec.list_filings" in tool_names
+    assert "dalton_sec.read_filing_item" in tool_names
+    assert "dalton_community.employee" in tool_names
+    assert "dalton_community.x_timeline" in tool_names
     assert "dalton_guidepoint.search_library" in tool_names
     assert "get_company_overview" in tool_names
     assert "WebSearch" in tool_names
