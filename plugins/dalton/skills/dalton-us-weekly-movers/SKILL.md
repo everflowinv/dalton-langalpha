@@ -152,8 +152,6 @@ python3 .agents/skills/dalton-us-weekly-movers/scripts/us_weekly_movers_cli.py \
 
 `themes.json` 形如 `{"themes":[...]}`。每行必有 `week_end`、`side`（`gainers` 或 `losers`）、`label`、`symbols`（至少 3 个）、`catalyst_type`。可有 `median_ret_week` 和 `verdict`。同一 `week_end + side + label` 已在则跳过。
 
-未确认发送时，保留草稿和原卡片，用同一标识和同一份 `cards` 再提交一次。不要把未确认写成已发送，也不要换第二个 `report_run_id`。`content_conflict` 表示这个 `report_run_id` 已经保存了不同正文，不要改卡片。`code` 为 `not_automation_run` 时停止：不归档，不追加主题，最终回复说明本次不是自动化运行，不附周报正文。
-
 确认发送后，最终回复只写 `NO_REPLY`。
 
 ## 6. 失败

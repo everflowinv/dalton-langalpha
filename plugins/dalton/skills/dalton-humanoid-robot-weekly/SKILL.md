@@ -182,7 +182,7 @@ python3 .agents/skills/dalton-humanoid-robot-weekly/scripts/humanoid_robot_weekl
   --validation passed
 ```
 
-未确认时不记状态，不用第二个 `report_run_id`。同一日期已有不同正文哈希时，脚本保留原状态。同一 `report_run_id` 已保存不同正文时，工具返回 `content_conflict`，不要改卡片，也不要换第二个标识。`not_automation_run` 时停止，不归档，最终回复说明本次不是自动化运行。
+同一日期已有不同正文哈希时，脚本保留原状态。
 
 确认发送后，最终回复只写 `NO_REPLY`。
 
