@@ -80,7 +80,7 @@ python3 .agents/skills/dalton-vip-news-alert/scripts/vip_news_alert.py \
 
 按 `wires` 的顺序逐个调用，不要并行。不要传嵌套的 `params`。`tweets` 不要带 `url`、`tweet_id`、`query` 或 `include_replies`。`handle` 不要加 `@`。`*DeItaone` 的字母是 I。
 
-<!-- DALTON_CAP:batch4_connectors -->```python
+```python
 dalton_community.x_timeline(
     operation="tweets",
     handle="DeItaone",
@@ -89,17 +89,7 @@ dalton_community.x_timeline(
     count=50,
 )
 ```
-<!-- DALTON_CAP_ELSE -->```python
-community(
-    route="x-timeline",
-    operation="tweets",
-    handle="DeItaone",
-    since=START_DATE,
-    until=END_DATE,
-    count=50,
-)
-```
-<!-- /DALTON_CAP -->
+
 另外七个账号用各自的 `since`、`until`、`count` 同样调用。`START_DATE` 和 `END_DATE` 用该项的 `since` 和 `until`。接口不支持翻页，不要尝试翻页，也不要编造未返回的帖。把工具返回的 `items`（帖子列表）以及 4 个覆盖度字段原样写入 `raw.json`（直接保留整段返回结构也可以）：`has_more`（是否还有更早的未取回帖子）、`truncated`（是否因达到 `count` 上限被截断）、`oldest_fetched_at`（过滤和截断前抓到的非置顶原始帖最早时间）和 `oldest_returned_at`（过滤和截断后最终返回帖的最早时间）。第 3 步 `filter` 脚本会据此判断：未截断且 `oldest_fetched_at` 早于窗口起点，或已截断且 `oldest_returned_at` 早于窗口起点时视为取全；其余只要 `has_more` 或 `truncated` 为 true，筛选结果的 `notes` 会自动记为「窗口内可能还有未取回的帖子，最早只取到 <时间>（香港时间）」（因为有些情况下无法确认被截掉的帖子是否在窗口内）。时间优先使用 `oldest_returned_at`，缺失时回退到 `oldest_fetched_at`；两者均缺失时，若旧版 `raw.json` 里带有帖子时间会改用帖子里最早的时间，否则省略「，最早只取到……」后半句。转发也保留，脚本按关键词归人。
 
 ### 2b. YouTube 检索
