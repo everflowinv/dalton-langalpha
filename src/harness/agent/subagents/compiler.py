@@ -354,26 +354,12 @@ class SubagentCompiler:
             definition.source == "plugin" and definition.bundled_plugin
         )
         if should_assemble:
-            from src.dalton.capabilities import CapabilityId, has_capability
             from src.dalton.content_assembly import assemble_markdown_text
 
             assembled_desc = assemble_markdown_text(
                 definition.description,
                 path=f"agents/{definition.name}.md",
             )
-            # DALTON-HOOK(standalone-core): keep the research-library wording while any proprietary research connector is on, not only the bridge
-            proprietary_research_caps = (
-                CapabilityId.RESEARCHDATA_BRIDGE,
-                CapabilityId.ALPHAENGINE,
-                CapabilityId.GUIDEPOINT,
-                CapabilityId.SALES_NOTES,
-                CapabilityId.TMTB,
-                CapabilityId.FUNDA_AI,
-            )
-            if not any(has_capability(cap) for cap in proprietary_research_caps) and (
-                "team research library, wiki, " in assembled_desc
-            ):
-                assembled_desc = assembled_desc.replace("team research library, wiki, ", "")
         else:
             assembled_desc = definition.description
         result: dict[str, Any] = {

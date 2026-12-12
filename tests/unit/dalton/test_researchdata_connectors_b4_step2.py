@@ -3275,21 +3275,56 @@ def test_r4_content_assembly_b4_partial_and_zero_commercial_discovery(
         assert "collect.py commit" not in td_zero
         assert "公开新闻与公开披露" in td_zero
 
-        # 2c. `dalton-bullbear-tracker/config/*.json` keeps pre-2a behavior until step 2b:
-        #     under `b4_discord_only` / `b4_forwarding` without `dalton_community`, `sources.x` stays False.
-        bbt_cfg_path = REPO_ROOT / "plugins/dalton/skills/dalton-bullbear-tracker/config/META.json"
-        bbt_cfg_raw = bbt_cfg_path.read_text(encoding="utf-8")
-        bbt_cfg_no_comm = json.loads(
-            ca_mod.assemble_text(
-                bbt_cfg_raw,
-                path=bbt_cfg_path,
-                capabilities=ev_caps,
-                discovered_servers={
-                    "dalton_alphaengine": {"enabled": True, "tools": ["search_library", "get_document"]},
-                },
+        # 2c. `dalton-bullbear-tracker/config/*.json` prunes `alphaengine` and `x` from the
+        #     discovery-filtered capability set (`sec` keeps its config value):
+        #     under `b4_discord_only` / `b4_forwarding`, `sources.x` is False when
+        #     `dalton_community` is not discovered and True when it is discovered.
+        for cfg_name, explicit_x in (("META.json", False), ("ANT.json", True)):
+            bbt_cfg_path = REPO_ROOT / "plugins/dalton/skills/dalton-bullbear-tracker/config" / cfg_name
+            bbt_cfg_raw = bbt_cfg_path.read_text(encoding="utf-8")
+            bbt_cfg_no_comm = json.loads(
+                ca_mod.assemble_text(
+                    bbt_cfg_raw,
+                    path=bbt_cfg_path,
+                    capabilities=ev_caps,
+                    discovered_servers={
+                        "dalton_alphaengine": {"enabled": True, "tools": ["search_library", "get_document"]},
+                        "dalton_sec": {"enabled": True, "tools": ["list_filings"]},
+                    },
+                )
             )
-        )
-        assert bbt_cfg_no_comm["sources"]["x"] is False
+            assert bbt_cfg_no_comm["sources"]["x"] is False
+            assert bbt_cfg_no_comm["sources"].get("alphaengine", True) is True
+            assert "_dalton_cap_alphaengine" not in bbt_cfg_no_comm
+            assert bbt_cfg_no_comm["sources"].get("sec", True) is True
+
+            bbt_cfg_with_comm = json.loads(
+                ca_mod.assemble_text(
+                    bbt_cfg_raw,
+                    path=bbt_cfg_path,
+                    capabilities=ev_caps,
+                    discovered_servers={
+                        "dalton_alphaengine": {"enabled": True, "tools": ["search_library", "get_document"]},
+                        "dalton_community": {"enabled": True, "tools": ["x_timeline"]},
+                        "dalton_sec": {"enabled": True, "tools": ["list_filings"]},
+                    },
+                )
+            )
+            if explicit_x:
+                assert bbt_cfg_with_comm["sources"]["x"] is True
+            else:
+                assert bbt_cfg_with_comm["sources"].get("x", True) is True
+                assert "x" not in bbt_cfg_with_comm["sources"]
+            assert bbt_cfg_with_comm["sources"].get("alphaengine", True) is True
+            assert "_dalton_cap_alphaengine" not in bbt_cfg_with_comm
+            assert bbt_cfg_with_comm["sources"].get("sec", True) is True
+
+            # No dedicated connector discovered: `sec` is off too, so collect does not stop on a missing transport.
+            bbt_cfg_none = json.loads(
+                ca_mod.assemble_text(bbt_cfg_raw, path=bbt_cfg_path, capabilities=ev_caps, discovered_servers={})
+            )
+            assert bbt_cfg_none["sources"]["sec"] is False
+            assert bbt_cfg_none["sources"]["x"] is False
 
     # 3. After retirement the legacy bridge calls never come back, even in b3b_steady
     _set_state_env(monkeypatch, "b3b_steady")
