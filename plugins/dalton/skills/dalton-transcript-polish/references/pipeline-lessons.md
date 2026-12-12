@@ -30,7 +30,7 @@ ASR 转写、飞书文档写入或 `ingest_research` 入库遇到边界问题时
   2. 仅港股/A股上市且有公认英文品牌名的用大写英文品牌名：`MEITUAN`、`POPMART`、`MIXUE`、`HKEX`；
   3. 都没有的用中文公司名：`字节跳动`、`快手`、`菜鸟`；
   4. **禁止用纯数字股票代码建目录**。若 `ingest_research` 返回 `needs_alias`（附 `existing_targets` 候选），改用已有英文目录名或新建英文目录名重新调用，同时把原中文名和股票代码传入 `aliases`（如 `aliases=["002271.SZ", "东方雨虹"]`），写入成功后会自动登记别名。
-- **`content_type` 使用规范类型**：从 `管理层会议纪要`、`专家访谈`、`NDR纪要`、`Fireside Chat`、`买方交流`、`行业趋势`（行业讨论用）、`研究笔记` 中选择，不要自创类型；完整允许值以桥的允许列表 `WIKI_INGEST_ALLOWED_CONTENT_TYPES`（`scripts/dalton/researchdata_bridge.py`）为准，不在列表内的类型会被 400 拒绝；卖方电话会与券商研报走 `speaker="sell_side"`。
+- **`content_type` 使用规范类型**：从 `管理层会议纪要`、`专家访谈`、`NDR纪要`、`Fireside Chat`、`买方交流`、`行业趋势`（行业讨论用）、`研究笔记` 中选择，不要自创类型；完整允许值见 `.agents/skills/dalton-conventions/references/wiki-ingest.md` §2.2；卖方电话会与券商研报走 `speaker="sell_side"`。
 - **自动入库开关（`dalton_auto_ingest`）**：
   - 工作区未开启自动入库（`get_workspace_auto_ingest` 为 `False`，默认）时，必须分两步：先 `confirm=False` 预览并向用户展示目标库与元数据，用户确认后再 `confirm=True` 正式写入。
   - 工作区已开启自动入库（`workspaces.config["dalton_auto_ingest"] = True`）时，分类明确且库内无重复嫌疑会直接写入并返回单行回执（`已入库 <library>；编号 <id>；<title>`）；若命中疑似重复（返回 `duplicate_suspected`）或未传 `speaker`，工具仍会暂停并要求先问用户（用户确认强制写入相似稿件时传 `confirm=True` 与 `allow_similar=True`）。
