@@ -5620,26 +5620,21 @@ def test_ae_single_pending_day_start_and_lookback_crowded_handling(
     assert {"alphaengine:day-2026-11-06", "alphaengine:day-2026-11-07", "alphaengine:day-2026-11-08"} <= set(_ae_mlb["new"])
 
 
-def test_researchdata_bridge_disabled_skips_bridge_sources_and_keeps_market_and_news(
+def test_bullbear_config_pruning_by_connector_capabilities_and_sec_preserved(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """researchdata_bridge 能力关闭时，跳过依赖桥的来源，行情和网页新闻照常进入数据包且不写失败。"""
+    """多空跟踪配置按各自能力裁剪：alphaengine 随 ALPHAENGINE，x 随 COMMUNITY_SOURCES，sec 保持原值且不受旧桥影响。"""
     from src.dalton.capabilities import CapabilityId
     from src.dalton.content_assembly import assemble_json_text
 
-    def _forbid_bridge(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
-        raise AssertionError(f"bridge should not be called when researchdata_bridge is disabled: {arguments}")
-
-    _patch_bridge(monkeypatch, _forbid_bridge)
-    _patch_clock(monkeypatch, {"now": FROZEN})
-    _patch_transport(monkeypatch, {"mode": None, "error": "researchdata_transport_unconfigured"})
-    _patch_consensus(monkeypatch, _consensus_ok)
-
     skill_dir = REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-bullbear-tracker"
     everflow_caps = frozenset(CapabilityId) - {CapabilityId.TRANSCRIPTION}
-    no_bridge_caps = frozenset({CapabilityId.FUND_AUTOMATIONS})
+    no_bridge_only_caps = everflow_caps - {CapabilityId.RESEARCHDATA_BRIDGE}
+    no_ae_caps = everflow_caps - {CapabilityId.ALPHAENGINE}
+    no_comm_caps = everflow_caps - {CapabilityId.COMMUNITY_SOURCES}
+    minimal_caps = frozenset({CapabilityId.FUND_AUTOMATIONS})
 
-    fake_skill = tmp_path / "no-bridge-skill"
+    fake_skill = tmp_path / "minimal-caps-skill"
     (fake_skill / "config").mkdir(parents=True)
     (fake_skill / "references").mkdir(parents=True)
     (fake_skill / "references" / "common-rules.md").write_text("# Common\n", encoding="utf-8")
@@ -5647,39 +5642,91 @@ def test_researchdata_bridge_disabled_skips_bridge_sources_and_keeps_market_and_
     for ticker_name in ("MSFT", "ANT"):
         src_cfg = skill_dir / "config" / f"{ticker_name}.json"
         raw = src_cfg.read_text(encoding="utf-8")
+        raw_doc = json.loads(raw)
+
+        # Everflow 全开与仅关闭旧桥能力均原样返回（不再按旧桥一刀切关停）
         assert assemble_json_text(raw, path=src_cfg, capabilities=everflow_caps) == raw
-        assembled = assemble_json_text(raw, path=src_cfg, capabilities=no_bridge_caps)
+        assert assemble_json_text(raw, path=src_cfg, capabilities=no_bridge_only_caps) == raw
+
+        # 仅关闭 ALPHAENGINE：关闭 alphaengine 与 _dalton_cap_alphaengine，不影响 x 与 sec
+        parsed_no_ae = json.loads(assemble_json_text(raw, path=src_cfg, capabilities=no_ae_caps))
+        assert parsed_no_ae["sources"]["alphaengine"] is False
+        assert parsed_no_ae["_dalton_cap_alphaengine"] is False
+        assert parsed_no_ae["sources"].get("x", True) is True
+        assert parsed_no_ae["sources"].get("sec", True) is True
+
+        # 仅关闭 COMMUNITY_SOURCES：关闭 x，不影响 alphaengine 与 sec
+        parsed_no_comm = json.loads(assemble_json_text(raw, path=src_cfg, capabilities=no_comm_caps))
+        assert parsed_no_comm["sources"]["x"] is False
+        assert parsed_no_comm["sources"].get("alphaengine", True) is True
+        assert "_dalton_cap_alphaengine" not in parsed_no_comm
+        assert parsed_no_comm["sources"].get("sec", True) is True
+
+        # 所有专有能力关闭：alphaengine/x/internal 关闭，sec 严格保持配置原值
+        assembled = assemble_json_text(raw, path=src_cfg, capabilities=minimal_caps)
         parsed = json.loads(assembled)
         assert parsed["_dalton_cap_alphaengine"] is False
         assert parsed["sources"]["internal"] is False
         assert parsed["sources"]["alphaengine"] is False
-        assert parsed["sources"]["sec"] is False
         assert parsed["sources"]["x"] is False
+        if "sec" in raw_doc.get("sources", {}):
+            assert parsed["sources"]["sec"] == raw_doc["sources"]["sec"]
+        else:
+            assert "sec" not in parsed["sources"]
+
+        # 配置显式关闭 sec 时，装配亦保持原值 False
+        cfg_sec_false = json.loads(raw)
+        cfg_sec_false.setdefault("sources", {})["sec"] = False
+        parsed_sec_false = json.loads(
+            assemble_json_text(
+                json.dumps(cfg_sec_false, indent=2, ensure_ascii=False) + "\n",
+                path=src_cfg,
+                capabilities=minimal_caps,
+            )
+        )
+        assert parsed_sec_false["sources"]["sec"] is False
+
         (fake_skill / "config" / f"{ticker_name}.json").write_text(assembled, encoding="utf-8")
         (fake_skill / "references" / f"{ticker_name.lower()}-rules.md").write_text(f"# {ticker_name}\n", encoding="utf-8")
 
+    # 端到端采集：最小能力下仅调用 sec（核心能力保留），不调用 alphaengine/x/internal，行情与网页新闻照常
+    called_routes: list[str] = []
+
+    def _sec_only_connector(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
+        route = str(arguments.get("route") or "")
+        called_routes.append(route)
+        assert route == "sec", f"only sec should be called under minimal caps, got {arguments}"
+        return {"ok": True, "data": {"rows": []}}
+
+    _patch_bridge(monkeypatch, _sec_only_connector)
+    _patch_clock(monkeypatch, {"now": FROZEN})
+    _patch_transport(monkeypatch, {"mode": "bridge"})
+    _patch_consensus(monkeypatch, _consensus_ok)
     monkeypatch.setattr(collect_mod, "SKILL_DIR", fake_skill)
 
     ws_msft = _workspace(tmp_path / "ws-msft", ticker="MSFT")
-    code_m, payload_m = _run(capsys, ["collect", "--workspace-dir", str(ws_msft), "--run-id", "20261110-nobridge"])
+    code_m, payload_m = _run(capsys, ["collect", "--workspace-dir", str(ws_msft), "--run-id", "20261110-mincaps"])
     assert code_m == 0 and payload_m["ok"] is True and payload_m["failed_sources"] == []
-    packet_m = _read_json(ws_msft / "research" / "tracker" / "20261110-nobridge" / "packet.json")
+    packet_m = _read_json(ws_msft / "research" / "tracker" / "20261110-mincaps" / "packet.json")
     assert packet_m["consensus"]["price"]["close"] == 400
     assert packet_m["news"]["status"] == "pending_agent_search"
     assert packet_m["news"]["queries"]
     assert packet_m["internal"]["status"] == {}
     assert packet_m["alphaengine"] == {"status": [], "new": {}}
-    assert packet_m["sec"] == {"status": [], "new": {}}
     assert packet_m["x"]["status"] == []
+    assert packet_m["sec"]["status"]
+    assert set(called_routes) == {"sec"}
 
+    called_routes.clear()
     ws_ant = _workspace(tmp_path / "ws-ant", ticker="ANT")
     _patch_consensus(monkeypatch, lambda ticker, benchmark="QQQ": {**_consensus_ok("MSFT", benchmark), "ticker": ticker})
-    code_a, payload_a = _run(capsys, ["collect", "--workspace-dir", str(ws_ant), "--run-id", "20261110-nobridge-ant"], ticker="ANT")
+    code_a, payload_a = _run(capsys, ["collect", "--workspace-dir", str(ws_ant), "--run-id", "20261110-mincaps-ant"], ticker="ANT")
     assert code_a == 0 and payload_a["ok"] is True and payload_a["failed_sources"] == []
-    packet_a = _read_json(ws_ant / "research" / "tracker" / "20261110-nobridge-ant" / "packet.json")
+    packet_a = _read_json(ws_ant / "research" / "tracker" / "20261110-mincaps-ant" / "packet.json")
     assert packet_a["consensus"]["price"]["close"] == 400
     assert packet_a["news"]["status"] == "pending_agent_search"
     assert packet_a["news"]["queries"]
+    assert set(called_routes) == {"sec"}
 
 
 @pytest.mark.parametrize("disabled_mode", ["alphaengine_off", "bridge_off"])
@@ -5704,7 +5751,12 @@ def test_ae_disabled_commit_preserves_covered_until_and_resumes_when_reenabled(
         if disabled_mode == "alphaengine_off"
         else frozenset({CapabilityId.FUND_AUTOMATIONS})
     )
-    assembled_off = assemble_json_text(raw_cfg, path=src_cfg, capabilities=caps_off)
+    input_cfg_off = raw_cfg
+    if disabled_mode == "bridge_off":
+        cfg_sec_off = json.loads(raw_cfg)
+        cfg_sec_off.setdefault("sources", {})["sec"] = False
+        input_cfg_off = json.dumps(cfg_sec_off, indent=2, ensure_ascii=False) + "\n"
+    assembled_off = assemble_json_text(input_cfg_off, path=src_cfg, capabilities=caps_off)
 
     fake_skill = tmp_path / "skill-toggle"
     (fake_skill / "config").mkdir(parents=True)
@@ -6257,8 +6309,10 @@ def test_bridge_disabled_two_days_preserves_internal_sec_x_and_ae_resume_positio
     parsed_raw = json.loads(raw_cfg)
     first, second = parsed_raw["ae_queries"]
 
+    cfg_sec_off = json.loads(raw_cfg)
+    cfg_sec_off.setdefault("sources", {})["sec"] = False
     assembled_off = assemble_json_text(
-        raw_cfg,
+        json.dumps(cfg_sec_off, indent=2, ensure_ascii=False) + "\n",
         path=src_cfg,
         capabilities=frozenset({CapabilityId.FUND_AUTOMATIONS}),
     )
@@ -6609,8 +6663,10 @@ def test_bridge_reopen_sec_x_timeout_preserves_resume_and_fresh_bridge_off_no_fa
     skill_dir = REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-bullbear-tracker"
     src_cfg = skill_dir / "config" / "MSFT.json"
     raw_cfg = src_cfg.read_text(encoding="utf-8")
+    cfg_sec_off = json.loads(raw_cfg)
+    cfg_sec_off.setdefault("sources", {})["sec"] = False
     assembled_off = assemble_json_text(
-        raw_cfg,
+        json.dumps(cfg_sec_off, indent=2, ensure_ascii=False) + "\n",
         path=src_cfg,
         capabilities=frozenset({CapabilityId.FUND_AUTOMATIONS}),
     )

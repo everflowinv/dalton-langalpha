@@ -286,7 +286,6 @@ def _assemble_stacked(
 
 
 _PROPRIETARY_RESEARCH_CAPS: tuple[CapabilityId, ...] = (
-    CapabilityId.RESEARCHDATA_BRIDGE,
     CapabilityId.ALPHAENGINE,
     CapabilityId.GUIDEPOINT,
     CapabilityId.SALES_NOTES,
@@ -778,29 +777,26 @@ def assemble_json_text(
         "/dalton-bullbear-tracker/config/" in path_str
         or path_str.startswith("dalton-bullbear-tracker/config/")
     ):
-        bridge_on = CapabilityId.RESEARCHDATA_BRIDGE in active_caps and (
-            discovered_servers is None
-            or _discovered_server_usable(discovered_servers, "researchdata")
-        )
         ae_on = CapabilityId.ALPHAENGINE in active_caps
+        community_on = CapabilityId.COMMUNITY_SOURCES in active_caps
         doc = json.loads(text)
         if isinstance(doc, dict):
             sources = doc.get("sources")
             sources_copy = dict(sources) if isinstance(sources, dict) else {}
             changed = False
-            if not bridge_on:
+            if not ae_on:
                 sources_copy["alphaengine"] = False
-                sources_copy["sec"] = False
-                sources_copy["x"] = False
                 doc["_dalton_cap_alphaengine"] = False
                 changed = True
-            elif not ae_on:
-                sources_copy["alphaengine"] = False
-                doc["_dalton_cap_alphaengine"] = False
+            if not community_on:
+                sources_copy["x"] = False
+                changed = True
+            if discovered_servers is not None and not _discovered_server_usable(discovered_servers, "dalton_sec"):
+                sources_copy["sec"] = False
                 changed = True
 
             # Internal library routes (`company-wiki`, `sales-notes`, `tmtb`, `funda-ai`)
-            # run on dedicated split connectors independently of `researchdata_bridge`.
+            # run on dedicated split connectors.
             disabled_internal_routes: list[str] = []
             effective_routes_count: int | None = None
             raw_routes = sources_copy.get("internal_routes")
@@ -1040,10 +1036,7 @@ def assemble_text(
         )
     if suffix == ".json":
         return assemble_json_text(
-            text,
-            path=path,
-            capabilities=effective_caps,
-            discovered_servers=discovered_servers,
+            text, path=path, capabilities=effective_caps, discovered_servers=discovered_servers
         )
     return assemble_markdown_text(
         text,
