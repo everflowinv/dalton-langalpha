@@ -4916,3 +4916,97 @@ exit 99
     assert Path(f"{ctx_c['lock_file']}.rollback-failed").is_file()
     assert "state=rollback_failed" in Path(ctx_c["lock_file"]).read_text(encoding="utf-8")
     assert list((Path(ctx_c["repo"]) / "web/releases/.first-rollout-rollback").glob("attempt-*/resolved-compose.yml"))
+
+
+def test_pending_transition_guard_blocks_initial_and_reexec_resume(tmp_path: Path) -> None:
+    """The same `pending_transition` state file blocks both initial guard check and `DALTON_DEPLOY_REEXECED` resume."""
+    import textwrap
+
+    repo = tmp_path / "repo"
+    cutover_dir = repo / "var" / "dalton" / "cutover-snapshots" / "research-host"
+    cutover_dir.mkdir(parents=True, exist_ok=True)
+    baseline_file = cutover_dir / "baseline-snapshot.json"
+    baseline_file.write_text(
+        json.dumps(
+            {
+                "active_batch": "b3b",
+                "rollback_snapshot_dir": None,
+                "pending_transition": {
+                    "op": "switch",
+                    "from_batch": "b3b",
+                    "to_batch": "b4",
+                    "snapshot_dir": str(cutover_dir / "snap-b4-pre"),
+                    "operation_id": "sw4-lock-hold-test",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    deploy_lock = tmp_path / "deploy.lock"
+    ops_lock = cutover_dir / ".ops.lock"
+    base_env = {
+        **os.environ,
+        "DALTON_REPO_ROOT": str(repo),
+        "DALTON_DEPLOY_LOCK_FILE": str(deploy_lock),
+        "DALTON_OPS_LOCK_FILE": str(ops_lock),
+    }
+
+    r_init_guard = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            f'set -euo pipefail; DALTON_DEPLOY_LIB_ONLY=1 source "{_DEPLOY_SCRIPT}"; _check_connectors_cutover_guard',
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert r_init_guard.returncode != 0
+    assert "pending_transition" in r_init_guard.stderr
+
+    # Simulate DALTON_DEPLOY_REEXECED resume branch hitting _check_connectors_cutover_guard
+    state_f = tmp_path / "reexec.state"
+    state_f.write_text(
+        "DEPLOY_RESUME_PROTOCOL=1\nDEPLOY_FF_DONE=1\nPRE_FF=aaaa\nTARGET=bbbb\n",
+        encoding="utf-8",
+    )
+    reexec_helper = textwrap.dedent(
+        """\
+        import fcntl, os, subprocess, sys
+        d_lock, o_lock, script = sys.argv[1:4]
+        dfd = os.open(d_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(dfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.ftruncate(dfd, 0)
+        os.write(dfd, f"pid={os.getpid()}\\n".encode())
+        os.dup2(dfd, 9)
+        os.set_inheritable(9, True)
+        ofd = os.open(o_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(ofd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.dup2(ofd, 8)
+        os.set_inheritable(8, True)
+        env = dict(os.environ)
+        env["DALTON_DEPLOY_LOCK_HELD_FD"] = "9"
+        env["DALTON_DEPLOY_LOCK_OWNER_PID"] = str(os.getpid())
+        env["DALTON_OPS_LOCK_HELD_FD"] = "8"
+        env["DALTON_OPS_LOCK_OWNER_PID"] = str(os.getpid())
+        r = subprocess.run(["/bin/bash", script], env=env, pass_fds=(8, 9))
+        sys.exit(r.returncode)
+        """
+    )
+    r_reexec = subprocess.run(
+        [sys.executable, "-c", reexec_helper, str(deploy_lock), str(ops_lock), str(_DEPLOY_SCRIPT)],
+        env={
+            **base_env,
+            "DALTON_DEPLOY_REEXECED": "bbbb",
+            "DALTON_DEPLOY_STATE_FILE": str(state_f),
+        },
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert r_reexec.returncode != 0
+    assert "pending_transition" in r_reexec.stderr

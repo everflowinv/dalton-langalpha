@@ -12,7 +12,7 @@ Covers:
   post-cutover single-authority cutoff on legacy `researchdata_bridge`
 - Dual-profile capability gating (Core vs Everflow), `DALTON_EXTRA_PLUGINS_DIR`, `docker-compose.core.yml`,
   `package_release.sh` allowlist/denylist, `connector_transport.py`, `workflow.js`, host Guidepoint scripts,
-  `bridge_subprocess_env.py` profile resolution, and `switch_research_host.sh`
+  and `bridge_subprocess_env.py` profile resolution
 """
 
 from __future__ import annotations
@@ -5443,3 +5443,87 @@ async def test_r5_as_of_inherited_when_status_json_missing_but_rejected_on_misma
         }
     )
     assert await cdt._run_args_as_of(backend, "topic-research", "wf-r5", thread_id) is None
+
+
+def test_wiki_and_sales_notes_dry_run_preview_zero_server_side_writes(tmp_path: Path) -> None:
+    """`OpenWikiStore._ingest_sync(dry_run=True)` and `MarketDigestPartitionStore._ingest_sales_note_sync(dry_run=True)`
+    create zero SQLite files/directories when absent, and leave existing DB files byte-for-byte
+    and mtime-untouched when present."""
+    runtime_dir = REPO_ROOT / "scripts" / "dalton" / "research_runtime"
+    if str(runtime_dir) not in sys.path:
+        sys.path.insert(0, str(runtime_dir))
+    from host_connectors.library_connectors import MarketDigestPartitionStore
+
+    # OpenWikiStore dry_run=True creates ZERO files when empty AND touches ZERO bytes when DB exists
+    empty_wiki_root = tmp_path / "empty_wiki_root"
+    wiki_store_empty = OpenWikiStore(data_root=empty_wiki_root)
+    w_code, w_body = wiki_store_empty._ingest_sync(
+        {
+            "target_type": "company",
+            "target": "NVDA",
+            "content_type": "note",
+            "content": "Controlled batch4 probe dry run text.",
+            "date": "2026-11-30",
+            "dry_run": True,
+        }
+    )
+    assert w_code == 200 and w_body["status"] == "preview" and w_body["dry_run"] is True
+    assert not empty_wiki_root.exists(), "wiki dry_run must not create data_root or wiki.db"
+
+    existing_wiki_root = tmp_path / "existing_wiki_root"
+    wiki_store_existing = OpenWikiStore(data_root=existing_wiki_root)
+    wiki_store_existing.ensure_schema()
+    wiki_db_before_bytes = wiki_store_existing.wiki_db.read_bytes()
+    wiki_db_before_mtime = wiki_store_existing.wiki_db.stat().st_mtime_ns
+    wiki_files_before = sorted(p.relative_to(existing_wiki_root).as_posix() for p in existing_wiki_root.rglob("*"))
+
+    w_code2, w_body2 = wiki_store_existing._ingest_sync(
+        {
+            "target_type": "company",
+            "target": "NVDA",
+            "content_type": "note",
+            "content": "Controlled batch4 probe dry run text 2.",
+            "date": "2026-11-30",
+            "dry_run": True,
+        }
+    )
+    assert w_code2 == 200 and w_body2["status"] == "preview"
+    assert wiki_store_existing.wiki_db.read_bytes() == wiki_db_before_bytes
+    assert wiki_store_existing.wiki_db.stat().st_mtime_ns == wiki_db_before_mtime
+    assert sorted(p.relative_to(existing_wiki_root).as_posix() for p in existing_wiki_root.rglob("*")) == wiki_files_before
+
+    # MarketDigestPartitionStore dry_run=True creates ZERO files when empty AND touches ZERO bytes when DB exists
+    empty_md_root = tmp_path / "empty_md_root"
+    md_store_empty = MarketDigestPartitionStore(data_root=empty_md_root, code_root=runtime_dir)
+    s_code, s_body = md_store_empty._ingest_sales_note_sync(
+        {
+            "institution": "ProbeBroker",
+            "title": "Batch4 dry-run probe",
+            "content": "Controlled batch4 sales-notes dry-run probe content.",
+            "date": "2026-11-30",
+            "dry_run": True,
+        }
+    )
+    assert s_code == 200 and s_body["status"] == "preview" and s_body["dry_run"] is True
+    assert not empty_md_root.exists(), "sales-notes dry_run must not create data_root or mail.db"
+
+    existing_md_root = tmp_path / "existing_md_root"
+    md_store_existing = MarketDigestPartitionStore(data_root=existing_md_root, code_root=runtime_dir)
+    md_store_existing.ensure_schema()
+    mail_db_before_bytes = md_store_existing.mail_db.read_bytes()
+    mail_db_before_mtime = md_store_existing.mail_db.stat().st_mtime_ns
+    md_files_before = sorted(p.relative_to(existing_md_root).as_posix() for p in existing_md_root.rglob("*"))
+
+    s_code2, s_body2 = md_store_existing._ingest_sales_note_sync(
+        {
+            "institution": "ProbeBroker",
+            "title": "Batch4 dry-run probe 2",
+            "content": "Controlled batch4 sales-notes dry-run probe content 2.",
+            "date": "2026-11-30",
+            "dry_run": True,
+        }
+    )
+    assert s_code2 == 200 and s_body2["status"] == "preview"
+    assert md_store_existing.mail_db.read_bytes() == mail_db_before_bytes
+    assert md_store_existing.mail_db.stat().st_mtime_ns == mail_db_before_mtime
+    assert sorted(p.relative_to(existing_md_root).as_posix() for p in existing_md_root.rglob("*")) == md_files_before

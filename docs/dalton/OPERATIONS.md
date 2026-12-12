@@ -235,7 +235,7 @@ docker compose -f docker-compose.yml -f docker-compose.dalton.yml exec -T \
 |---|---|---|---|
 | `com.dalton.research-host` | `scripts/dalton/launchd/com.dalton.research-host.plist.template` | `launchctl kickstart -k gui/$(id -u)/com.dalton.research-host` | `127.0.0.1:8951`，`~/.config/dalton/research-host.env` 与研究宿主日志 |
 | `com.dalton.researchdata-bridge` | `bash scripts/dalton/install_bridge.sh` | `launchctl kickstart -k gui/$(id -u)/com.dalton.researchdata-bridge` | 模板内指定宿主机 Logs（见 `install_bridge.sh`） |
-| `com.dalton.transcription` | `scripts/dalton/launchd/com.dalton.transcription.plist.template` | `launchctl kickstart -k gui/$(id -u)/com.dalton.transcription` | `127.0.0.1:8965`，独立转写服务日志与 `.owner.lock`（见 `TRANSCRIPTION_SWITCH_RUNBOOK.md`） |
+| `com.dalton.transcription` | `scripts/dalton/launchd/com.dalton.transcription.plist.template` | `launchctl kickstart -k gui/$(id -u)/com.dalton.transcription` | `127.0.0.1:8965`，独立转写服务日志与 `.owner.lock` |
 | `com.dalton.channel-gateway` | `scripts/dalton/launchd/com.dalton.channel-gateway.plist.template` | `launchctl kickstart -k gui/$(id -u)/com.dalton.channel-gateway` | `~/.config/dalton/channel-gateway.env` (`0600`) 与 gateway 日志 |
 | `com.dalton.monitor-feeds` | `scripts/dalton/monitor_feeds/com.dalton.monitor-feeds.plist` | `launchctl kickstart -k gui/$(id -u)/com.dalton.monitor-feeds` | `var/dalton/monitor-feeds/` 状态文件与标准日志 |
 | `com.dalton.ops-status-exporter` | `scripts/dalton/launchd/com.dalton.ops-status-exporter.plist.template` | `launchctl kickstart -k gui/$(id -u)/com.dalton.ops-status-exporter` | 定时导出运维任务状态 JSON 文件供后端读取 |
@@ -271,7 +271,7 @@ launchctl print gui/$(id -u)/com.dalton.researchdata-bridge | head -n 40
 
 ### 3.2 研究数据常驻服务
 
-独立研究宿主接管宿主机研究连接器后，`com.dalton.research-host`（`127.0.0.1:8951`，通过 `~/.config/dalton/research-host.env` 与 `DALTON_EXTRA_PLUGINS_DIR` 托管全部宿主机连接器及扩展插件如 `dalton-wechat-mp`）持有 Guidepoint 与 AlphaEngine 排他锁；原 `com.dalton.researchdata-bridge`（`127.0.0.1:8960`）保留 `discord-history`、通知/飞书代理、市场摘要/AI Finance 与宿主数据任务入口（切换与回滚操作详见 `scripts/dalton/ops/prod/BATCH4_CONNECTORS_SWITCH_RUNBOOK.md`、`scripts/dalton/ops/prod/RESEARCH_HOST_SWITCH_RUNBOOK.md` 及独立转写服务手册 `scripts/dalton/ops/prod/TRANSCRIPTION_SWITCH_RUNBOOK.md`）。宿主机底层数据代理服务继续保持本机回环地址：
+独立研究宿主接管宿主机研究连接器后，`com.dalton.research-host`（`127.0.0.1:8951`，通过 `~/.config/dalton/research-host.env` 与 `DALTON_EXTRA_PLUGINS_DIR` 托管全部宿主机连接器及扩展插件如 `dalton-wechat-mp`）持有 Guidepoint 与 AlphaEngine 排他锁；语音转写由独立服务 `com.dalton.transcription`（`127.0.0.1:8965`）承接；原 `com.dalton.researchdata-bridge`（`127.0.0.1:8960`）保留 `discord-history`、通知/飞书代理、市场摘要/AI Finance 与宿主数据任务入口。宿主机底层数据代理服务继续保持本机回环地址：
 
 | 服务与作用 | launchd 标签 | 端口 / 周期 | 日志与状态位置 |
 |---|---|---|---|

@@ -40,7 +40,6 @@ def _load_collect_module():
 COVERED_BRIDGE_CALLER_FILES: set[str] = {
     "src/dalton/autonomy/probes/cnhk.py",
     "src/dalton/data_map/health.py",
-    "scripts/dalton/ops/prod/preflight.py",
     "src/dalton/tools/model_audit_tools.py",
 }
 
@@ -69,11 +68,6 @@ DOCUMENTED_TOOLS_CALL_EXCEPTIONS: dict[str, str] = {
     ),
     "scripts/dalton/realrun/g4_autonomy.py": (
         "Historical G4 real-run evidence script (_check_live_internal_literature_today), not production runtime."
-    ),
-    "scripts/dalton/ops/prod/migrate_automation_instructions_b4.py": (
-        "Batch 4 offline automation instruction migration tool; references 'tools/call' only inside "
-        "read-only regex/AST detectors for legacy JSON-RPC envelopes in stored instructions and never "
-        "issues live bridge HTTP requests."
     ),
     "scripts/dalton/research_runtime/scripts/data_gateway.py": (
         "Migrated OpenClaw downstream MCP gateway inside research_runtime: invokes upstream MCP servers "
@@ -693,23 +687,6 @@ def test_connector_transport_rejects_missing_dedicated_connector_without_legacy_
         assert expected_server in res["error"]
 
     mock_mcp_call.assert_not_called()
-
-
-def test_preflight_probe_services_legacy_requests_match_bridge_route_contract() -> None:
-    import sys
-
-    preflight_path = REPO_ROOT / "scripts" / "dalton" / "ops" / "prod" / "preflight.py"
-    spec = importlib.util.spec_from_file_location("dalton_preflight_contract_check", preflight_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-
-    for route, op in (("company-wiki", "search"), ("guidepoint", "search_library")):
-        rpc = mod.build_legacy_bridge_probe_rpc(route, op, "cloud", req_id=1, limit=1)
-        assert rpc["method"] == "tools/call"
-        params = rpc["params"]
-        assert_valid_bridge_call(params["name"], params["arguments"])
 
 
 @pytest.mark.asyncio
