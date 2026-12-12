@@ -487,7 +487,7 @@ def test_wiki_tmeet_gcal_and_cnhk_skill_scripts_use_dedicated_connectors(
 def test_content_assembly_three_states_and_rollback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`content_assembly.py` emits Batch 4 calls in B4, rewrites to legacy in `b3b_steady`/rollback, prunes in Core."""
+    """`content_assembly.py` never emits retired legacy bridge calls in any state; capabilities select dedicated connectors vs Core public fallback."""
     stock_move_path = REPO_ROOT / "plugins/dalton/skills/dalton-stock-move/SKILL.md"
     stock_move_raw = stock_move_path.read_text(encoding="utf-8")
     modeling_path = REPO_ROOT / "workflows/_shared/modeling_stages.js"
@@ -495,44 +495,45 @@ def test_content_assembly_three_states_and_rollback(
     evidence_path = REPO_ROOT / "plugins/dalton/agents/dalton-evidence.md"
     evidence_raw = evidence_path.read_text(encoding="utf-8")
 
-    # b4_forwarding & b4_discord_only -> clean Batch 4 connector calls
-    for b4_state in ("b4_forwarding", "b4_discord_only"):
-        _set_state_env(monkeypatch, b4_state)
+    # Everflow states (`b4_forwarding`, `b4_discord_only`, retired `b3b_steady` / `rollback_to_b3b`) ->
+    # dedicated connector calls by capability, never legacy bridge syntax.
+    for ef_state in ("b4_forwarding", "b4_discord_only", "b3b_steady", "rollback_to_b3b"):
+        _set_state_env(monkeypatch, ef_state)
         caps = effective_capabilities()
         asm_sm = ca_mod.assemble_text(stock_move_raw, path=stock_move_path, capabilities=caps)
         assert "dalton_market_regime.snapshot()" in asm_sm
         assert "dalton_alphaengine.search_library(" in asm_sm
         assert "dalton_cnhk.filings(" in asm_sm
         assert "dalton_community.x_timeline(" in asm_sm
-        assert "researchdata.macro(" not in asm_sm
+        for legacy in ("researchdata.", "route=", "macro(route="):
+            assert legacy not in asm_sm
 
         asm_ms = ca_mod.assemble_text(modeling_raw, path=modeling_path, capabilities=caps)
         assert "dalton_estimates.consensus(" in asm_ms
-        assert "researchdata.finance(" not in asm_ms
+        for legacy in ("researchdata.", "route=", "macro(route="):
+            assert legacy not in asm_ms
 
         asm_ev = ca_mod.assemble_text(evidence_raw, path=evidence_path, capabilities=caps)
         assert "dalton_cnhk" in asm_ev and "dalton_estimates" in asm_ev
+        for legacy in ("researchdata.", "route=", "macro(route="):
+            assert legacy not in asm_ev
 
-    # b3b_steady & rollback_to_b3b -> verbatim main-branch blocks
-    for rb_state in ("b3b_steady", "rollback_to_b3b"):
-        _set_state_env(monkeypatch, rb_state)
-        caps = effective_capabilities()
-        asm_sm = ca_mod.assemble_text(stock_move_raw, path=stock_move_path, capabilities=caps)
-        assert 'macro(route="market-regime", operation="snapshot")' in asm_sm
-        assert 'route="alphaengine"' in asm_sm and 'operation="search_library"' in asm_sm
-        assert 'researchdata.finance(route="cn-hk", operation="filings"' in asm_sm
-        assert "dalton_market_regime" not in asm_sm
-
-        asm_ms = ca_mod.assemble_text(modeling_raw, path=modeling_path, capabilities=caps)
-        assert "dalton_estimates.consensus(" in asm_ms
-        assert "researchdata.finance(" not in asm_ms
-
-    # core_split_public -> zero proprietary connectors or researchdata
+    # core_split_public -> zero proprietary connectors or legacy bridge calls, emits public fallbacks
     _set_state_env(monkeypatch, "core_split_public")
     core_caps = effective_capabilities()
     asm_sm_core = ca_mod.assemble_text(stock_move_raw, path=stock_move_path, capabilities=core_caps)
-    for forbidden in ("dalton_alphaengine", "dalton_market_regime", "dalton_cnhk", "dalton_community", "researchdata"):
+    for forbidden in (
+        "dalton_alphaengine",
+        "dalton_market_regime",
+        "dalton_cnhk",
+        "dalton_community",
+        "researchdata",
+        "route=",
+        "macro(route=",
+    ):
         assert forbidden not in asm_sm_core
+    assert "公开卖方观点与机构点评" in asm_sm_core
+    assert "hkexnews.hk" in asm_sm_core
 
 
 def test_old_sandbox_reconnect_and_server_gating_three_states(
@@ -2341,12 +2342,21 @@ def test_r3_core_profile_discord_history_does_not_enable_b4_and_package_export_s
         f"{ev_core_defn.preferred_connectors}"
     )
 
+    everflow_export_tokens = everflow_b4_tokens + (
+        "dalton_sales_notes",
+        "dalton_tmtb",
+        "dalton_funda_ai",
+    )
     for rel in (
-        "plugins/dalton/skills/dalton-tob-industry-weekly/SKILL.md",
+        "plugins/dalton/skills/dalton-bullbear-tracker/SKILL.md",
+        "plugins/dalton/skills/dalton-bullbear-tracker/references/common-rules.md",
         "plugins/dalton/skills/dalton-daily-filing-alert/SKILL.md",
-        "plugins/dalton/skills/dalton-humanoid-robot-weekly/SKILL.md",
-        "plugins/dalton/skills/dalton-global-consumer-weekly/SKILL.md",
-        "plugins/dalton/skills/dalton-china-consumer-weekly/SKILL.md",
+        "plugins/dalton/skills/dalton-ct-semi-sentiment/SKILL.md",
+        "plugins/dalton/skills/dalton-vip-news-alert/SKILL.md",
+        "plugins/dalton/skills/dalton-x-accounts-daily/SKILL.md",
+        "plugins/dalton/skills/dalton-stock-move/SKILL.md",
+        "plugins/dalton/skills/dalton-short-screen/references/four-dimensions.md",
+        "plugins/dalton/skills/dalton-weekly-review/SKILL.md",
     ):
         p = REPO_ROOT / rel
         rendered = ca_mod.assemble_text(
@@ -2355,8 +2365,10 @@ def test_r3_core_profile_discord_history_does_not_enable_b4_and_package_export_s
             capabilities=core_caps,
             discovered_servers=disc_only,
         )
-        leaked = [tok for tok in everflow_b4_tokens if tok in rendered]
+        leaked = [tok for tok in everflow_export_tokens if tok in rendered]
         assert not leaked, f"Core + discord_history leaked Everflow connector(s) in {rel}: {leaked}"
+        if rel == "plugins/dalton/skills/dalton-x-accounts-daily/SKILL.md":
+            assert "`x-timeline`" not in rendered
 
     # 2. Everflow B4 partial discovery (alphaengine mounted, cnhk NOT mounted) -> trims `cn_hk` per connector
     _set_state_env(monkeypatch, "b4_forwarding")
@@ -2371,17 +2383,23 @@ def test_r3_core_profile_discord_history_does_not_enable_b4_and_package_export_s
     assert "dalton_cnhk" not in dfa_partial
     assert "cninfo.com.cn" in dfa_partial
 
-    # 3. package_release.sh embedded stripper removes `batch4_connectors` across plugins & workflows
+    # 3. package_release.sh embedded stripper removes Everflow-only capability blocks across Core-shipped plugins & workflows
     pkg_sh = (REPO_ROOT / "scripts/standalone/package_release.sh").read_text(encoding="utf-8")
     m = re.search(r'python3 - "\$\{EXPORT_ROOT\}/plugins" <<\'PY\'\n(.*?)\nPY', pkg_sh, re.DOTALL)
     assert m is not None
     stage = tmp_path / "export_stage"
-    for rel in (
-        "plugins/dalton/skills/dalton-tob-industry-weekly/SKILL.md",
-        "plugins/dalton/skills/dalton-tob-industry-weekly/references/source-universe.yaml",
+    core_export_rels = (
+        "plugins/dalton/skills/dalton-bullbear-tracker/SKILL.md",
+        "plugins/dalton/skills/dalton-bullbear-tracker/references/common-rules.md",
         "plugins/dalton/skills/dalton-daily-filing-alert/SKILL.md",
+        "plugins/dalton/skills/dalton-ct-semi-sentiment/SKILL.md",
+        "plugins/dalton/skills/dalton-vip-news-alert/SKILL.md",
+        "plugins/dalton/skills/dalton-x-accounts-daily/SKILL.md",
+        "plugins/dalton/skills/dalton-stock-move/SKILL.md",
+        "plugins/dalton/skills/dalton-short-screen/references/four-dimensions.md",
         "workflows/topic-research/workflow.js",
-    ):
+    )
+    for rel in core_export_rels:
         dst = stage / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text((REPO_ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8")
@@ -2392,16 +2410,13 @@ def test_r3_core_profile_discord_history_does_not_enable_b4_and_package_export_s
         capture_output=True,
         text=True,
     )
-    for rel in (
-        "plugins/dalton/skills/dalton-tob-industry-weekly/SKILL.md",
-        "plugins/dalton/skills/dalton-tob-industry-weekly/references/source-universe.yaml",
-        "plugins/dalton/skills/dalton-daily-filing-alert/SKILL.md",
-        "workflows/topic-research/workflow.js",
-    ):
+    for rel in core_export_rels:
         txt = (stage / rel).read_text(encoding="utf-8")
         assert "DALTON_CAP:batch4_connectors" not in txt, f"{rel} still has batch4_connectors marker"
-        for tok in everflow_b4_tokens:
+        for tok in everflow_export_tokens:
             assert tok not in txt, f"Core export {rel} still mentions {tok}"
+        if rel == "plugins/dalton/skills/dalton-x-accounts-daily/SKILL.md":
+            assert "`x-timeline`" not in txt
 
 
 def test_r3_weekly_plan_cutover_config_precedence_sec_independent_and_both_unavailable(
@@ -3181,25 +3196,21 @@ def test_r4_content_assembly_b4_partial_and_zero_commercial_discovery(
 def test_r5_short_screen_four_dimensions_b3b_steady_public_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Codex R4 Medium:
-    In `b3b_steady`, `dalton-short-screen/references/four-dimensions.md` must match `main` when
-    workspace MCP discovery omits `researchdata` (even though `community_sources` defaults on
-    in Everflow): it must emit `web_search` / `x_search` public fallbacks and NEVER instruct the
-    agent to call `researchdata.community(...)`.
-    In Batch 4 states (`b4_forwarding` / `b4_discord_only`), `community_sources` gates dedicated
-    `dalton_community.*` calls vs public fallbacks.
+    """Codex R4 Medium (post-retirement):
+    `dalton-short-screen/references/four-dimensions.md` never emits retired legacy bridge syntax
+    (`researchdata.`, `route=`, `macro(route=`) in any state; `community_sources` capability
+    selects dedicated `dalton_community.*` calls vs public `WebSearch` / `x_search` fallbacks.
     """
     from src.dalton.profile import DeploymentProfile
 
     fd_path = REPO_ROOT / "plugins/dalton/skills/dalton-short-screen/references/four-dimensions.md"
     fd_raw = fd_path.read_text(encoding="utf-8")
 
-    # 1. b3b_steady WITHOUT `researchdata` in discovered_servers (Everflow default keeps community_sources on)
+    # 1. Retired `b3b_steady`: never emits legacy bridge syntax; capability gates `dalton_community.*` vs public fallback
     _set_state_env(monkeypatch, "b3b_steady")
     ev_caps_steady = effective_capabilities(profile=DeploymentProfile.EVERFLOW)
-    assert CapabilityId.RESEARCHDATA_BRIDGE in ev_caps_steady
     assert CapabilityId.COMMUNITY_SOURCES in ev_caps_steady
-    steady_no_rd = ca_mod.assemble_text(
+    steady_with_comm = ca_mod.assemble_text(
         fd_raw,
         path=fd_path,
         capabilities=ev_caps_steady,
@@ -3207,12 +3218,26 @@ def test_r5_short_screen_four_dimensions_b3b_steady_public_fallback(
             "dalton_sec": {"enabled": True, "tools": ["list_filings", "get_company_facts"]},
         },
     )
-    assert "researchdata.community" not in steady_no_rd
-    assert "dalton_community." not in steady_no_rd
-    assert "Blind OR Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs" in steady_no_rd
-    assert 'x_search(query=\'"{COMPANY}" (fraud OR short OR "red flag")\'' in steady_no_rd
+    for legacy in ("researchdata.", "route=", "macro(route="):
+        assert legacy not in steady_with_comm
+    assert 'dalton_community.employee(operation="blind"' in steady_with_comm
+    assert 'dalton_community.x_timeline(operation="search"' in steady_with_comm
+    assert 'dalton_community.last30days(operation="search"' in steady_with_comm
 
-    # 2. b3b_steady WITH `researchdata` in discovered_servers -> legacy `researchdata.community`
+    steady_without_comm = ca_mod.assemble_text(
+        fd_raw,
+        path=fd_path,
+        capabilities=ev_caps_steady - {CapabilityId.COMMUNITY_SOURCES},
+        discovered_servers={
+            "dalton_sec": {"enabled": True, "tools": ["list_filings", "get_company_facts"]},
+        },
+    )
+    for legacy in ("researchdata.", "route=", "macro(route=", "dalton_community."):
+        assert legacy not in steady_without_comm
+    assert "Blind OR Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs" in steady_without_comm
+    assert 'x_search(query=\'"{COMPANY}" (fraud OR short OR "red flag")\'' in steady_without_comm
+
+    # 2. Retired `b3b_steady` WITH `researchdata` in discovered_servers -> still dedicated `dalton_community.*`, never legacy bridge
     steady_with_rd = ca_mod.assemble_text(
         fd_raw,
         path=fd_path,
@@ -3221,10 +3246,11 @@ def test_r5_short_screen_four_dimensions_b3b_steady_public_fallback(
             "researchdata": {"enabled": True, "tools": ["research", "finance", "community"]},
         },
     )
-    assert 'researchdata.community(route="employee", operation="blind"' in steady_with_rd
-    assert 'researchdata.community(route="x-timeline", operation="search"' in steady_with_rd
-    assert 'researchdata.community(route="last30days", operation="search"' in steady_with_rd
-    assert "dalton_community." not in steady_with_rd
+    for legacy in ("researchdata.", "route=", "macro(route="):
+        assert legacy not in steady_with_rd
+    assert 'dalton_community.employee(operation="blind"' in steady_with_rd
+    assert 'dalton_community.x_timeline(operation="search"' in steady_with_rd
+    assert 'dalton_community.last30days(operation="search"' in steady_with_rd
 
     # 3. Batch 4 cutover states: `community_sources` gates `dalton_community` vs public fallback
     for state_name in ("b4_forwarding", "b4_discord_only"):
@@ -3242,7 +3268,8 @@ def test_r5_short_screen_four_dimensions_b3b_steady_public_fallback(
         assert 'dalton_community.employee(operation="blind"' in b4_with_comm
         assert 'dalton_community.x_timeline(operation="search"' in b4_with_comm
         assert 'dalton_community.last30days(operation="search"' in b4_with_comm
-        assert "researchdata.community" not in b4_with_comm
+        for legacy in ("researchdata.", "route=", "macro(route="):
+            assert legacy not in b4_with_comm
 
         b4_no_comm = ca_mod.assemble_text(
             fd_raw,
@@ -3252,10 +3279,19 @@ def test_r5_short_screen_four_dimensions_b3b_steady_public_fallback(
                 "dalton_sec": {"enabled": True, "tools": ["list_filings"]},
             },
         )
-        assert "dalton_community." not in b4_no_comm
-        assert "researchdata.community" not in b4_no_comm
+        for legacy in ("dalton_community.", "researchdata.", "route=", "macro(route="):
+            assert legacy not in b4_no_comm
         assert "Blind OR Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs" in b4_no_comm
         assert 'x_search(query=\'"{COMPANY}" (fraud OR short OR "red flag")\'' in b4_no_comm
+
+    # 4. Core profile -> public fallback, zero proprietary connectors or legacy bridge syntax
+    _set_state_env(monkeypatch, "core_split_public")
+    core_caps = effective_capabilities(profile=DeploymentProfile.CORE)
+    core_rendered = ca_mod.assemble_text(fd_raw, path=fd_path, capabilities=core_caps)
+    for legacy in ("dalton_community.", "researchdata.", "route=", "macro(route="):
+        assert legacy not in core_rendered
+    assert "Blind OR Glassdoor OR PayScale OR Levels.fyi OR WARN layoffs" in core_rendered
+    assert 'x_search(query=\'"{COMPANY}" (fraud OR short OR "red flag")\'' in core_rendered
 
 
 @pytest.mark.asyncio
@@ -3392,4 +3428,3 @@ def test_package_release_strips_everflow_capability_expressions(tmp_path: Path) 
         "dalton_community",
     ):
         assert leaked not in ev_text
-

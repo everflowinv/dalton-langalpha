@@ -6,6 +6,7 @@ report_profile_labels: {humanoid-robot-weekly: {zh-CN: "人形机器人周报", 
 report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # 人形机器人行业周报

@@ -6,6 +6,7 @@ report_profile_labels: {china-consumer-weekly: {zh-CN: "中国消费周报", en-
 report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # 中国消费周报

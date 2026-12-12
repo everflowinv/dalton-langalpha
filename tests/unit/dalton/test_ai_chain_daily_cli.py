@@ -598,7 +598,7 @@ def test_skill_files_universe_cron_spec_and_no_recipients() -> None:
     assert "X 时间线检索可能未取全" in skill_text
     assert "summary_excerpt" in skill_text and "唯一来源" in skill_text
     assert "DALTON_CAP:community_sources" in skill_text
-    assert "DALTON_CAP:batch4_connectors" in skill_text
+    assert "DALTON_CAP:batch4_connectors" not in skill_text
 
     for path in SKILL_ROOT.rglob("*"):
         if path.is_file() and path.suffix in {".md", ".yaml", ".yml", ".json"}:

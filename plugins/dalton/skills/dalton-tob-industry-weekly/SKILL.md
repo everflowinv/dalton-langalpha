@@ -6,6 +6,7 @@ report_profile_labels: {tob-industry-weekly: {zh-CN: "ToB 行业周报", en-US: 
 report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # China & Global ToB Tracker
