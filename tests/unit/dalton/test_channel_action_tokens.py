@@ -63,13 +63,6 @@ class _InMemoryBatch3DB:
 
     def __init__(self) -> None:
         self.now = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
-        # Interrupt runtime switches (deployment environment variables in production;
-        # ``_install_db`` routes the settings readers to this dict).
-        self.runtime_config: dict[str, Any] = {
-            "interactive_actions_enabled": True,
-            "interrupt_ledger_enabled": True,
-            "bt2_link_recovery_enabled": True,
-        }
         self.tokens: dict[str, dict[str, Any]] = {}
         self.resumes: dict[tuple[str, str, str], dict[str, Any]] = {}
         self.deliveries: dict[str, dict[str, Any]] = {}
@@ -1433,19 +1426,6 @@ def _install_db(
     monkeypatch.setattr(cg_db, "check_team_member_status_live", roster_mock)
     monkeypatch.setattr(cat, "check_team_member_status_live", roster_mock)
 
-    for name, key in (
-        ("is_channel_interactive_actions_enabled", "interactive_actions_enabled"),
-        ("is_channel_interrupt_ledger_enabled", "interrupt_ledger_enabled"),
-        ("is_channel_bt2_link_recovery_enabled", "bt2_link_recovery_enabled"),
-    ):
-        monkeypatch.setattr(
-            cat,
-            name,
-            create_autospec(
-                getattr(cat, name), side_effect=lambda key=key: bool(db.runtime_config[key])
-            ),
-        )
-
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "true")
@@ -1607,61 +1587,6 @@ def test_d078_drops_runtime_config_table() -> None:
     assert down.returncode == 0, f"alembic downgrade --sql failed:\n{down.stderr}"
     assert "CREATE TABLE IF NOT EXISTS dalton_channel_interrupt_runtime_config" in down.stdout
     assert "INSERT INTO dalton_channel_interrupt_runtime_config (singleton_id)" in down.stdout
-
-
-def test_interrupt_runtime_flags_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    from src.dalton import settings as dalton_settings
-
-    for env in (
-        "DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED",
-        "DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED",
-        "DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED",
-    ):
-        monkeypatch.delenv(env, raising=False)
-
-    yaml_loader = create_autospec(
-        dalton_settings._load_profile_dalton_raw,
-        return_value={
-            "channels": {
-                "interactive_actions_enabled": False,
-                "interrupt_ledger_enabled": False,
-                "bt2_link_recovery_enabled": False,
-            }
-        },
-    )
-    monkeypatch.setattr(dalton_settings, "_load_profile_dalton_raw", yaml_loader)
-
-    assert cat.read_interrupt_runtime_flags() == {
-        "interactive_actions_enabled": True,
-        "interrupt_ledger_enabled": True,
-        "bt2_link_recovery_enabled": True,
-    }
-    assert yaml_loader.call_count == 0
-
-    # Unrecognized or blank values fall back to default (True), matching previous behavior.
-    monkeypatch.setenv("DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED", "ture")
-    monkeypatch.setenv("DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED", "   ")
-    monkeypatch.setenv("DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED", "maybe")
-    assert cat.read_interrupt_runtime_flags() == {
-        "interactive_actions_enabled": True,
-        "interrupt_ledger_enabled": True,
-        "bt2_link_recovery_enabled": True,
-    }
-    assert yaml_loader.call_count == 0
-
-    monkeypatch.setenv("DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED", "false")
-    assert cat.read_interrupt_runtime_flags()["interactive_actions_enabled"] is False
-    assert cat.read_interrupt_runtime_flags()["interrupt_ledger_enabled"] is True
-
-    # Buttons need the ledger: ledger off forces buttons off.
-    monkeypatch.setenv("DALTON_CHANNEL_INTERACTIVE_ACTIONS_ENABLED", "true")
-    monkeypatch.setenv("DALTON_CHANNEL_INTERRUPT_LEDGER_ENABLED", "false")
-    monkeypatch.setenv("DALTON_CHANNEL_BT2_LINK_RECOVERY_ENABLED", "false")
-    assert cat.read_interrupt_runtime_flags() == {
-        "interactive_actions_enabled": False,
-        "interrupt_ledger_enabled": False,
-        "bt2_link_recovery_enabled": False,
-    }
 
 
 # ===========================================================================
@@ -1868,205 +1793,6 @@ async def test_platform_allowlist_and_capability_gate_before_epoch(
         headers={"X-Service-Token": SERVICE_TOKEN, "X-Gateway-Epoch": "bad"},
     )
     assert resp3.status_code == 404
-
-
-# ===========================================================================
-# STEP 2 REQUIRED TEST: Button-Only Switch vs All Switches Off
-# ===========================================================================
-
-
-@pytest.mark.asyncio
-async def test_button_only_switch_vs_all_switches_off(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    db = _InMemoryBatch3DB()
-    tid = str(uuid4())
-    uid = "u-alice"
-    _install_db(
-        monkeypatch,
-        db,
-        pending_interrupts={
-            "int-1": {
-                "id": "int-1",
-                "value": {
-                    "kind": "ask_user_question",
-                    "action_requests": [{"type": "ask_user_question", "question": "Pick one"}],
-                },
-            }
-        },
-    )
-    db.identities[(uid, "feishu")] = {"user_id": uid, "platform": "feishu", "platform_user_id": "ou_alice"}
-    db.session_generations[("feishu", "dm:ou_alice", uid)] = {"generation": 1, "pending_interrupt": None}
-
-    # Mint & bind a token while enabled
-    minted = await cat.mint_channel_action_token(
-        platform="feishu",
-        dalton_user_id=uid,
-        initiator_platform_user_id="ou_alice",
-        origin_chat_type="dm",
-        origin_chat_address="feishu:@me",
-        origin_scope_key="dm:ou_alice",
-        session_generation=1,
-        thread_id=tid,
-        run_id="run-1",
-        interrupt_id="int-1",
-        interrupt_value={
-            "kind": "ask_user_question",
-            "action_requests": [{"type": "ask_user_question", "question": "Pick one"}],
-        },
-        gateway_epoch=1,
-    )
-    th = minted["token_hash"]
-    await cat.bind_channel_action_card(
-        approval_nonce=minted["approval_nonce"],
-        phase="prepare_send",
-        gateway_epoch=1,
-    )
-    await cat.bind_channel_action_card(
-        approval_nonce=minted["approval_nonce"],
-        phase="confirm_bound",
-        card_channel_id="oc_dm_1",
-        card_message_id="om_card_1",
-        gateway_epoch=1,
-    )
-
-    # Buttons switched off only -> token & BT2 stay untouched
-    db.runtime_config["interactive_actions_enabled"] = False
-    assert db.tokens[th]["consumed_at"] is None
-    assert db.tokens[th]["late_patch_status"] is None
-
-    # mint now returns text_or_web_fallback
-    mint_off = await cat.mint_channel_action_token(
-        platform="feishu",
-        dalton_user_id=uid,
-        initiator_platform_user_id="ou_alice",
-        origin_chat_type="dm",
-        origin_chat_address="feishu:@me",
-        origin_scope_key="dm:ou_alice",
-        session_generation=1,
-        thread_id=tid,
-        run_id="run-1",
-        interrupt_id="int-1",
-        interrupt_value={"kind": "ask_user_question", "action_requests": [{"type": "ask_user_question"}]},
-        gateway_epoch=1,
-    )
-    assert mint_off["interactive_enabled"] is False
-    assert mint_off["token"] is None
-
-    # consume on unconsumed token returns 409 interactive_actions_disabled (can_patch_terminal=False)
-    with pytest.raises(HTTPException) as exc_info:
-        await cat.consume_channel_action_token(
-            approval_nonce=minted["approval_nonce"],
-            decision="approve",
-            clicker_platform_user_id="ou_alice",
-            channel_id="oc_dm_1",
-            message_id="om_card_1",
-            answer_text="A",
-            gateway_epoch=1,
-        )
-    assert exc_info.value.status_code == 409
-    assert exc_info.value.detail["code"] == "interactive_actions_disabled"
-    assert exc_info.value.detail["can_patch_terminal"] is False
-
-    # Seed pre-barrier bt2_enrolled=True source row (sent without parent) AND an in-flight token
-    db.deliveries["tool:run-pre:c1"] = {
-        "delivery_key": "tool:run-pre:c1",
-        "kind": "agent_send",
-        "user_id": uid,
-        "thread_id": tid,
-        "run_id": "run-pre",
-        "execution_id": None,
-        "is_current": False,
-        "platform": "feishu",
-        "target_address": "feishu:@me",
-        "status": "sent",
-        "delivery_attempt": 1,
-        "dm_recipient_platform_user_id": "ou_alice",
-        "bt2_enrolled": True,
-        "source_delivery_key": "tool:run-pre:c1",
-        "deliverable_manifest": [
-            {
-                "item_key": f"deliverables-links:tool:run-pre:c1:item:{cg_db.derive_bt2_item_hash('ws1', 'a.pdf')}",
-                "item_hash": cg_db.derive_bt2_item_hash("ws1", "a.pdf"),
-                "workspace_id": "ws1",
-                "path": "a.pdf",
-                "filename": "a.pdf",
-                "reason": None,
-            }
-        ],
-        "files_status": [{"workspace_id": "ws1", "path": "a.pdf", "status": "pending"}],
-        "authorized_target_meta": {
-            "auth_mode": "explicit_target",
-            "platform": "feishu",
-            "target_address": "feishu:@me",
-            "is_current": False,
-            "link_dm_recipient_open_id": "ou_alice",
-        },
-        "claim_attempt_id": str(uuid4()),
-        "claim_gateway_epoch": 1,
-        "claim_lease_expires_at": db.now + timedelta(seconds=120),
-    }
-    db.user_settings[uid] = {
-        "user_id": uid,
-        "apps": {"feishu": {"agent_messages": {"enabled": True, "allowed": ["feishu:@me"]}}},
-    }
-
-    # All three switches off (environment variables)
-    db.runtime_config["interrupt_ledger_enabled"] = False
-    db.runtime_config["bt2_link_recovery_enabled"] = False
-
-    # claim-text with the ledger off returns fallback_direct_dispatch and leaves inbound 'pending'
-    db.inbounds[("feishu", "om_text_1")] = {
-        "platform": "feishu",
-        "message_id": "om_text_1",
-        "dalton_user_id": uid,
-        "chat_address": "feishu:@me",
-        "thread_scope_key": "dm:ou_alice",
-        "status": "pending",
-        "raw_payload": {},
-    }
-    ct_drain = await cat.claim_channel_text_interrupt_resume(
-        platform="feishu",
-        message_id="om_text_1",
-        dalton_user_id=uid,
-        scope_key="dm:ou_alice",
-        generation=1,
-        thread_id=tid,
-        run_id="run-1",
-        interrupt_id="int-1",
-        resume_payload={"hitl_response": {"int-1": {"answer": "yes"}}},
-        gateway_epoch=1,
-    )
-    assert ct_drain["ledger_enabled"] is False
-    assert ct_drain["fallback_direct_dispatch"] is True
-    assert db.inbounds[("feishu", "om_text_1")]["status"] == "pending"
-
-    # Post-barrier non-enrolled BT2 parent creation is denied with bt2_drain_disabled
-    denied_new = await cg_db.authorize_and_claim_delivery(
-        delivery_key="deliverables-links:tool:run-post:c1",
-        kind="fallback",
-        user_id=uid,
-        thread_id=tid,
-        run_id="run-post",
-        platform="feishu",
-        target="feishu:@me",
-        requested_files=[{"workspace_id": "ws1", "path": "b.pdf"}],
-        gateway_epoch=1,
-        require_gateway_epoch=True,
-    )
-    assert denied_new["claim_status"] == "denied"
-    assert denied_new["code"] == "bt2_drain_disabled"
-    assert "deliverables-links:tool:run-post:c1" not in db.deliveries
-
-    # An already enrolled (bt2_enrolled=True) source can still build its parent
-    allowed_pre = await cg_db.authorize_and_claim_delivery(
-        delivery_key="deliverables-links:tool:run-pre:c1",
-        kind="fallback",
-        source_delivery_key="tool:run-pre:c1",
-        gateway_epoch=1,
-        require_gateway_epoch=True,
-    )
-    assert allowed_pre["claim_status"] == "claimed"
 
 
 # ===========================================================================
@@ -2345,12 +2071,26 @@ async def test_late_bind_b_and_two_drain_edge_cases(
     )
     assert db.tokens[m3["token_hash"]]["bind_status"] == "send_unknown"
 
-    # All three switches off (environment variables)
-    db.runtime_config["interactive_actions_enabled"] = False
-    db.runtime_config["interrupt_ledger_enabled"] = False
-    db.runtime_config["bt2_link_recovery_enabled"] = False
+    # Settle the interrupt via web so m3 (send_unknown) hits Branch 3 self-heal on click
+    web_claim = await cat.claim_web_interrupt_resume(
+        thread_id=tid,
+        run_id="run-1",
+        interrupt_id="int-1",
+        user_id=uid,
+        resume_payload={"hitl_response": {"int-1": {"decisions": [{"type": "approve"}]}}},
+    )
+    await cat.admit_interrupt_resume_in_start_tx(
+        db.cursor(),
+        thread_id=tid,
+        run_id="run-1",
+        interrupt_id="int-1",
+        claim_id=web_claim["claim_id"],
+        request_key=web_claim["request_key"],
+        admitted_run_id="run-admitted-m3",
+    )
+    assert await cat.mark_interrupt_resume_consumed_by_run(admitted_run_id="run-admitted-m3") == 1
 
-    # Drain Edge Case #1: Discord send_unknown gate card clicked during drain -> Branch 3 self-heal + late_patch_status='pending'
+    # Edge Case #1: Discord send_unknown gate card clicked after resume settled -> Branch 3 self-heal + late_patch_status='pending'
     with pytest.raises(HTTPException) as exc_gate:
         await cat.inspect_discord_gate_token(
             approval_nonce=m3["approval_nonce"],
@@ -2359,13 +2099,14 @@ async def test_late_bind_b_and_two_drain_edge_cases(
             message_id="msg_gate_3",
             gateway_epoch=1,
         )
-    assert exc_gate.value.status_code == 410
+    assert exc_gate.value.status_code == 409
+    assert exc_gate.value.detail["code"] == "already_settled"
     assert exc_gate.value.detail["can_patch_terminal"] is True
     assert exc_gate.value.detail["patch_ack_mode"] == "late_card_results"
     assert db.tokens[m3["token_hash"]]["bind_status"] == "bound"
     assert db.tokens[m3["token_hash"]]["late_patch_status"] == "pending"
 
-    # Drain Edge Case #2: prepare_send timeout re-entry during drain on m2 (already send_in_flight) stays idempotent
+    # Edge Case #2: prepare_send timeout re-entry on m2 (already send_in_flight) stays idempotent
     re_prep = await cat.bind_channel_action_card(
         approval_nonce=m2["approval_nonce"],
         phase="prepare_send",
@@ -2854,7 +2595,7 @@ async def test_bt2_active_source_skip_sent_source_recovery_revoke_dual_dm_indepe
 
 
 def test_interrupt_runtime_config_endpoint_removed() -> None:
-    """The switches come from environment variables; there is no runtime-config write endpoint."""
+    """There is no runtime-config write endpoint; channel interrupt features are always on."""
     app = FastAPI()
     app.include_router(channels_router, prefix="/api/v1/dalton")
     client = TestClient(app)
@@ -3689,11 +3430,9 @@ async def test_r3_item1_legacy_deliverables_links_barrier_and_bt2_enrolled_prote
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """r3 Item 1: legacy-format ``deliverables-links:<run_id>`` (no new BT2 fields)
-    1) Denied with ``bt2_drain_disabled`` & zero rows written when ``bt2_link_recovery_enabled == False``
-       (switch read from environment variables, no runtime-config table read);
-    2) Matches main-branch behavior when barrier is open (``bt2_enrolled=False``,
+    1) Matches main-branch behavior (``bt2_enrolled=False``,
        ``claim_attempt_id=None``, ``claim_lease_expires_at=None``);
-    3) Never overwrites an existing ``bt2_enrolled = TRUE`` row via ordinary I-6 ON CONFLICT."""
+    2) Never overwrites an existing ``bt2_enrolled = TRUE`` row via ordinary I-6 ON CONFLICT."""
     db = _InMemoryBatch3DB()
     tid = str(uuid4())
     uid = "u-alice"
@@ -3719,26 +3458,8 @@ async def test_r3_item1_legacy_deliverables_links_barrier_and_bt2_enrolled_prote
         "raw_payload": {"platform_user_id": "ou_alice"},
     }
 
-    # (a) Switch off -> legacy deliverables-links denied with ZERO rows written
-    db.runtime_config["bt2_link_recovery_enabled"] = False
+    # (a) Legacy row created identically to main branch
     db.sql_log.clear()
-    denied = await cg_db.authorize_and_claim_delivery(
-        delivery_key="deliverables-links:run-leg-1",
-        kind="fallback",
-        user_id=uid,
-        thread_id=tid,
-        run_id="run-leg-1",
-        gateway_epoch=1,
-        require_gateway_epoch=True,
-    )
-    assert denied["claim_status"] == "denied"
-    assert denied["status"] == "failed"
-    assert denied["code"] == "bt2_drain_disabled"
-    assert "deliverables-links:run-leg-1" not in db.deliveries
-    assert not any("INTERRUPT_RUNTIME_CONFIG" in s for s in db.sql_log)
-
-    # (b) Switch on -> legacy row created identically to main branch
-    db.runtime_config["bt2_link_recovery_enabled"] = True
     claimed = await cg_db.authorize_and_claim_delivery(
         delivery_key="deliverables-links:run-leg-1",
         kind="fallback",
@@ -3749,6 +3470,7 @@ async def test_r3_item1_legacy_deliverables_links_barrier_and_bt2_enrolled_prote
         require_gateway_epoch=True,
     )
     assert claimed["claim_status"] == "claimed"
+    assert not any("INTERRUPT_RUNTIME_CONFIG" in s for s in db.sql_log)
     leg_row = db.deliveries["deliverables-links:run-leg-1"]
     assert leg_row["bt2_enrolled"] is False
     assert leg_row["claim_attempt_id"] is None
@@ -4426,188 +4148,6 @@ async def test_r3_item6_mint_and_inspect_gate_lock_order_and_generation_mismatch
 
 
 @pytest.mark.asyncio
-async def test_r4_item1_barrier_closed_existing_legacy_parent_returns_existing_state_without_mutation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """r4 Item 1: when ``bt2_link_recovery_enabled == False``, replaying an existing
-    legacy ``deliverables-links:`` parent (including ``failed/not_allowed``, non-terminal
-    ``failed``, and Weixin missing-source paths) MUST return its existing state with
-    ZERO DB writes and MUST NOT increment ``delivery_attempt`` or re-open to ``in_flight``."""
-    db = _InMemoryBatch3DB()
-    tid = str(uuid4())
-    uid = "u-alice"
-    _install_db(monkeypatch, db)
-    db.identities[(uid, "feishu")] = {
-        "user_id": uid,
-        "platform": "feishu",
-        "platform_user_id": "ou_alice",
-    }
-    db.session_generations[("feishu", "dm:ou_alice", uid)] = {"generation": 1}
-    db.inbounds[("feishu", "om_r4_1")] = {
-        "platform": "feishu",
-        "message_id": "om_r4_1",
-        "dalton_user_id": uid,
-        "chat_type": "dm",
-        "chat_address": "feishu:@me",
-        "thread_scope_key": "dm:ou_alice",
-        "session_generation": 1,
-        "thread_id": tid,
-        "run_id": "run-r4-term",
-        "status": "streaming",
-        "fallback_pending": True,
-        "raw_payload": {"platform_user_id": "ou_alice"},
-    }
-    db.inbounds[("feishu", "om_r4_2")] = {
-        "platform": "feishu",
-        "message_id": "om_r4_2",
-        "dalton_user_id": uid,
-        "chat_type": "dm",
-        "chat_address": "feishu:@me",
-        "thread_scope_key": "dm:ou_alice",
-        "session_generation": 1,
-        "thread_id": tid,
-        "run_id": "run-r4-retry",
-        "status": "streaming",
-        "fallback_pending": True,
-        "raw_payload": {"platform_user_id": "ou_alice"},
-    }
-
-    db.runtime_config["bt2_link_recovery_enabled"] = False
-
-    # (a) Existing bt2_enrolled=False terminal failed/not_allowed row -> already_completed, zero writes
-    term_key = "deliverables-links:run-r4-term"
-    db.deliveries[term_key] = {
-        "delivery_key": term_key,
-        "kind": "fallback",
-        "user_id": uid,
-        "thread_id": tid,
-        "run_id": "run-r4-term",
-        "is_current": True,
-        "platform": "feishu",
-        "target_address": "feishu:@me",
-        "status": "failed",
-        "error_code": "not_allowed",
-        "error_message": "permission denied",
-        "delivery_attempt": 1,
-        "sent_chunks": 0,
-        "files_status": [],
-        "bt2_enrolled": False,
-        "source_scope_key": "dm:ou_alice",
-        "source_generation": 1,
-        "activity_origin": "conversation",
-    }
-    db.sql_log.clear()
-    r_term = await cg_db.authorize_and_claim_delivery(
-        delivery_key=term_key,
-        kind="fallback",
-        user_id=uid,
-        thread_id=tid,
-        run_id="run-r4-term",
-        platform="feishu",
-        target="feishu:@me",
-        source_scope_key="dm:ou_alice",
-        source_generation=1,
-        activity_origin="conversation",
-        gateway_epoch=1,
-        require_gateway_epoch=True,
-    )
-    assert r_term["claim_status"] == "already_completed"
-    assert r_term["status"] == "failed"
-    assert r_term["error_code"] == "not_allowed"
-    assert r_term["delivery_attempt"] == 1
-    assert db.deliveries[term_key]["status"] == "failed"
-    assert db.deliveries[term_key]["error_code"] == "not_allowed"
-    assert db.deliveries[term_key]["delivery_attempt"] == 1
-    assert not any("INSERT INTO DALTON_CHANNEL_DELIVERIES" in s for s in db.sql_log)
-    assert not any("UPDATE DALTON_CHANNEL_DELIVERIES" in s for s in db.sql_log)
-
-    # (b) Existing bt2_enrolled=False non-terminal failed/timeout row -> denied (not re-opened), zero writes
-    retry_key = "deliverables-links:run-r4-retry"
-    db.deliveries[retry_key] = {
-        "delivery_key": retry_key,
-        "kind": "fallback",
-        "user_id": uid,
-        "thread_id": tid,
-        "run_id": "run-r4-retry",
-        "is_current": True,
-        "platform": "feishu",
-        "target_address": "feishu:@me",
-        "status": "failed",
-        "error_code": "timeout",
-        "error_message": "network timeout",
-        "delivery_attempt": 2,
-        "sent_chunks": 0,
-        "files_status": [],
-        "bt2_enrolled": False,
-        "source_scope_key": "dm:ou_alice",
-        "source_generation": 1,
-        "activity_origin": "conversation",
-    }
-    db.sql_log.clear()
-    r_retry = await cg_db.authorize_and_claim_delivery(
-        delivery_key=retry_key,
-        kind="fallback",
-        user_id=uid,
-        thread_id=tid,
-        run_id="run-r4-retry",
-        platform="feishu",
-        target="feishu:@me",
-        source_scope_key="dm:ou_alice",
-        source_generation=1,
-        activity_origin="conversation",
-        gateway_epoch=1,
-        require_gateway_epoch=True,
-    )
-    assert r_retry["claim_status"] == "denied"
-    assert r_retry["status"] == "failed"
-    assert r_retry["error_code"] == "timeout"
-    assert r_retry["delivery_attempt"] == 2
-    assert db.deliveries[retry_key]["status"] == "failed"
-    assert db.deliveries[retry_key]["error_code"] == "timeout"
-    assert db.deliveries[retry_key]["delivery_attempt"] == 2
-    assert not any("INSERT INTO DALTON_CHANNEL_DELIVERIES" in s for s in db.sql_log)
-
-    # (c) Weixin missing-source path with existing bt2_enrolled=False failed/not_allowed -> zero writes!
-    wx_key = "deliverables-links:run-r4-wx-nosrc"
-    db.deliveries[wx_key] = {
-        "delivery_key": wx_key,
-        "kind": "fallback",
-        "user_id": uid,
-        "thread_id": tid,
-        "run_id": "run-r4-wx-nosrc",
-        "is_current": True,
-        "platform": "weixin",
-        "target_address": "weixin:@me",
-        "status": "failed",
-        "error_code": "not_allowed",
-        "error_message": "wx denied",
-        "delivery_attempt": 1,
-        "sent_chunks": 0,
-        "files_status": [],
-        "bt2_enrolled": False,
-    }
-    db.sql_log.clear()
-    r_wx = await cg_db.authorize_and_claim_delivery(
-        delivery_key=wx_key,
-        kind="fallback",
-        user_id=uid,
-        thread_id=tid,
-        run_id="run-r4-wx-nosrc",
-        platform="weixin",
-        gateway_epoch=1,
-        require_gateway_epoch=True,
-    )
-    assert r_wx["claim_status"] == "already_completed"
-    assert r_wx["status"] == "failed"
-    assert r_wx["error_code"] == "not_allowed"
-    assert r_wx["delivery_attempt"] == 1
-    assert db.deliveries[wx_key]["status"] == "failed"
-    assert db.deliveries[wx_key]["error_code"] == "not_allowed"
-    assert db.deliveries[wx_key]["delivery_attempt"] == 1
-    assert not any("INSERT INTO DALTON_CHANNEL_DELIVERIES" in s for s in db.sql_log)
-
-
-@pytest.mark.asyncio
 async def test_r4_item2_enrolled_source_cannot_authorize_mismatched_parent_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4690,28 +4230,25 @@ async def test_r4_item2_enrolled_source_cannot_authorize_mismatched_parent_key(
         },
     }
 
-    for barrier_enabled in (False, True):
-        db.runtime_config["bt2_link_recovery_enabled"] = barrier_enabled
-        for bad_parent, src_key in [
-            ("deliverables-links:tool:run-r4-i2:extra", tool_src),
-            ("deliverables-links:arbitrary-key", tool_src),
-            ("deliverables-links:deliverables:run-r4-i2-dm", dm_src),
-        ]:
-            db.sql_log.clear()
-            res = await cg_db.authorize_and_claim_delivery(
-                delivery_key=bad_parent,
-                kind="fallback",
-                source_delivery_key=src_key,
-                gateway_epoch=1,
-                require_gateway_epoch=True,
-            )
-            assert res["claim_status"] == "denied"
-            assert res["status"] == "failed"
-            assert bad_parent not in db.deliveries
-            assert not any("INSERT INTO DALTON_CHANNEL_DELIVERIES" in s for s in db.sql_log)
+    for bad_parent, src_key in [
+        ("deliverables-links:tool:run-r4-i2:extra", tool_src),
+        ("deliverables-links:arbitrary-key", tool_src),
+        ("deliverables-links:deliverables:run-r4-i2-dm", dm_src),
+    ]:
+        db.sql_log.clear()
+        res = await cg_db.authorize_and_claim_delivery(
+            delivery_key=bad_parent,
+            kind="fallback",
+            source_delivery_key=src_key,
+            gateway_epoch=1,
+            require_gateway_epoch=True,
+        )
+        assert res["claim_status"] == "denied"
+        assert res["status"] == "failed"
+        assert bad_parent not in db.deliveries
+        assert not any("INSERT INTO DALTON_CHANNEL_DELIVERIES" in s for s in db.sql_log)
 
-    # Exact deterministic parent key IS still allowed even with barrier closed (enrolled lineage)!
-    db.runtime_config["bt2_link_recovery_enabled"] = False
+    # Exact deterministic parent key IS allowed
     ok_tool = await cg_db.authorize_and_claim_delivery(
         delivery_key=tool_parent,
         kind="fallback",

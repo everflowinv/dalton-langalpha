@@ -776,16 +776,6 @@ export class FeishuCardActionController {
       };
     }
 
-    // 409 interactive_actions_disabled: toast only, preserve card buttons / web link.
-    if (err.status === 409 && code === "interactive_actions_disabled") {
-      return {
-        toast: {
-          type: "warning",
-          content: copy.toastActionsDisabled,
-        },
-      };
-    }
-
     // 409 already_settled: respect `can_patch_terminal` gate.
     if (err.status === 409 && code === "already_settled") {
       if (!detail.canPatchTerminal) {

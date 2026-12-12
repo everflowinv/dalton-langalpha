@@ -9136,8 +9136,7 @@ async def _authorize_and_claim_bt2_links_delivery(
     """BT2 parent (`deliverables-links:<src>`) and `:item:` child I-6 authorization & claim
     following Lock Order ②: unlocked pre-read -> ``0b-1 (dalton_inbound) -> 0b-2 (gateway_lease)
     -> 0b-3 (dalton_delivery) -> 3a (weixin_accounts ASC FOR KEY SHARE) -> 7a (inbound_events ->
-    background_runs -> deliveries ASC FOR UPDATE)``; the BT2 enrolment switch comes from
-    ``read_interrupt_runtime_flags`` (deployment environment variables)."""
+    background_runs -> deliveries ASC FOR UPDATE)``."""
     for attempt in range(1, _TX_RETRY_MAX_ATTEMPTS + 1):
         try:
             return await _run_tx_with_retry(
@@ -9192,8 +9191,6 @@ async def _authorize_and_claim_bt2_links_delivery_once(
     require_gateway_epoch: bool,
     conn: Any = None,
 ) -> dict[str, Any]:
-    from src.dalton import channel_action_tokens as cat_mod
-
     cleaned_key = str(delivery_key).strip()
     is_item = is_bt2_item_key(cleaned_key)
     parent_key = cleaned_key.split(":item:", 1)[0] if is_item else cleaned_key
@@ -9416,10 +9413,6 @@ async def _authorize_and_claim_bt2_links_delivery_once(
                 source_row = companion if not is_item else None
                 parent_row = companion if is_item else None
 
-                # BT2 enrolment switch (deployment environment variables)
-                rt_cfg = cat_mod.read_interrupt_runtime_flags()
-                bt2_enabled_now = bool(rt_cfg["bt2_link_recovery_enabled"])
-
                 source_matches_parent = bool(
                     source_row
                     and cleaned_key
@@ -9431,18 +9424,6 @@ async def _authorize_and_claim_bt2_links_delivery_once(
                         "status": "failed",
                         "code": "not_allowed",
                         "message": "BT2 parent delivery_key does not match deterministic parent key for source_delivery_key.",
-                    }
-                enrolled_from_lineage = bool(
-                    (existing and existing.get("bt2_enrolled"))
-                    or (source_matches_parent and source_row.get("bt2_enrolled"))
-                    or (parent_row and parent_row.get("bt2_enrolled"))
-                )
-                if not bt2_enabled_now and not enrolled_from_lineage:
-                    return {
-                        "claim_status": "denied",
-                        "status": "failed",
-                        "code": "bt2_drain_disabled",
-                        "message": "BT2 link recovery enrollment is disabled during drain mode.",
                     }
 
                 db_now = await _fetch_db_now(cur)
@@ -10393,83 +10374,6 @@ async def authorize_and_claim_delivery(
                 is_legacy_links_parent = (
                     is_bt2_links_key(cleaned_key) and not is_bt2_item_key(cleaned_key)
                 )
-                legacy_links_bt2_checked = False
-
-                async def _check_legacy_links_bt2_barrier_in_tx() -> dict[str, Any] | None:
-                    nonlocal legacy_links_bt2_checked
-                    if not is_legacy_links_parent or legacy_links_bt2_checked:
-                        return None
-                    from src.dalton import channel_action_tokens as cat_mod
-
-                    rt_cfg = cat_mod.read_interrupt_runtime_flags()
-                    legacy_links_bt2_checked = True
-                    if not bool(rt_cfg["bt2_link_recovery_enabled"]):
-                        if existing is None:
-                            return {
-                                "claim_status": "denied",
-                                "status": "failed",
-                                "code": "bt2_drain_disabled",
-                                "message": "BT2 link recovery enrollment is disabled during drain mode.",
-                            }
-                        ex_st_bar = str(existing.get("status") or "").strip().lower()
-                        ex_err_bar = str(existing.get("error_code") or "").strip().lower()
-                        ex_is_cur_bar = bool(existing.get("is_current", False))
-                        ex_ct_bar = _delivery_confirmed_thread_address(existing)
-                        ex_bp_bar = _delivery_discord_body_phase(existing)
-                        if ex_st_bar in ("sent", "partial") or (
-                            ex_st_bar == "failed" and ex_err_bar in BT2_TERMINAL_FAILURE_CODES
-                        ):
-                            return {
-                                "claim_status": "already_completed",
-                                "status": ex_st_bar,
-                                "error_code": existing.get("error_code"),
-                                "error_message": existing.get("error_message"),
-                                "first_response_json": existing.get("first_response_json"),
-                                "platform": existing["platform"],
-                                "target_address": existing["target_address"],
-                                "confirmed_thread_address": ex_ct_bar,
-                                "discord_body_phase": ex_bp_bar,
-                                "delivery_attempt": _delivery_attempt(existing),
-                                "thread_scope_key": existing.get("source_scope_key"),
-                                "is_current": ex_is_cur_bar,
-                            }
-                        if ex_st_bar in ("in_flight", "unknown"):
-                            return {
-                                "claim_status": "in_flight_or_unknown",
-                                "status": "unknown",
-                                "existing_status": ex_st_bar,
-                                "error_code": existing.get("error_code"),
-                                "sent_chunks": int(existing.get("sent_chunks") or 0),
-                                "code": "in_flight",
-                                "message": "An earlier attempt of this same call is still delivering it.",
-                                "platform": existing["platform"],
-                                "target_address": existing["target_address"],
-                                "confirmed_thread_address": ex_ct_bar,
-                                "discord_body_phase": ex_bp_bar,
-                                "delivery_attempt": _delivery_attempt(existing),
-                                "thread_scope_key": existing.get("source_scope_key"),
-                                "files_status": existing.get("files_status") or [],
-                                "is_current": ex_is_cur_bar,
-                            }
-                        return {
-                            "claim_status": "denied",
-                            "status": ex_st_bar or "failed",
-                            "code": existing.get("error_code") or "bt2_drain_disabled",
-                            "error_code": existing.get("error_code"),
-                            "error_message": existing.get("error_message"),
-                            "message": (
-                                existing.get("error_message")
-                                or "BT2 link recovery enrollment is disabled during drain mode."
-                            ),
-                            "platform": existing["platform"],
-                            "target_address": existing["target_address"],
-                            "confirmed_thread_address": ex_ct_bar,
-                            "discord_body_phase": ex_bp_bar,
-                            "delivery_attempt": _delivery_attempt(existing),
-                            "thread_scope_key": existing.get("source_scope_key"),
-                            "is_current": ex_is_cur_bar,
-                        }
-                    return None
 
                 # True only when this claim may persist activity_origin conversation -> replay.
                 replay_recovery = False
@@ -11161,9 +11065,6 @@ async def authorize_and_claim_delivery(
                                 required=require_gateway_epoch,
                                 platform="weixin",
                             )
-                            legacy_barrier_denied = await _check_legacy_links_bt2_barrier_in_tx()
-                            if legacy_barrier_denied is not None:
-                                return legacy_barrier_denied
                             miss_uid = cleaned_uid or "unlinked:weixin:"
                             await cur.execute(
                                 """
@@ -12034,9 +11935,6 @@ async def authorize_and_claim_delivery(
                     async def _block_ambiguous_weixin_delivery(
                         err_code: str, err_msg: str, meta: dict[str, Any]
                     ) -> dict[str, Any]:
-                        legacy_barrier_denied = await _check_legacy_links_bt2_barrier_in_tx()
-                        if legacy_barrier_denied is not None:
-                            return legacy_barrier_denied
                         await cur.execute(
                             """
                             INSERT INTO dalton_channel_deliveries (
@@ -12723,10 +12621,7 @@ async def authorize_and_claim_delivery(
                             "message": first_live_msg or BT2_DENIED_ERROR_MESSAGE,
                         }
 
-                    from src.dalton import channel_action_tokens as cat_mod
-
-                    rt_cfg = cat_mod.read_interrupt_runtime_flags()
-                    bt2_enrolled = bool(rt_cfg["bt2_link_recovery_enabled"])
+                    bt2_enrolled = True
                     parent_links_key = derive_bt2_parent_links_key(cleaned_key)
                     bt2_manifest = build_bt2_deliverable_manifest(
                         requested_files, parent_links_key
@@ -12871,9 +12766,6 @@ async def authorize_and_claim_delivery(
                         ),
                     )
                 else:
-                    legacy_barrier_denied = await _check_legacy_links_bt2_barrier_in_tx()
-                    if legacy_barrier_denied is not None:
-                        return legacy_barrier_denied
                     await cur.execute(
                         """
                         INSERT INTO dalton_channel_deliveries (
