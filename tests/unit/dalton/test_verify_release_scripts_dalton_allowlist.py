@@ -113,16 +113,19 @@ def test_release_gates_share_one_exclusion_list() -> None:
 
 def test_trimmed_skills_come_from_skill_declarations() -> None:
     """Skills declaring `release: everflow_only` are the ones the Core package trims:
-    the four the deny list named before the declaration existed, plus
-    dalton-tmeet-weekly-minutes, added on purpose (its meeting connector is not in Core)."""
+    the six previously declared plus the four Everflow-only industry-weekly report skills."""
     exclusions = _load("_dalton_release_exclusions", EXCLUSIONS)
     expected = (
         "dalton-ai-app-weekly-monitor",
         "dalton-ai-chain-daily",
+        "dalton-china-consumer-weekly",
+        "dalton-global-consumer-weekly",
+        "dalton-humanoid-robot-weekly",
         "dalton-mark-weekly-newenergy",
         "dalton-richard-coverage-weekly",
         "dalton-richard-earnings",
         "dalton-tmeet-weekly-minutes",
+        "dalton-tob-industry-weekly",
     )
     assert exclusions.trimmed_skill_names() == expected
     deny_skills = tuple(

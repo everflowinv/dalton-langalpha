@@ -301,11 +301,10 @@ def test_skill_text_locks_research_and_delivery() -> None:
         assert handle in daily_text
         if label:
             assert label in daily_text
-    community_blocks = [block for block in _python_blocks(daily_text) if "community(" in block]
-    search_blocks = [block for block in _python_blocks(daily_text) if "x_search(" in block]
+    community_blocks = [block for block in _python_blocks(daily_text) if "dalton_community.x_timeline(" in block]
+    search_blocks = [block for block in _python_blocks(daily_text) if "x_search(" in block and 'window["handles"]' in block]
     assert len(community_blocks) == 1
     assert len(search_blocks) == 1
-    assert 'route="x-timeline"' in community_blocks[0]
     assert 'operation="tweets"' in community_blocks[0]
     assert "count=50" in community_blocks[0]
     assert "include_replies" not in community_blocks[0]

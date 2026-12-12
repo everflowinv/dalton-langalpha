@@ -546,7 +546,7 @@ async def test_tools_list_catalog_and_data_map_integration(
     assert "dalton_market_regime.snapshot()" in stock_move_md
     from src.dalton.content_assembly import assemble_text as _assemble_text
 
-    assert 'macro(route="market-regime", operation="snapshot")' in _assemble_text(
+    assert 'macro(route="market-regime"' not in _assemble_text(
         stock_move_md,
         path=REPO_ROOT / "plugins/dalton/skills/dalton-stock-move/SKILL.md",
     )

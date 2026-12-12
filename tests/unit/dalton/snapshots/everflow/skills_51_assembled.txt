@@ -12779,6 +12779,7 @@ report_profile_labels: {china-consumer-weekly: {zh-CN: "中国消费周报", en-
 report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # 中国消费周报
@@ -21730,6 +21731,7 @@ report_profile_labels: {global-consumer-weekly: {zh-CN: "全球消费周报", en
 report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # 美国与日本消费周报
@@ -24124,6 +24126,7 @@ report_profile_labels: {humanoid-robot-weekly: {zh-CN: "人形机器人周报", 
 report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # 人形机器人行业周报
@@ -32580,6 +32583,7 @@ report_profile_labels: {tob-industry-weekly: {zh-CN: "ToB 行业周报", en-US: 
 report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # China & Global ToB Tracker

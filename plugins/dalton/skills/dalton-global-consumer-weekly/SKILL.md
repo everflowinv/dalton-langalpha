@@ -6,6 +6,7 @@ report_profile_labels: {global-consumer-weekly: {zh-CN: "全球消费周报", en
 report_radar: industry_weekly
 depends_on_skills: [dalton-bullbear-tracker]
 requires_capabilities: [fund_automations]
+release: everflow_only
 ---
 
 # 美国与日本消费周报
