@@ -16,7 +16,7 @@ import { queryKeys } from '@/lib/queryKeys';
  * (mirrors `src/dalton/capabilities.py:CapabilityId`).
  */
 export const CAPABILITY_IDS = [
-  'researchdata_bridge',
+  // DALTON-HOOK(standalone-core): research connectors use dedicated capabilities
   'alphaengine',
   'guidepoint',
   'company_wiki',

@@ -1339,7 +1339,6 @@ async def test_external_sandbox_tools_plugins_and_data_map_hide_unreadable_sourc
 
     all_caps = frozenset(
         {
-            CapabilityId.RESEARCHDATA_BRIDGE,
             CapabilityId.COMPANY_WIKI,
             CapabilityId.FUND_AUTOMATIONS,
             CapabilityId.ALPHAENGINE,

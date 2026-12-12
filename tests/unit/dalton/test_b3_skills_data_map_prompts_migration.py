@@ -248,8 +248,7 @@ class TestSkillCapabilityInterceptionAndPrune:
         assert "dalton-13f-tracker" not in skill_reg_mod.skills_outside_sandbox()
         assert skill_reg_mod.get_skill("dalton-transcript-polish") is None
 
-        # Enable TRANSCRIPTION (+ bridge + storage) -> unlocks dalton-transcript-polish
-        monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
+        # Enable TRANSCRIPTION (+ storage) -> unlocks dalton-transcript-polish
         monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
         monkeypatch.setattr(
             svc_transcriptions,
@@ -745,7 +744,7 @@ class TestDataMapD046AndFiltering:
     ) -> None:
         _clean_env(monkeypatch, app_env="core")
 
-        # Live catalog routes without enabled sub-sources are filtered out when researchdata_bridge is off
+        # Live catalog routes without enabled sub-sources (and core_section2=false routes) are filtered out in Core
         live_routes = [
             {"id": "all", "category": "research"},
             {"id": "alphaengine", "category": "research"},
@@ -790,16 +789,30 @@ class TestDataMapD046AndFiltering:
         assert "未接直连，切勿以为已核查。" in rendered_static
         monkeypatch.delenv("DALTON_CAP_COMPANY_WIKI", raising=False)
 
-        # Partial capability: bridge + alphaengine only -> alt_data names ONLY alphaengine
+        # Partial capability in Core: alphaengine + default company_wiki -> alt_data names ONLY alphaengine,
+        # and core_section2=false routes (sec/fred/treasury) stay in section 1 instead of section 2.
         monkeypatch.setenv("DALTON_HOST_PLATFORM", "macos")
-        monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
         monkeypatch.setenv("DALTON_CAP_ALPHAENGINE", "true")
         partial_routes = [r["id"] for r in map_builder.merge_catalog_routes(catalog_routes=None)]
         assert "alphaengine" in partial_routes
         assert "transcript" in partial_routes
+        assert "company-wiki" in partial_routes
+        assert "sec" not in partial_routes
+        assert "fred" not in partial_routes
+        assert "treasury" not in partial_routes
         assert "guidepoint" not in partial_routes
         assert "funda-ai" not in partial_routes
         assert "gcal" not in partial_routes
+
+        # Explicit capabilities override capability gating while global Core profile still governs core_section2.
+        explicit_core_routes = [
+            r["id"]
+            for r in map_builder.merge_catalog_routes(
+                catalog_routes=None,
+                capabilities=frozenset({CapabilityId.ALPHAENGINE}),
+            )
+        ]
+        assert explicit_core_routes == ["all", "alphaengine", "transcript"]
 
         partial_md = map_builder.render_static_data_map_markdown()
         assert "仅从alphaengine查二手引述" in partial_md
@@ -807,16 +820,35 @@ class TestDataMapD046AndFiltering:
         assert "funda-ai" not in partial_md.lower()
         assert "dalton-13f-tracker" not in partial_md.lower()
 
-        # Partial capability: ONLY researchdata_bridge -> `all` route narrows copy (no AE/GP/四库/专家)
+        # Core default (company_wiki alone) -> `all` route narrows copy (no AE/GP/四库/专家)
         _clean_env(monkeypatch, app_env="core")
-        monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
-        bridge_only_routes = {
+        wiki_only_routes = {
             r["id"]: r for r in map_builder.merge_catalog_routes(catalog_routes=None)
         }
-        assert "all" in bridge_only_routes
-        all_text = f"{bridge_only_routes['all']['rules']} {bridge_only_routes['all']['description']}"
+        assert list(wiki_only_routes) == ["all", "company-wiki"]
+        all_text = f"{wiki_only_routes['all']['rules']} {wiki_only_routes['all']['description']}"
         for forbidden in ("四库", "AE", "GP", "卖方", "专家"):
             assert forbidden not in all_text, f"`all` route leaked {forbidden!r}: {all_text}"
+
+        # Everflow profile: core_section2=false does not hide sec/fred/treasury,
+        # and orphan `all` is dropped whenever no internal research sub-sources are enabled.
+        _clean_env(monkeypatch, app_env="dalton")
+        ef_no_subsources = [
+            r["id"]
+            for r in map_builder.merge_catalog_routes(
+                catalog_routes=None,
+                capabilities=frozenset(),
+            )
+        ]
+        assert ef_no_subsources == ["sec", "fred", "treasury"]
+        ef_ae_only = [
+            r["id"]
+            for r in map_builder.merge_catalog_routes(
+                catalog_routes=None,
+                capabilities=frozenset({CapabilityId.ALPHAENGINE}),
+            )
+        ]
+        assert ef_ae_only == ["all", "alphaengine", "transcript", "sec", "fred", "treasury"]
 
     @pytest.mark.asyncio
     async def test_d046_upgrade_backfills_scoped_cache_from_recent_health_without_reprobing(

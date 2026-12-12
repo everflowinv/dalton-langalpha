@@ -3368,14 +3368,14 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('Batch 4 hides Whisper fields when researchdata_bridge capability is active and supports Discord draft expand-and-fill', async () => {
+  it('Batch 4 hides Whisper fields when whisper_worker_eligible is false and supports Discord draft expand-and-fill', async () => {
     await i18n.changeLanguage('zh-CN');
     mocks.profile = 'everflow';
     mocks.brandName = 'Everflow';
-    mocks.capabilities = new Set<CapabilityId>(['researchdata_bridge', 'channel_gateway']);
+    mocks.capabilities = new Set<CapabilityId>(['channel_gateway']);
 
     // Backend omits DALTON_DISCORD_BOT_TOKEN while DALTON_CAP_CHANNEL_DISCORD is off,
-    // and omits Whisper fields because researchdata_bridge uses host seed_asr.
+    // and omits Whisper fields because Everflow whisper_worker_eligible=false uses host seed_asr.
     const ownerFilteredChannelFields = makeBatch3ChannelFields().filter(
       (f) => f.name !== 'DALTON_DISCORD_BOT_TOKEN' && f.name !== 'DALTON_DISCORD_APPLICATION_ID',
     );
@@ -3434,7 +3434,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     await i18n.changeLanguage('zh-CN');
     mocks.profile = 'everflow';
     mocks.brandName = 'Everflow';
-    mocks.capabilities = new Set<CapabilityId>(['researchdata_bridge', 'channel_gateway']);
+    mocks.capabilities = new Set<CapabilityId>(['channel_gateway']);
 
     // Everflow with explicit whisper_worker_eligible=true (e.g. DALTON_ASR_WORKER_MODE=whisper)
     // and Discord initially off (token omitted by GET), Feishu enabled.
@@ -3473,7 +3473,7 @@ describe('DaltonDeploymentCredentialsPanel Batch 2 (Cards A-E)', () => {
     renderPanel();
     await screen.findByTestId('channels-card');
 
-    // 1. Item 8: backend whisper_worker_eligible=true expands Whisper even when researchdata_bridge is active
+    // 1. Item 8: backend whisper_worker_eligible=true expands Whisper on Everflow
     const trSwitch = screen
       .getByTestId('switch-row-DALTON_CAP_TRANSCRIPTION')
       .querySelector('button[role="switch"]');

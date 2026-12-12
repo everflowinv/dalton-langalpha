@@ -2605,18 +2605,18 @@ async def _authorize_system_job_mutation(key: str, user_id: str) -> str:
     )
 
     cleaned_key_lower = str(key or "").strip().lower()
-    if cleaned_key_lower.startswith("data:"):
+    if cleaned_key_lower.startswith(("data:", "ops-", "ops:")):
         require_capability(CapabilityId.DATA_JOBS)
-    elif cleaned_key_lower.startswith(("ops-", "ops:")):
-        require_capability(CapabilityId.RESEARCHDATA_BRIDGE)
 
     try:
         scope, target = classify_system_job_key(key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if scope == "data":
+    if scope in ("data", "ops"):
         require_capability(CapabilityId.DATA_JOBS)
+
+    if scope == "data":
         if await get_user_tier(str(user_id).strip()) not in ("admin", "internal"):
             raise HTTPException(
                 status_code=403,
@@ -2631,7 +2631,6 @@ async def _authorize_system_job_mutation(key: str, user_id: str) -> str:
         return primary_admin
 
     if scope == "ops":
-        require_capability(CapabilityId.RESEARCHDATA_BRIDGE)
         return str(user_id).strip()
 
     if scope in ("home", "host"):

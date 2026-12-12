@@ -26,7 +26,6 @@ import yaml
 from src.dalton.capabilities import (
     CapabilityId,
     effective_capabilities,
-    has_any_research_connector_capability,
     has_capability,
     is_research_source_enabled,
 )
@@ -362,16 +361,20 @@ def merge_catalog_routes(
     """Merge live `catalog()` routes with `sources.yaml` descriptions.
 
     - Routes in `handoff_routes` (or with `kind` in `('agent_tool', 'skill')`) are excluded.
-    - Routes whose required capability (or ``researchdata_bridge``) is disabled are excluded.
+    - Routes whose required capability is disabled are excluded.
     - Routes whose canonical source ID is in `excluded_sources` are omitted before rendering.
     - Routes present in `catalog_routes` but absent from `sources.yaml` are still included
-      (when ``researchdata_bridge`` is enabled) and marked with `description = "未写说明"`.
+      and marked with `description = "未写说明"`.
     """
     active_caps = effective_capabilities() if capabilities is None else capabilities
     excluded = _normalize_excluded_sources(excluded_sources)
     from src.dalton.capabilities import extra_data_map_specs
+    from src.dalton.profile import is_core_profile
 
-    bridge_on = CapabilityId.RESEARCHDATA_BRIDGE in active_caps
+    core_profile = is_core_profile()
+
+    def _hidden_in_core(entry: Mapping) -> bool:
+        return core_profile and entry.get("core_section2") is False
     extra_dm_specs = [
         s
         for s in extra_data_map_specs()
@@ -387,8 +390,6 @@ def merge_catalog_routes(
         for spec in extra_dm_specs
         if spec.data_map is not None and spec.data_map.include_in_all
     )
-    if not bridge_on and not has_any_research_connector_capability(active_caps) and not extra_dm_specs:
-        return []
 
     def _route_enabled(rid: str) -> bool:
         return is_research_source_enabled(rid, capabilities=active_caps)
@@ -430,15 +431,18 @@ def merge_catalog_routes(
             if not _route_enabled(route_id):
                 continue
             yaml_entry = yaml_routes.get(route_id)
-            if isinstance(yaml_entry, Mapping) and not (
-                _capabilities_satisfied(
-                    yaml_entry.get("capability"),
-                    active_caps,
-                    any_requirement=yaml_entry.get("any_capability"),
-                )
-                or (route_id == "all" and bool(extra_all_ids))
-            ):
-                continue
+            if isinstance(yaml_entry, Mapping):
+                if _hidden_in_core(yaml_entry):
+                    continue
+                if not (
+                    _capabilities_satisfied(
+                        yaml_entry.get("capability"),
+                        active_caps,
+                        any_requirement=yaml_entry.get("any_capability"),
+                    )
+                    or (route_id == "all" and bool(extra_all_ids))
+                ):
+                    continue
             seen_ids.add(route_id)
             extra_spec = extra_by_id.get(route_id)
             if isinstance(yaml_entry, Mapping):
@@ -515,6 +519,8 @@ def merge_catalog_routes(
                 or not isinstance(raw_entry, Mapping)
             ):
                 continue
+            if _hidden_in_core(raw_entry):
+                continue
             if not _route_enabled(rid):
                 continue
             if not (
@@ -561,22 +567,21 @@ def merge_catalog_routes(
                 row["server_name"] = spec.research_connector.server_name
             merged.append(row)
 
-    if not bridge_on or excluded:
-        _all_subsource_ids = (
-            frozenset(
-                {
-                    "company-wiki",
-                    "sales-notes",
-                    "tmtb",
-                    "funda-ai",
-                    "guidepoint",
-                    "alphaengine",
-                }
-            )
-            | extra_all_ids
+    _all_subsource_ids = (
+        frozenset(
+            {
+                "company-wiki",
+                "sales-notes",
+                "tmtb",
+                "funda-ai",
+                "guidepoint",
+                "alphaengine",
+            }
         )
-        if not any(item["id"] in _all_subsource_ids for item in merged):
-            merged = [item for item in merged if item["id"] != "all"]
+        | extra_all_ids
+    )
+    if not any(item["id"] in _all_subsource_ids for item in merged):
+        merged = [item for item in merged if item["id"] != "all"]
 
     return merged
 
