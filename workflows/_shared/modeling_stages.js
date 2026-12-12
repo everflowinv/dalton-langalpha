@@ -1568,11 +1568,7 @@ async function verifyFullCoverageSheetsOnDisk(ctx) {
 
 /* DALTON_CAP:estimates */
 function _mConsensusSourceHint() {
-  /* DALTON_CAP:batch4_connectors */
   return '一致预期调用 tools.dalton_estimates.consensus(ticker=...) 获取，并按需检索卖方报告；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json，存好后按 .agents/skills/dalton-model/references/sanity-check.md §1 换成 data/consensus/<YYYY-MM-DD_HHMM>_items.json，consensus_path 返回这个比对文件。';
-  /* DALTON_CAP_ELSE */
-  return '一致预期按能力调用 researchdata.finance(route="estimates", ticker=...) 获取，并按需检索卖方报告；原始数据存 data/consensus/<YYYY-MM-DD_HHMM>.json，存好后按 .agents/skills/dalton-model/references/sanity-check.md §1 换成 data/consensus/<YYYY-MM-DD_HHMM>_items.json，consensus_path 返回这个比对文件。';
-  /* /DALTON_CAP */
 }
 /* DALTON_CAP_ELSE */
 function _mConsensusSourceHint() {
@@ -1582,15 +1578,7 @@ function _mConsensusSourceHint() {
 
 /* DALTON_CAP:cn_hk */
 function _mActualsSourceHint() {
-  /* DALTON_CAP:batch4_connectors */
   return '美股定期报告（10-Q/10-K/20-F，即季报、年报、外国发行人年报）与业绩新闻稿（8-K/6-K 临时报告附件 EX-99.1）调用公开工具 dalton_sec（get_financials、get_company_facts、get_filing_attachments、list_filings）存入 data/filings/<TICKER>/<期间>/，或读取工作区 work/uploads/、data/filings/ 中已有的披露文件（含公开网页抓取保存的港交所公告、年报、中报）。仅有 PDF〔便携式文档格式〕文件时，先转为保留表格结构的 Markdown 或 HTML 存入 data/filings/<TICKER>/<期间>/，或在 snapshot 命令中用 --table 显式传入。港股与 A 股法定公告原文可调用 dalton_cnhk.filings 获取并存盘（仅用公告原文）。'
-  /* DALTON_CAP_ELSE */
-  /* DALTON_CAP:researchdata_bridge */
-  return '美股定期报告（10-Q/10-K/20-F，即季报、年报、外国发行人年报）与业绩新闻稿（8-K/6-K 临时报告附件 EX-99.1）调用公开工具 dalton_sec（get_financials、get_company_facts、get_filing_attachments、list_filings）存入 data/filings/<TICKER>/<期间>/，或读取工作区 work/uploads/、data/filings/ 中已有的披露文件（含公开网页抓取保存的港交所公告、年报、中报）。仅有 PDF〔便携式文档格式〕文件时，先转为保留表格结构的 Markdown 或 HTML 存入 data/filings/<TICKER>/<期间>/，或在 snapshot 命令中用 --table 显式传入。港股与 A 股法定公告原文可调用 researchdata.finance(route="cn-hk", operation="filings", ...) 获取并存盘（仅用公告原文）。'
-  /* DALTON_CAP_ELSE */
-  return '美股定期报告（10-Q/10-K/20-F，即季报、年报、外国发行人年报）与业绩新闻稿（8-K/6-K 临时报告附件 EX-99.1）调用公开工具 dalton_sec（get_financials、get_company_facts、get_filing_attachments、list_filings）存入 data/filings/<TICKER>/<期间>/，或读取工作区 work/uploads/、data/filings/ 中已有的披露文件（含公开网页抓取保存的港交所公告、年报、中报）。仅有 PDF〔便携式文档格式〕文件时，先转为保留表格结构的 Markdown 或 HTML 存入 data/filings/<TICKER>/<期间>/，或在 snapshot 命令中用 --table 显式传入。'
-  /* /DALTON_CAP */
-  /* /DALTON_CAP */
 }
 /* DALTON_CAP_ELSE */
 function _mActualsSourceHint() {

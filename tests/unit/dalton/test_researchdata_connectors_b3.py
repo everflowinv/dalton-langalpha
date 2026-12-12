@@ -1848,25 +1848,29 @@ def test_callers_mixed_mcp_config_gp_search_new_shape_and_data_map_routing(
     monkeypatch.setitem(sys.modules, "tools", fake_tools_pkg)
     monkeypatch.setitem(sys.modules, "tools.researchdata", fake_rd_wrapper)
 
-    # collect.py routes company-wiki -> dalton_company_wiki, alphaengine -> researchdata
+    # collect.py routes company-wiki -> dalton_company_wiki, missing dalton_alphaengine fails without falling back to researchdata
     collect_mod = _load_module_from_path(
         "_test_collect_mixed_r4",
         REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-thesis-delta" / "scripts" / "collect.py",
     )
     assert collect_mod.call_bridge_jsonrpc("research", {"route": "company-wiki", "operation": "search", "query": "NVDA"})["ok"] is True
     assert calls[-1][0] == "dalton_company_wiki"
-    assert collect_mod.call_bridge_jsonrpc("research", {"route": "alphaengine", "operation": "search_library", "query": "NVDA"})["ok"] is True
-    assert calls[-1][0] == "researchdata"
+    ae_collect_res = collect_mod.call_bridge_jsonrpc("research", {"route": "alphaengine", "operation": "search_library", "query": "NVDA"})
+    assert ae_collect_res["ok"] is False
+    assert ae_collect_res["status"] == "researchdata_transport_unconfigured"
+    assert calls[-1][0] == "dalton_company_wiki"
 
-    # rd_transport.py routes company-wiki -> dalton_company_wiki, alphaengine -> researchdata
+    # rd_transport.py routes company-wiki -> dalton_company_wiki, missing dalton_alphaengine fails without falling back to researchdata
     rd_mod = _load_module_from_path(
         "_test_rd_transport_mixed_r4",
         REPO_ROOT / "plugins" / "dalton" / "skills" / "dalton-mark-weekly-newenergy" / "scripts" / "rd_transport.py",
     )
     assert rd_mod.call_bridge_jsonrpc("research", {"route": "company-wiki", "operation": "search", "query": "TSLA"})["ok"] is True
     assert calls[-1][0] == "dalton_company_wiki"
-    assert rd_mod.call_bridge_jsonrpc("research", {"route": "alphaengine", "operation": "search_library", "query": "TSLA"})["ok"] is True
-    assert calls[-1][0] == "researchdata"
+    ae_rd_res = rd_mod.call_bridge_jsonrpc("research", {"route": "alphaengine", "operation": "search_library", "query": "TSLA"})
+    assert ae_rd_res["ok"] is False
+    assert ae_rd_res["status"] == "researchdata_transport_unconfigured"
+    assert calls[-1][0] == "dalton_company_wiki"
 
     # gp_search.py parses new research-host nested `data.structuredContent.data` shape
     gp_cli = _load_module_from_path(
@@ -1968,18 +1972,21 @@ def test_pre_cutover_everflow_mcp_config_preserves_legacy_calls_and_nested_param
     monkeypatch.setitem(sys.modules, "tools.researchdata", fake_rd)
     monkeypatch.setitem(sys.modules, "tools.dalton_sec", fake_sec_baseline)
 
-    # Every caller must route SEC list-filings(form=...) & financials to legacy `researchdata` unchanged!
+    # Legacy bridge is retired: missing tool/param on `dalton_sec` fails closed instead of falling back to `researchdata`!
     sec_args = {"route": "sec", "operation": "list-filings", "ticker": "NVDA", "form": "8-K", "limit": 5}
-    assert collect_mod.call_bridge_jsonrpc("finance", sec_args)["ok"] is True
-    assert recorded[-1] == ("researchdata", "finance", sec_args)
+    sec_collect_res = collect_mod.call_bridge_jsonrpc("finance", sec_args)
+    assert sec_collect_res["ok"] is False
+    assert sec_collect_res["status"] == "researchdata_transport_unconfigured"
 
     fin_args = {"route": "sec", "operation": "financials", "ticker": "NVDA", "form": "10-Q"}
-    assert rd_mod.call_bridge_jsonrpc("finance", fin_args)["ok"] is True
-    assert recorded[-1] == ("researchdata", "finance", fin_args)
+    fin_rd_res = rd_mod.call_bridge_jsonrpc("finance", fin_args)
+    assert fin_rd_res["ok"] is False
+    assert fin_rd_res["status"] == "researchdata_transport_unconfigured"
 
     ct_res = ct_mod.call_sec_operation("list-filings", {"ticker": "NVDA", "form": "8-K"})
-    assert ct_res["ok"] is True
-    assert recorded[-1] == ("researchdata", "finance", {"route": "sec", "operation": "list-filings", "ticker": "NVDA", "form": "8-K"})
+    assert ct_res["ok"] is False
+    assert ct_res["status"] == "unconfigured"
+    assert recorded == []
 
     # 2. Post-cutover config with discovered tools on dalton_sec + dedicated research connectors
     cfg_post = tmp_path / "post_cutover_mcp.json"
@@ -2023,9 +2030,11 @@ def test_pre_cutover_everflow_mcp_config_preserves_legacy_calls_and_nested_param
     )
     monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg_post))
 
-    # Unverified server (no wrapper, no `tools` manifest) alongside `researchdata` falls back to `researchdata`!
-    assert ct_mod.call_research_route("company-wiki", "search", {"query": "NVDA"})["ok"] is True
-    assert recorded[-1][0] == "researchdata"
+    # Unverified server (no wrapper, no `tools` manifest) alongside `researchdata` fails closed without falling back!
+    unverified_wiki_res = ct_mod.call_research_route("company-wiki", "search", {"query": "NVDA"})
+    assert unverified_wiki_res["ok"] is False
+    assert unverified_wiki_res["status"] == "unconfigured"
+    assert recorded == []
 
     # list-filings with omitted `form` defaults to "10-Q"
     assert ct_mod.call_sec_operation("list-filings", {"ticker": "MSFT", "limit": 3})["ok"] is True

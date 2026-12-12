@@ -5,10 +5,9 @@ Resolves dedicated Batch 3b + Batch 4 MCP connectors (`dalton_sec`, `dalton_macr
 `dalton_company_wiki`, `dalton_research_all`, `dalton_guidepoint`,
 `dalton_sales_notes`, `dalton_tmtb`, `dalton_funda_ai`, `dalton_alphaengine`,
 `dalton_office`, `dalton_estimates`, `dalton_cnhk`, `dalton_market_regime`,
-`dalton_community`, `dalton_discord_history`) at highest priority whenever mounted
-in the workspace MCP config **and** exposing the requested tool and parameters,
-falling back to the legacy `researchdata` wrapper only when the dedicated connector is
-absent (e.g. `b3b_steady` or rollback).
+`dalton_community`, `dalton_discord_history`) when mounted in the workspace MCP
+config **and** exposing the requested tool and parameters. Returns a clear
+unconfigured error whenever the required dedicated connector is absent.
 """
 
 from __future__ import annotations
@@ -140,8 +139,6 @@ COMMUNITY_ROUTE_TO_TOOL: dict[str, str] = {
     "x-timeline": "x_timeline",
 }
 
-LEGACY_SERVER = "researchdata"
-
 BATCH4_COMMERCIAL_SERVERS: tuple[str, ...] = (
     "dalton_alphaengine",
     "dalton_office",
@@ -160,7 +157,6 @@ BATCH4_SERVERS: tuple[str, ...] = (
 _VALID_CUTOVER_STATES: frozenset[str] = frozenset(
     {
         "core_split_public",
-        "b3b_steady",
         "b4_forwarding",
         "b4_discord_only",
         "cutover_mode_conflict",
@@ -198,8 +194,7 @@ def resolve_cutover_state_name(*, config_path: str | None = None) -> str:
     2. Explicit deployment/cutover environment variables (``DALTON_PROFILE``, ``APP_ENV``,
        ``DALTON_BATCH4_CONNECTORS_ENABLED``, ``DALTON_BRIDGE_MCP_MODE``). Core mode is entered
        ONLY when an explicit core profile marker is present.
-    3. Default when unreadable / unset: Everflow steady state (``b3b_steady``) — never Core and
-       never Batch 4 unless ``b4_forwarding`` / ``b4_discord_only`` is explicitly read.
+    3. Default when unreadable / unset: dedicated connectors active (``b4_discord_only``).
     """
     cfg, _err = _load_mcp_config_dict(config_path=config_path)
     if isinstance(cfg, dict):
@@ -216,7 +211,7 @@ def resolve_cutover_state_name(*, config_path: str | None = None) -> str:
     raw_mode = os.environ.get("DALTON_BRIDGE_MCP_MODE", "").strip().lower()
 
     if not any((profile, app_env, raw_b4, raw_mode)):
-        return "b3b_steady"
+        return "b4_discord_only"
 
     try:
         from src.dalton.capabilities import resolve_connector_cutover_state
@@ -236,20 +231,14 @@ def resolve_cutover_state_name(*, config_path: str | None = None) -> str:
     if profile == "core" or app_env == "core":
         return "core_split_public"
 
-    if raw_b4 in {"", "0", "false", "no", "off"}:
-        b4_enabled = False
-    elif raw_b4 in {"1", "true", "yes", "on"}:
-        b4_enabled = True
-    else:
+    if raw_b4 in {"", "1", "true", "yes", "on"}:
+        if raw_mode == "forward_migrated":
+            return "b4_forwarding"
+        if raw_mode in {"", "discord_only"}:
+            return "b4_discord_only"
         return "cutover_mode_conflict"
-
-    mcp_mode = raw_mode or "full"
-    if not b4_enabled and mcp_mode == "full":
-        return "b3b_steady"
-    if b4_enabled and mcp_mode == "forward_migrated":
-        return "b4_forwarding"
-    if b4_enabled and mcp_mode == "discord_only":
-        return "b4_discord_only"
+    if raw_b4 in {"0", "false", "no", "off"}:
+        return "cutover_mode_conflict"
     return "cutover_mode_conflict"
 
 
@@ -269,57 +258,25 @@ def resolve_batch4_plan_entry(
     *,
     config_path: str | None = None,
 ) -> str:
-    """Resolve which entry shape a weekly plan script should emit for ``server_name``.
+    """Resolve whether a weekly plan script should emit a dedicated entry for ``server_name``.
 
-    Returns one of ``"dedicated"``, ``"legacy"``, or ``"unavailable"``:
-    - Cutover state restricts which entry shapes are allowed (e.g. ``b3b_steady`` /
-      rollback never allows Batch 4 dedicated calls even if a stale workspace MCP config
-      still lists them; ``b4_discord_only`` never allows legacy bridge calls for migrated
-      routes; ``dalton_sec`` legacy calls are retired in both ``b4_forwarding`` and
-      ``b4_discord_only``).
-    - When workspace MCP config is readable, it confirms whether the allowed target server
-      is actually mounted and enabled — a missing server in a read config is NEVER promoted
-      to mounted by cutover state alone.
+    Returns ``"dedicated"`` or ``"unavailable"`` (never falls back to the retired legacy bridge):
+    - In ``core_split_public``, only ``dalton_sec`` is allowed.
+    - When workspace MCP config is readable, it confirms whether the target server is actually
+      mounted and enabled — a missing server in a read config is NEVER promoted to mounted.
     """
     state = resolve_cutover_state_name(config_path=config_path)
     servers, _err = load_mcp_servers_config(config_path=config_path)
 
     if server_name == "dalton_sec":
-        if state == "core_split_public":
+        if state in ("core_split_public", "b4_forwarding", "b4_discord_only"):
             if servers is None or _is_server_enabled_in_config(servers, "dalton_sec"):
                 return "dedicated"
-            return "unavailable"
-        if state in ("b4_forwarding", "b4_discord_only"):
-            if servers is None or _is_server_enabled_in_config(servers, "dalton_sec"):
-                return "dedicated"
-            return "unavailable"
-        if state == "b3b_steady":
-            if servers is None or _is_server_enabled_in_config(servers, LEGACY_SERVER):
-                return "legacy"
-            return "unavailable"
         return "unavailable"
 
-    if state == "b3b_steady":
-        if servers is None or _is_server_enabled_in_config(servers, LEGACY_SERVER):
-            return "legacy"
-        return "unavailable"
-
-    if state == "b4_forwarding":
-        if servers is None:
+    if state in ("b4_forwarding", "b4_discord_only"):
+        if servers is None or _is_server_enabled_in_config(servers, server_name):
             return "dedicated"
-        if _is_server_enabled_in_config(servers, server_name):
-            return "dedicated"
-        if _is_server_enabled_in_config(servers, LEGACY_SERVER):
-            return "legacy"
-        return "unavailable"
-
-    if state == "b4_discord_only":
-        if servers is None:
-            return "dedicated"
-        if _is_server_enabled_in_config(servers, server_name):
-            return "dedicated"
-        return "unavailable"
-
     return "unavailable"
 
 
@@ -520,83 +477,53 @@ def resolve_connector_transport(
     tool_name: str | None = None,
     required_params: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Resolve the active transport for a logical research/finance/macro/community route.
+    """Resolve the dedicated MCP transport for a logical research/finance/macro/community route.
 
-    Priority:
-      1. When `prefer_dedicated=True` and the route's dedicated MCP server is mounted in
-         `.agents/tools/mcp_client_config.json` AND exposes `tool_name` + `required_params`
-         -> `mode="dedicated"`.
-      2. Legacy `researchdata` MCP server when mounted -> `mode="legacy"`, `server="researchdata"`.
-      3. Dedicated server fallback if `prefer_dedicated=False` and `researchdata` is absent.
+    Returns ``mode="dedicated"`` only when the route's dedicated MCP server is mounted in
+    ``.agents/tools/mcp_client_config.json`` AND exposes ``tool_name`` + ``required_params``.
+    Never falls back to the retired legacy bridge; returns ``mode=None`` with a clear error.
     """
+    del prefer_dedicated
     servers_cfg, err = load_mcp_servers_config(config_path=config_path)
-    dedicated_server = ROUTE_TO_DEDICATED_SERVER.get(route)
-    reasons: list[str] = []
-
-    def _try_dedicated() -> dict[str, Any] | None:
-        if not dedicated_server or not servers_cfg or dedicated_server not in servers_cfg:
-            return None
-        supported, support_err = _diagnose_server_tool_support(
-            dedicated_server,
-            tool_name,
-            required_params=required_params,
-            servers_cfg=servers_cfg,
-        )
-        if not supported:
-            if support_err:
-                reasons.append(support_err)
-            return None
-        call_fn, call_err = _resolve_mcp_callable(dedicated_server)
-        if callable(call_fn):
-            return {
-                "mode": "dedicated",
-                "server": dedicated_server,
-                "call": call_fn,
-                "error": "",
-            }
-        if call_err:
-            reasons.append(call_err)
-        return None
-
-    # 1. Dedicated connector has highest priority.
-    if prefer_dedicated:
-        ded_hit = _try_dedicated()
-        if ded_hit is not None:
-            return ded_hit
-
     if servers_cfg is None:
         return {"mode": None, "server": None, "call": None, "error": err}
 
-    # 2. Legacy `researchdata` MCP wrapper fallback when mounted (`b3b_steady` / rollback).
-    if LEGACY_SERVER in servers_cfg:
-        call_fn, call_err = _resolve_mcp_callable(LEGACY_SERVER)
-        if callable(call_fn):
-            return {
-                "mode": "legacy",
-                "server": LEGACY_SERVER,
-                "call": call_fn,
-                "error": "",
-            }
-        if call_err:
-            reasons.append(call_err)
+    dedicated_server = ROUTE_TO_DEDICATED_SERVER.get(route)
+    if not dedicated_server:
+        return {
+            "mode": None,
+            "server": None,
+            "call": None,
+            "error": f"路由 {route} 没有对应的专用 MCP 连接器",
+        }
 
-    # 3. Dedicated server fallback when `prefer_dedicated=False` and `researchdata` is absent.
-    if not prefer_dedicated:
-        ded_hit = _try_dedicated()
-        if ded_hit is not None:
-            return ded_hit
+    supported, support_err = _diagnose_server_tool_support(
+        dedicated_server,
+        tool_name,
+        required_params=required_params,
+        servers_cfg=servers_cfg,
+    )
+    if not supported:
+        return {
+            "mode": None,
+            "server": None,
+            "call": None,
+            "error": support_err or f"工作区未启用 {dedicated_server} MCP 服务器",
+        }
 
-    wanted = dedicated_server or LEGACY_SERVER
-    if reasons:
-        detail = "；".join(dict.fromkeys(reasons))
-        err_msg = f"无法为路由 {route} 选择可用入口（已检查 {wanted} / {LEGACY_SERVER}）：{detail}"
-    else:
-        err_msg = f"工作区未启用 {wanted} 或 {LEGACY_SERVER} MCP 服务器"
+    call_fn, call_err = _resolve_mcp_callable(dedicated_server)
+    if callable(call_fn):
+        return {
+            "mode": "dedicated",
+            "server": dedicated_server,
+            "call": call_fn,
+            "error": "",
+        }
     return {
         "mode": None,
         "server": None,
         "call": None,
-        "error": err_msg,
+        "error": call_err or f"无法调用专用连接器 {dedicated_server}",
     }
 
 
@@ -663,7 +590,7 @@ def call_dedicated_connector(
     *,
     config_path: str | None = None,
 ) -> dict[str, Any]:
-    """Call a dedicated Batch 3b MCP connector directly without falling back to `researchdata`."""
+    """Call a dedicated MCP connector directly."""
     servers_cfg, cfg_err = load_mcp_servers_config(config_path=config_path)
     if servers_cfg is None:
         return {"ok": False, "status": "unconfigured", "error": cfg_err}
@@ -809,11 +736,11 @@ def resolve_dedicated_for_legacy_call(
     *,
     config_path: str | None = None,
 ) -> tuple[str | None, str | None, dict[str, Any]]:
-    """Map a legacy `(tool_name, arguments)` call to a dedicated Batch 3b/4 MCP tool when supported.
+    """Map a `(tool_name, arguments)` call to its dedicated Batch 3b/4 MCP tool when supported.
 
     Checks that the target server is mounted in workspace MCP config AND exposes
-    the mapped tool and required parameters. Returns `(None, None, {})` when the
-    call should continue to the legacy `researchdata` wrapper.
+    the mapped tool and required parameters. Returns `(None, None, {})` when no
+    matching dedicated connector is available.
     """
     route = str(arguments.get("route") or "").strip().lower()
     operation = str(arguments.get("operation") or "").strip()
@@ -918,7 +845,8 @@ def call_sec_operation(
     timeout: int = 120,
     config_path: str | None = None,
 ) -> dict[str, Any]:
-    """Invoke an SEC operation on `dalton_sec` (when tool & params are supported) or legacy `researchdata.finance`."""
+    """Invoke an SEC operation on `dalton_sec`."""
+    del timeout
     tool_name, args = _prepare_sec_dedicated_args(operation, arguments)
     transport = resolve_connector_transport(
         "sec",
@@ -933,13 +861,6 @@ def call_sec_operation(
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "status": "exception", "error": str(exc)[:300]}
         return _normalize_wrapper_output(raw)
-    legacy_args = {"route": "sec", "operation": operation, **arguments}
-    if transport["mode"] == "legacy":
-        try:
-            raw = transport["call"](LEGACY_SERVER, "finance", legacy_args)
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "status": "exception", "error": str(exc)[:300]}
-        return _normalize_wrapper_output(raw)
     return {"ok": False, "status": "unconfigured", "error": transport["error"]}
 
 
@@ -951,7 +872,8 @@ def call_macro_operation(
     timeout: int = 120,
     config_path: str | None = None,
 ) -> dict[str, Any]:
-    """Invoke a macro operation on `dalton_macro` (when supported) or legacy `researchdata.macro`."""
+    """Invoke a macro operation on `dalton_macro`."""
+    del timeout
     op_clean = str(operation or "").strip().lower()
     route_key = "treasury" if op_clean in ("tga", "debt", "treasury", "get_treasury_data") else "fred"
     tool_name = MACRO_OPERATION_TO_TOOL.get(operation, operation)
@@ -971,20 +893,6 @@ def call_macro_operation(
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "status": "exception", "error": str(exc)[:300]}
         return _normalize_wrapper_output(raw)
-    legacy_args: dict[str, Any] = {
-        k: v for k, v in arguments.items() if k not in ("route", "operation") and v is not None
-    }
-    legacy_args["route"] = route_key
-    if route_key == "treasury":
-        legacy_args["operation"] = "treasury"
-        if op_clean in ("tga", "debt") and "dataset" not in legacy_args:
-            legacy_args["dataset"] = op_clean
-    if transport["mode"] == "legacy":
-        try:
-            raw = transport["call"](LEGACY_SERVER, "macro", legacy_args)
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "status": "exception", "error": str(exc)[:300]}
-        return _normalize_wrapper_output(raw)
     return {"ok": False, "status": "unconfigured", "error": transport["error"]}
 
 
@@ -997,7 +905,8 @@ def call_research_route(
     timeout: int = 120,
     config_path: str | None = None,
 ) -> dict[str, Any]:
-    """Invoke a research connector operation on its dedicated MCP server or legacy `researchdata`."""
+    """Invoke a research connector operation on its dedicated MCP server."""
+    del timeout
     args_in = dict(arguments or {})
     _srv, tool_name, ded_args = _prepare_research_dedicated_args(route, operation, args_in)
     transport = resolve_connector_transport(
@@ -1013,13 +922,6 @@ def call_research_route(
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "status": "exception", "error": str(exc)[:300]}
         return _normalize_wrapper_output(raw)
-    legacy_args = {"route": route, "operation": operation, **args_in}
-    if transport["mode"] == "legacy":
-        try:
-            raw = transport["call"](LEGACY_SERVER, "research", legacy_args)
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "status": "exception", "error": str(exc)[:300]}
-        return _normalize_wrapper_output(raw)
     return {"ok": False, "status": "unconfigured", "error": transport["error"]}
 
 
@@ -1032,7 +934,7 @@ def call_finance_route(
     timeout: int = 120,
     config_path: str | None = None,
 ) -> dict[str, Any]:
-    """Invoke a finance connector (`sec`, `estimates`, `cn-hk`) on its dedicated MCP server or legacy `researchdata`."""
+    """Invoke a finance connector (`sec`, `estimates`, `cn-hk`) on its dedicated MCP server."""
     if route == "sec":
         return call_sec_operation(
             operation,
@@ -1041,6 +943,7 @@ def call_finance_route(
             timeout=timeout,
             config_path=config_path,
         )
+    del timeout
     args_in = dict(arguments or {})
     _srv, tool_name, ded_args = _prepare_finance_dedicated_args(route, operation, args_in)
     transport = resolve_connector_transport(
@@ -1056,13 +959,6 @@ def call_finance_route(
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "status": "exception", "error": str(exc)[:300]}
         return _normalize_wrapper_output(raw)
-    legacy_args = {"route": route, "operation": operation, **args_in}
-    if transport["mode"] == "legacy":
-        try:
-            raw = transport["call"](LEGACY_SERVER, "finance", legacy_args)
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "status": "exception", "error": str(exc)[:300]}
-        return _normalize_wrapper_output(raw)
     return {"ok": False, "status": "unconfigured", "error": transport["error"]}
 
 
@@ -1075,7 +971,8 @@ def call_community_route(
     timeout: int = 120,
     config_path: str | None = None,
 ) -> dict[str, Any]:
-    """Invoke a community connector (`xueqiu`, `employee`, `last30days`, `x-timeline`) on `dalton_community` or legacy fallback."""
+    """Invoke a community connector (`xueqiu`, `employee`, `last30days`, `x-timeline`) on `dalton_community`."""
+    del timeout
     args_in = dict(arguments or {})
     _srv, tool_name, ded_args = _prepare_community_dedicated_args(route, operation, args_in)
     transport = resolve_connector_transport(
@@ -1091,15 +988,6 @@ def call_community_route(
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "status": "exception", "error": str(exc)[:300]}
         return _normalize_wrapper_output(raw)
-    legacy_args: dict[str, Any] = {"route": route, **args_in}
-    if operation:
-        legacy_args.setdefault("operation", operation)
-    if transport["mode"] == "legacy":
-        try:
-            raw = transport["call"](LEGACY_SERVER, "community", legacy_args)
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "status": "exception", "error": str(exc)[:300]}
-        return _normalize_wrapper_output(raw)
     return {"ok": False, "status": "unconfigured", "error": transport["error"]}
 
 
@@ -1112,7 +1000,7 @@ def call_office_route(
     timeout: int = 120,
     config_path: str | None = None,
 ) -> dict[str, Any]:
-    """Invoke `tmeet` or `gcal` on `dalton_office` (dedicated highest priority) or legacy fallback."""
+    """Invoke `tmeet` or `gcal` on `dalton_office`."""
     return call_research_route(
         route,
         operation,
@@ -1131,7 +1019,8 @@ def call_market_regime_route(
     timeout: int = 65,
     config_path: str | None = None,
 ) -> dict[str, Any]:
-    """Invoke `market-regime` on `dalton_market_regime` (dedicated highest priority) or legacy fallback."""
+    """Invoke `market-regime` on `dalton_market_regime`."""
+    del timeout
     args_in = dict(arguments or {})
     tool_name = str(operation or "snapshot").strip() or "snapshot"
     ded_args = {k: v for k, v in args_in.items() if k not in ("route", "operation") and v is not None}
@@ -1148,13 +1037,6 @@ def call_market_regime_route(
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "status": "exception", "error": str(exc)[:300]}
         return _normalize_wrapper_output(raw)
-    legacy_args = {"route": "market-regime", "operation": tool_name, **ded_args}
-    if transport["mode"] == "legacy":
-        try:
-            raw = transport["call"](LEGACY_SERVER, "macro", legacy_args)
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "status": "exception", "error": str(exc)[:300]}
-        return _normalize_wrapper_output(raw)
     return {"ok": False, "status": "unconfigured", "error": transport["error"]}
 
 
@@ -1166,7 +1048,7 @@ def call_discord_history(
     timeout: int = 90,
     config_path: str | None = None,
 ) -> dict[str, Any]:
-    """Invoke `discord-history` on `dalton_discord_history.research` or fallback to legacy `researchdata`."""
+    """Invoke `discord-history` on `dalton_discord_history.research`."""
     return call_research_route(
         "discord-history",
         operation,

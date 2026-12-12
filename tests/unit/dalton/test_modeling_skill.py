@@ -221,23 +221,24 @@ def test_dalton_model_three_capability_combinations_assembly() -> None:
     assert "yf_fundamentals" not in est_line
     assert "FMP" in est_line
 
-    # 2. Bridge ON, AlphaEngine OFF — bridge consensus active, broker falls back to public, 0 alphaengine hits
-    bridge_only = frozenset({CapabilityId.RESEARCHDATA_BRIDGE})
+    # 2. Estimates ON, AlphaEngine OFF — dedicated consensus, broker falls back to public, 0 alphaengine hits
+    est_only = frozenset({CapabilityId.ESTIMATES})
     for fp in md_files:
-        text = read_assembled_text(fp, capabilities=bridge_only)
+        text = read_assembled_text(fp, capabilities=est_only)
         assert "DALTON_CAP" not in text
         assert "alphaengine" not in text.lower(), f"alphaengine leaked in {fp}"
-    sanity_bridge = read_assembled_text(SKILL_DIR / "references" / "sanity-check.md", capabilities=bridge_only)
-    assert 'researchdata.finance(route="estimates"' in sanity_bridge
-    assert "field_status" in sanity_bridge
-    assert "WebSearch" in sanity_bridge
+        assert "researchdata" not in text, f"retired bridge named in {fp}"
+    sanity_est = read_assembled_text(SKILL_DIR / "references" / "sanity-check.md", capabilities=est_only)
+    assert "dalton_estimates.consensus(ticker=T)" in sanity_est
+    assert "field_status" in sanity_est
+    assert "WebSearch" in sanity_est
 
-    # 3. Bridge ON + AlphaEngine ON — both internal blocks active, 0 markers
-    both = frozenset({CapabilityId.RESEARCHDATA_BRIDGE, CapabilityId.ALPHAENGINE})
+    # 3. Estimates ON + AlphaEngine ON — both dedicated blocks active, 0 markers
+    both = frozenset({CapabilityId.ESTIMATES, CapabilityId.ALPHAENGINE})
     sanity_both = read_assembled_text(SKILL_DIR / "references" / "sanity-check.md", capabilities=both)
     assert "DALTON_CAP" not in sanity_both
-    assert 'researchdata.finance(route="estimates"' in sanity_both
-    assert 'researchdata.research(route="alphaengine"' in sanity_both
+    assert "dalton_estimates.consensus(ticker=T)" in sanity_both
+    assert "dalton_alphaengine.search_library(" in sanity_both
 
 
 # ---------------------------------------------------------------------------

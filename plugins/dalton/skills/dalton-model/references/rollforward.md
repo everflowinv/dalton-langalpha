@@ -11,7 +11,7 @@
 
 **2. 补实际值（新披露的季度：先用自动填充，拿不准的行按待定清单手工补）**
 - **2a. 自动填充预填（可选辅助）**：有披露文件时优先尝试；缺少披露文件、任一步失败、尚无已确认映射或用户指定手工填数时，直接跳过并进入下方 **2b**，全程自动衔接。
-  1. **备齐披露文件**：将当期一手披露文件（定期报告、业绩新闻稿或公告）存入 `data/filings/<TICKER>/<期间>/`，或复用工作区 `work/uploads/`、`data/filings/` 中已有的披露文件。若上传文件仅有 PDF〔便携式文档格式〕，先转为保留表格结构的 Markdown 或 HTML 存入 `data/filings/<TICKER>/<期间>/`，或在下方 `snapshot` 命令中用 `--table <文件路径>` 显式传入<!-- DALTON_CAP:cn_hk,batch4_connectors -->；港股与 A 股法定公告原文可额外调用 `dalton_cnhk.filings` 获取并存盘（只用公告原文）<!-- DALTON_CAP_ELSE --><!-- DALTON_CAP:cn_hk,researchdata_bridge -->；港股与 A 股法定公告原文可额外通过研究数据连接器的 `finance` 工具（`route="cn-hk"`、`operation="filings"`）获取并存盘（只用公告原文）<!-- /DALTON_CAP --><!-- /DALTON_CAP -->。
+  1. **备齐披露文件**：将当期一手披露文件（定期报告、业绩新闻稿或公告）存入 `data/filings/<TICKER>/<期间>/`，或复用工作区 `work/uploads/`、`data/filings/` 中已有的披露文件。若上传文件仅有 PDF〔便携式文档格式〕，先转为保留表格结构的 Markdown 或 HTML 存入 `data/filings/<TICKER>/<期间>/`，或在下方 `snapshot` 命令中用 `--table <文件路径>` 显式传入<!-- DALTON_CAP:cn_hk -->；港股与 A 股法定公告原文可额外调用 `dalton_cnhk.filings` 获取并存盘（只用公告原文）<!-- /DALTON_CAP -->。
   2. **生成快照、对行项、出预填计划**（三条纯本地命令，均只读模型）：
      - `python3 .agents/skills/dalton-model/scripts/model_actuals_autofill.py snapshot --workspace-dir . --ticker <TICKER> --period <期间> --input-dir data/filings/<TICKER>/<期间>`（整理披露快照到 `data/actuals/<TICKER>/<期间>.snapshot.json`；若转换后的 Markdown/HTML 表格在别处，追加 `--table <文件路径>`）；
      - `python3 .agents/skills/dalton-model/scripts/model_actuals_autofill.py map --workspace-dir . --ticker <TICKER> --model <原模型路径> --fingerprint <R>/model_dump/<TICKER>-fingerprint.json --snapshots data/actuals/<TICKER>/ --report <R>/model_dump/actuals-mapping-report.md`（生成或复核 `data/actuals/<TICKER>/mapping.json` 并推断工作表金额单位；读过财报后能确定的待定行可改为 `confirmed` 并写一句依据，拿不准的保持原状）；

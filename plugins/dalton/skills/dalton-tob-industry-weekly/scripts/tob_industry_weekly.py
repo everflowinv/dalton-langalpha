@@ -253,12 +253,6 @@ def _resolve_cnhk_entry() -> str:
             fn = getattr(mod, "resolve_batch4_plan_entry", None)
             if callable(fn):
                 return str(fn("dalton_cnhk"))
-    raw_b4 = os.environ.get("DALTON_BATCH4_CONNECTORS_ENABLED", "").strip().lower()
-    raw_mode = os.environ.get("DALTON_BRIDGE_MCP_MODE", "").strip().lower()
-    if raw_b4 in {"1", "true", "yes", "on"} and raw_mode not in {"", "full"}:
-        return "dedicated"
-    if raw_b4 in {"", "0", "false", "no", "off"} and raw_mode in {"", "full"}:
-        return "legacy"
     return "unavailable"
 
 
@@ -267,13 +261,11 @@ def _is_batch4_cnhk_active() -> bool:
 
 
 def _network_probe() -> dict[str, str]:
-    """Filings come from dedicated MCP connectors (dalton_sec / dalton_cnhk) in Batch 4, or finance() in b3b_steady."""
+    """Filings come from dedicated MCP connectors (dalton_sec / dalton_cnhk)."""
     entry = _resolve_cnhk_entry()
     if entry == "dedicated":
         return {"detail": "公告由 dalton_sec / dalton_cnhk 连接器取数，脚本不打开网络连接"}
-    if entry == "legacy":
-        return {"detail": "公告由 finance 取数，脚本不打开网络连接"}  # b3b_steady-compat
-    return {"detail": "当前未挂载 dalton_cnhk 且旧桥不可用，脚本不打开网络连接"}
+    return {"detail": "当前未挂载 dalton_cnhk，脚本不打开网络连接"}
 
 
 def load_sessions(friday: str) -> dict[str, str]:

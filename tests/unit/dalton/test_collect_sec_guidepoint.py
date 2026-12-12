@@ -1,4 +1,4 @@
-"""collect.py 的来源结果解析（batch 5 / F 线）：SEC 嵌套桥接响应解包、桥接
+"""collect.py 的来源结果解析（batch 5 / F 线）：SEC 嵌套连接器响应解包、连接器
 "没有匹配"分类、Form 4 目录写法与 Guidepoint 问答正文保留。
 
 全部用连接器的真实响应形状在内存重放（沙箱 mcp_client 调用 →
@@ -33,75 +33,55 @@ def _load_collect_module():
     return mod
 
 
-# Real function captured once for create_autospec (repeat installs must not spec a mock).
-_REAL_RESOLVE_TRANSPORT = _load_collect_module().resolve_researchdata_transport
-
-
-def _install_bridge_http(
-    collect_mod: Any,
+def _install_sec_connector(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    route_payloads: dict[str, dict[str, Any]],
+    sec_payload: dict[str, Any],
 ) -> None:
-    """按 route 分发内存连接器响应；未给出的 route 一律答成功空结果。"""
-
-    def _flagged(server_name: str, tool_name: str, arguments: dict[str, Any]) -> tuple[bool, Any]:
-        route = str(arguments.get("route") or "")
-        payload = route_payloads.get(
-            route, {"ok": True, "status": "ok", "data": {"results": []}}
-        )
-        return not bool(payload.get("ok", True)), dict(payload)
-
-    fake_call = create_autospec(mcp_client_runtime.call_mcp_tool_with_error_flag, side_effect=_flagged)
-    monkeypatch.setattr(
-        collect_mod,
-        "resolve_researchdata_transport",
-        create_autospec(
-            _REAL_RESOLVE_TRANSPORT,
-            return_value={"mode": "wrapper", "call": fake_call, "error": ""},
-        ),
-    )
+    """把 dalton_sec.list_filings 的内存响应装成独立连接器调用路；其余服务器答成功空结果。"""
+    _install_dedicated_connectors(tmp_path, monkeypatch, {"dalton_sec": sec_payload})
 
 
 _META = {"ticker": "META", "name": "Meta", "aliases": ["META"], "sec_forms": ["8-K"]}
 
 
 # ---------------------------------------------------------------------------
-# 项 1：SEC 嵌套响应解包
+# 项 1：SEC 嵌套响应解包（dalton_sec.list_filings）
 # ---------------------------------------------------------------------------
 
 
-def test_sec_nested_bridge_payload_collects_the_filing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """桥接成功响应把公告放在 data.rows（MCP 服务器 payload 嵌套层，真实列表在
+def test_sec_nested_connector_payload_collects_the_filing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """dalton_sec 成功响应把公告放在 data.rows（MCP 服务器 payload 嵌套层，真实列表在
     res["data"]["data"]["rows"]）：采集必须拿到那 1 条 8-K，而不是计成 0 条。"""
     collect_mod = _load_collect_module()
-    _install_bridge_http(
-        collect_mod,
+    _install_sec_connector(
+        tmp_path,
         monkeypatch,
         {
-            "sec": {
-                "_declared_sources": [
-                    {"identity": "sec.edgar.list-filings", "as_of": "2026-10-28"}
-                ],
-                "_sources": [{"identity": "sec.edgar.list-filings", "as_of": "2026-10-28"}],
-                "ok": True,
-                "status": "ok",
+            "_declared_sources": [
+                {"identity": "sec.edgar.list-filings", "as_of": "2026-10-28"}
+            ],
+            "_sources": [{"identity": "sec.edgar.list-filings", "as_of": "2026-10-28"}],
+            "ok": True,
+            "status": "ok",
+            "ticker": "META",
+            "data": {
+                "rows": [
+                    {
+                        "accession_no": "0001652044-26-000098",
+                        "form": "8-K",
+                        "filing_date": "2026-10-27",
+                        "report_date": "2026-10-27",
+                    }
+                ]
+            },
+            "normalized_params": {
+                "route": "sec",
+                "operation": "list-filings",
                 "ticker": "META",
-                "data": {
-                    "rows": [
-                        {
-                            "accession_no": "0001652044-26-000098",
-                            "form": "8-K",
-                            "filing_date": "2026-10-27",
-                            "report_date": "2026-10-27",
-                        }
-                    ]
-                },
-                "normalized_params": {
-                    "route": "sec",
-                    "operation": "list-filings",
-                    "ticker": "META",
-                },
-            }
+            },
         },
     )
 
@@ -117,26 +97,26 @@ def test_sec_nested_bridge_payload_collects_the_filing(monkeypatch: pytest.Monke
     }
 
 
-def test_sec_top_level_rows_payload_still_collects(monkeypatch: pytest.MonkeyPatch) -> None:
-    """桥接 SEC return_shape 的另一分支（顶层 rows）同样解包成功。"""
+def test_sec_top_level_rows_payload_still_collects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """dalton_sec 返回形状的另一分支（顶层 rows）同样解包成功。"""
     collect_mod = _load_collect_module()
-    _install_bridge_http(
-        collect_mod,
+    _install_sec_connector(
+        tmp_path,
         monkeypatch,
         {
-            "sec": {
-                "ok": True,
-                "status": "ok",
-                "ticker": "META",
-                "rows": [
-                    {
-                        "accession_no": "0001652044-26-000099",
-                        "form": "8-K",
-                        "filing_date": "2026-10-26",
-                        "report_date": "2026-09-30",
-                    }
-                ],
-            }
+            "ok": True,
+            "status": "ok",
+            "ticker": "META",
+            "rows": [
+                {
+                    "accession_no": "0001652044-26-000099",
+                    "form": "8-K",
+                    "filing_date": "2026-10-26",
+                    "report_date": "2026-09-30",
+                }
+            ],
         },
     )
 
@@ -146,33 +126,32 @@ def test_sec_top_level_rows_payload_still_collects(monkeypatch: pytest.MonkeyPat
 
 
 # ---------------------------------------------------------------------------
-# 项 2：桥接"没有匹配"分类 + Form 4 目录写法
+# 项 2：连接器"没有匹配"分类 + Form 4 目录写法
 # ---------------------------------------------------------------------------
 
 
 def test_sec_classified_no_match_is_a_successful_empty_result(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """桥接已把"没有匹配"单独分类（ok=false + error_category="没有匹配"）：
+    """连接器已把"没有匹配"单独分类（ok=false + error_category="没有匹配"）：
     列表查询的无匹配记为成功的空结果，不得进 failed_sources 报成
     "SEC 数据缺口"。"""
     collect_mod = _load_collect_module()
-    _install_bridge_http(
-        collect_mod,
+    _install_sec_connector(
+        tmp_path,
         monkeypatch,
         {
-            "sec": {
-                "_declared_sources": [],
-                "_sources": [],
-                "ok": False,
-                "status": "error",
-                "error": "[没有匹配] no filings matching form '4' found",
-                "error_category": "没有匹配",
-                "hint": (
-                    "先用 search-concepts / list-filings / attachments 拿到可用的名称或 "
-                    "ID 再读，不要猜"
-                ),
-            }
+            "_declared_sources": [],
+            "_sources": [],
+            "ok": False,
+            "status": "error",
+            "error": "[没有匹配] no filings matching form '4' found",
+            "error_category": "没有匹配",
+            "hint": (
+                "先用 search-concepts / list-filings / attachments 拿到可用的名称或 "
+                "ID 再读，不要猜"
+            ),
         },
     )
 
@@ -197,22 +176,21 @@ def test_sec_classified_no_match_is_a_successful_empty_result(
 
 
 def test_sec_confirmed_empty_reason_stays_a_success(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """桥接确认空结果契约（ok=true + empty_reason）：保持成功空结果并记录原因。"""
+    """连接器确认空结果契约（ok=true + empty_reason）：保持成功空结果并记录原因。"""
     collect_mod = _load_collect_module()
-    _install_bridge_http(
-        collect_mod,
+    _install_sec_connector(
+        tmp_path,
         monkeypatch,
         {
-            "sec": {
-                "ok": True,
-                "status": "empty",
-                "empty_reason": "no_matching_records",
-                "ticker": "META",
-                "results": [],
-                "hint": "路由 'sec' 查询成功但无匹配记录；可调整 query 关键词重试。",
-            }
+            "ok": True,
+            "status": "empty",
+            "empty_reason": "no_matching_records",
+            "ticker": "META",
+            "results": [],
+            "hint": "路由 'sec' 查询成功但无匹配记录；可调整 query 关键词重试。",
         },
     )
 
@@ -223,23 +201,23 @@ def test_sec_confirmed_empty_reason_stays_a_success(
     assert collect_mod.summarize_source_failures({}, {}, out) == []
 
 
-def test_sec_real_failures_stay_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sec_real_failures_stay_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """真实的超时/权限错误仍按取数失败记录，进 failed_sources。"""
     collect_mod = _load_collect_module()
     for error, category in (
-        ("[上游不可用] researchdata_bridge timed out after 120s on finance/sec", "上游不可用"),
+        ("[上游不可用] MCP server dalton_sec timed out after 120s", "上游不可用"),
         ("[权限或额度] sec: quota exceeded", "权限或额度"),
     ):
-        _install_bridge_http(
-            collect_mod,
+        _install_sec_connector(
+            tmp_path,
             monkeypatch,
             {
-                "sec": {
-                    "ok": False,
-                    "status": "error",
-                    "error": error,
-                    "error_category": category,
-                }
+                "ok": False,
+                "status": "error",
+                "error": error,
+                "error_category": category,
             },
         )
         out = collect_mod.collect_sec_filings(_META, since="2026-10-25", seen=set())
@@ -316,6 +294,17 @@ def _install_dedicated_connectors(
                     "dalton_company_wiki": {
                         "enabled": True,
                         "tools": [{"name": "list", "inputSchema": {"properties": {"limit": {}, "params": {}}}}],
+                    },
+                    "dalton_sec": {
+                        "enabled": True,
+                        "tools": [
+                            {
+                                "name": "list_filings",
+                                "inputSchema": {
+                                    "properties": {"ticker": {}, "form": {}, "forms": {}, "limit": {}, "as_of": {}}
+                                },
+                            }
+                        ],
                     },
                     "dalton_guidepoint": {
                         "enabled": True,

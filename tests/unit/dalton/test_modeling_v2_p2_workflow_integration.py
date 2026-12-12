@@ -126,7 +126,7 @@ def test_actuals_source_hint_two_profiles_bridge_gate_and_proprietary_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Core emits public sources only; Everflow B4 adds dalton_cnhk.filings;
-    legacy rollback emits researchdata.finance ONLY when researchdata_bridge is ON."""
+    without Batch 4 connectors nothing names researchdata.finance (the bridge is retired)."""
     # --- 1. Core profile ---
     _clean_profile_env(monkeypatch, profile="core")
     assert resolve_profile() is DeploymentProfile.CORE
@@ -201,28 +201,15 @@ def test_actuals_source_hint_two_profiles_bridge_gate_and_proprietary_isolation(
     assert "直接列出并继续交付" in ef_skill
     assert "直接省略 `actuals_through`" in ef_skill
 
-    # --- 3. Legacy rollback (cn_hk ON, batch4_connectors OFF, researchdata_bridge ON) ---
-    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "false")
-    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "")
-    rb_caps = ef_caps | frozenset({CapabilityId.RESEARCHDATA_BRIDGE})
-    rb_stages = read_assembled_text(MODELING_STAGES_JS, capabilities=rb_caps)
-    rb_fn = _extract_js_function_body(rb_stages, "_mActualsSourceHint")
-    assert 'researchdata.finance(route="cn-hk", operation="filings"' in rb_fn
-    assert "dalton_cnhk" not in rb_fn
-    rb_roll = read_assembled_text(SKILL_DIR / "references" / "rollforward.md", capabilities=rb_caps)
-    assert '`route="cn-hk"`、`operation="filings"`' in rb_roll
-    assert "dalton_cnhk" not in rb_roll
-
-    # --- 4. Item 7: cn_hk ON, batch4_connectors OFF, researchdata_bridge OFF -> MUST NOT emit researchdata.finance ---
+    # --- 3. cn_hk alone now names dalton_cnhk (no bridge fallback) and never researchdata.finance ---
     no_bridge_caps = frozenset({CapabilityId.CN_HK})
     nb_stages = read_assembled_text(MODELING_STAGES_JS, capabilities=no_bridge_caps)
     nb_fn = _extract_js_function_body(nb_stages, "_mActualsSourceHint")
     assert "researchdata.finance" not in nb_fn
-    assert "dalton_cnhk" not in nb_fn
+    assert "dalton_cnhk.filings" in nb_fn
     assert "dalton_sec" in nb_fn
     nb_roll = read_assembled_text(SKILL_DIR / "references" / "rollforward.md", capabilities=no_bridge_caps)
     assert "researchdata.finance" not in nb_roll
-    assert "dalton_cnhk" not in nb_roll
 
 
 def test_p2_scripts_remain_neutral_without_source_or_company_names() -> None:

@@ -506,7 +506,6 @@ def run_check(workspace: Path, end: dt.date, *, which: str = "original") -> dict
 
 def _resolve_alphaengine_entry() -> str:
     import importlib.util
-    import os
 
     helper_path = (
         Path(__file__).resolve().parents[2]
@@ -522,12 +521,6 @@ def _resolve_alphaengine_entry() -> str:
             fn = getattr(mod, "resolve_batch4_plan_entry", None)
             if callable(fn):
                 return str(fn("dalton_alphaengine"))
-    raw_b4 = os.environ.get("DALTON_BATCH4_CONNECTORS_ENABLED", "").strip().lower()
-    raw_mode = os.environ.get("DALTON_BRIDGE_MCP_MODE", "").strip().lower()
-    if raw_b4 in {"1", "true", "yes", "on"} and raw_mode not in {"", "full"}:
-        return "dedicated"
-    if raw_b4 in {"", "0", "false", "no", "off"} and raw_mode in {"", "full"}:
-        return "legacy"
     return "unavailable"
 
 
@@ -551,20 +544,10 @@ def _build_get_document_plan(entry: str | None = None) -> dict[str, Any]:
             "tool": "get_document",
             "arguments": {"params": sample_params},
         }
-    if resolved == "legacy":
-        return {  # b3b_steady-compat
-            "max": 6,
-            "note": "全文在 ExecuteCode 里调用 research。doc_id 用检索命中的编号。下面的编号是桥的样例。",
-            "call": {
-                "route": "alphaengine",
-                "operation": "get_document",
-                "params": sample_params,
-            },
-        }
     return {
         "max": 6,
         "unavailable": True,
-        "note": "当前未挂载 dalton_alphaengine 且旧桥不可用，跳过卖方全文读取并记录缺口。",
+        "note": "当前未挂载 dalton_alphaengine，跳过卖方全文读取并记录缺口。",
     }
 
 
@@ -592,16 +575,6 @@ def _ae_call(
                 "limit": limit,
                 "params": params,
             },
-        }
-    if resolved == "legacy":
-        return {  # b3b_steady-compat
-            "route": "alphaengine",
-            "operation": "search_library",
-            "query": query,
-            "start": start,
-            "end": end,
-            "limit": limit,
-            "params": params,
         }
     return {
         "unavailable": True,

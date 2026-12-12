@@ -391,13 +391,14 @@ def test_connector_transport_dedicated_highest_priority_and_b3b_fallback(
     assert calls[-1][:2] == ("dalton_discord_history", "research")
     assert calls[-1][2]["route"] == "discord-history"
 
-    # Rollback / b3b_steady: Batch 4 servers absent -> falls back cleanly to legacy
+    # Dedicated server absent (only retired `researchdata` mounted) -> fails closed, never falls back to legacy
     b3b_cfg = tmp_path / "mcp_b3b.json"
     b3b_cfg.write_text(json.dumps({"servers": {"researchdata": {"enabled": True}}}), encoding="utf-8")
     monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(b3b_cfg))
-    t_rb_legacy = ct.resolve_connector_transport("alphaengine")
-    assert t_rb_legacy["mode"] == "legacy"
-    assert t_rb_legacy["server"] == "researchdata"
+    t_missing = ct.resolve_connector_transport("alphaengine")
+    assert t_missing["mode"] is None
+    assert t_missing["server"] is None
+    assert "dalton_alphaengine" in t_missing["error"]
 
 
 def test_wiki_tmeet_gcal_and_cnhk_skill_scripts_use_dedicated_connectors(
@@ -528,8 +529,8 @@ def test_content_assembly_three_states_and_rollback(
         assert "dalton_market_regime" not in asm_sm
 
         asm_ms = ca_mod.assemble_text(modeling_raw, path=modeling_path, capabilities=caps)
-        assert 'researchdata.finance(route="estimates"' in asm_ms
-        assert "dalton_estimates" not in asm_ms
+        assert "dalton_estimates.consensus(" in asm_ms
+        assert "researchdata.finance(" not in asm_ms
 
     # core_split_public -> zero proprietary connectors or researchdata
     _set_state_env(monkeypatch, "core_split_public")
@@ -2010,12 +2011,9 @@ def test_r2_item2_weekly_plan_scripts_output_cutover_aware_json(
             assert lanes["公司公告与业绩"]["tool"] == "dalton_cnhk.filings"
             assert lanes["社区与渠道"]["tool"] == "dalton_community.xueqiu"
         else:
-            assert lanes["AlphaEngine 卖方点评与路演纪要"]["tool"] == "research"
-            assert 'route="alphaengine"' in lanes["AlphaEngine 卖方点评与路演纪要"]["call"]
-            assert lanes["公司公告与业绩"]["tool"] == "finance"
-            assert 'route="cn-hk"' in lanes["公司公告与业绩"]["call"]
-            assert lanes["社区与渠道"]["tool"] == "community"
-            assert 'route="xueqiu"' in lanes["社区与渠道"]["call"]
+            assert lanes["AlphaEngine 卖方点评与路演纪要"].get("unavailable") is True
+            assert lanes["公司公告与业绩"].get("unavailable") is True
+            assert lanes["社区与渠道"].get("unavailable") is True
 
         # 2. mark_weekly build_plan (both get_document AND all 81 alphaengine search items)
         mw_plan = mw.build_plan(dt.date(2026, 11, 27))
@@ -2030,12 +2028,10 @@ def test_r2_item2_weekly_plan_scripts_output_cutover_aware_json(
             assert first_ae["tool"] == "search_library"
             assert "arguments" in first_ae and "route" not in first_ae
         else:
-            assert "call" in gd and "server" not in gd
-            assert gd["call"]["route"] == "alphaengine"
-            assert gd["call"]["operation"] == "get_document"
-            assert first_ae["route"] == "alphaengine"
-            assert first_ae["operation"] == "search_library"
-            assert "server" not in first_ae
+            assert gd.get("unavailable") is True
+            assert "call" not in gd
+            assert first_ae.get("unavailable") is True
+            assert "route" not in first_ae
 
         # 3. global_consumer_weekly cmd_plan
         gcw.cmd_plan(argparse.Namespace(as_of="2026-11-27", focus=3))
@@ -2046,9 +2042,12 @@ def test_r2_item2_weekly_plan_scripts_output_cutover_aware_json(
             assert "dalton_community.last30days(" in next_joined
             assert "dalton_sec.list_filings(" in next_joined
         else:
-            assert 'research(route="alphaengine"' in next_joined
-            assert 'community(route="last30days"' in next_joined
-            assert 'finance(route="sec"' in next_joined
+            assert "当前未挂载 dalton_alphaengine" in next_joined
+            assert "当前未挂载 dalton_community" in next_joined
+            assert "当前未挂载 dalton_sec" in next_joined
+            assert 'research(route="alphaengine"' not in next_joined
+            assert 'community(route="last30days"' not in next_joined
+            assert 'finance(route="sec"' not in next_joined
 
         # 4. humanoid_robot_weekly build_plan
         hrw_plan = hrw.build_plan("2026-11-27", 7)
@@ -2058,15 +2057,15 @@ def test_r2_item2_weekly_plan_scripts_output_cutover_aware_json(
             assert first_x["tool"] == "x_timeline"
             assert "route" not in first_x
         else:
-            assert first_x["route"] == "x-timeline"
-            assert "connector" not in first_x
+            assert first_x.get("unavailable") is True
+            assert "route" not in first_x
 
         # 5. tob_industry_weekly _network_probe
         probe_detail = tob._network_probe()["detail"]
         if expect_b4:
-            assert "dalton_cnhk" in probe_detail
+            assert "dalton_cnhk" in probe_detail and "当前未挂载" not in probe_detail
         else:
-            assert "finance" in probe_detail and "dalton_cnhk" not in probe_detail
+            assert "当前未挂载 dalton_cnhk" in probe_detail and "由 finance 取数" not in probe_detail
 
 
 @pytest.mark.asyncio
@@ -3191,10 +3190,10 @@ def test_r3_weekly_plan_cutover_config_precedence_sec_independent_and_both_unava
     _set_state_env(monkeypatch, "rollback_to_b3b")
     monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(stale_b4_cfg))
     assert ct.is_batch4_server_active("dalton_alphaengine") is False
-    assert ct.resolve_batch4_plan_entry("dalton_alphaengine") == "legacy"
+    assert ct.resolve_batch4_plan_entry("dalton_alphaengine") == "unavailable"
     mw_rb = mw.build_plan(dt.date(2026, 11, 27))
-    assert mw_rb["alphaengine"][0]["call"]["route"] == "alphaengine"
-    assert "server" not in mw_rb["alphaengine"][0]["call"]
+    assert mw_rb["alphaengine"][0]["call"]["unavailable"] is True
+    assert "route" not in mw_rb["alphaengine"][0]["call"]
 
     # 2. b4_discord_only with ONLY dalton_sec mounted (missing alphaengine & community) ->
     #    SEC emits dalton_sec.list_filings, while AlphaEngine & Community are unavailable (never B4, never legacy)!
@@ -3672,35 +3671,36 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
     hrw_rel = "plugins/dalton/skills/dalton-humanoid-robot-weekly/scripts/humanoid_robot_weekly.py"
     mw_rel = "plugins/dalton/skills/dalton-mark-weekly-newenergy/scripts/mark_weekly.py"
 
-    # (a) Unstamped workspace config (legacy sandbox, no dalton_cutover_state) -> b3b_steady (legacy!)
+    # (a) Unstamped workspace config with ONLY retired `researchdata` -> unavailable (never legacy!)
     hrw_unstamped = _run_sandbox_plan(
         hrw_rel,
         ["--json", "plan", "--as-of", "2026-11-29"],
         {"schema_version": 1, "servers": {"researchdata": {"enabled": True}}},
     )
-    assert hrw_unstamped["tool_calls"]["x_timeline"][0].get("route") == "x-timeline"
-    assert "connector" not in hrw_unstamped["tool_calls"]["x_timeline"][0]
+    assert hrw_unstamped["tool_calls"]["x_timeline"][0].get("unavailable") is True
+    assert "route" not in hrw_unstamped["tool_calls"]["x_timeline"][0]
 
     mw_unstamped = _run_sandbox_plan(
         mw_rel,
         ["--workspace-dir", str(tmp_path), "--json", "plan", "--end", "2026-11-29"],
         {"schema_version": 1, "servers": {"researchdata": {"enabled": True}}},
     )
-    assert mw_unstamped["alphaengine"][0]["call"]["route"] == "alphaengine"
-    assert mw_unstamped["alphaengine"][0]["call"]["operation"] == "search_library"
-    assert mw_unstamped["get_document"]["call"]["route"] == "alphaengine"
-    assert mw_unstamped["get_document"]["call"]["operation"] == "get_document"
+    assert mw_unstamped["alphaengine"][0]["call"].get("unavailable") is True
+    assert "route" not in mw_unstamped["alphaengine"][0]["call"]
+    assert mw_unstamped["get_document"].get("unavailable") is True
+    assert "call" not in mw_unstamped["get_document"]
 
-    # (b) Unstamped config with ONLY B4 servers (no dalton_cutover_state) -> still defaults to b3b_steady!
+    # (b) Unstamped config with dedicated B4 server mounted -> dedicated!
     hrw_unstamped_b4 = _run_sandbox_plan(
         hrw_rel,
         ["--json", "plan", "--as-of", "2026-11-29"],
         {"schema_version": 1, "servers": {"dalton_community": {"enabled": True}}},
     )
-    assert hrw_unstamped_b4["tool_calls"]["x_timeline"][0].get("unavailable") is True
-    assert "route" not in hrw_unstamped_b4["tool_calls"]["x_timeline"][0]
+    assert hrw_unstamped_b4["tool_calls"]["x_timeline"][0].get("connector") == "dalton_community"
+    assert hrw_unstamped_b4["tool_calls"]["x_timeline"][0].get("tool") == "x_timeline"
+    assert hrw_unstamped_b4["tool_calls"]["x_timeline"][0].get("unavailable") is not True
 
-    # (c) Stamped b3b_steady / rollback (even with stale B4 entries + researchdata) -> legacy!
+    # (c) Stamped b3b_steady with retired `researchdata` -> dedicated when server is mounted, never legacy!
     hrw_rollback = _run_sandbox_plan(
         hrw_rel,
         ["--json", "plan", "--as-of", "2026-11-29"],
@@ -3710,12 +3710,11 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
             "dalton_cutover_state": "b3b_steady",
             "servers": {
                 "researchdata": {"enabled": True},
-                "dalton_community": {"enabled": True},
             },
         },
     )
-    assert hrw_rollback["tool_calls"]["x_timeline"][0].get("route") == "x-timeline"
-    assert "connector" not in hrw_rollback["tool_calls"]["x_timeline"][0]
+    assert hrw_rollback["tool_calls"]["x_timeline"][0].get("unavailable") is True
+    assert "route" not in hrw_rollback["tool_calls"]["x_timeline"][0]
 
     # (d) Stamped b4_forwarding & b4_discord_only -> dedicated Batch 4 calls!
     for b4_st in ("b4_forwarding", "b4_discord_only"):

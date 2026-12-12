@@ -1100,12 +1100,6 @@ def _resolve_plan_entry(server_name: str) -> str:
             fn = getattr(mod, "resolve_batch4_plan_entry", None)
             if callable(fn):
                 return str(fn(server_name))
-    raw_b4 = os.environ.get("DALTON_BATCH4_CONNECTORS_ENABLED", "").strip().lower()
-    raw_mode = os.environ.get("DALTON_BRIDGE_MCP_MODE", "").strip().lower()
-    if raw_b4 in {"1", "true", "yes", "on"} and raw_mode not in {"", "full"}:
-        return "dedicated"
-    if raw_b4 in {"", "0", "false", "no", "off"} and raw_mode in {"", "full"}:
-        return "legacy"
     return "unavailable"
 
 
@@ -1149,22 +1143,16 @@ def cmd_plan(args):
     sec_entry = _resolve_plan_entry("dalton_sec")
     if ae_entry == "dedicated":
         ae_next = "WebSearch(query=..., start_date=..., end_date=...)；点名公司的卖方用 dalton_alphaengine.search_library(query=中文名, start=..., end=..., limit=..., params={\"sort\": \"relevance\", \"document_categories\": [\"foreign_report\"]})，再 dalton_alphaengine.get_document。主题检索才传 industry_names。带 query 时 sort 只用 relevance"
-    elif ae_entry == "legacy":
-        ae_next = "WebSearch(query=..., start_date=..., end_date=...)；点名公司的卖方用 research(route=\"alphaengine\", operation=\"search_library\", query=中文名, start, end, limit, params={\"sort\": \"relevance\", \"document_categories\": [\"foreign_report\"]})，再 get_document。主题检索才传 industry_names。带 query 时 sort 只用 relevance"  # b3b_steady-compat
     else:
-        ae_next = "WebSearch(query=..., start_date=..., end_date=...)；当前未挂载 dalton_alphaengine 且旧桥不可用，跳过卖方库检索并在正文记录缺口"
+        ae_next = "WebSearch(query=..., start_date=..., end_date=...)；当前未挂载 dalton_alphaengine，跳过卖方库检索并在正文记录缺口"
     if comm_entry == "dedicated":
         comm_next = "dalton_community.last30days(query=..., days=7, plan={\"subqueries\": [{\"search_query\": ..., \"ranking_query\": ...}]})"
-    elif comm_entry == "legacy":
-        comm_next = "community(route=\"last30days\", operation=\"search\", query, days=7, plan={\"subqueries\": [{\"search_query\": ..., \"ranking_query\": ...}]})"  # b3b_steady-compat
     else:
-        comm_next = "当前未挂载 dalton_community 且旧桥不可用，跳过 last30days 社区检索并记录缺口"
+        comm_next = "当前未挂载 dalton_community，跳过 last30days 社区检索并记录缺口"
     if sec_entry == "dedicated":
         sec_next = "美股公告用 dalton_sec.list_filings(ticker=..., form=...)"
-    elif sec_entry == "legacy":
-        sec_next = "美股公告用 finance(route=\"sec\", operation=\"list-filings\", ticker, form)"  # b3b_steady-compat
     else:
-        sec_next = "当前未挂载 dalton_sec 且旧桥 SEC 入口不可用，改用公开 SEC EDGAR / WebFetch 并记录缺口"
+        sec_next = "当前未挂载 dalton_sec，改用公开 SEC EDGAR / WebFetch 并记录缺口"
     emit({"ok": True, "as_of_anchor": friday, "friday": friday,
           "requested_as_of": idx["requested_as_of"], "price_as_of": idx["price_as_of"],
           "holiday_note": idx["holiday_note"], "missing_count": idx["missing_count"],

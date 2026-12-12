@@ -189,31 +189,28 @@ def _load_connector_transport() -> Any:
 
 
 def call_bridge_jsonrpc(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Invoke a dedicated `<server>.<tool>` connector directly, or route via `connector_transport` (Batch 3b/4 dedicated highest priority, legacy `researchdata` fallback in `b3b_steady`)."""
+    """Invoke a dedicated `<server>.<tool>` connector directly, or route via `connector_transport` to its dedicated connector."""
     ct = _load_connector_transport()
     if "." in tool_name:
         server, mcp_tool = tool_name.split(".", 1)
         if ct is not None and hasattr(ct, "call_dedicated_connector"):
-            return unwrap_bridge_response(ct.call_dedicated_connector(server, mcp_tool, arguments))
-        raise RuntimeError(f"connector_transport helper missing; cannot call {server}.{mcp_tool}")
-    if ct is not None and hasattr(ct, "resolve_dedicated_for_legacy_call"):
-        server, mapped_tool, mapped_args = ct.resolve_dedicated_for_legacy_call(tool_name, arguments)
-        if server and mapped_tool:
-            res = ct.call_connector_tool(server, mapped_tool, mapped_args)
+            res = ct.call_dedicated_connector(server, mcp_tool, arguments)
             if isinstance(res, dict) and isinstance(res.get("data"), dict):
-                return unwrap_bridge_response(res["data"])
+                return _merge_outer_meta(unwrap_bridge_response(res["data"]), res)
             return unwrap_bridge_response(res)
-    _kind, mod = resolve_researchdata_transport()
-    call_fn = getattr(mod, "call_mcp_tool_with_error_flag", None)
-    if not callable(call_fn):
-        raise RuntimeError("sandbox mcp_client runtime lacks call_mcp_tool_with_error_flag")
-    result = call_fn("researchdata", tool_name, arguments)
-    is_error = False
-    value = result
-    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bool):
-        is_error, value = result
-    parsed = unwrap_bridge_response(value)
-    if is_error and isinstance(parsed, dict) and parsed.get("ok") is not False:
-        err_msg = parsed.get("error") or parsed.get("message") or str(value)[:300] or "mcp_tool_error"
-        return {**parsed, "ok": False, "error": err_msg}
-    return parsed
+        raise RuntimeError(f"connector_transport helper missing; cannot call {server}.{mcp_tool}")
+    if ct is None or not hasattr(ct, "resolve_dedicated_for_legacy_call"):
+        raise RuntimeError(f"connector_transport helper missing; cannot resolve dedicated connector for {tool_name}")
+    server, mapped_tool, mapped_args = ct.resolve_dedicated_for_legacy_call(tool_name, arguments)
+    if server and mapped_tool:
+        res = ct.call_connector_tool(server, mapped_tool, mapped_args)
+        if isinstance(res, dict) and isinstance(res.get("data"), dict):
+            return _merge_outer_meta(unwrap_bridge_response(res["data"]), res)
+        return unwrap_bridge_response(res)
+    route = str(arguments.get("route") or "").strip().lower()
+    detail = ""
+    if route and hasattr(ct, "resolve_connector_transport"):
+        tr = ct.resolve_connector_transport(route)
+        detail = str(tr.get("error") or "").strip()
+    err_msg = detail or f"无可用专用连接器：tool={tool_name}, route={route or 'unknown'}"
+    return {"ok": False, "status": "unconfigured", "error": err_msg}
