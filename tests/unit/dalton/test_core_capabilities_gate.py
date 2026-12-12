@@ -1164,7 +1164,7 @@ class TestDaltonRoutesRegistrationGate:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """GET /api/v1/dalton/search remains available in Core for personal memo & workspace file search."""
+        """GET /api/v1/dalton/search remains available in Core for owned workspace file search."""
         _clean_cap_env(monkeypatch, app_env="core")
         assert has_capability(CapabilityId.CONVERSATION_ARCHIVE) is False
 
@@ -1187,7 +1187,7 @@ class TestDaltonRoutesRegistrationGate:
                 }
             )
             return {
-                "documents": [{"kind": "memo", "memo_key": "nvda.md", "title": "NVDA notes"}],
+                "documents": [{"kind": "workspace_file", "workspace_id": "ws-1", "path": "notes/nvda.md", "title": "nvda.md"}],
             }
 
         spy_search = create_autospec(search_db_mod.global_search, side_effect=_fake_global_search)

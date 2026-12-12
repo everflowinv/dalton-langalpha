@@ -67,8 +67,7 @@ export function mergeThreads(
 }
 
 /** The row at a capped group's end that opens the whole group. */
-// DALTON-HOOK(global-search): also allow "Show all" rows for Memos and File content groups
-export function showAllRow(kind: SearchKind | 'memos' | 'fileContent', t: T): PaletteItem {
+export function showAllRow(kind: SearchKind, t: T): PaletteItem {
   const title = t(`palette.showAll.${kind}`);
   return {
     id: `more:${kind}`,
@@ -78,18 +77,17 @@ export function showAllRow(kind: SearchKind | 'memos' | 'fileContent', t: T): Pa
   };
 }
 
-/** DALTON-HOOK(global-search): Memos or File content group with optional "Show all" row when truncated. */
+/** DALTON-HOOK(global-search): File content group in root/workspace views. */
 export function daltonDocGroup(
-  kind: 'memos' | 'fileContent',
+  kind: 'fileContent',
   items: PaletteItem[],
-  more: boolean,
   t: T,
 ): PaletteGroup {
   return {
     id: kind,
     label: t(`palette.group.${kind}`),
     open: { kind, via: 'drill' },
-    items: more && items.length > 0 ? [...items, showAllRow(kind, t)] : items,
+    items,
   };
 }
 
@@ -112,8 +110,7 @@ export interface Found {
   turns: Hit[];
   /** Files in the user's workspaces, in the server's order (names matched first). */
   files: Hit[];
-  // DALTON-HOOK(global-search): Dalton personal memo and file-content hits shown after upstream files
-  memos?: PaletteItem[];
+  // DALTON-HOOK(global-search): Dalton file-content hits shown after upstream files
   fileContent?: PaletteItem[];
   /** Each pack's kind, in the order their prefixes are listed. */
   kinds: KindHits[];
@@ -140,7 +137,7 @@ export interface Found {
  */
 export function arrangeSearch(
   found: Found,
-  more: Readonly<Record<SearchKind, boolean> & { memos?: boolean; fileContent?: boolean }>,
+  more: Readonly<Record<SearchKind, boolean>>,
   t: T,
 ): PaletteGroup[] {
   const named = [found.workspaces, found.skills, found.places, found.actions]
@@ -153,13 +150,11 @@ export function arrangeSearch(
   const rest = (hits: Hit[]) => hits.filter((hit) => hit !== top).map((hit) => hit.item);
   const group = (id: string, label: string, hits: Hit[]): PaletteGroup => ({ id, label, items: rest(hits) });
   const kindGroups = (exactOnes: boolean) => kinds.filter((kind) => !!kind.exact === exactOnes).map((kind) => group(kind.kind, kind.label, kind.hits));
-  // DALTON-HOOK(global-search): place Memos and File content (with "Show all" when truncated) right after Files
-  const memosGroup = daltonDocGroup('memos', found.memos ?? [], !!more.memos, t);
-  const fileContentGroup = daltonDocGroup('fileContent', found.fileContent ?? [], !!more.fileContent, t);
+  // DALTON-HOOK(global-search): place File content right after Files
+  const fileContentGroup = daltonDocGroup('fileContent', found.fileContent ?? [], t);
   return [
     { id: 'top', label: t('palette.group.topHit'), items: top ? [top.item] : [] },
     ...(['threads', 'turns', 'files'] as const).map((kind) => serverGroup(kind, rest(found[kind]), found[kind].length > 0 && more[kind], t)),
-    memosGroup,
     fileContentGroup,
     ...kindGroups(true),
     group('workspaces', t('palette.group.workspaces'), found.workspaces),

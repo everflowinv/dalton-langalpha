@@ -77,7 +77,7 @@ async def test_only_returns_owned_active_workspaces_for_documents(
 
     def _responder(sql: str, params: tuple[Any, ...] | None) -> list[dict[str, Any]]:
         assert params is not None
-        assert "w.user_id = %s" in sql or "s.prefix = %s" in sql
+        assert "w.user_id = %s" in sql
         if "FROM workspace_files f" in sql:
             assert "w.user_id = %s" in sql
             assert "w.status != 'deleted'" in sql
@@ -127,72 +127,16 @@ async def test_only_returns_owned_active_workspaces_for_documents(
     res = await global_search("user-alice", "NVDA", limit=20)
     assert "conversations" not in res
     assert [d["path"] for d in res["documents"]] == ["reports/nvda_model.md"]
+    assert "memo_key" not in res["documents"][0]
+    assert not any("FROM store" in sql for sql, _ in executed)
     assert not any("conversation_threads" in sql or "conversation_queries" in sql or "thread_transcript_files" in sql for sql, _ in executed)
-
-
-@pytest.mark.asyncio
-async def test_memo_only_queries_current_user_prefix(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Memos are queried strictly under `<user_id>.memos` and exclude other users' memos and `memo.md`."""
-    captured_memo_params: list[tuple[Any, ...]] = []
-
-    def _responder(sql: str, params: tuple[Any, ...] | None) -> list[dict[str, Any]]:
-        if "FROM store s" in sql:
-            assert params is not None
-            captured_memo_params.append(params)
-            return [
-                {
-                    "prefix": "user-alice.memos",
-                    "memo_key": "q3-notes.md",
-                    "value": {
-                        "original_filename": "Q3 Notes.md",
-                        "description": "Quarterly review",
-                        "content": "TSMC wafer allocation details for 2026.",
-                        "modified_at": "2026-10-26T07:30:00Z",
-                        "created_at": "2026-10-20T07:30:00Z",
-                    },
-                },
-                {
-                    "prefix": "user-bob.memos",
-                    "memo_key": "bob-secret.md",
-                    "value": {
-                        "original_filename": "Bob Secret.md",
-                        "content": "TSMC wafer confidential.",
-                        "modified_at": "2026-10-26T08:30:00Z",
-                    },
-                },
-                {
-                    "prefix": "user-alice.memos",
-                    "memo_key": "memo.md",
-                    "value": {
-                        "content": "TSMC index catalog",
-                    },
-                },
-            ]
-        return []
-
-    fake_get_conn, _ = _make_fake_db(_responder)
-    monkeypatch.setattr(search_db, "get_db_connection", fake_get_conn)
-
-    res = await global_search("user-alice", "TSMC", limit=20)
-    assert len(captured_memo_params) == 1
-    assert captured_memo_params[0][0] == "user-alice.memos"
-    assert captured_memo_params[0][1] == "memo.md"
-    assert len(res["documents"]) == 1
-    doc = res["documents"][0]
-    assert doc["kind"] == "memo"
-    assert doc["memo_key"] == "q3-notes.md"
-    assert doc["path"] == ".agents/user/memo/q3-notes.md"
-    assert doc["title"] == "Q3 Notes.md"
-    assert doc["timestamp"] == "2026-10-26T07:30:00+00:00"
 
 
 @pytest.mark.asyncio
 async def test_wildcard_escaping_statement_timeout_and_short_query_422(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Escapes `%`, `_`, and `\\` in ILIKE patterns, sets 5s statement_timeout per query, and returns 422 on <2 char queries."""
+    """Escapes `%`, `_`, and `\\` in ILIKE patterns, sets statement_timeout per query, and returns 422 on <2 char queries."""
     assert escape_like(r"50%_off\deal") == r"50\%\_off\\deal"
 
     fake_get_conn, executed = _make_fake_db(lambda sql, params: [])
@@ -204,7 +148,8 @@ async def test_wildcard_escaping_statement_timeout_and_short_query_422(
         sql for sql, _ in executed if sql.strip() in (STATEMENT_TIMEOUT_SQL, CONTENT_STATEMENT_TIMEOUT_SQL)
     ]
     select_calls = [(sql, params) for sql, params in executed if "SELECT" in sql]
-    assert len(select_calls) == 2
+    assert len(select_calls) == 1
+    assert not any("FROM store" in sql for sql, _ in executed)
     assert len(timeout_calls) == len(select_calls)
     assert any(sql.strip() == CONTENT_STATEMENT_TIMEOUT_SQL for sql in timeout_calls)
     for sql, params in select_calls:
@@ -245,33 +190,31 @@ def test_build_snippet_truncates_and_highlights_accurately() -> None:
 async def test_sorts_documents_by_time_desc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Document hits across memos and workspace files sort by timestamp DESC."""
+    """Document hits across workspace files sort by timestamp DESC."""
 
     def _responder(sql: str, params: tuple[Any, ...] | None) -> list[dict[str, Any]]:
-        if "FROM store s" in sql:
-            return [
-                {
-                    "prefix": "user-alice.memos",
-                    "memo_key": "memo-older.md",
-                    "value": {
-                        "original_filename": "Older Memo.md",
-                        "content": "CapEx memo from yesterday",
-                        "created_at": "2026-10-25T12:00:00Z",
-                    },
-                },
-                {
-                    "prefix": "user-alice.memos",
-                    "memo_key": "memo-newest.md",
-                    "value": {
-                        "original_filename": "Newest Memo.md",
-                        "content": "CapEx memo just updated",
-                        "modified_at": "2026-10-26T11:45:00Z",
-                        "created_at": "2026-10-24T12:00:00Z",
-                    },
-                },
-            ]
         if "FROM workspace_files f" in sql:
             return [
+                {
+                    "file_id": "f-old",
+                    "workspace_id": "ws-1",
+                    "workspace_name": "MSFT",
+                    "file_path": "notes/capex_old.md",
+                    "file_name": "capex_old.md",
+                    "content_text": "CapEx note from yesterday",
+                    "sandbox_modified_at": datetime(2026, 10, 25, 12, 0, tzinfo=timezone.utc),
+                    "updated_at": datetime(2026, 10, 25, 12, 0, tzinfo=timezone.utc),
+                },
+                {
+                    "file_id": "f-newest",
+                    "workspace_id": "ws-2",
+                    "workspace_name": "Semis",
+                    "file_path": "notes/capex_newest.md",
+                    "file_name": "capex_newest.md",
+                    "content_text": "CapEx note just updated",
+                    "sandbox_modified_at": datetime(2026, 10, 26, 11, 45, tzinfo=timezone.utc),
+                    "updated_at": datetime(2026, 10, 26, 11, 45, tzinfo=timezone.utc),
+                },
                 {
                     "file_id": "f-mid",
                     "workspace_id": "ws-1",
@@ -281,7 +224,7 @@ async def test_sorts_documents_by_time_desc(
                     "content_text": "Hyperscaler CapEx tracker table",
                     "sandbox_modified_at": datetime(2026, 10, 26, 9, 15, tzinfo=timezone.utc),
                     "updated_at": datetime(2026, 10, 26, 8, 0, tzinfo=timezone.utc),
-                }
+                },
             ]
         return []
 
@@ -292,10 +235,11 @@ async def test_sorts_documents_by_time_desc(
     assert "conversations" not in res
     docs = res["documents"]
     assert [d["title"] for d in docs] == [
-        "Newest Memo.md",
+        "capex_newest.md",
         "capex_tracker.md",
-        "Older Memo.md",
+        "capex_old.md",
     ]
+    assert all(d["kind"] == "workspace_file" and "memo_key" not in d for d in docs)
 
 
 def test_router_forwards_document_search_params(
@@ -339,27 +283,15 @@ def test_router_forwards_document_search_params(
 
 
 @pytest.mark.asyncio
-async def test_global_search_filters_workspace_files_by_workspace_id_before_limit_and_keeps_memos(
+async def test_global_search_filters_workspace_files_by_workspace_id_before_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When workspace_id is provided, file SQL filters user_id + f.workspace_id = %s::uuid before LIMIT while memos remain personal."""
+    """When workspace_id is provided, file SQL filters user_id + f.workspace_id = %s::uuid before LIMIT."""
     ws_uuid = "11111111-1111-4111-8111-111111111111"
     ws_other_uuid = "22222222-2222-4222-8222-222222222222"
     captured_file_queries: list[tuple[str, tuple[Any, ...] | None]] = []
 
     def _responder(sql: str, params: tuple[Any, ...] | None) -> list[dict[str, Any]]:
-        if "FROM store s" in sql:
-            return [
-                {
-                    "prefix": "user-alice.memos",
-                    "memo_key": "personal.md",
-                    "value": {
-                        "original_filename": "Personal Memo",
-                        "content": "NVDA wafer margin",
-                        "modified_at": "2026-10-26T12:00:00Z",
-                    },
-                }
-            ]
         if "FROM workspace_files f" in sql:
             captured_file_queries.append((sql, params))
             return [
@@ -374,6 +306,18 @@ async def test_global_search_filters_workspace_files_by_workspace_id_before_limi
                     "content_text": "NVDA target workspace file",
                     "sandbox_modified_at": datetime(2026, 10, 26, 11, 0, tzinfo=timezone.utc),
                     "updated_at": datetime(2026, 10, 26, 11, 0, tzinfo=timezone.utc),
+                },
+                {
+                    "file_id": "f-target-2",
+                    "workspace_id": ws_uuid,
+                    "user_id": "user-alice",
+                    "status": "running",
+                    "workspace_name": "Semis",
+                    "file_path": "notes/target_newer.md",
+                    "file_name": "target_newer.md",
+                    "content_text": "NVDA newer target workspace file",
+                    "sandbox_modified_at": datetime(2026, 10, 26, 12, 0, tzinfo=timezone.utc),
+                    "updated_at": datetime(2026, 10, 26, 12, 0, tzinfo=timezone.utc),
                 },
                 {
                     "file_id": "f-other-ws",
@@ -402,7 +346,7 @@ async def test_global_search_filters_workspace_files_by_workspace_id_before_limi
             ]
         return []
 
-    fake_get_conn, _ = _make_fake_db(_responder)
+    fake_get_conn, executed = _make_fake_db(_responder)
     monkeypatch.setattr(search_db, "get_db_connection", fake_get_conn)
 
     res = await global_search(
@@ -413,6 +357,7 @@ async def test_global_search_filters_workspace_files_by_workspace_id_before_limi
     )
 
     assert len(captured_file_queries) == 1
+    assert not any("FROM store" in sql for sql, _ in executed)
     sql, params = captured_file_queries[0]
     assert "w.user_id = %s" in sql
     assert "f.workspace_id = %s::uuid" in sql
@@ -423,7 +368,7 @@ async def test_global_search_filters_workspace_files_by_workspace_id_before_limi
     assert params[-1] == 10
 
     assert [(d["kind"], d["workspace_id"], d["path"]) for d in res["documents"]] == [
-        ("memo", None, ".agents/user/memo/personal.md"),
+        ("workspace_file", ws_uuid, "notes/target_newer.md"),
         ("workspace_file", ws_uuid, "notes/target.md"),
     ]
 

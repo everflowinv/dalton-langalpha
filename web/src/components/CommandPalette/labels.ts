@@ -16,8 +16,8 @@ export function prefixLabel(kind: Kind, t: T): string {
 /** A drilled-in view, named at the field's end: its kind, or the term it is about. */
 export function lensLabel(lens: Lens, t: T): string {
   if (isTermLens(lens)) return lens.term;
-  // DALTON-HOOK(global-search): label Memos and File content drill-in views by their group title
-  if (lens.kind === 'memos' || lens.kind === 'fileContent') return t(`palette.group.${lens.kind}`);
+  // DALTON-HOOK(global-search): label File content drill-in view by its group title
+  if (lens.kind === 'fileContent') return t(`palette.group.${lens.kind}`);
   return kindLabel(lens.kind, t);
 }
 

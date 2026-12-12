@@ -9,14 +9,13 @@ import {
   PencilLine,
   Pin,
   PinOff,
-  // DALTON-HOOK(global-search): icon for on-demand file content search row and personal memo search hits
+  // DALTON-HOOK(global-search): icon for on-demand file content search row
   Search,
   Sparkles,
-  StickyNote,
 } from 'lucide-react';
 import type { MatchRange, SearchFileHit, SearchThreadHit, SearchTurnHit } from '@/api/search';
 import type { SlashCommand } from '@/components/ui/chat-input.types';
-// DALTON-HOOK(global-search): Dalton memo and workspace file-content search result types
+// DALTON-HOOK(global-search): Dalton workspace file-content search result type
 import type { GlobalSearchDocumentItem } from '@/lib/dalton/searchApi';
 import { fileGlyph } from '@/pages/ChatAgent/components/filePanel/fileMeta';
 import { sentMessageWords, threadName } from '@/pages/ChatAgent/components/messageList/sentMessage';
@@ -56,8 +55,6 @@ export interface Verbs extends Names {
   /** A new thread in the workspace (where new work goes when unset), its composer holding a draft. */
   newThread: (workspaceId: string | undefined, draft?: { message?: string; commands?: SlashCommand[] }) => void;
   openFile: (workspaceId: string, path: string) => void;
-  // DALTON-HOOK(global-search): open Dalton memo or workspace file-content hit in target workspace
-  openDocument?: (doc: GlobalSearchDocumentItem) => void;
   /** An app path, as a link to it would open it. */
   go: (path: string) => void;
   copy: (text: string) => void;
@@ -274,6 +271,15 @@ export function spansFrom(spans: readonly MatchRange[], from: number): [number, 
   return spans.flatMap(([start, end]): [number, number][] => (end > from ? [[Math.max(start, from) - from, end - from]] : []));
 }
 
+// DALTON-HOOK(global-search): shared with fileContentRow
+function fileActions(workspaceId: string, path: string, v: Verbs): Actions {
+  return [
+    runs('open', v.t('palette.do.open'), FileText, () => v.openFile(workspaceId, path)),
+    ...inNewTab(fileHref(workspaceId, path), v),
+    runs('copy-path', v.t('palette.do.copyPath'), Copy, () => v.copy(path)),
+  ];
+}
+
 /**
  * A file that matched: its name, bold where the query matched it, then the
  * folder it sits in and its workspace. The server's spans run over the whole
@@ -289,11 +295,7 @@ export function fileRow(hit: SearchFileHit, v: Verbs): PaletteItem {
     title: path.slice(cut) || hit.name,
     spans: spans.length > 0 ? spans : undefined,
     meta: [path.slice(0, Math.max(cut - 1, 0)), v.workspaceName(workspaceId, hit.workspace_name)].filter(Boolean).join(' · '),
-    actions: [
-      runs('open', v.t('palette.do.open'), FileText, () => v.openFile(workspaceId, path)),
-      ...inNewTab(fileHref(workspaceId, path), v),
-      runs('copy-path', v.t('palette.do.copyPath'), Copy, () => v.copy(path)),
-    ],
+    actions: fileActions(workspaceId, path, v),
   };
 }
 
@@ -320,58 +322,18 @@ export function codePointSpansToUtf16(
   });
 }
 
-function openDocumentHit(doc: GlobalSearchDocumentItem, v: Verbs) {
-  if (v.openDocument) {
-    v.openDocument(doc);
-    return;
-  }
-  if (doc.workspace_id) {
-    v.openFile(doc.workspace_id, doc.path);
-  }
-}
-
-/**
- * DALTON-HOOK(global-search): A personal memo hit from `/api/v1/dalton/search`.
- */
-export function memoRow(doc: GlobalSearchDocumentItem, v: Verbs): PaletteItem {
-  const workspaceLabel = doc.workspace_id ? v.workspaceName(doc.workspace_id, doc.workspace_name) : '';
-  const meta = [workspaceLabel || v.t('palette.kind.memo'), v.when(doc.timestamp)].filter(Boolean).join(' · ');
-  const spans = doc.snippet ? codePointSpansToUtf16(doc.snippet, doc.highlights) : [];
-  return {
-    id: `memo:${doc.memo_key ?? doc.path}`,
-    icon: StickyNote,
-    title: doc.title,
-    meta: meta || undefined,
-    detail: doc.snippet ? { text: doc.snippet, spans } : undefined,
-    preview: doc.snippet
-      ? {
-          kind: 'document',
-          docKind: 'memo',
-          title: doc.title,
-          meta: workspaceLabel || v.t('palette.kind.memo'),
-          snippet: doc.snippet,
-          spans,
-        }
-      : undefined,
-    actions: [
-      runs('open', v.t('palette.do.open'), StickyNote, () => openDocumentHit(doc, v)),
-      runs('copy-path', v.t('palette.do.copyPath'), Copy, () => v.copy(doc.path)),
-    ],
-  };
-}
-
 /**
  * DALTON-HOOK(global-search): A workspace file-content match from `/api/v1/dalton/search`.
  */
 export function fileContentRow(doc: GlobalSearchDocumentItem, v: Verbs): PaletteItem {
   const cut = doc.path.lastIndexOf('/') + 1;
   const folder = doc.path.slice(0, Math.max(cut - 1, 0));
-  const workspaceLabel = doc.workspace_id ? v.workspaceName(doc.workspace_id, doc.workspace_name) : doc.workspace_name;
+  const workspaceLabel = v.workspaceName(doc.workspace_id, doc.workspace_name);
   const meta = [folder, workspaceLabel].filter(Boolean).join(' · ');
   const spans = doc.snippet ? codePointSpansToUtf16(doc.snippet, doc.highlights) : [];
   const title = doc.title || doc.path.slice(cut);
   return {
-    id: `file-content:${doc.workspace_id ?? ''}:${doc.path}`,
+    id: `file-content:${doc.workspace_id}:${doc.path}`,
     icon: fileGlyph(doc.path),
     title,
     meta: meta || undefined,
@@ -386,10 +348,7 @@ export function fileContentRow(doc: GlobalSearchDocumentItem, v: Verbs): Palette
           spans,
         }
       : undefined,
-    actions: [
-      runs('open', v.t('palette.do.open'), FileText, () => openDocumentHit(doc, v)),
-      runs('copy-path', v.t('palette.do.copyPath'), Copy, () => v.copy(doc.path)),
-    ],
+    actions: fileActions(doc.workspace_id, doc.path, v),
   };
 }
 

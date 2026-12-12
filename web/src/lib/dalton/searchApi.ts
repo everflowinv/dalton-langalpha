@@ -3,9 +3,8 @@ import { api } from '@/api/client';
 export type HighlightSpan = [number, number];
 
 export interface GlobalSearchDocumentItem {
-  kind: 'workspace_file' | 'memo';
-  memo_key: string | null;
-  workspace_id: string | null;
+  kind: 'workspace_file';
+  workspace_id: string;
   path: string;
   title: string;
   workspace_name: string;
