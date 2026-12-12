@@ -1614,7 +1614,6 @@ export interface FeishuApprovalCopySet {
   toastRecordedResuming: string;
   toastOtherInProgress: string;
   toastClickerMismatch: string;
-  toastActionsDisabled: string;
   toastScopeChanged: string;
   toastInvalidOrStale: string;
   toastPleaseHandleInWeb: string;
@@ -1644,7 +1643,6 @@ export const FEISHU_APPROVAL_COPY: Readonly<
     toastRecordedResuming: "已记录，正在恢复执行…",
     toastOtherInProgress: "该请求正在其他入口处理中，请稍候",
     toastClickerMismatch: "此项操作由发起人本人确认",
-    toastActionsDisabled: "快捷按钮已暂停，请点击卡片下方网页链接处理",
     toastScopeChanged: "操作已变更，请到网页核对并确认",
     toastInvalidOrStale: "该确认已失效，请到网页处理",
     toastPleaseHandleInWeb: "请到网页处理",
@@ -1672,8 +1670,6 @@ export const FEISHU_APPROVAL_COPY: Readonly<
     toastOtherInProgress:
       "This request is being processed elsewhere, please wait",
     toastClickerMismatch: "Only the initiator can confirm this action",
-    toastActionsDisabled:
-      "Quick buttons are paused; please use the web link below",
     toastScopeChanged: "Action details changed; please confirm in Web",
     toastInvalidOrStale: "This confirmation is no longer valid; handle in Web",
     toastPleaseHandleInWeb: "Please handle in Web",

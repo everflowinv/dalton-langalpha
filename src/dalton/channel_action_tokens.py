@@ -1,11 +1,9 @@
-"""Channel Phase 2 Batch 3: interactive action tokens, runtime switches,
-three-terminal HITL resume contention, card binding/self-heal, and recovery.
+"""Channel Phase 2 Batch 3: interactive action tokens, three-terminal HITL
+resume contention, card binding/self-heal, and recovery.
 
 Implements §3.1–§3.3, §3.5 (shared predicates), §5.2, and §5.4:
 - Authoritative outer-kind + inner-type L0–L3 risk classification and strict
   managed-cloud ``create_workspace`` snapshot verification.
-- Button / interrupt-ledger / BT2 link-recovery switches read from deployment
-  environment variables (``read_interrupt_runtime_flags``).
 - Global strictly ascending lock hierarchy (Levels 0b-1 -> 0b-2 -> 3a -> 6 -> 7a ->
   7b-1 -> 7b-2 -> 7b-3) with immediate ``weixin_account_id`` lock-set
   verification after locking ``dalton_channel_inbound_events``, unconditional
@@ -52,11 +50,6 @@ from src.dalton.capabilities import (
 from src.dalton.company_identity import reject_company_system_auth
 from src.dalton.database import channel_gateway as cg_db
 from src.dalton.database import weixin_multi_account as wx_db
-from src.dalton.settings import (
-    is_channel_bt2_link_recovery_enabled,
-    is_channel_interactive_actions_enabled,
-    is_channel_interrupt_ledger_enabled,
-)
 from src.server.contracts.status import (
     INTERRUPT_REASON_CREDIT_PAUSE,
     asked_for,
@@ -775,26 +768,6 @@ async def classify_interrupt_for_channel(
 
 
 # ---------------------------------------------------------------------------
-# Interrupt runtime switches (environment variables)
-# ---------------------------------------------------------------------------
-
-
-def read_interrupt_runtime_flags() -> dict[str, bool]:
-    """Effective button / interrupt-ledger / BT2 link-recovery switches.
-
-    Read from deployment environment variables (``src.dalton.settings``); buttons
-    need the ledger, so ``interactive_actions_enabled`` is only true when both are on.
-    """
-    ledger = is_channel_interrupt_ledger_enabled()
-    return {
-        "interactive_actions_enabled": ledger and is_channel_interactive_actions_enabled(),
-        "interrupt_ledger_enabled": ledger,
-        "bt2_link_recovery_enabled": is_channel_bt2_link_recovery_enabled(),
-    }
-
-
-
-# ---------------------------------------------------------------------------
 # Shared 3-Branch Card Binding Helper (§3.2 #2)
 # ---------------------------------------------------------------------------
 
@@ -849,7 +822,6 @@ async def _apply_confirm_bound_in_tx(
     card_channel_id: str | None,
     card_message_id: str,
     resume_row: dict[str, Any] | None,
-    ledger_enabled: bool,
     enabled_platforms: set[str] | frozenset[str],
 ) -> dict[str, Any]:
     """Unified 3-branch card binding transaction helper (§3.2 #2).
@@ -890,8 +862,8 @@ async def _apply_confirm_bound_in_tx(
         }
 
     # Persistent card (direct / gate): transition bind_status -> 'bound'
-    # Branch 1: ledger enabled AND no resume_row
-    if ledger_enabled and resume_row is None:
+    # Branch 1: no resume_row
+    if resume_row is None:
         await cur.execute(
             """
             UPDATE dalton_channel_action_tokens
@@ -915,11 +887,9 @@ async def _apply_confirm_bound_in_tx(
             "late_patch_queued": False,
         }
 
-    # Branch 2 (T-6): ledger enabled AND unconsumed resume_row (pending_dispatch or admitted without run_consumed_at)
+    # Branch 2 (T-6): unconsumed resume_row (pending_dispatch or admitted without run_consumed_at)
     if (
-        ledger_enabled
-        and resume_row is not None
-        and resume_row.get("run_consumed_at") is None
+        resume_row.get("run_consumed_at") is None
         and str(resume_row.get("resume_status") or "") in ("pending_dispatch", "admitted")
     ):
         consumed_via = _token_consumed_via_for_resume(resume_row, token_hash)
@@ -1017,12 +987,8 @@ async def _apply_confirm_bound_in_tx(
             "settled_via": str(resume_row["settled_via"]),
         }
 
-    # Branch 3 (T-7): drain mode (not ledger_enabled) OR resume already consumed / terminal_failed
-    consumed_via = (
-        _token_consumed_via_for_resume(resume_row, token_hash)
-        if resume_row is not None
-        else "expired"
-    )
+    # Branch 3 (T-7): resume already consumed or terminal_failed
+    consumed_via = _token_consumed_via_for_resume(resume_row, token_hash)
     lp_status = "pending" if plat_enabled else "skipped_platform_disabled"
     await cur.execute(
         """
@@ -1054,8 +1020,8 @@ async def _apply_confirm_bound_in_tx(
         "should_patch_terminal_immediately": plat_enabled,
         "late_patch_queued": plat_enabled,
         "late_patch_status": lp_status,
-        "resume_status": str(resume_row["resume_status"]) if resume_row else None,
-        "settled_via": str(resume_row["settled_via"]) if resume_row else None,
+        "resume_status": str(resume_row["resume_status"]),
+        "settled_via": str(resume_row["settled_via"]),
     }
 
 
@@ -1602,17 +1568,6 @@ async def mint_channel_action_token(
                         },
                     )
 
-                # Interrupt runtime switches (deployment environment variables)
-                rt_cfg = read_interrupt_runtime_flags()
-                if not rt_cfg["interactive_actions_enabled"] or not rt_cfg["interrupt_ledger_enabled"]:
-                    return {
-                        "ok": True,
-                        "interactive_enabled": False,
-                        "effective_tier": "text_or_web_fallback",
-                        "risk_tier": "L3",
-                        "token": None,
-                    }
-
                 if live_pending_rec is None:
                     return {
                         "ok": True,
@@ -1911,9 +1866,6 @@ async def bind_channel_action_card(
                     enforce_post_lease_for_non_weixin=False,
                 )
 
-                # Interrupt runtime switches (deployment environment variables)
-                rt_cfg = read_interrupt_runtime_flags()
-
                 # confirm_bound needs 7b-1 -> 7b-2 -> 7b-3; others only need 7b-3
                 resume_row: dict[str, Any] | None = None
                 if cleaned_phase == "confirm_bound":
@@ -1977,16 +1929,11 @@ async def bind_channel_action_card(
                             "bind_status": cur_bs,
                             "token_hash": eff_hash,
                         }
-                    # Check switches, expiry, and consumption
+                    # Check expiry and consumption
                     db_now = await cg_db._fetch_db_now(cur)
                     exp_dt = _coerce_utc(tok_dict.get("expires_at"))
                     is_expired = exp_dt is not None and exp_dt <= db_now
-                    if (
-                        not rt_cfg["interactive_actions_enabled"]
-                        or not rt_cfg["interrupt_ledger_enabled"]
-                        or tok_dict.get("consumed_at") is not None
-                        or is_expired
-                    ):
+                    if tok_dict.get("consumed_at") is not None or is_expired:
                         await cur.execute(
                             """
                             UPDATE dalton_channel_action_tokens
@@ -2002,7 +1949,7 @@ async def bind_channel_action_card(
                             "abort_card_send": True,
                             "bind_status": "send_failed",
                             "token_hash": eff_hash,
-                            "reason": "interactive_or_ledger_disabled_or_expired",
+                            "reason": "consumed_or_expired",
                         }
                     meta_dict = dict(send_reconcile_meta or {})
                     meta_dict.setdefault("client_msg_uuid", f"dlt-card-{eff_hash[:32]}")
@@ -2113,7 +2060,6 @@ async def bind_channel_action_card(
                     card_channel_id=clean_ch_id,
                     card_message_id=clean_msg_id,
                     resume_row=resume_row,
-                    ledger_enabled=rt_cfg["interrupt_ledger_enabled"],
                     enabled_platforms=enabled_platforms,
                 )
                 return {"ok": True, "idempotent": False, "token_hash": eff_hash, **res}
@@ -2215,9 +2161,6 @@ async def inspect_discord_gate_token(
                     if fetched_sg is not None:
                         locked_sg_row = dict(fetched_sg)
 
-                # Interrupt runtime switches (deployment environment variables)
-                rt_cfg = read_interrupt_runtime_flags()
-
                 await _acquire_hitl_resume_lock_in_tx(
                     cur,
                     thread_id=str(pre["thread_id"]),
@@ -2291,7 +2234,6 @@ async def inspect_discord_gate_token(
                         card_channel_id=clean_ch,
                         card_message_id=clean_mid,
                         resume_row=resume_row,
-                        ledger_enabled=rt_cfg["interrupt_ledger_enabled"],
                         enabled_platforms=enabled_platforms,
                     )
 
@@ -2356,16 +2298,6 @@ async def inspect_discord_gate_token(
                                 "token_hash": eff_hash,
                             },
                         )
-                elif not rt_cfg["interactive_actions_enabled"] or not rt_cfg["interrupt_ledger_enabled"]:
-                    # Commit any self-heal binding above, then return 409 interactive_actions_disabled
-                    deferred_error = HTTPException(
-                        status_code=409,
-                        detail={
-                            "code": "interactive_actions_disabled",
-                            "can_patch_terminal": False,
-                            "token_hash": eff_hash,
-                        },
-                    )
                 elif is_expired:
                     lp = "pending" if "discord" in enabled_platforms else "skipped_platform_disabled"
                     await cur.execute(
@@ -2822,9 +2754,6 @@ async def consume_channel_action_token(
                         cur, locked_inb_key_list, locked_wx_aids, op_name="consume"
                     )
 
-                    # Interrupt runtime switches (deployment environment variables)
-                    rt_cfg = read_interrupt_runtime_flags()
-
                     # Level 7b-1: interrupt advisory lock
                     await _acquire_hitl_resume_lock_in_tx(
                         cur, thread_id=thread_id, run_id=run_id, interrupt_id=interrupt_id
@@ -2920,7 +2849,6 @@ async def consume_channel_action_token(
                             card_channel_id=clean_ch,
                             card_message_id=clean_mid,
                             resume_row=resume_row,
-                            ledger_enabled=rt_cfg["interrupt_ledger_enabled"],
                             enabled_platforms=enabled_platforms,
                         )
 
@@ -3113,16 +3041,6 @@ async def consume_channel_action_token(
                                     "token_hash": eff_hash,
                                 },
                             )
-                    elif not rt_cfg["interactive_actions_enabled"] or not rt_cfg["interrupt_ledger_enabled"]:
-                        # Preserve Step 1 self-heal binding commit and return 409 interactive_actions_disabled
-                        deferred_error = HTTPException(
-                            status_code=409,
-                            detail={
-                                "code": "interactive_actions_disabled",
-                                "can_patch_terminal": False,
-                                "token_hash": eff_hash,
-                            },
-                        )
                     else:
                         # Step 5: DB clock expiry, session generation, live checkpoint & args_sha256
                         db_now = await cg_db._fetch_db_now(cur)
@@ -3628,16 +3546,6 @@ async def claim_channel_text_interrupt_resume(
                     watch_row = await _lock_thread_watch_and_verify_weixin_set_in_tx(
                         cur, norm_tid, locked_wx_aids, op_name="claim_text"
                     )
-
-                    # Interrupt runtime switches (deployment environment variables)
-                    rt_cfg = read_interrupt_runtime_flags()
-                    if not rt_cfg["interrupt_ledger_enabled"]:
-                        # Rollback implicitly (no writes done) and fall back to legacy_direct
-                        return {
-                            "ok": True,
-                            "ledger_enabled": False,
-                            "fallback_direct_dispatch": True,
-                        }
 
                     # Level 7b-1: interrupt advisory lock
                     await _acquire_hitl_resume_lock_in_tx(
@@ -4461,9 +4369,6 @@ async def ack_channel_interrupt_resume(
                         cur, norm_tid, locked_wx_aids, op_name="ack_origin"
                     )
 
-                    # Interrupt runtime switches (deployment environment variables)
-                    rt_cfg = read_interrupt_runtime_flags()
-
                     # Level 7b-1 -> 7b-2
                     await _acquire_hitl_resume_lock_in_tx(
                         cur, thread_id=norm_tid, run_id=str(run_id), interrupt_id=str(interrupt_id)
@@ -4619,7 +4524,6 @@ async def ack_channel_interrupt_resume(
                             and str(resume_row["settled_via"]) in ("channel_button", "channel_text")
                             and is_retryable_disconnect_cancel(run_row)
                             and not has_other_active
-                            and rt_cfg["interrupt_ledger_enabled"]
                             and r_plat in enabled_platforms
                             and att < MAX_RESUME_RETRIES
                         ):
@@ -4950,8 +4854,6 @@ async def claim_web_interrupt_resume(
                     locked_inbounds = await _lock_inbound_events_and_verify_weixin_set_in_tx(
                         cur, locked_inb_key_list, locked_wx_aids, op_name="claim_web"
                     )
-                    # Interrupt runtime switches (deployment environment variables)
-                    rt_cfg = read_interrupt_runtime_flags()
                     # Level 7b-1 -> 7b-2
                     await _acquire_hitl_resume_lock_in_tx(
                         cur, thread_id=norm_tid, run_id=str(run_id), interrupt_id=str(interrupt_id)
@@ -4995,19 +4897,11 @@ async def claim_web_interrupt_resume(
                         )
                     )
 
-                    if rt_cfg["interrupt_ledger_enabled"]:
-                        card_targets = await _collect_bound_card_targets_in_tx(
-                            all_tokens,
-                            existing_targets=(resume_row.get("card_targets") if resume_row else None),
-                            enabled_platforms=enabled_platforms,
-                        )
-                    else:
-                        existing_ct = [
-                            dict(e)
-                            for e in ((resume_row or {}).get("card_targets") or [])
-                            if isinstance(e, Mapping)
-                        ]
-                        card_targets = existing_ct if _has_pending_card_targets(existing_ct) else []
+                    card_targets = await _collect_bound_card_targets_in_tx(
+                        all_tokens,
+                        existing_targets=(resume_row.get("card_targets") if resume_row else None),
+                        enabled_platforms=enabled_platforms,
+                    )
 
                     has_pending_cards = _has_pending_card_targets(card_targets)
                     req_gw_ack = has_pending_cards
@@ -5615,7 +5509,7 @@ async def claim_web_interrupt_resume_for_request(
     Contends on the same ``(thread_id, run_id, interrupt_id)`` row as channel buttons so
     whichever side (approve or reject) arrives first wins and the loser receives ``409``
     ("已在另一端处理"). Returns ``request`` unchanged when the request is not a web HITL
-    resume, already holds a channel claim, or the channel gateway / ledger is disabled.
+    resume, already holds a channel claim, or the channel gateway is disabled.
     """
     if not thread_id or not getattr(request, "hitl_response", None):
         return request
@@ -5627,8 +5521,6 @@ async def claim_web_interrupt_resume_for_request(
     if getattr(request, "platform", None) or getattr(request, "external_thread_id", None):
         return request
     if not has_capability(CapabilityId.CHANNEL_GATEWAY):
-        return request
-    if not read_interrupt_runtime_flags()["interrupt_ledger_enabled"]:
         return request
 
     answers = request.hitl_response
@@ -5983,7 +5875,6 @@ async def release_unadmitted_interrupt_claim(
                     await _lock_thread_watch_and_verify_weixin_set_in_tx(
                         cur, norm_tid, locked_wx, op_name="release_unadmitted"
                     )
-                    rt_cfg = read_interrupt_runtime_flags()
                     await _acquire_hitl_resume_lock_in_tx(
                         cur, thread_id=norm_tid, run_id=str(run_id), interrupt_id=str(interrupt_id)
                     )
@@ -6010,7 +5901,7 @@ async def release_unadmitted_interrupt_claim(
                         str(resume_row["settled_via"]) == "web"
                         or bool(resume_row.get("legacy_direct"))
                     )
-                    if is_web_or_legacy and rt_cfg["interrupt_ledger_enabled"]:
+                    if is_web_or_legacy:
                         await cur.execute(
                             """
                             DELETE FROM dalton_channel_interrupt_resumes
@@ -6369,7 +6260,6 @@ async def _reconcile_single_interrupt_resume(
                     await _lock_thread_watch_and_verify_weixin_set_in_tx(
                         cur, thread_id, locked_wx, op_name="recovery_scanner"
                     )
-                    rt_cfg = read_interrupt_runtime_flags()
                     await _acquire_hitl_resume_lock_in_tx(
                         cur, thread_id=thread_id, run_id=run_id, interrupt_id=interrupt_id
                     )
@@ -6433,14 +6323,10 @@ async def _reconcile_single_interrupt_resume(
                                 (row["admitted_run_id"], thread_id, run_id, interrupt_id, actual_cid),
                             )
                             changed = True
-                        elif not rt_cfg["interrupt_ledger_enabled"] or (r_plat and r_plat not in enabled_set):
+                        elif r_plat and r_plat not in enabled_set:
                             r_st = "terminal_failed"
-                            deliv_settled = (
-                                is_web_or_legacy
-                                or str(row["settled_via"]) == "channel_button"
-                                or (bool(r_plat) and r_plat not in enabled_set)
-                            )
-                            ack_now = deliv_settled and not _has_pending_card_targets(targets)
+                            deliv_settled = True
+                            ack_now = not _has_pending_card_targets(targets)
                             await cur.execute(
                                 """
                                 UPDATE dalton_channel_interrupt_resumes
@@ -6458,7 +6344,6 @@ async def _reconcile_single_interrupt_resume(
                             if (
                                 inb_pair
                                 and inb_row
-                                and r_plat not in enabled_set
                                 and not _is_credit_supplement_pending_resubmit(inb_row)
                             ):
                                 await cur.execute(

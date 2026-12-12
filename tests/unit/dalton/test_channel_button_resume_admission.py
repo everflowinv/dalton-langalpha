@@ -188,11 +188,6 @@ async def test_mint_uses_real_checkpoint_parser_for_multi_empty_and_failed_reads
     _patch_has_capability(monkeypatch, True)
     monkeypatch.setattr(
         cat,
-        "is_channel_interactive_actions_enabled",
-        create_autospec(cat.is_channel_interactive_actions_enabled, return_value=True),
-    )
-    monkeypatch.setattr(
-        cat,
         "get_user_tier",
         create_autospec(cat.get_user_tier, return_value="internal"),
     )
@@ -304,11 +299,6 @@ async def test_mint_rejects_stale_interrupt_id_and_uses_live_checkpoint_record_a
     conn, _ = _make_autospec_conn(execute_handler=_exec)
     _patch_get_db_connection(monkeypatch, conn)
     _patch_has_capability(monkeypatch, True)
-    monkeypatch.setattr(
-        cat,
-        "is_channel_interactive_actions_enabled",
-        create_autospec(cat.is_channel_interactive_actions_enabled, return_value=True),
-    )
     monkeypatch.setattr(
         cat,
         "get_user_tier",
@@ -500,11 +490,6 @@ async def test_consume_guides_to_web_when_checkpoint_read_fails(
     conn, _ = _make_autospec_conn(execute_handler=_exec)
     _patch_get_db_connection(monkeypatch, conn)
     _patch_has_capability(monkeypatch, True)
-    monkeypatch.setattr(
-        cat,
-        "is_channel_interactive_actions_enabled",
-        create_autospec(cat.is_channel_interactive_actions_enabled, return_value=True),
-    )
     monkeypatch.setattr(
         cat,
         "get_user_tier",
