@@ -6275,7 +6275,7 @@ sys.exit(0 if data.get("draining") is False else 1)
 ' <<<"$body" 2>/dev/null
 }
 
-# Drain researchdata-bridge (:8960/admin/drain) matching rh_drain_bridge / preflight.py drain-bridge:
+# Drain researchdata-bridge (:8960/admin/drain):
 # POST {"drain":true}, then poll GET /admin/drain until draining==true and inflight/queued/ingest_inflight==0.
 # Returns: 0 = drained, 1 = auth/transport/config error, 2 = drain timeout (work still in flight).
 drain_bridge() {
@@ -9133,13 +9133,10 @@ if j.is_file():
             j_op = str(jd.get("operation") or "").strip()
             ab = str(bd.get("active_batch") or "").strip() if isinstance(bd, dict) else ""
             if j_op in ("switch_b4", "switch_b5") and ab in ("b4", "b5"):
-                rb_script = (
-                    "rollback_batch5_connectors.sh" if j_op == "switch_b5" else "rollback_batch4_connectors.sh"
-                )
                 print(
                     f"active_batch={ab!r} pointer updated but handoff-journal.json {j_op} is incomplete "
                     f"(completed=false, operation_id={jd.get('operation_id')!r}); "
-                    f"run {rb_script} to rollback OR finish Step 10 gate reopen + journal-set completed=true first"
+                    f"resolve the incomplete cutover state in handoff-journal.json first"
                 )
             else:
                 print(f"handoff-journal.json has incomplete operation={j_op!r}")
@@ -9149,7 +9146,7 @@ if j.is_file():
         sys.exit(1)
 PY
 )"; then
-    echo "ERROR: refusing routine deploy during incomplete connectors cutover/rollback (${_cutover_guard_msg}). Complete cutover or run rollback script first." >&2
+    echo "ERROR: refusing routine deploy during incomplete connectors cutover/rollback (${_cutover_guard_msg}). Resolve the incomplete cutover state first." >&2
     return 1
   fi
   return 0

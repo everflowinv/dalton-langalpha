@@ -131,14 +131,6 @@ def _import_public_stdio_metrics() -> Any:
     return public_stdio_metrics
 
 
-def _import_preflight() -> Any:
-    """Import ``scripts.dalton.ops.prod.preflight`` safely from direct script execution."""
-    _ensure_repo_root_on_sys_path()
-    from scripts.dalton.ops.prod import preflight
-
-    return preflight
-
-
 def _parse_iso_utc(raw: Any) -> datetime | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -1807,6 +1799,29 @@ def _research_host_base_url(url: str) -> str:
     return cleaned
 
 
+def _resolve_research_host_admin_token(
+    *,
+    repo_root: Path | None = None,
+    home_dir: Path | None = None,
+) -> str:
+    """Resolve ``DALTON_RESEARCH_ADMIN_TOKEN`` from research-host env, repo ``.env``, or process env."""
+    env_override = str(os.environ.get("DALTON_RESEARCH_HOST_ENV_FILE") or "").strip()
+    if env_override:
+        eff_rh_env = Path(env_override).expanduser()
+    elif home_dir is not None:
+        eff_rh_env = home_dir / ".config" / "dalton" / "research-host.env"
+    else:
+        eff_rh_env = Path.home() / ".config" / "dalton" / "research-host.env"
+    tok = _read_env_file_var(eff_rh_env, "DALTON_RESEARCH_ADMIN_TOKEN")
+    if tok:
+        return tok
+    eff_repo_env = (repo_root if repo_root is not None else _repo_root_default()) / ".env"
+    tok = _read_env_file_var(eff_repo_env, "DALTON_RESEARCH_ADMIN_TOKEN")
+    if tok:
+        return tok
+    return str(os.environ.get("DALTON_RESEARCH_ADMIN_TOKEN") or "").strip()
+
+
 def _fetch_research_host_health_json(
     url: str,
     *,
@@ -1815,15 +1830,14 @@ def _fetch_research_host_health_json(
     repo_root: Path | None = None,
     home_dir: Path | None = None,
 ) -> tuple[int | None, dict[str, Any] | None, str | None]:
-    """Fetch full research-host `/admin/health` JSON (token from preflight's resolver, request without proxies)."""
+    """Fetch full research-host `/admin/health` JSON without proxies."""
     rh_base = _research_host_base_url(url)
     if not rh_base:
         return None, None, None
-    preflight = _import_preflight()
     tok = (
         str(admin_token).strip()
         if admin_token is not None
-        else preflight._resolve_research_host_admin_token(
+        else _resolve_research_host_admin_token(
             repo_root=repo_root if repo_root is not None else _repo_root_default(),
             home_dir=home_dir,
         )

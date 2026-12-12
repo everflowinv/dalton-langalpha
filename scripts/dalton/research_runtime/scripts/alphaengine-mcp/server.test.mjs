@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { searchLibrary, listFilters, listRecordingTasks, getRecordingStatus, getRecordingTask, getDocument, getDocumentInfo,
@@ -3244,4 +3244,99 @@ test('extractImageUrlsFromHtml handles quoted > in attributes, drops only bad-en
   );
   assert.equal(res.text, '正文内容必须正常返回');
   assert.equal('image_urls' in res, false);
+});
+
+test('authStatus({ read_only: true }) performs zero writes on desktop token update and expiring account', async () => {
+  const baseDir = mkdtempSync(path.join(tmpdir(), 'ae-readonly-auth-status-'));
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // Scenario A: Desktop token has NEWER exp than keychain & state file -> read_only must NOT write keychain or stateFile
+    const stateFileA = path.join(baseDir, 'state_a.json');
+    const kcSavesA = [];
+    const alertsA = [];
+    const mgrA = createAccountManager({
+      stateFile: stateFileA,
+      nowMs: () => nowSec * 1000,
+      readDesktopSnapshot: () => ({
+        appRunning: true,
+        candidates: [{
+          userId: 'u-updated',
+          nickname: 'UpdatedUser',
+          phoneLast4: '1234',
+          token: 'tok-new-desktop',
+          exp: nowSec + 86400 * 10,
+        }],
+      }),
+      keychain: {
+        load: () => ({
+          userId: 'u-updated',
+          nickname: 'UpdatedUser',
+          phoneLast4: '1234',
+          token: 'tok-old-kc',
+          exp: nowSec + 3600,
+        }),
+        save: (...args) => { kcSavesA.push(args); return true; },
+        remove: () => true,
+      },
+      sendAlert: async (...args) => { alertsA.push(args); return true; },
+    });
+    const resA = await authStatus({ read_only: true }, mgrA);
+    assert.equal(resA.status, 'ready');
+    assert.equal(resA.authenticated, true);
+    assert.equal(resA.read_only, true);
+    assert.equal(kcSavesA.length, 0, 'read_only auth_status must not save updated token to keychain');
+    assert.equal(existsSync(stateFileA), false, 'read_only auth_status must not create stateFile');
+    assert.equal(alertsA.length, 0, 'read_only auth_status must not send alerts');
+
+    // Scenario B: Account expiring within alert window & no alert sent today -> read_only must NOT create markers or alert
+    const stateFileB = path.join(baseDir, 'state_b.json');
+    const initialStateB = JSON.stringify({
+      version: 2,
+      last_used_user_id: 'u-expiring',
+      accounts: {
+        'u-expiring': {
+          user_id: 'u-expiring',
+          nickname: 'ExpiringUser',
+          phone_last4: '5678',
+          exp: nowSec + 3600,
+          quota: { search: { exhausted_at: null }, read: { exhausted_at: null } },
+          last_expiry_alert_date: null,
+          updated_at: new Date(nowSec * 1000).toISOString(),
+        },
+      },
+    }, null, 2) + '\n';
+    writeFileSync(stateFileB, initialStateB, 'utf8');
+    const kcSavesB = [];
+    const alertsB = [];
+    const mgrB = createAccountManager({
+      stateFile: stateFileB,
+      nowMs: () => nowSec * 1000,
+      readDesktopSnapshot: () => ({ appRunning: false, candidates: [] }),
+      keychain: {
+        load: (uid) => uid === 'u-expiring' ? ({
+          userId: 'u-expiring',
+          nickname: 'ExpiringUser',
+          phoneLast4: '5678',
+          token: 'tok-expiring',
+          exp: nowSec + 3600,
+        }) : null,
+        save: (...args) => { kcSavesB.push(args); return true; },
+        remove: () => true,
+      },
+      sendAlert: async (...args) => { alertsB.push(args); return true; },
+    });
+    const resB = await authStatus({ read_only: true }, mgrB);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(resB.status, 'ready');
+    assert.equal(resB.authenticated, true);
+    assert.equal(resB.read_only, true);
+    assert.equal(kcSavesB.length, 0);
+    assert.equal(alertsB.length, 0, 'read_only auth_status must not fire expiring-account alert');
+    assert.equal(readFileSync(stateFileB, 'utf8'), initialStateB, 'stateFileB must remain byte-unchanged');
+    assert.equal(existsSync(path.join(baseDir, 'alphaengine_alert_markers')), false, 'alert markers dir must not be created');
+    assert.deepEqual(readdirSync(baseDir).sort(), ['state_b.json']);
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+  }
 });

@@ -72,12 +72,10 @@ TOP_LEVEL_SCAN_DIRS: tuple[Path, ...] = (
     REPO_ROOT / "scripts" / "dalton",
 )
 
-# Infrastructure files that implement the legacy bridge server itself or the
-# migration script that rewrites legacy instructions (not callers).
+# Infrastructure files that implement the legacy bridge server itself (not callers).
 _NON_CALLER_INFRA_FILES: frozenset[str] = frozenset(
     {
         "scripts/dalton/researchdata_bridge.py",
-        "scripts/dalton/ops/prod/migrate_automation_research_calls.py",
         "scripts/dalton/research_runtime/scripts/researchdata_mcp.py",
         "scripts/dalton/research_runtime/scripts/data_gateway.py",
     }

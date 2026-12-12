@@ -427,3 +427,71 @@ def test_fetch_health_json_bypasses_proxy_env_for_loopback(monkeypatch: pytest.M
         server.server_close()
     assert status == 200 and payload == {"ok": True}
     assert seen == ["Bearer tok-123"]
+
+
+def test_fetch_research_host_health_resolves_admin_token_without_preflight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Short-observation sampling resolves `DALTON_RESEARCH_ADMIN_TOKEN` and sends `/admin/health`
+    without importing the retired `preflight.py` module."""
+    assert not hasattr(ops_status_mod, "_import_preflight")
+    monkeypatch.delenv("DALTON_RESEARCH_HOST_ENV_FILE", raising=False)
+    monkeypatch.delenv("DALTON_RESEARCH_ADMIN_TOKEN", raising=False)
+
+    seen_requests: list[tuple[str, str | None]] = []
+
+    def _open_side_effect(req: urllib.request.Request, timeout: float = 3.0) -> Any:
+        del timeout
+        seen_requests.append((req.full_url, req.get_header("Authorization")))
+        return _make_http_response(200, _full_research_host_health())
+
+    fake_opener = create_autospec(urllib.request.OpenerDirector, instance=True)
+    fake_opener.open.side_effect = _open_side_effect
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        create_autospec(urllib.request.build_opener, return_value=fake_opener),
+    )
+
+    # 1. Token from home_dir/.config/dalton/research-host.env
+    home_dir = tmp_path / "home"
+    (home_dir / ".config" / "dalton").mkdir(parents=True)
+    (home_dir / ".config" / "dalton" / "research-host.env").write_text(
+        'export DALTON_RESEARCH_ADMIN_TOKEN="tok-from-rh-env"\n',
+        encoding="utf-8",
+    )
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / ".env").write_text("DALTON_RESEARCH_ADMIN_TOKEN=tok-from-repo-env\n", encoding="utf-8")
+
+    st1, body1, err1 = ops_status_mod._fetch_research_host_health_json(
+        "http://127.0.0.1:8951/healthz",
+        repo_root=repo_dir,
+        home_dir=home_dir,
+    )
+    assert st1 == 200 and err1 is None and body1 is not None
+    assert seen_requests[-1] == ("http://127.0.0.1:8951/admin/health", "Bearer tok-from-rh-env")
+
+    # 2. Fallback to repo .env when research-host.env is absent
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+    st2, body2, err2 = ops_status_mod._fetch_research_host_health_json(
+        "http://127.0.0.1:8951",
+        repo_root=repo_dir,
+        home_dir=empty_home,
+    )
+    assert st2 == 200 and err2 is None and body2 is not None
+    assert seen_requests[-1] == ("http://127.0.0.1:8951/admin/health", "Bearer tok-from-repo-env")
+
+    # 3. Fallback to process env when neither file provides the token
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir()
+    monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", "tok-from-proc-env")
+    st3, body3, err3 = ops_status_mod._fetch_research_host_health_json(
+        "http://127.0.0.1:8951/admin/health",
+        repo_root=empty_repo,
+        home_dir=empty_home,
+    )
+    assert st3 == 200 and err3 is None and body3 is not None
+    assert seen_requests[-1] == ("http://127.0.0.1:8951/admin/health", "Bearer tok-from-proc-env")
