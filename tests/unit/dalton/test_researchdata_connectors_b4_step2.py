@@ -226,8 +226,8 @@ def test_tool_guide_prompt_renders_across_b3b_b4_and_core(
 async def test_cnhk_probe_transport_three_states_and_conflict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`src/dalton/autonomy/probes/cnhk.py` routes to `:8951/mcp/cnhk` in B4, legacy in b3b, fails closed on conflict."""
-    _set_state_env(monkeypatch, "b4_forwarding")
+    """`src/dalton/autonomy/probes/cnhk.py` routes to `:8951/mcp/cnhk` when `CapabilityId.CN_HK` is enabled and URL configured, else disabled."""
+    _set_state_env(monkeypatch, "b4_discord_only")
     mode, url, tok = cnhk_probe._resolve_cnhk_probe_transport()
     assert mode == "research_host"
     assert url.endswith("/mcp/cnhk")
@@ -239,28 +239,29 @@ async def test_cnhk_probe_transport_three_states_and_conflict(
     assert "route" not in args_b4
     assert args_b4["ticker"] == "00700"
 
-    _set_state_env(monkeypatch, "b4_discord_only")
-    mode_d, url_d, _ = cnhk_probe._resolve_cnhk_probe_transport()
-    assert mode_d == "research_host" and url_d.endswith("/mcp/cnhk")
-
-    _set_state_env(monkeypatch, "b3b_steady")
+    # Unconfigured research-host URL -> disabled (no fallback to legacy :8960)
     monkeypatch.setenv("DALTON_BRIDGE_MCP_URL", "http://127.0.0.1:8960/mcp/test-tok")
     monkeypatch.delenv("DALTON_RESEARCH_HOST_URL", raising=False)
     monkeypatch.delenv("DALTON_RESEARCH_HOST_BASE_URL", raising=False)
     mode_unconf, url_unconf, tok_unconf = cnhk_probe._resolve_cnhk_probe_transport()
     assert (mode_unconf, url_unconf, tok_unconf) == ("disabled", "", "")
 
-    _set_state_env(monkeypatch, "cutover_mode_conflict")
-    monkeypatch.delenv("DALTON_BRIDGE_URL", raising=False)
-    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
-    res_conflict = await cnhk_probe._query_bridge_cnhk_filings(
+    # Core default (`CapabilityId.CN_HK` defaults off) -> disabled
+    _set_state_env(monkeypatch, "core_split_public")
+    assert cnhk_probe._resolve_cnhk_probe_transport() == ("disabled", "", "")
+
+    # Explicit `DALTON_CAP_CN_HK=false` in Everflow -> disabled & fails closed as bridge_unconfigured
+    _set_state_env(monkeypatch, "b4_discord_only")
+    monkeypatch.setenv("DALTON_CAP_CN_HK", "false")
+    assert cnhk_probe._resolve_cnhk_probe_transport() == ("disabled", "", "")
+    res_disabled = await cnhk_probe._query_bridge_cnhk_filings(
         ticker="00700",
         start="2026-10-01",
         end="2026-10-20",
         allow_network=True,
     )
-    assert res_conflict["ok"] is False
-    assert res_conflict["error"] == "cutover_mode_conflict"
+    assert res_disabled["ok"] is False
+    assert res_disabled["error"] == "bridge_unconfigured"
 
 
 # ---------------------------------------------------------------------------
@@ -2851,12 +2852,10 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
     from harness.core.sandbox.sandbox import Sandbox
     from harness.core.tool_generator import ToolFunctionGenerator
 
-    # 1) Verify tool_overlay stamps dalton_profile & dalton_cutover_state into wsConfig
-    for state_name, exp_profile, exp_state in (
-        ("b3b_steady", "everflow", "b3b_steady"),
-        ("b4_forwarding", "everflow", "b4_forwarding"),
-        ("b4_discord_only", "everflow", "b4_discord_only"),
-        ("core_split_public", "core", "core_split_public"),
+    # 1) Verify tool_overlay stamps dalton_profile (and no longer stamps dalton_cutover_state) into wsConfig
+    for state_name, exp_profile in (
+        ("b4_discord_only", "everflow"),
+        ("core_split_public", "core"),
     ):
         _set_state_env(monkeypatch, state_name)
         sb = create_autospec(Sandbox, instance=True)
@@ -2917,9 +2916,10 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
         uploads = sb._upload_files_call.await_args_list[0].args[0]
         union_args = json.loads(next(body for body, path in uploads if ".union_args." in path))
         assert union_args["wsConfig"]["dalton_profile"] == exp_profile
-        assert union_args["wsConfig"]["dalton_cutover_state"] == exp_state
+        assert "dalton_cutover_state" not in union_args["wsConfig"]
 
-    # Verify remote built-in hash changes between b4_forwarding and b4_discord_only
+    # Verify remote built-in hash depends on dalton_profile (changes on everflow <-> core),
+    # and no longer depends on dalton_cutover_state (same across b4_forwarding and b4_discord_only).
     sb_hash = create_autospec(Sandbox, instance=True)
     sb_hash._builtin_servers.return_value = [
         SimpleNamespace(
@@ -2934,7 +2934,11 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
     h_fwd = assets_mod._compute_builtin_remote_config_hash(sb_hash)
     _set_state_env(monkeypatch, "b4_discord_only")
     h_disc = assets_mod._compute_builtin_remote_config_hash(sb_hash)
-    assert h_fwd and h_disc and h_fwd != h_disc
+    _set_state_env(monkeypatch, "core_split_public")
+    h_core = assets_mod._compute_builtin_remote_config_hash(sb_hash)
+    assert h_fwd and h_disc and h_core
+    assert h_fwd == h_disc
+    assert h_disc != h_core
 
     # 2) Run real weekly `plan` scripts in a clean standard-sandbox subprocess
     #    (NO host cutover/profile env vars, NO `src.dalton` importable)
@@ -3047,14 +3051,13 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
         "active": False,
     }
 
-    # (c) Stamped b3b_steady with retired `researchdata` -> dedicated when server is mounted, never legacy!
+    # (c) Stamped everflow with only retired `researchdata` -> unavailable (never legacy!)
     hrw_rollback = _run_sandbox_plan(
         hrw_rel,
         ["--json", "plan", "--as-of", "2026-11-29"],
         {
             "schema_version": 1,
             "dalton_profile": "everflow",
-            "dalton_cutover_state": "b3b_steady",
             "servers": {
                 "researchdata": {"enabled": True},
             },
@@ -3063,45 +3066,41 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
     assert hrw_rollback["tool_calls"]["x_timeline"][0].get("unavailable") is True
     assert "route" not in hrw_rollback["tool_calls"]["x_timeline"][0]
 
-    # (d) Stamped b4_forwarding & b4_discord_only -> dedicated Batch 4 calls!
-    for b4_st in ("b4_forwarding", "b4_discord_only"):
-        hrw_b4 = _run_sandbox_plan(
-            hrw_rel,
-            ["--json", "plan", "--as-of", "2026-11-29"],
-            {
-                "schema_version": 1,
-                "dalton_profile": "everflow",
-                "dalton_cutover_state": b4_st,
-                "servers": {"dalton_community": {"enabled": True}},
-            },
-        )
-        assert hrw_b4["tool_calls"]["x_timeline"][0].get("connector") == "dalton_community"
-        assert hrw_b4["tool_calls"]["x_timeline"][0].get("tool") == "x_timeline"
-        assert hrw_b4["tool_calls"]["x_timeline"][0].get("unavailable") is not True
+    # (d) Stamped everflow (without dalton_cutover_state) with dedicated servers -> dedicated calls!
+    hrw_b4 = _run_sandbox_plan(
+        hrw_rel,
+        ["--json", "plan", "--as-of", "2026-11-29"],
+        {
+            "schema_version": 1,
+            "dalton_profile": "everflow",
+            "servers": {"dalton_community": {"enabled": True}},
+        },
+    )
+    assert hrw_b4["tool_calls"]["x_timeline"][0].get("connector") == "dalton_community"
+    assert hrw_b4["tool_calls"]["x_timeline"][0].get("tool") == "x_timeline"
+    assert hrw_b4["tool_calls"]["x_timeline"][0].get("unavailable") is not True
 
-        mw_b4 = _run_sandbox_plan(
-            mw_rel,
-            ["--workspace-dir", str(tmp_path), "--json", "plan", "--end", "2026-11-29"],
-            {
-                "schema_version": 1,
-                "dalton_profile": "everflow",
-                "dalton_cutover_state": b4_st,
-                "servers": {"dalton_alphaengine": {"enabled": True}},
-            },
-        )
-        assert mw_b4["alphaengine"][0]["call"]["server"] == "dalton_alphaengine"
-        assert mw_b4["alphaengine"][0]["call"]["tool"] == "search_library"
-        assert mw_b4["get_document"]["server"] == "dalton_alphaengine"
-        assert mw_b4["get_document"]["tool"] == "get_document"
+    mw_b4 = _run_sandbox_plan(
+        mw_rel,
+        ["--workspace-dir", str(tmp_path), "--json", "plan", "--end", "2026-11-29"],
+        {
+            "schema_version": 1,
+            "dalton_profile": "everflow",
+            "servers": {"dalton_alphaengine": {"enabled": True}},
+        },
+    )
+    assert mw_b4["alphaengine"][0]["call"]["server"] == "dalton_alphaengine"
+    assert mw_b4["alphaengine"][0]["call"]["tool"] == "search_library"
+    assert mw_b4["get_document"]["server"] == "dalton_alphaengine"
+    assert mw_b4["get_document"]["tool"] == "get_document"
 
-    # (e) Stamped core_split_public -> unavailable (never legacy, never Everflow B4)
+    # (e) Stamped core (without dalton_cutover_state) -> unavailable (never legacy, never Everflow)
     hrw_core = _run_sandbox_plan(
         hrw_rel,
         ["--json", "plan", "--as-of", "2026-11-29"],
         {
             "schema_version": 1,
             "dalton_profile": "core",
-            "dalton_cutover_state": "core_split_public",
             "servers": {"dalton_sec": {"enabled": True}},
         },
     )

@@ -16,10 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.dalton.capabilities import (
     CapabilityId,
-    ConnectorCutoverState,
     require_capability,
     require_capability_dep,
-    resolve_connector_cutover_state,
 )
 from src.dalton.integrations.google_calendar import (
     GoogleCalendarClientProtocol,
@@ -90,16 +88,6 @@ def _extract_admin_header_token(request: Request) -> str:
 
 
 def _verify_bridge_token(request: Request) -> None:
-    cutover_state = resolve_connector_cutover_state()
-    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "cutover_mode_conflict",
-                "error_code": "cutover_mode_conflict",
-                "message": "Conflicting research bridge cutover configuration (cutover_mode_conflict).",
-            },
-        )
     expected = get_dalton_research_admin_token()
     if not expected:
         raise HTTPException(

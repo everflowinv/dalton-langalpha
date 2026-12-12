@@ -3368,6 +3368,13 @@ async def test_p1_r3_deleted_inference_rules_and_bridge_contract(
     assert err_unconf == "研究宿主连接器未配置"
     assert captured_reqs == []
 
+    # Disabling CapabilityId.CN_HK disables _fetch_default_research_host_facts even if RESEARCHDATA_BRIDGE=true
+    monkeypatch.setenv("DALTON_CAP_CN_HK", "false")
+    facts_off, err_off = await mat._fetch_default_research_host_facts("00700.HK")
+    assert facts_off == []
+    assert err_off == "research_host capability disabled"
+    assert captured_reqs == []
+
 
 def test_p1_r3_report_revision_direct_historical_comparison_and_cumulative_columns(
     tmp_path: Path,

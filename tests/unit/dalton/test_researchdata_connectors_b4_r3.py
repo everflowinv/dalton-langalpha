@@ -797,7 +797,7 @@ async def test_r3_item4_cutover_conflict_returns_503_across_backend_and_legacy_c
     monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", "admin-tok")
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "bridge-admin-tok")
 
-    # 1) Backend callback address selector (`execute_tracker_calendar_legacy_gws`) -> 503 without calling HTTP
+    # 1) Backend callback (`execute_tracker_calendar_legacy_gws`) gates by capability, not cutover state
     mock_http = create_autospec(httpx.AsyncClient, instance=True)
     res_exec, raw_out = await tracker_cal_mod.execute_tracker_calendar_legacy_gws(
         operation="list_events",
@@ -805,22 +805,39 @@ async def test_r3_item4_cutover_conflict_returns_503_across_backend_and_legacy_c
         http_client=mock_http,
     )
     assert res_exec["ok"] is False
-    assert res_exec["error_code"] == "cutover_mode_conflict"
-    assert res_exec["http_status"] == 503
+    assert res_exec["error_code"] == "bridge_not_configured"
     assert raw_out == ""
     assert mock_http.post.call_count == 0
 
-    # 2) FastAPI backend router `POST /api/v1/dalton/mcp/tracker-calendar` -> HTTP 503
+    monkeypatch.setenv("DALTON_CAP_FUND_AUTOMATIONS", "false")
+    res_cap_off, raw_cap_off = await tracker_cal_mod.execute_tracker_calendar_legacy_gws(
+        operation="list_events",
+        arguments={},
+        http_client=mock_http,
+    )
+    assert res_cap_off["ok"] is False
+    assert res_cap_off["error_code"] == "capability_disabled"
+    assert raw_cap_off == ""
+    assert mock_http.post.call_count == 0
+
+    # 2) FastAPI backend router `POST /api/v1/dalton/mcp/tracker-calendar` gates by capability/token, not cutover state
     api_app = FastAPI()
     api_app.include_router(tracker_cal_router)
     client = TestClient(api_app)
+    r_api_cap_off = client.post(
+        "/api/v1/dalton/mcp/tracker-calendar",
+        headers={"X-Dalton-Research-Admin-Token": "admin-tok"},
+        json={"operation": "list_events", "arguments": {}},
+    )
+    assert r_api_cap_off.status_code == 404
+    monkeypatch.delenv("DALTON_CAP_FUND_AUTOMATIONS", raising=False)
     r_api = client.post(
         "/api/v1/dalton/mcp/tracker-calendar",
         headers={"X-Dalton-Research-Admin-Token": "admin-tok"},
         json={"operation": "list_events", "arguments": {}},
     )
-    assert r_api.status_code == 503
-    assert "cutover_mode_conflict" in json.dumps(r_api.json())
+    assert r_api.status_code == 401
+    assert "cutover_mode_conflict" not in json.dumps(r_api.json())
 
     # 3) `gws_migration_probe.fetch_bridge_tracker_runtime_info` -> None (fail-closed, no fallback to :8960)
     assert await gws_probe_mod.fetch_bridge_tracker_runtime_info() is None
