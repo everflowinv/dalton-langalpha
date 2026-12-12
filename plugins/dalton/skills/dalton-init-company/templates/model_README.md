@@ -15,7 +15,7 @@
 2. **每版一个新文件，不覆盖旧版**：每次修订模型假设或更新季度实际数时，递增版本号保存为新 `.xlsx` 文件，并在 `data/models.json`（经 `knowledge_update(doc="models", ...)`）登记版本号、变更原因、旧值 vs 新值及受影响的 Thesis 支柱；登记时按 `.agents/skills/dalton-model/SKILL.md` 的 `key_outputs`（关键输出单元格）推荐清单填写，供 `model_status.py` 统一读取本方模型数字。
 3. **期间标准**：
    - 年度历史：从 **2018A** 起；
-   - 单季历史：从 **2024Q1A** 起（累计拆单季 `H1-Q1`、`9M-H1`、`FY-9M` 标为 `Derived filing actual`）；
+   - 单季历史：从 **FY2024Q1A**（2024 财年第一季度）起（累计拆单季 `H1-Q1`、`9M-H1`、`FY-9M` 标为 `Derived filing actual`）；
    - 年度预测：向前滚动 **3 年**；
    - 季度预测：覆盖至**次年 Q4**；
    - 覆盖期只能向后扩展，不得缩短。
