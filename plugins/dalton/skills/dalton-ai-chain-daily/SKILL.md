@@ -53,7 +53,7 @@ dalton_research_all.read(document=DOC_ID)
 
 <!-- DALTON_CAP:community_sources -->主来源使用社区 X 时间线接口，按 `queries.x.queries` 逐条检索；不要传嵌套参数 `params`，也不要传 `handle`（账号名）、`url`（原帖链接）、`tweet_id`（推文编号）或 `include_replies`（是否含回复）。`SINCE_DATE`（`since`，起始日期）、`UNTIL_DATE`（`until`，截止日期）与 `COUNT`（`count`，条数上限）统一取自 `queries.x.primary`（X 检索语法的 `until:` 不含当天，计划已顺延一天）：
 
-<!-- DALTON_CAP:batch4_connectors -->```python
+```python
 dalton_community.x_timeline(
     operation="search",
     query=QUERY,
@@ -62,17 +62,7 @@ dalton_community.x_timeline(
     count=COUNT,
 )
 ```
-<!-- DALTON_CAP_ELSE -->```python
-community(
-    route="x-timeline",
-    operation="search",
-    query=QUERY,
-    since=SINCE_DATE,
-    until=UNTIL_DATE,
-    count=COUNT,
-)
-```
-<!-- /DALTON_CAP -->
+
 工具返回 `data.items`（帖子列表）及覆盖度字段：`has_more`（是否还有更早的未取回帖子）、`truncated`（是否因达到 `count` 上限被截断）和 `oldest_returned_at`（返回帖中最早的发布时间，若有）。逐条读取 `id`（原帖编号）、`author_handle`（作者账号）、`url`（原帖链接）、`created_at`（发布时间，UTC 即协调世界时）和 `text`（原文），并按 `created_at` 过滤到顶层 `window` 的精确窗口 `[window.start_time_utc, window.end_time_utc]` 内。若任一查询的 `has_more` 或 `truncated` 为 true（说明窗口内可能还有未取回的帖子），保留已核实条目，并按下方「数据不全处理约定」调用 `automation_report(action="gaps", ...)` 登记「X 时间线检索可能未取全」（有 `oldest_returned_at` 时注明最早只取到该时间）。
 
 主来源取完后，再用直接工具 `x_search` 作补充检索（按 `queries.x.supplement` 传 `from_date`（开始日期）与 `to_date`（结束日期））；`x_search` 返回的是摘录，不保证原文完整：
@@ -83,20 +73,13 @@ x_search(query=QUERY, from_date=START_DATE, to_date=END_DATE)
 
 补充结果按原帖链接（`url`）或原帖编号（`id`）与主来源去重。对补充里新出现的候选帖，必须逐条调用 `operation="tweet"` 取回原帖（`url` 与 `tweet_id` 二选一，不要传 `params`、`since`、`until` 或 `count`）：
 
-<!-- DALTON_CAP:batch4_connectors -->```python
+```python
 dalton_community.x_timeline(
     operation="tweet",
     url=URL,
 )
 ```
-<!-- DALTON_CAP_ELSE -->```python
-community(
-    route="x-timeline",
-    operation="tweet",
-    url=URL,
-)
-```
-<!-- /DALTON_CAP -->
+
 核对 `operation="tweet"` 返回原帖的 `id`（须与候选状态链接中的帖子编号一致）、`author_handle`（作者）、`url`（原帖链接）、`text`（原文）与 `created_at`（发布时间，须落在顶层 `window` 精确窗口内），核对通过才以该原帖返回的同一 `id` 与原文收录；取帖失败、编号不一致或核对不通过则丢弃。
 
 收录条目统一写 `source="x"`、`source_id` 写原帖 `id`、`url` 写原帖 `url`、`published_at` 写原帖 `created_at`。<!-- DALTON_CAP_ELSE -->当前环境未开启社区数据源，跳过 `x-timeline` 检索与原帖核验，先按下方缺口约定登记缺口，再改用直接工具 `x_search`（按 `queries.x.supplement` 传 `from_date`（开始日期）与 `to_date`（结束日期））作为 X 动态唯一来源：

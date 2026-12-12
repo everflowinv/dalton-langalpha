@@ -2547,13 +2547,25 @@ def test_r3_daily_filing_alert_and_humanoid_robot_prose_cutover_and_core_clean(
     assert "公开公告通道" in dfa_core
     assert "公开公告检索" in dfa_core
 
-    # 3. b3b_steady & rollback: humanoid-robot prose preserves original `community` wording
+    # 3. Post-retirement: humanoid-robot never emits legacy bridge calls in any state;
+    #    connector capability selects `dalton_community.x_timeline` vs gap notice.
     for st in ("b3b_steady", "rollback_to_b3b"):
         _set_state_env(monkeypatch, st)
         ev_caps = effective_capabilities(profile=DeploymentProfile.EVERFLOW)
-        hrw_leg = ca_mod.assemble_text(hrw_raw, path=hrw_path, capabilities=ev_caps)
-        assert "时间线用 `community`" in hrw_leg
-        assert "dalton_community" not in hrw_leg
+        hrw_with_comm = ca_mod.assemble_text(hrw_raw, path=hrw_path, capabilities=ev_caps)
+        assert "researchdata." not in hrw_with_comm
+        assert "community(route=" not in hrw_with_comm
+        assert "时间线用 `dalton_community.x_timeline`" in hrw_with_comm
+
+        hrw_without_comm = ca_mod.assemble_text(
+            hrw_raw,
+            path=hrw_path,
+            capabilities=ev_caps - {CapabilityId.COMMUNITY_SOURCES},
+        )
+        assert "researchdata." not in hrw_without_comm
+        assert "community(route=" not in hrw_without_comm
+        assert "dalton_community.x_timeline" not in hrw_without_comm
+        assert "当前工作区未挂载 `dalton_community`，跳过 `x_timeline`" in hrw_without_comm
 
 
 def test_r3_check_bridge_sh_discord_only_verifies_discord_read_and_legacy_ingest_rejection(
@@ -3153,7 +3165,7 @@ def test_r4_content_assembly_b4_partial_and_zero_commercial_discovery(
         assert 'route="x-timeline"' not in zero_comm
         assert 'route="alphaengine"' not in zero_comm
 
-    # 3. b3b_steady / rollback keeps legacy calls
+    # 3. After retirement the legacy bridge calls never come back, even in b3b_steady
     _set_state_env(monkeypatch, "b3b_steady")
     ev_caps_steady = effective_capabilities(profile=DeploymentProfile.EVERFLOW)
     steady = ca_mod.assemble_text(
@@ -3162,9 +3174,8 @@ def test_r4_content_assembly_b4_partial_and_zero_commercial_discovery(
         capabilities=ev_caps_steady,
         discovered_servers={"researchdata": {"enabled": True, "tools": ["research", "community"]}},
     )
-    assert 'research(route="alphaengine", operation="get_document"' in steady
-    assert 'route="x-timeline"' in steady
-    assert "dalton_community.x_timeline" not in steady
+    assert 'research(route="alphaengine"' not in steady
+    assert 'route="x-timeline"' not in steady
 
 
 def test_r5_short_screen_four_dimensions_b3b_steady_public_fallback(

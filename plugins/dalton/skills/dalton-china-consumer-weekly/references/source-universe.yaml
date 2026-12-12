@@ -15,11 +15,9 @@ company_disclosure:
     - 港交所披露易 hkexnews.hk（业绩、正面盈利预告、股权变动）
     - 公司官网 IR 页的业绩演示稿与业绩会 webcast
   tooling:
-<!-- DALTON_CAP:batch4_connectors -->    - A 股与港股走 dalton_cnhk.filings / dalton_cnhk.ask(ticker=..., start=..., end=...)
+    - A 股与港股走 dalton_cnhk.filings / dalton_cnhk.ask(ticker=..., start=..., end=...)
     - 中概若要看美国申报，走 dalton_sec.list_filings(ticker=..., form="20-F" 或 "6-K")
-<!-- DALTON_CAP_ELSE -->    - A 股与港股走 finance(route="cn-hk", operation="filings" 或 "ask", ticker=..., start=..., end=...)
-    - 中概若要看美国申报，走 finance(route="sec", operation="list-filings", ticker=..., form="20-F" 或 "6-K")
-<!-- /DALTON_CAP -->  official_stats:
+  official_stats:
     - 国家统计局：社会消费品零售总额、居民人均消费支出（月度）
     - 商务部：重点零售企业销售、餐饮收入
     - 海关总署：相关品类进出口（化妆品、宠物食品、纺服）
@@ -34,9 +32,8 @@ alphaengine:
     time_window: 最近 2 周内发布；更旧的只作背景并标发布日期
     flow: search_library → get_document
   call: >
-<!-- DALTON_CAP:batch4_connectors -->    dalton_alphaengine.search_library(query=..., start=YYYY-MM-DD,
-<!-- DALTON_CAP_ELSE -->    research(route="alphaengine", operation="search_library", query=..., start=YYYY-MM-DD,
-<!-- /DALTON_CAP -->    end=YYYY-MM-DD, limit=20, params={"sort": "relevance", "industry_names": [...]})
+    dalton_alphaengine.search_library(query=..., start=YYYY-MM-DD,
+    end=YYYY-MM-DD, limit=20, params={"sort": "relevance", "industry_names": [...]})
   priority:
     - 路演纪要与调研纪要（带管理层原话，优先级高于点评）
     - 深度报告里的假设表（重点看哪个假设从多少改到多少）
@@ -93,12 +90,10 @@ web_search:
     - 中国食品报、中国经营报（渠道与行业协会口径）
     - Reuters / Bloomberg / Nikkei Asia 的中国消费报道（外资视角）
 community:
-<!-- DALTON_CAP:batch4_connectors -->  xueqiu: dalton_community.xueqiu(operation="search", query=...)
-<!-- DALTON_CAP_ELSE -->  xueqiu: community(route="xueqiu", operation="search", query=...)
-<!-- /DALTON_CAP -->  last30days: >
-<!-- DALTON_CAP:batch4_connectors -->    dalton_community.last30days(operation="search", query=..., days=7, plan={"subqueries":
-<!-- DALTON_CAP_ELSE -->    community(route="last30days", operation="search", query=..., days=7, plan={"subqueries":
-<!-- /DALTON_CAP -->    [{"search_query": "...", "ranking_query": "..."}]})。Reddit 不是必选来源，也不要换路径去绕。
+  xueqiu: dalton_community.xueqiu(operation="search", query=...)
+  last30days: >
+    dalton_community.last30days(operation="search", query=..., days=7, plan={"subqueries":
+    [{"search_query": "...", "ranking_query": "..."}]})。Reddit 不是必选来源，也不要换路径去绕。
     社区证据最高 C 级。
   rules:
     - 只作发现与争议来源，不作销量、价格、份额的一手依据

@@ -5311,8 +5311,7 @@ dalton_research_all.read(document=DOC_ID)
 主来源使用社区 X 时间线接口，按 `queries.x.queries` 逐条检索；不要传嵌套参数 `params`，也不要传 `handle`（账号名）、`url`（原帖链接）、`tweet_id`（推文编号）或 `include_replies`（是否含回复）。`SINCE_DATE`（`since`，起始日期）、`UNTIL_DATE`（`until`，截止日期）与 `COUNT`（`count`，条数上限）统一取自 `queries.x.primary`（X 检索语法的 `until:` 不含当天，计划已顺延一天）：
 
 ```python
-community(
-    route="x-timeline",
+dalton_community.x_timeline(
     operation="search",
     query=QUERY,
     since=SINCE_DATE,
@@ -5332,8 +5331,7 @@ x_search(query=QUERY, from_date=START_DATE, to_date=END_DATE)
 补充结果按原帖链接（`url`）或原帖编号（`id`）与主来源去重。对补充里新出现的候选帖，必须逐条调用 `operation="tweet"` 取回原帖（`url` 与 `tweet_id` 二选一，不要传 `params`、`since`、`until` 或 `count`）：
 
 ```python
-community(
-    route="x-timeline",
+dalton_community.x_timeline(
     operation="tweet",
     url=URL,
 )
@@ -12825,13 +12823,13 @@ B 和 C 入库要带 `--cross-check`。本周没有印证就传 `none`，这条�
 
 进归因要同时有：可核对数字、口径与期间、基数或同比基准。
 
-AlphaEngine：`research(route="alphaengine", operation="search_library", query=..., start=..., end=..., limit=20, params={"sort": "relevance", "industry_names": [...]})`，再 `get_document`。带 query 时 sort 只用 `relevance`。纪要和点评只取最近 2 周，更旧的标「背景，非本周增量」。
+AlphaEngine：`dalton_alphaengine.search_library(query=..., start=..., end=..., limit=20, params={"sort": "relevance", "industry_names": [...]})`，再 `dalton_alphaengine.get_document`。带 query 时 sort 只用 `relevance`。纪要和点评只取最近 2 周，更旧的标「背景，非本周增量」。
 
 Guidepoint：`dalton_guidepoint.search_library(query=..., start=..., end=..., limit=30, params={"keywords": [...], "recency_bias": 50})`。三个角度：价格与批价、单店与单位经济性、渠道与竞争。优先本周，否则最近 2 周并标背景，再没有就写「本周无相关新增访谈」。逐字引用不超过 20 个英文词，并附 source attribution。不写专家姓名。
 
 网页：`WebSearch(query=..., start_date=START, end_date=END, time_range="week")`。`topic` 可以不传。
 
-公告：`finance(route="cn-hk", operation="filings", ticker=..., start=..., end=...)`。社区：`community(route="xueqiu", operation="search", query=...)` 或 `community(route="last30days", operation="search", query=..., days=7, plan={"subqueries": [{"search_query": "...", "ranking_query": "..."}]})`。社区内容只作发现，销量、价格和份额用一手来源。
+公告：`dalton_cnhk.filings(ticker=..., start=..., end=...)`。社区：`dalton_community.xueqiu(operation="search", query=...)` 或 `dalton_community.last30days(operation="search", query=..., days=7, plan={"subqueries": [{"search_query": "...", "ranking_query": "..."}]})`。社区内容只作发现，销量、价格和份额用一手来源。
 
 行情命令走腾讯前复权：`proxy.finance.qq.com` 的 qfq kline，报价 `qt.gtimg.cn`。
 
@@ -12916,7 +12914,7 @@ python3 .agents/skills/dalton-china-consumer-weekly/scripts/china_consumer_weekl
 
 `perf` 的 `price_as_of` 要等于本周周五。`requested_as_of` 只是请求日。不等就再跑一次 `sync-prices --force` 和 `perf`。仍然不等，看 `holiday_note` 和 `missing_count`，第一段写 `price_as_of`，全文按实际行情日期叙述。
 
-成稿补扫周日 08:00 采集之后的公告：`finance(route="cn-hk", operation="filings", ticker=..., start=采集时刻, end=成稿时刻)`。命中的用 `add-note` 入库。
+成稿补扫周日 08:00 采集之后的公告：`dalton_cnhk.filings(ticker=..., start=采集时刻, end=成稿时刻)`。命中的用 `add-note` 入库。
 
 卡片按 `templates/weekly-card.md` 写到 `temp/china-consumer-weekly/<friday>-card.md`。第一节固定为「本周要点」（三条以内，带关键数字与方向；无变化写「本周无结构性变化」），第二节固定为「口径说明」（一行行情窗口、信源窗口与口径）。主读数（细分指数、对比上期、上游成本及变化归因的一句话读数）保持展开；明细栏目（技术面、变化归因明细、观察项、专家与纪要、待验证）在标题末尾加 `（折叠）` 收起，最后一节固定为「待验证（折叠）」。全文按 `templates/weekly-report.md` 写到 `temp/china-consumer-weekly/<friday>.md`。不用 Markdown 表格，正文不出现 `$`。数字、股票代码与期间格式见 dalton-conventions 技能的 `references/writing.md` §5。
 
@@ -12992,8 +12990,8 @@ company_disclosure:
     - 港交所披露易 hkexnews.hk（业绩、正面盈利预告、股权变动）
     - 公司官网 IR 页的业绩演示稿与业绩会 webcast
   tooling:
-    - A 股与港股走 finance(route="cn-hk", operation="filings" 或 "ask", ticker=..., start=..., end=...)
-    - 中概若要看美国申报，走 finance(route="sec", operation="list-filings", ticker=..., form="20-F" 或 "6-K")
+    - A 股与港股走 dalton_cnhk.filings / dalton_cnhk.ask(ticker=..., start=..., end=...)
+    - 中概若要看美国申报，走 dalton_sec.list_filings(ticker=..., form="20-F" 或 "6-K")
   official_stats:
     - 国家统计局：社会消费品零售总额、居民人均消费支出（月度）
     - 商务部：重点零售企业销售、餐饮收入
@@ -13009,7 +13007,7 @@ alphaengine:
     time_window: 最近 2 周内发布；更旧的只作背景并标发布日期
     flow: search_library → get_document
   call: >
-    research(route="alphaengine", operation="search_library", query=..., start=YYYY-MM-DD,
+    dalton_alphaengine.search_library(query=..., start=YYYY-MM-DD,
     end=YYYY-MM-DD, limit=20, params={"sort": "relevance", "industry_names": [...]})
   priority:
     - 路演纪要与调研纪要（带管理层原话，优先级高于点评）
@@ -13067,9 +13065,9 @@ web_search:
     - 中国食品报、中国经营报（渠道与行业协会口径）
     - Reuters / Bloomberg / Nikkei Asia 的中国消费报道（外资视角）
 community:
-  xueqiu: community(route="xueqiu", operation="search", query=...)
+  xueqiu: dalton_community.xueqiu(operation="search", query=...)
   last30days: >
-    community(route="last30days", operation="search", query=..., days=7, plan={"subqueries":
+    dalton_community.last30days(operation="search", query=..., days=7, plan={"subqueries":
     [{"search_query": "...", "ranking_query": "..."}]})。Reddit 不是必选来源，也不要换路径去绕。
     社区证据最高 C 级。
   rules:
@@ -17790,8 +17788,7 @@ python3 .agents/skills/dalton-ct-semi-sentiment/scripts/sentiment_log.py \
 按 `handles` 的顺序逐个调用，不要并行。每个账号失败后重试一次。仍然失败就记下来，继续下一个，不要让整份日报停住。不要传嵌套的 `params`。`tweets` 不要带 `url`、`tweet_id`、`query` 或 `include_replies`。`since` 和 `until` 填窗口两端的 UTC 日历日（即第 1 步返回的 `start_date` 和 `end_date`）。时间线工具在取回之后按 UTC 日历日过滤再截到 `count`，第 4 步还会按精确 24 小时再滤一次。`count` 用 50。
 
 ```python
-community(
-    route="x-timeline",
+dalton_community.x_timeline(
     operation="tweets",
     handle="xiaomustock",
     since=START_DATE,
@@ -21766,14 +21763,14 @@ requires_capabilities: [fund_automations]
 点名公司的 AlphaEngine 只用 `names --subsector` 给出的中文名，不传 `industry_names`，也不用纯英文 query 配 `foreign_report`。需要外文研报类别时，中文名和 `params.document_categories=["foreign_report"]` 一起用。没有公司名的主题检索才用 `industry_names`。带 query 时 sort 只用 `relevance`。查不到写「该库未检索到」。AlphaEngine 撞额度上限时不重试超过两轮，照实记录。
 
 ```python
-research(route="alphaengine", operation="search_library", query=NAME_ZH, start=START, end=END,
+dalton_alphaengine.search_library(query=NAME_ZH, start=START, end=END,
          limit=20, params={"sort": "relevance", "document_categories": ["foreign_report"]})
 dalton_guidepoint.search_library(query=QUERY, start=START, end=END,
                                  limit=30, params={"keywords": ["running shoe"], "recency_bias": 50})
 WebSearch(query=QUERY, start_date=START, end_date=END)
-community(route="last30days", operation="search", query=QUERY, days=7,
+dalton_community.last30days(operation="search", query=QUERY, days=7,
           plan={"subqueries": [{"search_query": QUERY, "ranking_query": QUERY}]})
-finance(route="sec", operation="list-filings", ticker=TICKER, form="8-K")
+dalton_sec.list_filings(ticker=TICKER, forms="8-K")
 ```
 
 last30days 只在实物消费品细分上跑。不用 cashtag，不查 StockTwits。Reddit 未覆盖，不绕道。社区证据最高 C 级，只作品类旁证，不作数字来源。社区内容只作发现，销量、价格和份额用一手来源。
@@ -24226,15 +24223,15 @@ dalton_guidepoint.search_library(
 
 三次问题用计划里的 `guidepoint_queries`。只收窗口内完成并发布的访谈。按 transcript id 去重。只是提到自动化或 AI、主题不是人形或具身机器人的结果剔除。每份访谈最多引用一段，少于 20 个英文词。引用后如果结果里有 `source_attribution.markdown` 就紧跟它；没有就用对应 `_sources` 的 publisher、as_of、title 和 url。publisher 是角色和公司。不写专家姓名。专家观点和已核实事实分开。没有相关新增就写「本周 Guidepoint 无相关新增访谈」。
 
-已经知道完整 `doc_id` 的卖方全文，可以用 `research(route="alphaengine", operation="get_document", params={"doc_id": DOC_ID})` 阅读。这不是本周额外必做的一条扫描。
+已经知道完整 `doc_id` 的卖方全文，可以用 `dalton_alphaengine.get_document(params={"doc_id": DOC_ID})` 阅读。这不是本周额外必做的一条扫描。
+
 
 ## 7. 社区
 
-时间线用 `community`，不要传嵌套 `params`。`since` 和 `until` 是日历日，取回后还会再按窗口过滤。15 个 handle 用计划里的列表，`count` 用 20。
+时间线用 `dalton_community.x_timeline`，不要传嵌套 `params`。`since` 和 `until` 是日历日，取回后还会再按窗口过滤。15 个 handle 用计划里的列表，`count` 用 20。
 
 ```python
-community(
-    route="x-timeline",
+dalton_community.x_timeline(
     operation="tweets",
     handle="physical_int",
     since=START_DATE,
@@ -24242,6 +24239,7 @@ community(
     count=20,
 )
 ```
+
 
 主题补充用一次 `x_search`。`handles` 就是这 15 个账号。不要传 `allowed_x_handles`、`enable_image_understanding` 或 `enable_video_understanding`。这些参数不存在。返回的是摘录。图片和视频没有被读到时，在来源栏写明可读文本是正文或摘录。
 
@@ -24254,7 +24252,8 @@ x_search(
 )
 ```
 
-精确帖用 `community(route="x-timeline", operation="tweet", url=URL)`，长线程用 `operation="thread"`。按 URL 去重。
+精确帖用 `dalton_community.x_timeline(operation="tweet", url=URL)`，长线程用 `operation="thread"`。按 URL 去重。
+
 
 Reddit 当前没有对应数据工具。名单只作来源记录，不要用代理、浏览器 cookie 或其他抓取路径去绕。社区内容只作发现、争议和开发者反馈，不作为部署量、收入、价格或产能的一手来源。
 
@@ -28578,7 +28577,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
      - 股价异动 → 按 `/dalton-stock-move` 跑 `move_quant.py` 并检索异动原因；
      - 刚披露季报 → 按 `/dalton-earnings-flash` 快速比对指引与一致预期；
      - 多空焦点快评 → 按 `/bullbear` 快速模式拆解；
-     - 单项数据核实 → 调用独立研究连接器（`dalton_company_wiki`、`dalton_guidepoint`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）、`researchdata`（`finance` / `research` / `macro` / `community`）定向拉取一手数据。
+     - 单项数据核实 → 调用独立研究连接器（`dalton_company_wiki`、`dalton_guidepoint`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_alphaengine`、`dalton_research_all`、`dalton_estimates`、`dalton_cnhk`、`dalton_market_regime`、`dalton_community`）、`dalton_sec`、`dalton_macro`、`fundamentals`、`yf_price` / `yf_fundamentals` 或 `WebSearch` 定向拉取一手数据。
 
 ### 类型 (c)：需要全新深度研究
 - **场景**：投资经理问及知识层尚未覆盖的新竞争对手、新技改路线、未建模的新业务分部、或跨行业专题。
@@ -32609,7 +32608,7 @@ requires_capabilities: [fund_automations]
 4. 管理层发言：业绩会原话不超过 20 词，只放进本地全文稿；卡片里改写，并给一句话解读。
 5. 卖方点评与预测修正：机构名、日期、口径、上修或下修、目标价变化。
 
-预测修正从 AlphaEngine 卖方点评和新闻提取，是文本口径。每条带机构名和日期。`finance(route="estimates", operation="consensus", ticker=...)` 只作单家共识快照，修正方向仍以点评文本为准。
+预测修正从 AlphaEngine 卖方点评和新闻提取，是文本口径。每条带机构名和日期。`dalton_estimates.consensus(ticker=...)` 只作单家共识快照，修正方向仍以点评文本为准。
 
 本报不计算 120 家涨跌幅。行情日期只用来标业绩窗口终点。
 
@@ -32628,7 +32627,7 @@ get_market_overview(region="hk", date=FRIDAY)
 get_market_overview(region="us", date=FRIDAY)
 ```
 
-非交易日会落到前一个交易日。读返回里的 `date`，三个市场分别交给 `record-sessions` 的 `--a-date`、`--hk-date`、`--us-date`，并带 `--as-of <friday>`。某个市场没有日期就省略对应参数。`sessions.json` 按报告周 `<friday>` 写在 `weeks` 里。本周没有记录的市场就是缺失，不读上一周的日期。`finance(route="cn-hk", operation="quote", ticker=...)` 只是现货备用，不接受历史日期，不拿它填交易日。
+非交易日会落到前一个交易日。读返回里的 `date`，三个市场分别交给 `record-sessions` 的 `--a-date`、`--hk-date`、`--us-date`，并带 `--as-of <friday>`。某个市场没有日期就省略对应参数。`sessions.json` 按报告周 `<friday>` 写在 `weeks` 里。本周没有记录的市场就是缺失，不读上一周的日期。`dalton_cnhk.quote(ticker=...)` 只是现货备用，不接受历史日期，不拿它填交易日。
 
 然后跑 `perf`。`price_as_of` 是本周三个交易日里最早且都不晚于请求日的那一天。`as_of` 在有交易日时等于 `price_as_of`。缺一个市场时 `price_as_of` 为空，`missing_count` 是缺的市场数，业绩窗口终点回到周五。这个 `price_as_of` 早于窗口起点时，`price_as_of` 留空，`price_window` 不输出，`as_of` 回到周五，原因在 `holiday_note`。
 
@@ -32647,18 +32646,18 @@ B 和 C 入库要带 `--cross-check`。本周没有印证就传 `--cross-check n
 
 ### 公司披露
 
-- 美股：`finance(route="sec", operation="list-filings", ticker="MSFT", form="8-K", limit=20)`，再单独查 `form="10-Q"`。外国发行人再查 `form="6-K"`。`form` 放在顶层。这条没有 `start`/`end`，由你按信源窗口滤日期。正文用 `finance(route="sec", operation="attachments", ticker="MSFT", form="8-K", params={"accession": "0000789019-26-000010", "document_type": "EX-99.1", "max_chars": 100000})`。新闻稿只作交叉，数字回 filing。
-- A 股：`finance(route="cn-hk", operation="filings", ticker="600588", start=START, end=END, limit=30)`。代码用 6 位数字，去掉 `.SH` / `.SZ`。`start` 与 `end` 都要，`end` 不得晚于香港当天。单次返回条数达到 `limit` 时，按更小日期段再查并合并。任一段仍顶满 `limit`，在「本期缺口」注明可能截断。不要用全市场分类翻页。
+- 美股：`dalton_sec.list_filings(ticker="MSFT", forms="8-K", limit=20)`，再单独查 `forms="10-Q"`。外国发行人再查 `forms="6-K"`。这条没有 `start`/`end`，由你按信源窗口滤日期。正文用 `dalton_sec.get_filing_attachments(ticker="MSFT", form="8-K", accession="0000789019-26-000010", document_type="EX-99.1", max_chars=100000)`。新闻稿只作交叉，数字回 filing。
+- A 股：`dalton_cnhk.filings(ticker="600588", start=START, end=END, limit=30)`。代码用 6 位数字，去掉 `.SH` / `.SZ`。`start` 与 `end` 都要，`end` 不得晚于香港当天。单次返回条数达到 `limit` 时，按更小日期段再查并合并。任一段仍顶满 `limit`，在「本期缺口」注明可能截断。不要用全市场分类翻页。
 - 港股：同一条 `filings`。代码去掉 `.HK` 后左侧补零到 5 位（`0268.HK` → `00268`，`0020.HK` → `00020`，`6051.HK` → `06051`）。
 
-A 股把每次 `finance(route="cn-hk", operation="filings")` 的返回原样放进 `state/tob-industry-weekly/a-filings.json`，格式见第 3 节，再交给筛选脚本。脚本按东八区换算 `announcementTime`，起止日都算在窗口内，只留业绩类标题，并按标题、日期、链接去重。它不打开网络连接。港股标题规则不同，港股公告由你直接阅读后 `add-note`，不进这个筛选。
+A 股把每次 `dalton_cnhk.filings` 的返回原样放进 `state/tob-industry-weekly/a-filings.json`，格式见第 3 节，再交给筛选脚本。脚本按东八区换算 `announcementTime`，起止日都算在窗口内，只留业绩类标题，并按标题、日期、链接去重。它不打开网络连接。港股标题规则不同，港股公告由你直接阅读后 `add-note`，不进这个筛选。
 
 ### AlphaEngine
 
 纪要：
 
 ```text
-research(route="alphaengine", operation="search_library", query="用友 业绩发布会 管理层发言", start=START, end=END, limit=20, params={"sort": "relevance", "document_categories": ["meeting_minutes", "sell_side_comment"]})
+dalton_alphaengine.search_library(query="用友 业绩发布会 管理层发言", start=START, end=END, limit=20, params={"sort": "relevance", "document_categories": ["meeting_minutes", "sell_side_comment"]})
 ```
 
 美股可用英文正式名加 earnings call。`start` 与 `end` 成对。带 query 时 `sort` 只用 `relevance`。`limit` 传 20。查具体公司只传中文名或英文正式名，不传 `industry_names`，不传 `markets`。`institution_meetings` 或 `personal_meetings` 与卖方分类同用会得到 `E_SCOPE_CONFLICT`，这两类要单独调用。
@@ -32666,7 +32665,7 @@ research(route="alphaengine", operation="search_library", query="用友 业绩�
 全文：
 
 ```text
-research(route="alphaengine", operation="get_document", params={"doc_id": "DOC_ID", "content_field": "original_text", "offset": 0, "max_chars": 30000})
+dalton_alphaengine.get_document(params={"doc_id": "DOC_ID", "content_field": "original_text", "offset": 0, "max_chars": 30000})
 ```
 
 `content_field` 可用 `original_text`、`question_answer` 或 `content`。卖方长文另一次 `get_document`，类别用 `sell_side_report`。纪要和点评只取最近 2 周；更旧的标发布日期，并写「背景，非本周增量」。纪要走 AlphaEngine。回退到 roic.ai 禁止。AlphaEngine 不可用时，纪要和卖方点评写「未取到」，缺口进卡片「⚠️ 本期缺口」。公告数字留在业绩栏，不拿公告顶替纪要或卖方。
@@ -32675,7 +32674,7 @@ Guidepoint 不是每周必扫。只有需要专家库时才用：`dalton_guidepo
 
 网页：`WebSearch(query=QUERY, start_date=START, end_date=END, time_range="week")`。不传 `country`、`language`、`domain_filter`。用来补财报日历、目标价新闻和池外亮点。
 
-社区默认关闭。用户点名某家口碑时才用 `community(route="xueqiu", operation="search", query=QUERY)` 或 `community(route="last30days", operation="search", query=QUERY, days=7)`。社区内容只作发现。
+社区默认关闭。用户点名某家口碑时才用 `dalton_community.xueqiu(operation="search", query=QUERY)` 或 `dalton_community.last30days(operation="search", query=QUERY, days=7)`。社区内容只作发现。
 
 ## 1. 自检
 
@@ -32722,7 +32721,7 @@ python3 .agents/skills/dalton-tob-industry-weekly/scripts/tob_industry_weekly.py
   --json perf --workspace-dir <workspace> --as-of <friday>
 ```
 
-A 股只按下面这一种格式写入 `state/tob-industry-weekly/a-filings.json`。键是 6 位代码。值是列表，每个元素是一次 `finance(route="cn-hk", operation="filings")` 的返回原样保存，含 `ok`，以及 `rows` 或 `data`。日期段被拆开时，同一家放多段；被拆分的那次顶满 `limit` 的原始调用不放进列表。列表为空，或名单里没有这家，记为 `missing`。任一元素的 `ok` 不是 `true`，这家记为 `error`，并保留返回里的错误文字（`error_details`）。全部 `ok` 为 `true` 才算成功：合并各段的 `rows` 或 `data` 后再筛选。`<source-start>` 用 `source_window.start`。
+A 股只按下面这一种格式写入 `state/tob-industry-weekly/a-filings.json`。键是 6 位代码。值是列表，每个元素是一次 `dalton_cnhk.filings` 的返回原样保存，含 `ok`，以及 `rows` 或 `data`。日期段被拆开时，同一家放多段；被拆分的那次顶满 `limit` 的原始调用不放进列表。列表为空，或名单里没有这家，记为 `missing`。任一元素的 `ok` 不是 `true`，这家记为 `error`，并保留返回里的错误文字（`error_details`）。全部 `ok` 为 `true` 才算成功：合并各段的 `rows` 或 `data` 后再筛选。`<source-start>` 用 `source_window.start`。
 
 ```json
 {
@@ -32870,8 +32869,8 @@ automation_report(
 ## 已知限制
 
 - 财报日历没有专用数据源，靠 AlphaEngine、`WebSearch` 和逐家公告拼。池内 120 家靠逐家检索。
-- `finance(route="sec", operation="list-filings")` 没有日期参数，日期在本地滤。
-- `finance(route="cn-hk", operation="quote")` 没有历史日期。交易日来自 `get_market_overview` 的返回，按报告周写入 `sessions.json`。返回里没有日期时，`price_as_of` 留空，业绩窗口终点用周五，并写上 `holiday_note`。三市最早的 `price_as_of` 早于窗口起点时不输出业绩窗口。
+- `dalton_sec.list_filings` 没有日期参数，日期在本地滤。
+- `dalton_cnhk.quote` 没有历史日期。交易日来自 `get_market_overview` 的返回，按报告周写入 `sessions.json`。返回里没有日期时，`price_as_of` 留空，业绩窗口终点用周五，并写上 `holiday_note`。三市最早的 `price_as_of` 早于窗口起点时不输出业绩窗口。
 - 公告筛选只看 A 股标题。只发业绩说明会通知的公司不算命中。标题写法特殊、命中数明显偏低时，再读一遍原始 filings。
 - 预测修正无全市场统计库。覆盖到写进本期的机构为止。
 - 美股财报高峰单周可能超过 30 家。时间不够时先放下池外亮点，池内照写。
