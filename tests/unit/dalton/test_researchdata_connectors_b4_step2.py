@@ -201,13 +201,14 @@ def test_sources_yaml_builder_and_health_probe_routing_across_states(
 def test_tool_guide_prompt_renders_across_b3b_b4_and_core(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`tool_guide.md.j2` + `loader.py` adapts cleanly across `b3b_steady`, `b4_*`, and Core."""
+    """`tool_guide.md.j2` + `loader.py` points market-regime to `dalton_market_regime` in Everflow and omits it in Core."""
     loader = PromptLoader()
     dm_builder.set_turn_data_map(None)
 
     _set_state_env(monkeypatch, "b3b_steady")
     p_b3b = loader.get_system_prompt(role="analyst")
-    assert 'macro(route="market-regime", operation="snapshot")' in p_b3b
+    assert "dalton_market_regime.snapshot()" in p_b3b
+    assert 'macro(route="market-regime", operation="snapshot")' not in p_b3b
 
     _set_state_env(monkeypatch, "b4_forwarding")
     p_b4 = loader.get_system_prompt(role="analyst")
@@ -219,7 +220,8 @@ def test_tool_guide_prompt_renders_across_b3b_b4_and_core(
 
     _set_state_env(monkeypatch, "rollback_to_b3b")
     p_rb = loader.get_system_prompt(role="analyst")
-    assert 'macro(route="market-regime", operation="snapshot")' in p_rb
+    assert "dalton_market_regime.snapshot()" in p_rb
+    assert 'macro(route="market-regime", operation="snapshot")' not in p_rb
 
     _set_state_env(monkeypatch, "core_split_public")
     p_core = loader.get_system_prompt(role="analyst")

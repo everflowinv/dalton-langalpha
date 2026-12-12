@@ -2382,30 +2382,6 @@ def is_research_source_enabled(
     return False
 
 
-def is_bridge_route_enabled(
-    route_id: str,
-    *,
-    capabilities: frozenset[CapabilityId] | None = None,
-) -> bool:
-    """Return True iff ``researchdata_bridge`` and the route's own capability are enabled."""
-    cleaned = str(route_id or "").strip().lower()
-    if cleaned in RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP:
-        return False
-    active = effective_capabilities() if capabilities is None else capabilities
-    if CapabilityId.RESEARCHDATA_BRIDGE not in active:
-        return False
-    req = BRIDGE_ROUTE_CAPABILITY_MAP.get(cleaned)
-    if req is not None:
-        return is_capability_requirement_satisfied(req, active)
-    if cleaned not in BRIDGE_ROUTE_CAPABILITY_MAP:
-        from src.dalton.plugin_loader import find_extra_plugin_by_route_id
-
-        extra_spec = find_extra_plugin_by_route_id(cleaned)
-        if extra_spec is not None:
-            return is_extra_plugin_enabled(extra_spec)
-    return True
-
-
 def is_bridge_route_migrated_to_connector(
     route_id: str | None,
     *,

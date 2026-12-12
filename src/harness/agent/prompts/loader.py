@@ -256,10 +256,7 @@ class PromptLoader:
         )
         # DALTON-HOOK(hide-trading): omit brokerage/trading prompt wording
         context.setdefault("trading_enabled", False)
-        context.setdefault(
-            "researchdata_bridge_enabled",
-            CapabilityId.RESEARCHDATA_BRIDGE in active_caps,
-        )
+        # DALTON-HOOK(standalone-core): gate research connectors on connector capabilities (no legacy bridge flag)
         context.setdefault(
             "research_connectors_enabled",
             (CapabilityId.RESEARCHDATA_BRIDGE in active_caps)

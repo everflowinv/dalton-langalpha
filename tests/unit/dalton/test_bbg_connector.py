@@ -24,7 +24,6 @@ from src.dalton.capabilities import (
     effective_capabilities,
     get_capabilities_payload,
     has_capability,
-    is_bridge_route_enabled,
     is_bundled_plugin_enabled_by_capability,
     is_mcp_server_enabled_by_capability,
     is_research_source_enabled,
@@ -424,7 +423,6 @@ def test_bbg_core_default_off_everflow_default_on_plugin_and_data_map(
     assert has_capability(CapabilityId.BBG) is False
     assert CapabilityId.BBG not in effective_capabilities()
     assert "bbg" not in get_capabilities_payload()["capabilities"]
-    assert is_bridge_route_enabled("bbg") is False
     assert is_research_source_enabled("bbg") is False
     assert is_mcp_server_enabled_by_capability("dalton_bbg") is False
     assert is_bundled_plugin_enabled_by_capability("dalton-bbg") is False
@@ -442,7 +440,6 @@ def test_bbg_core_default_off_everflow_default_on_plugin_and_data_map(
     assert "dalton-bbg" in EXTRA_ONLY_BUNDLED_PLUGINS
     assert BUNDLED_PLUGIN_CAPABILITY_MAP["dalton-bbg"] is CapabilityId.BBG
     assert MCP_SERVER_CAPABILITY_MAP["dalton_bbg"] is CapabilityId.BBG
-    assert is_bridge_route_enabled("bbg") is False
     assert is_research_source_enabled("bbg") is False
     assert is_mcp_server_enabled_by_capability("dalton_bbg") is False
     assert is_bundled_plugin_enabled_by_capability("dalton-bbg") is False
@@ -457,7 +454,6 @@ def test_bbg_core_default_off_everflow_default_on_plugin_and_data_map(
     monkeypatch.setenv("DALTON_EXTRA_PLUGINS_DIR", str(EXTRA_PLUGINS_DIR))
     assert has_capability(CapabilityId.BBG) is True
     assert "bbg" in get_capabilities_payload()["capabilities"]
-    assert is_bridge_route_enabled("bbg") is False
     assert is_research_source_enabled("bbg") is True
     assert is_mcp_server_enabled_by_capability("dalton_bbg") is True
     assert is_bundled_plugin_enabled_by_capability("dalton-bbg") is True

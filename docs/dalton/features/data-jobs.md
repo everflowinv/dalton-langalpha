@@ -52,7 +52,7 @@
   - **并发与内存保护**：`src/dalton/data_jobs/scheduler.py` 在派发前检查宿主机或容器可用空闲内存不少于 `min_free_mem_mb`（`1280` MiB），防止多个大内存行情计算或绘图脚本同时拉起来把机器打爆。
 - **宿主机执行器（`src/dalton/data_jobs/host_runner.py`）**：
   - 用来跑必须在宿主机执行的任务，比如要通过 SSH 触发另一台机器刷新数据、或要读取宿主机本地文件的任务；清单里 `runner: "host"` 的任务走这里，其余走容器。Everflow 生产当前的宿主机任务清单见 [scripts/dalton/ops/prod/README.md](../../../scripts/dalton/ops/prod/README.md)「宿主机任务」。
-  - 请求发给宿主任务守护进程（`scripts/dalton/ops/prod/host_task_daemon.py`，`launchd` 服务 `com.dalton.host-task-daemon`，`127.0.0.1:8952`，地址由 `DALTON_HOST_RUNNER_URL` 指定）的 `/internal/data-tasks/host-run` 与 `/internal/data-tasks/host-kill`，用 **`DALTON_HOST_TASK_ADMIN_TOKEN`**（未设置时用 `DALTON_BRIDGE_ADMIN_TOKEN`）鉴权，同时通过 `Authorization: Bearer` 和 `X-Dalton-Host-Task-Token` 发送，守护进程由 `_require_admin_token` 校验。Everflow 形态未设置 `DALTON_HOST_RUNNER_URL` 时，请求改发旧研究数据桥 `researchdata_bridge.py` 的同名路由（`DALTON_BRIDGE_ADMIN_TOKEN` + `X-Dalton-Bridge-Token`）；设置后旧桥停用内置宿主任务。执行端只按任务 `secret_names` 从解密通道按需注入指定密钥，其余宿主机凭据一律剥掉。
+  - 请求发给宿主任务守护进程（`scripts/dalton/ops/prod/host_task_daemon.py`，`launchd` 服务 `com.dalton.host-task-daemon`，`127.0.0.1:8952`）的 `/internal/data-tasks/host-run` 与 `/internal/data-tasks/host-kill`，地址由 `DALTON_HOST_RUNNER_URL` 指定，未设置时宿主任务报 `host_runner_unconfigured`；用 **`DALTON_HOST_TASK_ADMIN_TOKEN`**（未设置时用 `DALTON_BRIDGE_ADMIN_TOKEN`）鉴权，同时通过 `Authorization: Bearer` 和 `X-Dalton-Host-Task-Token` 发送，守护进程由 `_require_admin_token` 校验。执行端只按任务 `secret_names` 从解密通道按需注入指定密钥，其余宿主机凭据一律剥掉。
   - **宿主机任务通知投递**：宿主机定时任务运行结束后，调度器同样通过 `read_run_artifacts` 读取宿主任务运行器留在 `.dalton-runs/<run_id>/outbox.json` 中的投递载荷再发通知；无通知产物时正常跳过投递，严格读取或校验运行元数据（`outbox.json`、`frozen_manifest.json`）报出 `SafeFsError` 时（包括符号链接、文件打开失败、内容解析或校验失败），与容器任务一致按 `invalid_run_metadata:<错误码>` 记失败。
 
 ## 4. 任务调度与面板自动发布联动

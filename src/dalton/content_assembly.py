@@ -816,7 +816,6 @@ def assemble_json_text(
                 sources_copy["alphaengine"] = False
                 sources_copy["sec"] = False
                 sources_copy["x"] = False
-                doc["_dalton_cap_researchdata_bridge"] = False
                 doc["_dalton_cap_alphaengine"] = False
                 changed = True
             elif not ae_on:

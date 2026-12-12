@@ -808,9 +808,7 @@ async def test_data_health_ignores_autonomy_disabled_and_timeout_reason(
 async def test_company_run_now_requires_enabled_and_aliases_rejected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Items 10, 11, 12, 15: company `run_now` without watch row refuses; batch aliases rejected; bridge URL parsed via `urllib.parse`; `_trigger_automation_row_async` only falls back on not-found."""
-    import src.dalton.settings as settings_mod
-
+    """Items 10, 11, 15: company `run_now` without watch row refuses; batch aliases rejected; `_trigger_automation_row_async` only falls back on not-found."""
     store = _InMemoryAutomationsStore()
     _wire_store(monkeypatch, store)
 
@@ -825,22 +823,6 @@ async def test_company_run_now_requires_enabled_and_aliases_rejected(
     for bad_key in ("home", "home:all", "global"):
         with pytest.raises(ValueError):
             system_jobs_mod.classify_system_job_key(bad_key)
-
-    # Item 12 (and R3 Item 11): Bridge URL parsing via urllib.parse, clearing both DALTON_BRIDGE_BASE_URL and DALTON_BRIDGE_URL
-    monkeypatch.delenv("DALTON_BRIDGE_BASE_URL", raising=False)
-    monkeypatch.delenv("DALTON_BRIDGE_URL", raising=False)
-    monkeypatch.delenv("DALTON_BRIDGE_TOKEN", raising=False)
-    monkeypatch.setenv("DALTON_BRIDGE_ENV_FILE", "/nonexistent-env-file")
-    monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://host.docker.internal:8960/mcp")
-    assert settings_mod.get_dalton_bridge_base_url() == "http://host.docker.internal:8960"
-    monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://127.0.0.1:8960/mcp/legacy-token-xyz")
-    expected_loopback_host = (
-        (settings_mod.HOST_IP or "host.docker.internal")
-        if os.path.exists("/.dockerenv")
-        else "127.0.0.1"
-    )
-    assert settings_mod.get_dalton_bridge_base_url() == f"http://{expected_loopback_host}:8960"
-    assert settings_mod.get_dalton_bridge_token() == "legacy-token-xyz"
 
     # Item 15: `_trigger_automation_row_async` does NOT fall back when trigger_automation fails with a post-creation RuntimeError
     async def _boom_after_insert(automation_id: str, user_id: str) -> dict[str, Any]:
@@ -1152,10 +1134,8 @@ async def test_bridge_admin_token_separation_and_backend_callers(
     )
     assert code_mcp_still_ok == 200
 
-    # 5. Settings token getters remain distinct (bridge callers retired in 1B)
-    monkeypatch.setenv("DALTON_BRIDGE_TOKEN", "mcp-token-val")
+    # 5. Admin token getter remains active while legacy bridge callers are retired
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "admin-token-val")
-    assert settings_mod.get_dalton_bridge_token() == "mcp-token-val"
     assert settings_mod.get_dalton_bridge_admin_token() == "admin-token-val"
     assert not hasattr(system_jobs_mod, "_call_host_bridge")
     assert not hasattr(health_mod, "resolve_researchdata_endpoint_and_token")
