@@ -61,7 +61,6 @@ from src.dalton.notify import dispatch as dispatch_mod
 from src.dalton.profile import DeploymentProfile
 from src.dalton.services import transcriptions as svc_transcriptions
 from src.dalton.settings import (
-    get_dalton_bridge_base_url,
     get_dalton_channel_gateway_url,
     get_dalton_config,
     get_dalton_researchdata_url,
@@ -1965,13 +1964,11 @@ class TestBackendCapabilityPruning:
     ) -> None:
         _clean_cap_env(monkeypatch, app_env="core")
         assert get_dalton_researchdata_url() == ""
-        assert get_dalton_bridge_base_url() == ""
         assert get_dalton_channel_gateway_url() == ""
         assert cnhk_mod._resolve_bridge_url() == ""
         assert not hasattr(health_mod, "resolve_researchdata_endpoint_and_token")
 
         _clean_cap_env(monkeypatch, app_env="dalton")
-        assert ":8960" in get_dalton_bridge_base_url()
         assert ":8962" in get_dalton_channel_gateway_url()
 
     @pytest.mark.asyncio

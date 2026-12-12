@@ -876,7 +876,7 @@ def test_backend_settings_resolve_connector_env_defaults_and_secret_redaction(
     }
 
     # Discord history URL resolution: default empty in both profiles (explicit opt-in),
-    # explicit empty disables, no legacy fallback, alias parity
+    # explicit empty disables, no legacy fallback
     assert (
         dalton_settings.get_dalton_discord_history_mcp_url(
             profile=DeploymentProfile.EVERFLOW,
@@ -914,32 +914,10 @@ def test_backend_settings_resolve_connector_env_defaults_and_secret_redaction(
         )
         == "http://gateway:8962/mcp/discord-history"
     )
-    assert (
-        dalton_settings.get_dalton_discord_bridge_mcp_url(
-            profile=DeploymentProfile.EVERFLOW,
-            environ={
-                "DALTON_DISCORD_HISTORY_MCP_URL": "http://host.docker.internal:8962/mcp/discord-history"
-            },
-        )
-        == "http://host.docker.internal:8962/mcp/discord-history"
-    )
 
     # Dedicated Discord history MCP token is delivered to internal sandboxes (not server-only)
     monkeypatch.setenv("DALTON_DISCORD_HISTORY_MCP_TOKEN", "discord-history-sandbox-token-32ch")
     assert "discord-history-sandbox-token-32ch" not in dalton_settings.managed_secret_token_values()
-
-    # Legacy DALTON_DISCORD_BRIDGE_MCP_URL triggers a single-line startup deprecation warning
-    monkeypatch.setenv("DALTON_ENABLED", "true")
-    monkeypatch.setenv("APP_ENV", "dalton")
-    monkeypatch.setenv("DALTON_PROFILE", "everflow")
-    monkeypatch.setenv("DALTON_DISCORD_BRIDGE_MCP_URL", "http://host.docker.internal:8960/mcp")
-    with caplog.at_level("WARNING", logger=dalton_settings.logger.name):
-        dalton_settings.log_dalton_startup_warnings()
-    assert any(
-        "DALTON_DISCORD_BRIDGE_MCP_URL" in rec.getMessage()
-        and "DALTON_DISCORD_HISTORY_MCP_URL" in rec.getMessage()
-        for rec in caplog.records
-    )
 
     # plugin_loader resolves bundled server env defaults in sync with get_dalton_discord_history_mcp_url
     from src.dalton import plugin_loader

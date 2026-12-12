@@ -1096,11 +1096,6 @@ def log_dalton_startup_warnings() -> None:
             "(or EDGAR_IDENTITY) as '<Organization> <contact_email>' for SEC EDGAR fair-access compliance.",
             sec_identity,
         )
-    if os.getenv("DALTON_DISCORD_BRIDGE_MCP_URL", "").strip():
-        logger.warning(
-            "DALTON WARNING: DALTON_DISCORD_BRIDGE_MCP_URL is deprecated and ignored; "
-            "use DALTON_DISCORD_HISTORY_MCP_URL instead."
-        )
 
 
 XAI_OAUTH_CLIENT_ID: str = os.getenv("DALTON_XAI_OAUTH_CLIENT_ID", "")
@@ -1176,22 +1171,6 @@ def _extract_bridge_origin_from_url(
     else:
         netloc = target_host
     return urlunparse((parsed.scheme, netloc, "", "", "", "")).rstrip("/")
-
-
-def get_dalton_bridge_token() -> str:
-    """Return ``DALTON_BRIDGE_TOKEN`` from environment or parsed from ``DALTON_RESEARCHDATA_URL``."""
-    from urllib.parse import urlparse
-
-    tok = os.getenv("DALTON_BRIDGE_TOKEN", "").strip()
-    if tok:
-        return tok
-    rd_url = get_dalton_researchdata_url()
-    if not rd_url:
-        return ""
-    parsed_path = urlparse(rd_url).path or ""
-    if "/mcp/" in parsed_path:
-        return parsed_path.split("/mcp/", 1)[1].strip("/")
-    return ""
 
 
 def get_dalton_bridge_admin_token() -> str:
@@ -1995,15 +1974,6 @@ def get_dalton_discord_history_mcp_url(
     return resolve_connector_env_defaults(active).get("DALTON_DISCORD_HISTORY_MCP_URL", "")
 
 
-def get_dalton_discord_bridge_mcp_url(
-    *,
-    profile: DeploymentProfile | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> str:
-    """Backward-compatible alias for :func:`get_dalton_discord_history_mcp_url`."""
-    return get_dalton_discord_history_mcp_url(profile=profile, environ=environ)
-
-
 def get_dalton_research_host_base_url(host: str | None = None) -> str:
     """Return ``dalton-research-host`` base URL, or ``""`` when disabled or unconfigured in Everflow."""
     from urllib.parse import urlparse, urlunparse
@@ -2210,34 +2180,13 @@ def rewrite_loopback_url_for_container(raw_url: str, *, host: str | None = None)
     return expanded
 
 
-def get_dalton_bridge_base_url(host: str | None = None) -> str:
-    """Return the host bridge base URL (e.g. ``http://127.0.0.1:8960``), or ``""`` when bridge capability is off."""
-    from src.dalton.capabilities import CapabilityId, has_capability
-
-    if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
-        return ""
-    in_docker = os.path.exists("/.dockerenv")
-    resolved_host = host or HOST_IP or ("host.docker.internal" if in_docker else "127.0.0.1")
-
-    explicit = os.getenv("DALTON_BRIDGE_URL", "").strip()
-    if explicit:
-        return rewrite_loopback_url_for_container(explicit, host=host)
-    rd_url = get_dalton_researchdata_url()
-    origin = _extract_bridge_origin_from_url(rd_url, host_override=host)
-    if origin:
-        return rewrite_loopback_url_for_container(origin, host=host)
-    port = os.getenv("DALTON_BRIDGE_PORT", "8960").strip() or "8960"
-    return f"http://{resolved_host}:{port}"
-
-
 def get_dalton_host_runner_base_url(host: str | None = None) -> str:
     """Return the host data-task runner base URL, or ``""`` when disabled or unconfigured.
 
     - Requires ``CapabilityId.DATA_JOBS`` (decoupled from ``RESEARCHDATA_BRIDGE``).
     - Explicit ``DALTON_HOST_RUNNER_URL`` wins (with loopback rewritten for Docker containers
       under ``DeploymentProfile.EVERFLOW``).
-    - When unset: ``DeploymentProfile.EVERFLOW`` falls back to ``get_dalton_bridge_base_url()``
-      during Batch 5 transition; ``DeploymentProfile.CORE`` has no default and returns ``""``.
+    - Returns ``""`` when unset in both profiles so callers fail closed.
     """
     from src.dalton.capabilities import CapabilityId, has_capability
 
@@ -2249,8 +2198,6 @@ def get_dalton_host_runner_base_url(host: str | None = None) -> str:
         if profile is DeploymentProfile.EVERFLOW:
             return rewrite_loopback_url_for_container(explicit, host=host)
         return explicit.rstrip("/")
-    if profile is DeploymentProfile.EVERFLOW:
-        return get_dalton_bridge_base_url(host=host)
     return ""
 
 
@@ -2971,11 +2918,6 @@ def get_mcp_oauth_private_key_pem() -> str:
 def get_mcp_oauth_prev_public_key_pem() -> str:
     """Return ``DALTON_MCP_OAUTH_PREV_PUBLIC_KEY_PEM`` (trimmed, empty if unset)."""
     return os.getenv("DALTON_MCP_OAUTH_PREV_PUBLIC_KEY_PEM", "").strip()
-
-
-def is_ops_jobs_via_bridge_enabled() -> bool:
-    """Return True when the ``DALTON_OPS_JOBS_VIA_BRIDGE`` rollback switch is enabled."""
-    return parse_env_bool(os.getenv("DALTON_OPS_JOBS_VIA_BRIDGE"))
 
 
 def get_ops_status_file_override() -> str:

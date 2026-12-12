@@ -285,7 +285,7 @@ def resolve_rules_path(
         raise CollectError(exc.status, exc.message) from exc
 
 
-def call_bridge_jsonrpc(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
+def call_connector(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
     return _g.call_bridge_jsonrpc(tool_name, arguments, timeout=timeout)
 
 
@@ -334,8 +334,6 @@ def _filter_legacy_config(cfg: dict[str, Any]) -> dict[str, Any]:
     filtered = {k: v for k, v in cfg.items() if k in LEGACY_COLLECT_CONFIG_KEYS}
     if cfg.get("_dalton_cap_alphaengine") is False:
         filtered["_dalton_cap_alphaengine"] = False
-    if cfg.get("_dalton_cap_researchdata_bridge") is False:
-        filtered["_dalton_cap_researchdata_bridge"] = False
     disabled_routes = cfg.get("_dalton_cap_disabled_internal_routes")
     if isinstance(disabled_routes, list) and disabled_routes:
         filtered["_dalton_cap_disabled_internal_routes"] = list(disabled_routes)
@@ -343,6 +341,9 @@ def _filter_legacy_config(cfg: dict[str, Any]) -> dict[str, Any]:
     narrowed: dict[str, Any] = {}
     if isinstance(sources, dict):
         narrowed = {k: v for k, v in sources.items() if k in LEGACY_COLLECT_SOURCES_KEYS}
+        for cap_src in ("sec", "x"):
+            if sources.get(cap_src) is False:
+                narrowed[cap_src] = False
     # A config written for origin/dalton/main keeps these lists at the top level; carry
     # them into `sources`, where the collectors read them, unless `sources` has its own.
     for key in ("internal_routes", "sec_forms"):
@@ -1407,7 +1408,7 @@ def is_upstream_cursor_error(res: dict[str, Any], data: Any) -> bool:
     return False
 
 
-def bridge_error(res: dict[str, Any], data: Any) -> str:
+def connector_error(res: dict[str, Any], data: Any) -> str:
     if isinstance(data, dict) and data.get("error"):
         return str(data.get("error"))[:500]
     return str(res.get("error") or res.get("status") or "unknown_error")[:500]
@@ -1688,7 +1689,7 @@ def read_document(doc_id: str) -> dict[str, Any]:
     more = False
     quota = False
     while pages < MAX_READ_PAGES:
-        res = call_bridge_jsonrpc(
+        res = call_connector(
             "dalton_research_all.read",
             {
                 "document": doc_id,
@@ -1701,7 +1702,7 @@ def read_document(doc_id: str) -> dict[str, Any]:
         if meta_part and not meta:
             meta = meta_part
         if not res.get("ok") and not text:
-            error = bridge_error(res, data)
+            error = connector_error(res, data)
             quota = any(marker in error for marker in _QUOTA_MARKERS)
             more = False
             break
@@ -1859,7 +1860,7 @@ def _fetch_pages(tool: str, build_args, page_cap: int) -> dict[str, Any]:
     last_args: dict[str, Any] = {}
     while pages < page_cap:
         last_args = build_args(cursor)
-        res = call_bridge_jsonrpc(tool, last_args)
+        res = call_connector(tool, last_args)
         pages += 1
         data = res.get("data") if isinstance(res.get("data"), dict) else {}
         page_items, page = extract_items_and_page(data)
@@ -1871,7 +1872,7 @@ def _fetch_pages(tool: str, build_args, page_cap: int) -> dict[str, Any]:
             if is_no_match(res, data):
                 break
             ok = False
-            error = bridge_error(res, data)
+            error = connector_error(res, data)
             if is_cursor_invalid(res, data):
                 cursor = None
                 reason = f"游标失效，下一轮从同一窗口起点重查：{error}"
@@ -1920,15 +1921,6 @@ def _earnings_calendar_enabled(cfg: dict[str, Any]) -> bool:
 
 
 
-def _researchdata_bridge_capability_enabled(cfg: dict[str, Any] | None = None) -> bool:
-    """Whether the deployment's ``researchdata_bridge`` capability is on for this skill.
-
-    Read exclusively from the backend-assembled config
-    (``_dalton_cap_researchdata_bridge``), never from environment variables.
-    """
-    return not (isinstance(cfg, dict) and cfg.get("_dalton_cap_researchdata_bridge") is False)
-
-
 def _alphaengine_capability_enabled(cfg: dict[str, Any] | None = None) -> bool:
     """Whether the deployment's ``alphaengine`` capability is on for this skill.
 
@@ -1938,8 +1930,6 @@ def _alphaengine_capability_enabled(cfg: dict[str, Any] | None = None) -> bool:
     the one channel the sandbox has, so the decision stays in
     ``src/dalton/capabilities.py`` and is not re-derived here.
     """
-    if not _researchdata_bridge_capability_enabled(cfg):
-        return False
     return not (isinstance(cfg, dict) and cfg.get("_dalton_cap_alphaengine") is False)
 
 
@@ -2535,7 +2525,7 @@ def _scan_ae_pages(
             "params": params,
         }
         last_arguments = arguments
-        res = call_bridge_jsonrpc("research", arguments)
+        res = call_connector("research", arguments)
         pages += 1
         data = res.get("data") if isinstance(res.get("data"), dict) else {}
         page_items, page = extract_items_and_page(data)
@@ -2555,7 +2545,7 @@ def _scan_ae_pages(
 
         if not page_ok:
             if sent_cursor and is_cursor_invalid(res, data):
-                detail = bridge_error(res, data)
+                detail = connector_error(res, data)
                 cursor_error = detail
                 if not cursor_restarted and pages < request_cap:
                     cursor_restarted = True
@@ -2577,9 +2567,9 @@ def _scan_ae_pages(
             if page_partial:
                 # 同时带 status=partial 和非空 error 时，按部分响应处理：保留该页已返回条目，进入按日续采。
                 page_ok = True
-                page_partial_error = bridge_error(res, data)
+                page_partial_error = connector_error(res, data)
             elif is_upstream_cursor_error(res, data):
-                detail = bridge_error(res, data)
+                detail = connector_error(res, data)
                 ok = True
                 incomplete = True
                 incomplete_reason = f"上游游标异常（{detail}）"
@@ -2590,7 +2580,7 @@ def _scan_ae_pages(
                 break
             else:
                 ok = False
-                error = bridge_error(res, data)
+                error = connector_error(res, data)
                 incomplete = True
                 has_more = False
                 cursor = None
@@ -3215,14 +3205,14 @@ def collect_alphaengine(
 
 
 def collect_sec(cfg: dict[str, Any], since: str, seen: set[str]) -> dict[str, Any]:
-    if not _researchdata_bridge_capability_enabled(cfg):
+    if not _source_enabled(cfg, "sec"):
         return {"status": [], "new": {}}
     floor = (date.fromisoformat(since) - timedelta(days=SEC_LOOKBACK_DAYS)).isoformat()
     found: dict[str, Any] = {}
     statuses: list[dict[str, Any]] = []
     for form in _effective_sec_forms(cfg):
         tool_name, arguments = _g.build_sec_filing_request(TICKER, str(form), limit=SEC_LIMIT)
-        res = call_bridge_jsonrpc(tool_name, arguments)
+        res = call_connector(tool_name, arguments)
         data = res.get("data") if isinstance(res.get("data"), dict) else {}
         rows, _page = extract_items_and_page(data)
         ok = bool(res.get("ok"))
@@ -3231,7 +3221,7 @@ def collect_sec(cfg: dict[str, Any], since: str, seen: set[str]) -> dict[str, An
             ok = True
             rows = []
         elif not ok:
-            error = bridge_error(res, data)
+            error = connector_error(res, data)
         trunc = _known_truncation(res, data) if ok else None
         if trunc:
             error = trunc
@@ -3395,7 +3385,7 @@ def collect_x(
     *,
     legacy_verbatim: bool | None = None,
 ) -> dict[str, Any]:
-    if not _researchdata_bridge_capability_enabled(cfg):
+    if not _source_enabled(cfg, "x"):
         return {
             "status": [],
             "new": {},
@@ -3423,10 +3413,10 @@ def collect_x(
             "until": search_until,
             "count": X_SEARCH_COUNT,
         }
-        res = call_bridge_jsonrpc("community", arguments)
+        res = call_connector("community", arguments)
         data = res.get("data") if isinstance(res.get("data"), dict) else {}
         if not res.get("ok"):
-            error = bridge_error(res, data)
+            error = connector_error(res, data)
             statuses.append({"query": query, "operation": "search", "ok": False, "error": error, "request": arguments})
             failures.append(f"search: {error}")
             continue
@@ -3463,10 +3453,10 @@ def collect_x(
                 "until": timeline_until,
                 "count": X_TIMELINE_COUNT,
             }
-            res = call_bridge_jsonrpc("community", arguments)
+            res = call_connector("community", arguments)
             data = res.get("data") if isinstance(res.get("data"), dict) else {}
             if not res.get("ok"):
-                error = bridge_error(res, data)
+                error = connector_error(res, data)
                 statuses.append({status_key: handle, "operation": "tweets", "ok": False, "error": error, "request": arguments})
                 failures.append(f"tweets {handle}: {error}")
                 continue
@@ -3990,8 +3980,13 @@ def cmd_collect(args: argparse.Namespace) -> int:
             if not md_path.exists():
                 atomic_write_text(workspace, md_path, render_packet_md(existing))
             return emit(_summary(workspace, existing, True, rules_path=rules_path))
-        bridge_cap_on = _researchdata_bridge_capability_enabled(cfg)
-        if bridge_cap_on:
+        any_connector_source = (
+            (_source_enabled(cfg, "internal") and bool(_effective_internal_routes(cfg)))
+            or (_source_enabled(cfg, "alphaengine") and _alphaengine_capability_enabled(cfg))
+            or _source_enabled(cfg, "sec")
+            or _source_enabled(cfg, "x")
+        )
+        if any_connector_source:
             transport = resolve_researchdata_transport()
             if transport.get("mode") is None:
                 return fail(
@@ -4069,15 +4064,15 @@ def cmd_collect(args: argparse.Namespace) -> int:
             internal = collect_internal(cfg, internal_since, until, seen, workspace, run_dir)
         else:
             internal = {"status": {}, "new": {}, "irrelevant": {}, "pending": {}, "withheld": {}}
-        if bridge_cap_on and _source_enabled(cfg, "alphaengine") and _alphaengine_capability_enabled(cfg):
+        if _source_enabled(cfg, "alphaengine") and _alphaengine_capability_enabled(cfg):
             ae, ae_state = collect_alphaengine(cfg, since, until, seen, last_run)
         else:
             ae, ae_state = {"status": [], "new": {}}, {"queries": []}
-        if bridge_cap_on and _source_enabled(cfg, "sec"):
+        if _source_enabled(cfg, "sec"):
             sec = collect_sec(cfg, sec_since, seen)
         else:
             sec = {"status": [], "new": {}}
-        if bridge_cap_on and _source_enabled(cfg, "x"):
+        if _source_enabled(cfg, "x"):
             xdata = collect_x(cfg, x_since, until, seen, workspace, legacy_verbatim=legacy_verbatim)
         else:
             xdata = {

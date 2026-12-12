@@ -29,7 +29,7 @@ def _load():
 
 
 collect_mod = _load()
-_ORIG_BRIDGE = collect_mod.call_bridge_jsonrpc
+_ORIG_BRIDGE = collect_mod.call_connector
 _ORIG_NOW = collect_mod.now_et
 _ORIG_TRANSPORT = collect_mod.resolve_researchdata_transport
 _ORIG_CONSENSUS = collect_mod.fetch_consensus_snapshot
@@ -68,7 +68,7 @@ def _patch_bridge(monkeypatch: pytest.MonkeyPatch, fn) -> None:
 
     monkeypatch.setattr(
         collect_mod,
-        "call_bridge_jsonrpc",
+        "call_connector",
         create_autospec(_ORIG_BRIDGE, side_effect=_adapted),
     )
 
@@ -5650,7 +5650,6 @@ def test_researchdata_bridge_disabled_skips_bridge_sources_and_keeps_market_and_
         assert assemble_json_text(raw, path=src_cfg, capabilities=everflow_caps) == raw
         assembled = assemble_json_text(raw, path=src_cfg, capabilities=no_bridge_caps)
         parsed = json.loads(assembled)
-        assert parsed["_dalton_cap_researchdata_bridge"] is False
         assert parsed["_dalton_cap_alphaengine"] is False
         assert parsed["sources"]["internal"] is False
         assert parsed["sources"]["alphaengine"] is False
@@ -6202,7 +6201,6 @@ def test_content_assembly_filters_disabled_bridge_routes_preserving_order(
     msft_assembled = assemble_json_text(msft_raw, path=msft_path, capabilities=no_tmtb_caps)
     msft_doc = json.loads(msft_assembled)
     assert msft_doc["sources"]["internal_routes"] == ["sales-notes", "funda-ai", "company-wiki"]
-    assert "_dalton_cap_researchdata_bridge" not in msft_doc
     assert "_dalton_cap_alphaengine" not in msft_doc
 
     ant_path = skill_dir / "config" / "ANT.json"
@@ -8393,3 +8391,75 @@ def test_collect_packet_carries_shared_summary_and_keeps_plain_model_unchanged(
     assert code_e == 0 and payload_e["ok"] is True
     pk_empty = _read_json(ws_empty / "research" / "tracker" / "20261110-2250" / "packet.json")
     assert pk_empty["house_model"] == _NO_MODEL_STATUS
+
+
+def test_dedicated_connector_absent_returns_explicit_error_without_legacy_bridge_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """旧桥 researchdata 已挂载但专用连接器缺席时，返回明确错误且不发出任何 MCP 调用。"""
+    from src.harness.core.sandbox import mcp_client_runtime
+
+    mcp_cfg = tmp_path / "mcp_client_config.json"
+    mcp_cfg.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "researchdata": {
+                        "enabled": True,
+                        "tools": ["research", "finance", "community", "macro"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(mcp_cfg))
+
+    def _forbid_call(
+        server_name: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        config_path: str | None = None,
+    ) -> tuple[bool, Any]:
+        raise AssertionError(
+            f"legacy bridge must not be called: {server_name}.{tool_name}({arguments})"
+        )
+
+    call_double = create_autospec(
+        mcp_client_runtime.call_mcp_tool_with_error_flag,
+        side_effect=_forbid_call,
+    )
+    monkeypatch.setattr(mcp_client_runtime, "call_mcp_tool_with_error_flag", call_double)
+    monkeypatch.setitem(sys.modules, "mcp_client", mcp_client_runtime)
+
+    read_res = collect_mod.call_connector(
+        "dalton_research_all.read",
+        {"document": "wiki:doc1", "params": {"offset": 0, "max_chars": 1000}},
+    )
+    assert read_res["ok"] is False
+    assert read_res["status"] == "unconfigured"
+    assert "dalton_research_all" in str(read_res.get("error") or "")
+
+    doc_res = collect_mod.read_document("wiki:doc1")
+    assert doc_res["ok"] is False
+    assert "dalton_research_all" in str(doc_res.get("error") or "")
+
+    ae_res = collect_mod.call_connector(
+        "research",
+        {"route": "alphaengine", "operation": "search_library", "query": "MSFT"},
+    )
+    assert ae_res["ok"] is False
+    assert ae_res["status"] == collect_mod._g.RESEARCHDATA_TRANSPORT_UNCONFIGURED
+    assert "dalton_alphaengine" in str(ae_res.get("error") or "")
+
+    x_res = collect_mod.call_connector(
+        "community",
+        {"route": "x-timeline", "operation": "search", "query": "$MSFT"},
+    )
+    assert x_res["ok"] is False
+    assert x_res["status"] == collect_mod._g.RESEARCHDATA_TRANSPORT_UNCONFIGURED
+    assert "dalton_community" in str(x_res.get("error") or "")
+
+    assert call_double.call_count == 0

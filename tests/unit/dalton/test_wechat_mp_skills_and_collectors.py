@@ -933,7 +933,7 @@ def test_bullbear_tracker_collect_isolation_original_sort_and_ae_wins_dedup(
 
     bridge_stub.side_effect = _fake_bbt_bridge
     read_stub.side_effect = _fake_read
-    monkeypatch.setattr(mod, "call_bridge_jsonrpc", bridge_stub)
+    monkeypatch.setattr(mod, "call_connector", bridge_stub)
     monkeypatch.setattr(mod, "read_document", read_stub)
 
     # 2a. Historical wxmp:8004 in seen does NOT suppress alphaengine:8004

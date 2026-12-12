@@ -1253,7 +1253,6 @@ def test_ops_jobs_enabled_prompt_gate_and_dalton_hook_markers(
     for text in (cos_tpl, up_tpl):
         assert "DALTON-HOOK(standalone-core)" in text
         assert "ops_jobs_enabled" in text
-        assert "researchdata_bridge_enabled | default(false) %}，运维任务只读" not in text
 
     # Everflow with RESEARCHDATA_BRIDGE disabled still renders 运维任务只读 (decoupled from bridge!).
     monkeypatch.setenv("APP_ENV", "dalton")
@@ -1374,11 +1373,6 @@ def test_bridge_and_cnhk_avoid_127_0_0_1_fallback_inside_docker(
         "exists",
         lambda p: True if str(p) == "/.dockerenv" else real_exists(p),
     )
-
-    assert settings_mod.get_dalton_bridge_base_url() == "http://host.docker.internal:8960"
-
-    monkeypatch.setenv("DALTON_BRIDGE_URL", "http://127.0.0.1:8960")
-    assert settings_mod.get_dalton_bridge_base_url() == "http://host.docker.internal:8960"
 
     monkeypatch.delenv("DALTON_BRIDGE_URL", raising=False)
     monkeypatch.delenv("DALTON_RESEARCH_HOST_URL", raising=False)
