@@ -977,7 +977,7 @@ class TestDataMapD046AndFiltering:
             for sql, params in recorded_queries
         ), f"Expected fingerprint-filtered scoped cache query, got {recorded_queries}"
 
-        # Subsequent turn reads the backfilled scoped cache (with live health status AND dynamic catalog routes)
+        # Subsequent turn reads the backfilled scoped cache (with live health status; unknown legacy bridge routes dropped)
         dm = await map_builder.get_or_build_data_map_markdown(
             x_search_enabled=True,
             team_memory_enabled=True,
@@ -985,7 +985,7 @@ class TestDataMapD046AndFiltering:
         assert dm == stored_scoped[(map_builder.today_cache_date(), fp)]["rendered_markdown"]
         assert "`x_search`(X社媒检索|可用)" in dm
         assert "`alphaengine`" in dm and "可用" in dm
-        assert "`dynamic-live-route`" in dm
+        assert "`dynamic-live-route`" not in dm
         assert "`custom-handoff-route`" not in dm
         assert "Dalton 数据地图" in dm
 

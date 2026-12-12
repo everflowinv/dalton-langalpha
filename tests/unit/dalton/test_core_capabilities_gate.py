@@ -1968,15 +1968,11 @@ class TestBackendCapabilityPruning:
         assert get_dalton_bridge_base_url() == ""
         assert get_dalton_channel_gateway_url() == ""
         assert cnhk_mod._resolve_bridge_url() == ""
-        rd_url, rd_tok, _ = health_mod.resolve_researchdata_endpoint_and_token()
-        assert rd_url == ""
-        assert rd_tok == ""
+        assert not hasattr(health_mod, "resolve_researchdata_endpoint_and_token")
 
         _clean_cap_env(monkeypatch, app_env="dalton")
         assert ":8960" in get_dalton_bridge_base_url()
         assert ":8962" in get_dalton_channel_gateway_url()
-        ef_url, _, _ = health_mod.resolve_researchdata_endpoint_and_token()
-        assert ":8960/mcp" in ef_url
 
     @pytest.mark.asyncio
     async def test_health_checks_probe_only_enabled_sources_and_bind_transcript_to_alphaengine(
@@ -1989,10 +1985,6 @@ class TestBackendCapabilityPruning:
         _clean_cap_env(monkeypatch, app_env="core")
         _install_no_outbound_http_guard(monkeypatch)
 
-        bridge_spy = create_autospec(
-            health_mod.default_bridge_rpc_call,
-            side_effect=AssertionError("Bridge probe must not run in core"),
-        )
         web_spy = create_autospec(
             health_mod.default_web_search_probe,
             side_effect=AssertionError("WebSearch probe must not run without search key in core"),
@@ -2025,7 +2017,6 @@ class TestBackendCapabilityPruning:
         )
 
         summary = await health_mod.run_all_health_checks(
-            bridge_caller=bridge_spy,
             web_search_prober=web_spy,
             x_search_prober=x_spy,
             market_quote_prober=market_spy,
@@ -2048,7 +2039,6 @@ class TestBackendCapabilityPruning:
             side_effect=AssertionError("research-host probe must not run when company_wiki is disabled"),
         )
         summary_no_wiki = await health_mod.run_all_health_checks(
-            bridge_caller=bridge_spy,
             web_search_prober=web_spy,
             x_search_prober=x_spy,
             market_quote_prober=market_spy,
@@ -2060,74 +2050,45 @@ class TestBackendCapabilityPruning:
         assert {r["source_id"] for r in summary_no_wiki["results"]} == {"market_quotes", "sec_filings"}
         monkeypatch.delenv("DALTON_CAP_COMPANY_WIKI", raising=False)
 
-        # 2) Everflow with ALPHAENGINE disabled: transcript is skipped in BOTH catalog discovery & YAML fallback
+        # 2) Everflow with ALPHAENGINE disabled: alphaengine & transcript are skipped via research-host
         _clean_cap_env(monkeypatch, app_env="dalton")
         monkeypatch.setenv("DALTON_CAP_ALPHAENGINE", "false")
         monkeypatch.setenv("DALTON_CAP_DATA_JOBS", "false")
         monkeypatch.setenv("DALTON_CAP_CONVERSATION_ARCHIVE", "false")
 
-        probed_routes_catalog: list[str] = []
+        probed_rh_routes: list[str] = []
 
-        async def _catalog_bridge_caller(
+        async def _rh_caller(
+            route_id: str,
             tool_name: str,
             arguments: dict[str, Any],
             *,
             timeout_s: float = 45.0,
         ) -> dict[str, Any]:
-            if tool_name == "catalog":
-                return {
-                    "routes": [
-                        {"id": "alphaengine", "category": "research"},
-                        {"id": "transcript", "category": "research"},
-                        {"id": "sec", "category": "finance"},
-                    ]
-                }
-            probed_routes_catalog.append(str(arguments.get("route") or ""))
-            return {"ok": True, "date": "2026-11-20"}
+            del tool_name, arguments, timeout_s
+            probed_rh_routes.append(route_id)
+            return {"ok": True, "date": "2026-11-20", "results": [{"date": "2026-11-20"}]}
 
         web_ok = create_autospec(health_mod.default_web_search_probe, return_value={"latest_date": "2026-11-20"})
         x_ok = create_autospec(health_mod.default_x_search_probe, return_value={"latest_date": "2026-11-20"})
         conv_ok = create_autospec(health_mod.default_conversation_probe, return_value={"latest_date": "2026-11-20"})
 
-        await health_mod.run_all_health_checks(
-            bridge_caller=create_autospec(health_mod.default_bridge_rpc_call, side_effect=_catalog_bridge_caller),
+        summary_ef = await health_mod.run_all_health_checks(
             web_search_prober=web_ok,
             x_search_prober=x_ok,
             market_quote_prober=market_spy,
             sec_filings_prober=sec_spy,
             conversation_prober=conv_ok,
+            research_host_caller=create_autospec(
+                health_mod.default_call_research_host_connector, side_effect=_rh_caller
+            ),
             persist=False,
         )
-        assert "alphaengine" not in probed_routes_catalog
-        assert "transcript" not in probed_routes_catalog
-        assert "sec" in probed_routes_catalog
-
-        # YAML fallback path (catalog() fails)
-        probed_routes_yaml: list[str] = []
-
-        async def _fallback_bridge_caller(
-            tool_name: str,
-            arguments: dict[str, Any],
-            *,
-            timeout_s: float = 45.0,
-        ) -> dict[str, Any]:
-            if tool_name == "catalog":
-                raise RuntimeError("catalog unavailable")
-            probed_routes_yaml.append(str(arguments.get("route") or ""))
-            return {"ok": True, "date": "2026-11-20"}
-
-        await health_mod.run_all_health_checks(
-            bridge_caller=create_autospec(health_mod.default_bridge_rpc_call, side_effect=_fallback_bridge_caller),
-            web_search_prober=web_ok,
-            x_search_prober=x_ok,
-            market_quote_prober=market_spy,
-            sec_filings_prober=sec_spy,
-            conversation_prober=conv_ok,
-            persist=False,
-        )
-        assert "alphaengine" not in probed_routes_yaml
-        assert "transcript" not in probed_routes_yaml
-        assert "sec" in probed_routes_yaml
+        probed_ids = {r["source_id"] for r in summary_ef["results"]}
+        assert "alphaengine" not in probed_rh_routes
+        assert "alphaengine" not in probed_ids
+        assert "transcript" not in probed_ids
+        assert "sec" in probed_ids
 
     @pytest.mark.asyncio
     async def test_system_jobs_hides_ops_jobs_and_skips_bridge_when_disabled(
@@ -2139,10 +2100,7 @@ class TestBackendCapabilityPruning:
 
         ops = await system_jobs_mod._fetch_ops_jobs()
         assert ops == []
-
-        status_code, payload = await system_jobs_mod._call_host_bridge("GET", "/jobs/ops")
-        assert status_code == 503
-        assert payload is not None and payload.get("error") == "capability_disabled"
+        assert not hasattr(system_jobs_mod, "_call_host_bridge")
 
     @pytest.mark.asyncio
     async def test_notify_transport_and_dispatch_never_connect_when_channel_disabled(

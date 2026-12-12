@@ -3136,10 +3136,16 @@ async def test_host_runner_client_and_bump_slot_generation(
 ) -> None:
     import src.dalton.data_jobs.host_runner as hr_mod
 
+    monkeypatch.setenv("DALTON_HOST_RUNNER_URL", "http://127.0.0.1:18799")
     monkeypatch.setattr(
         hr_mod,
-        "get_dalton_bridge_base_url",
-        create_autospec(hr_mod.get_dalton_bridge_base_url, return_value="http://127.0.0.1:18799"),
+        "get_dalton_host_runner_base_url",
+        create_autospec(hr_mod.get_dalton_host_runner_base_url, return_value="http://127.0.0.1:18799"),
+    )
+    monkeypatch.setattr(
+        hr_mod,
+        "get_dalton_host_task_admin_token",
+        create_autospec(hr_mod.get_dalton_host_task_admin_token, return_value=""),
     )
     monkeypatch.setattr(
         hr_mod,
@@ -3271,10 +3277,11 @@ async def test_host_runner_connect_error_vs_result_unknown_and_scheduler_kill(
     import httpx
     import src.dalton.data_jobs.host_runner as hr_mod
 
+    monkeypatch.setenv("DALTON_HOST_RUNNER_URL", "http://127.0.0.1:18799")
     monkeypatch.setattr(
         hr_mod,
-        "get_dalton_bridge_base_url",
-        create_autospec(hr_mod.get_dalton_bridge_base_url, return_value="http://127.0.0.1:18799"),
+        "get_dalton_host_runner_base_url",
+        create_autospec(hr_mod.get_dalton_host_runner_base_url, return_value="http://127.0.0.1:18799"),
     )
     monkeypatch.setattr(
         hr_mod,
@@ -4471,9 +4478,10 @@ async def test_a_host_run_reply_without_exit_confirmed_counts_as_unconfirmed(
     import httpx
     import src.dalton.data_jobs.host_runner as hr_mod
 
+    monkeypatch.setenv("DALTON_HOST_RUNNER_URL", "http://127.0.0.1:18799")
     monkeypatch.setattr(
-        hr_mod, "get_dalton_bridge_base_url",
-        create_autospec(hr_mod.get_dalton_bridge_base_url, return_value="http://127.0.0.1:18799"),
+        hr_mod, "get_dalton_host_runner_base_url",
+        create_autospec(hr_mod.get_dalton_host_runner_base_url, return_value="http://127.0.0.1:18799"),
     )
     monkeypatch.setattr(
         hr_mod, "get_dalton_bridge_admin_token",

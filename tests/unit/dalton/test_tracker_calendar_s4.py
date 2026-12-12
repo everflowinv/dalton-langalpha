@@ -192,6 +192,7 @@ def _configure_gate_env(
     backend_mode: str = "official_mcp",
 ) -> None:
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", BRIDGE_TOKEN)
+    monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", BRIDGE_TOKEN)
     monkeypatch.setenv("DALTON_TRACKER_CALENDAR_OWNER_ID", OWNER_ID)
     monkeypatch.setenv("DALTON_TRACKER_CALENDAR_AUTOMATION_ID", AUTO_ID)
     monkeypatch.setenv("DALTON_GCAL_BACKEND", backend_mode)
@@ -810,7 +811,7 @@ async def test_legacy_gws_branch_calls_bridge_and_converts_health_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _configure_gate_env(monkeypatch, backend_mode="legacy_gws")
-    monkeypatch.setenv("DALTON_BRIDGE_URL", "http://127.0.0.1:8960")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
     monkeypatch.setattr(tc, "has_capability", lambda cap: True)
 
     bridge = _build_local_bridge(tmp_path, monkeypatch)
@@ -858,7 +859,7 @@ async def test_legacy_gws_branch_calls_bridge_and_converts_health_check(
     }
     assert body["calendar_id"] == CALENDAR_ID
     assert len(captured_posts) == 1
-    assert captured_posts[0]["url"] == "http://127.0.0.1:8960/internal/tracker-calendar/legacy-gws"
+    assert captured_posts[0]["url"] == "http://127.0.0.1:8951/internal/tracker-calendar/legacy-gws"
     assert captured_posts[0]["json"]["timeout_s"] == 25.0
     assert len(gws_calls) == 1
     assert gws_calls[0][1:4] == ["calendar", "events", "list"]
@@ -1441,8 +1442,8 @@ async def test_probe_prod_readonly_check_queries_running_bridge_runtime_info_bef
     probe = _load_probe_module()
     bridge = _build_local_bridge(tmp_path, monkeypatch)
     monkeypatch.setenv("DALTON_GCAL_CALENDAR_ID", "bridge-actual-cal@group.calendar.google.com")
-    monkeypatch.setenv("DALTON_BRIDGE_URL", "http://127.0.0.1:8960")
-    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", BRIDGE_TOKEN)
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+    monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", BRIDGE_TOKEN)
 
     async def _fake_exec_gws(argv: list[str], timeout_s: float) -> tuple[int, bytes, bytes]:
         if argv[1:3] == ["auth", "status"]:
@@ -1466,7 +1467,7 @@ async def test_probe_prod_readonly_check_queries_running_bridge_runtime_info_bef
         headers: dict[str, str] | None = None,
         timeout: Any = None,
     ) -> httpx.Response:
-        assert url == "http://127.0.0.1:8960/internal/tracker-calendar/runtime-info"
+        assert url == "http://127.0.0.1:8951/internal/tracker-calendar/runtime-info"
         c, p = await bridge.handle_tracker_calendar_runtime_info()
         return httpx.Response(c, json=p)
 

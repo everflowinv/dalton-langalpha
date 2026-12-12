@@ -9,7 +9,6 @@ import hashlib
 import json
 import logging
 import math
-import os
 import re
 import time
 from typing import Any, Callable, Optional
@@ -189,13 +188,11 @@ def classify_cnhk_priority(title: str, category: str = "") -> str:
 
 
 def _resolve_cnhk_probe_transport() -> tuple[str, str, str]:
-    """Resolve active CN/HK probe transport `(mode, url, bearer_token)` via `resolve_connector_cutover_state()`.
+    """Resolve active CN/HK probe transport `(mode, url, bearer_token)` on `dalton-research-host`.
 
     Returns:
-    - `("research_host", "<base>/mcp/cnhk", "<research_host_token>")` when Batch 4 connectors are active
-      (`b4_forwarding` / `b4_discord_only`) and `CapabilityId.CN_HK` is enabled.
-    - `("bridge", "<bridge_mcp_url>", "")` in `b3b_steady` (including `B4 -> b3b_steady` rollback)
-      when `CapabilityId.RESEARCHDATA_BRIDGE` and `CapabilityId.CN_HK` are enabled.
+    - `("research_host", "<base>/mcp/cnhk", "<research_host_token>")` when `CapabilityId.CN_HK`
+      is enabled and `DALTON_RESEARCH_HOST_URL` is configured.
     - `("conflict", "", "")` on `cutover_mode_conflict` (fail-closed).
     - `("disabled", "", "")` when disabled or unconfigured.
     """
@@ -215,43 +212,18 @@ def _resolve_cnhk_probe_transport() -> tuple[str, str, str]:
         return "conflict", "", ""
     if not has_capability(CapabilityId.CN_HK):
         return "disabled", "", ""
-    if state in (ConnectorCutoverState.B4_FORWARDING, ConnectorCutoverState.B4_DISCORD_ONLY):
-        base_url = get_dalton_research_host_base_url().strip()
-        if not base_url:
-            return "disabled", "", ""
-        token = get_dalton_research_host_token().strip()
-        return "research_host", f"{base_url.rstrip('/')}/mcp/cnhk", token
     if state is ConnectorCutoverState.CORE_SPLIT_PUBLIC:
         return "disabled", "", ""
-    # b3b_steady (pre-cutover or B4 -> b3b_steady rollback): legacy bridge fallback
-    if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
+    base_url = get_dalton_research_host_base_url().strip()
+    if not base_url:
         return "disabled", "", ""
-    from src.dalton.settings import (
-        get_dalton_bridge_base_url,
-        get_dalton_bridge_token,
-        get_dalton_researchdata_url,
-        rewrite_loopback_url_for_container,
-    )
-
-    bridge_url = os.environ.get("DALTON_BRIDGE_MCP_URL") or ""
-    if not bridge_url:
-        bridge_url = get_dalton_researchdata_url()
-    if bridge_url:
-        bridge_url = rewrite_loopback_url_for_container(bridge_url)
-    else:
-        token = get_dalton_bridge_token()
-        if token:
-            base_url = get_dalton_bridge_base_url().rstrip("/")
-            if base_url:
-                bridge_url = f"{base_url}/mcp/{token}"
-    if not bridge_url:
-        return "disabled", "", ""
-    return "bridge", bridge_url, ""
+    token = get_dalton_research_host_token().strip()
+    return "research_host", f"{base_url.rstrip('/')}/mcp/cnhk", token
 
 
 def _resolve_bridge_url() -> str:
     mode, url, _token = _resolve_cnhk_probe_transport()
-    if mode in ("research_host", "bridge"):
+    if mode == "research_host":
         return url
     return ""
 
@@ -266,33 +238,14 @@ def build_cnhk_filings_request(
     max_pages: Optional[int] = None,
     deadline_at: Optional[float] = None,
     deadline_s: Optional[float] = None,
-    use_connector: Optional[bool] = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Build tool name and arguments for CN/HK CNINFO filings probe.
-
-    When `use_connector` is True (or omitted while Batch 4 connectors are active via
-    `resolve_connector_cutover_state()`), emits `("filings", {...})` for `:8951/mcp/cnhk`.
-    Otherwise emits the legacy bridge `("finance", {"route": "cn-hk", "operation": "filings", ...})`.
-    """
-    if use_connector is None:
-        from src.dalton.capabilities import is_batch4_connectors_enabled
-
-        eff_connector = is_batch4_connectors_enabled()
-    else:
-        eff_connector = bool(use_connector)
-
+    """Build tool name and arguments (`("filings", {...})`) for `:8951/mcp/cnhk` CNINFO filings probe."""
     arguments: dict[str, Any] = {
         "ticker": ticker,
         "start": start,
         "end": end,
         "limit": limit,
     }
-    if not eff_connector:
-        arguments = {
-            "route": "cn-hk",
-            "operation": "filings",
-            **arguments,
-        }
     params: dict[str, Any] = {}
     if start_page is not None and int(start_page) > 1:
         params["start_page"] = int(start_page)
@@ -314,7 +267,7 @@ def build_cnhk_filings_request(
         params["deadline_s"] = round(min(float(deadline_s), 600.0), 3)
     if params:
         arguments["params"] = params
-    return ("filings", arguments) if eff_connector else ("finance", arguments)
+    return "filings", arguments
 
 
 def _resolve_request_deadline_at(
@@ -357,24 +310,17 @@ def _fetch_bridge_route_sync(
     deadline_s: Optional[float] = None,
     wall_clock: Callable[[], float] = time.time,
     bearer_token: str = "",
-    use_connector: Optional[bool] = None,
 ) -> dict[str, Any]:
-    """Call CN/HK filings endpoint (`:8951/mcp/cnhk` in Batch 4, legacy bridge in `b3b_steady`) synchronously."""
+    """Call CN/HK filings endpoint (`:8951/mcp/cnhk`) synchronously."""
     global _LAST_UNCONFIGURED_WARN_AT
     if not bridge_url:
         now_mono = time.monotonic()
         if _LAST_UNCONFIGURED_WARN_AT == 0.0 or (now_mono - _LAST_UNCONFIGURED_WARN_AT) >= 3600.0:
             _LAST_UNCONFIGURED_WARN_AT = now_mono
-            if use_connector:
-                logger.warning(
-                    "[DALTON_CNHK_PROBE] DALTON_RESEARCH_HOST_URL is not configured; probe degraded (ticker=%s).",
-                    ticker,
-                )
-            else:
-                logger.warning(
-                    "[DALTON_CNHK_PROBE] neither DALTON_BRIDGE_MCP_URL nor DALTON_BRIDGE_TOKEN is configured; probe degraded (ticker=%s).",
-                    ticker,
-                )
+            logger.warning(
+                "[DALTON_CNHK_PROBE] DALTON_RESEARCH_HOST_URL is not configured; probe degraded (ticker=%s).",
+                ticker,
+            )
         return {"ok": False, "error": "bridge_unconfigured"}
 
     now_ts = float(wall_clock())
@@ -391,11 +337,6 @@ def _fetch_bridge_route_sync(
     else:
         eff_timeout_s = float(timeout_s)
 
-    eff_connector = (
-        bool(use_connector)
-        if use_connector is not None
-        else ("/mcp/cnhk" in str(bridge_url))
-    )
     tool_name, arguments = build_cnhk_filings_request(
         ticker=ticker,
         start=start,
@@ -404,7 +345,6 @@ def _fetch_bridge_route_sync(
         start_page=start_page,
         max_pages=max_pages,
         deadline_at=eff_deadline_at,
-        use_connector=eff_connector,
     )
     payload = {
         "jsonrpc": "2.0",
@@ -477,11 +417,7 @@ async def _query_bridge_cnhk_filings(
     bridge_url = _resolve_bridge_url()
     if mode == "conflict" and not bridge_url:
         return {"ok": False, "error": "cutover_mode_conflict"}
-    eff_connector = (
-        (mode == "research_host" and bridge_url == resolved_url)
-        or ("/mcp/cnhk" in str(bridge_url))
-    )
-    eff_bearer = bearer_token if (eff_connector and bridge_url == resolved_url) else ""
+    eff_bearer = bearer_token if (mode == "research_host" and bridge_url == resolved_url) else ""
     now_ts = float(wall_clock())
     eff_deadline_at = _resolve_request_deadline_at(
         deadline_at=deadline_at,
@@ -500,10 +436,8 @@ async def _query_bridge_cnhk_filings(
         "deadline_at": eff_deadline_at,
         "wall_clock": wall_clock,
     }
-    if eff_connector:
-        fetch_kwargs["use_connector"] = True
-        if eff_bearer:
-            fetch_kwargs["bearer_token"] = eff_bearer
+    if eff_bearer:
+        fetch_kwargs["bearer_token"] = eff_bearer
     if start_page is not None and int(start_page) > 1:
         fetch_kwargs["start_page"] = int(start_page)
     if max_pages is not None and int(max_pages) >= 1:

@@ -404,13 +404,24 @@ async def test_acceptance3_everflow_routes_to_daemon_without_bridge_cap_and_core
     assert rewritten.endswith(":8952")
     assert "127.0.0.1" not in rewritten
 
-    # 3d. Everflow without DALTON_HOST_RUNNER_URL falls back to legacy bridge (:8960)
+    # 3d. Everflow without DALTON_HOST_RUNNER_URL fails closed (never falls back to legacy :8960)
     monkeypatch.delenv("DALTON_HOST_RUNNER_URL", raising=False)
     monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
     monkeypatch.delenv("DALTON_BRIDGE_URL", raising=False)
     monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
     monkeypatch.delenv("DALTON_BRIDGE_PORT", raising=False)
-    assert dalton_settings.get_dalton_host_runner_base_url().endswith(":8960")
+    captured_calls.clear()
+    unconfigured_out = await hr_mod.post_bridge_host_run(
+        generation=5,
+        run_id="unconfigured-ef",
+        job_key="bbg-data-pull-asia",
+        host_mode="run",
+        scheduled_slot_utc="2026-12-07T10:00:00Z",
+        timeout=60,
+    )
+    assert unconfigured_out.ok is False
+    assert unconfigured_out.failure_reason == "host_bridge_error:host_runner_unconfigured"
+    assert captured_calls == []
 
     # 3e. DATA_JOBS capability disabled -> fail closed with capability_disabled
     monkeypatch.setenv("DALTON_CAP_DATA_JOBS", "false")

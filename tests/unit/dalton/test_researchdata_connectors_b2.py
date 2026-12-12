@@ -1026,31 +1026,16 @@ async def test_backend_transcription_client_profile_and_explicit_url_matrix(
         create_autospec(real_async_client, side_effect=_patched_client),
     )
 
-    # 1) EVERFLOW + URL unset -> keeps hitting legacy bridge (:8960) with DALTON_BRIDGE_ADMIN_TOKEN
+    # 1) EVERFLOW + URL unset -> fails closed (never falls back to legacy :8960 bridge)
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.delenv("DALTON_TRANSCRIPTION_SERVICE_URL", raising=False)
     monkeypatch.delenv("DALTON_TRANSCRIPTION_TOKEN", raising=False)
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "legacy-bridge-admin-tok")
-    assert dalton_settings.get_dalton_transcription_service_url() == "http://host.docker.internal:8960"
     captured.clear()
-    code, _ = await svc_transcriptions.call_bridge_get_transcription("j1")
-    assert code == 200
-    assert captured == [
-        (
-            "http://host.docker.internal:8960/transcriptions/j1",
-            "Bearer legacy-bridge-admin-tok",
-            "legacy-bridge-admin-tok",
-            "",
-        )
-    ]
-
-    # Missing bridge admin token in pre-cutover Everflow fails closed with 503
-    monkeypatch.delenv("DALTON_BRIDGE_ADMIN_TOKEN", raising=False)
-    with pytest.raises(HTTPException) as exc_ef_legacy_missing:
+    with pytest.raises(RuntimeError, match="DALTON_TRANSCRIPTION_SERVICE_URL"):
         await svc_transcriptions.call_bridge_get_transcription("j1")
-    assert exc_ef_legacy_missing.value.status_code == 503
-    assert "DALTON_BRIDGE_ADMIN_TOKEN" in str(exc_ef_legacy_missing.value.detail)
+    assert captured == []
 
     # 2) EVERFLOW + explicit URL set -> uses standalone service URL + DALTON_TRANSCRIPTION_TOKEN (no bridge fallback)
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "legacy-bridge-admin-tok")
@@ -1974,11 +1959,12 @@ async def test_everflow_pre_cutover_transcription_url_respects_installer_custom_
         "AsyncClient",
         create_autospec(real_async_client, side_effect=_patched_client),
     )
-    code, _ = await svc_transcriptions.call_bridge_get_transcription("j-port")
-    assert code == 200
-    assert captured_urls == ["http://host.docker.internal:9123/transcriptions/j-port"]
+    # Without explicit DALTON_TRANSCRIPTION_SERVICE_URL, backend transcription client fails closed (no :8960 fallback)
+    with pytest.raises(RuntimeError, match="DALTON_TRANSCRIPTION_SERVICE_URL"):
+        await svc_transcriptions.call_bridge_get_transcription("j-port")
+    assert captured_urls == []
 
-    # Explicit DALTON_BRIDGE_URL takes precedence over DALTON_RESEARCHDATA_URL before cutover
+    # Explicit DALTON_BRIDGE_URL takes precedence over DALTON_RESEARCHDATA_URL in settings.py (until 1C)
     monkeypatch.setenv("DALTON_BRIDGE_URL", "http://host.docker.internal:9222/")
     assert dalton_settings.get_dalton_transcription_service_url() == "http://host.docker.internal:9222"
 

@@ -1657,9 +1657,8 @@ async def test_data_map_health_probe_dispatches_to_research_host_after_cutover(
     monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
     monkeypatch.setenv("DALTON_RESEARCH_HOST_TOKEN", "rh-tok")
 
-    for rid in ("guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai"):
+    for rid in ("guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai", "alphaengine"):
         assert dm_health.resolve_route_probe_target(rid) == "research_host"
-    assert dm_health.resolve_route_probe_target("alphaengine") == "bridge"
 
     bridge_calls: list[tuple[str, dict[str, Any]]] = []
     rh_calls: list[tuple[str, str, dict[str, Any]]] = []
@@ -1696,42 +1695,28 @@ async def test_data_map_health_probe_dispatches_to_research_host_after_cutover(
         del kwargs
         return {"source_id": "noop", "category": "extra", "status": "ok", "latency_ms": 1, "latest_date": None, "error_type": None, "detail": {}}
 
-    monkeypatch.setattr(
-        dm_health,
-        "resolve_researchdata_endpoint_and_token",
-        create_autospec(
-            dm_health.resolve_researchdata_endpoint_and_token,
-            return_value=("http://127.0.0.1:8960/mcp/tok", "tok", set()),
-        ),
-    )
-
-    bridge_spy = create_autospec(_fake_bridge, side_effect=_fake_bridge)
     rh_spy = create_autospec(_fake_rh, side_effect=_fake_rh)
     noop_spy = create_autospec(_noop_probe, side_effect=_noop_probe)
 
     await dm_health._execute_probes(
         clamped_timeout=10.0,
         clamped_concurrency=4,
-        call_bridge=bridge_spy,
         probe_web=noop_spy,
         probe_x=noop_spy,
         probe_market=noop_spy,
-        probe_sec_filings=None,
+        probe_sec_filings=noop_spy,
         probe_conv=noop_spy,
         research_host_caller=rh_spy,
     )
 
     rh_routes = {r for r, _, _ in rh_calls}
-    assert rh_routes == {"guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai", "bbg"}
-    # Verify `route` and `operation` were stripped before hitting research-host
+    assert {"guidepoint", "company-wiki", "sales-notes", "tmtb", "funda-ai", "bbg", "alphaengine"}.issubset(rh_routes)
+    # Verify `route` was stripped for all connectors and `operation` was stripped for single-op connectors
+    multi_op_connectors = {"office", "community"}
     for r_id, op_name, args in rh_calls:
         assert "route" not in args
-        assert "operation" not in args
+        if r_id not in multi_op_connectors:
+            assert "operation" not in args
         if r_id == "guidepoint":
             assert op_name == "search_library"
-
-    # Legacy bridge must ONLY receive catalog + unmigrated alphaengine, NEVER any of the 5 migrated routes
-    bridge_non_catalog_routes = {
-        args.get("route") for tool_name, args in bridge_calls if tool_name != "catalog"
-    }
-    assert bridge_non_catalog_routes == {"alphaengine"}
+    assert bridge_calls == []

@@ -1365,15 +1365,6 @@ async def test_group_d_tracker_calendar_backend_callback_routing_and_rollback(
 
     client_double = _make_httpx_async_client_double(_post_stub)
 
-    payload_steady, _ = await tracker_cal_mod.execute_tracker_calendar_legacy_gws(
-        operation="list_events", arguments={}, http_client=client_double
-    )
-    assert payload_steady["ok"] is True
-    assert called[-1][0].startswith("http://127.0.0.1:8960/internal/tracker-calendar/legacy-gws")
-    assert called[-1][1] == "Bearer legacy-admin-tok"
-
-    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")
-    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "forward_migrated")
     payload_b4, _ = await tracker_cal_mod.execute_tracker_calendar_legacy_gws(
         operation="list_events", arguments={}, http_client=client_double
     )
@@ -1381,14 +1372,17 @@ async def test_group_d_tracker_calendar_backend_callback_routing_and_rollback(
     assert called[-1][0].startswith("http://127.0.0.1:8951/internal/tracker-calendar/legacy-gws")
     assert called[-1][1] == "Bearer host-admin-tok"
 
-    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "false")
-    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "full")
-    payload_rb, _ = await tracker_cal_mod.execute_tracker_calendar_legacy_gws(
+    # Unconfigured DALTON_RESEARCH_HOST_URL fails closed (never falls back to legacy :8960)
+    monkeypatch.delenv("DALTON_RESEARCH_HOST_URL", raising=False)
+    monkeypatch.delenv("DALTON_RESEARCH_HOST_BASE_URL", raising=False)
+    called.clear()
+    payload_unconf, _ = await tracker_cal_mod.execute_tracker_calendar_legacy_gws(
         operation="list_events", arguments={}, http_client=client_double
     )
-    assert payload_rb["ok"] is True
-    assert called[-1][0].startswith("http://127.0.0.1:8960/internal/tracker-calendar/legacy-gws")
-    assert called[-1][1] == "Bearer legacy-admin-tok"
+    assert payload_unconf["ok"] is False
+    assert payload_unconf["error_code"] == "bridge_not_configured"
+    assert "DALTON_RESEARCH_HOST_URL" in payload_unconf["error"]
+    assert called == []
 
 
 # ---------------------------------------------------------------------------

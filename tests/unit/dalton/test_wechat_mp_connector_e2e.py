@@ -607,21 +607,11 @@ def test_wechat_mp_connector_http_federated_sources_datamap_and_health_e2e(
                     return payload
                 return {"ok": True, "results": [{"document_id": f"{conn_id}:1", "date": "2026-12-01"}]}
 
-            async def _fake_bridge_caller(
-                tool_name: str,
-                args: dict[str, Any],
-                *,
-                timeout_s: float = 10.0,
-            ) -> dict[str, Any]:
-                _ = (tool_name, args, timeout_s)
-                return {"ok": True, "results": [{"document_id": "bridge:1", "date": "2026-12-01"}]}
-
             async def _ok_probe(*, timeout_s: float = 10.0) -> dict[str, Any]:
                 _ = timeout_s
                 return {"latest_date": "2026-12-01"}
 
             summary = await data_map_health.run_all_health_checks(
-                bridge_caller=_fake_bridge_caller,
                 research_host_caller=_http_rh_caller,
                 web_search_prober=_ok_probe,
                 x_search_prober=_ok_probe,
@@ -718,21 +708,11 @@ def test_wechat_mp_readonly_missing_db_health_unavailable_and_empty_db_returns_e
                     return payload
                 return {"ok": True, "results": [{"document_id": f"{conn_id}:1", "date": "2026-12-01"}]}
 
-            async def _fake_bridge_caller(
-                tool_name: str,
-                args: dict[str, Any],
-                *,
-                timeout_s: float = 10.0,
-            ) -> dict[str, Any]:
-                _ = (tool_name, args, timeout_s)
-                return {"ok": True, "results": [{"document_id": "bridge:1", "date": "2026-12-01"}]}
-
             async def _ok_probe(*, timeout_s: float = 10.0) -> dict[str, Any]:
                 _ = timeout_s
                 return {"latest_date": "2026-12-01"}
 
             summary = await data_map_health.run_all_health_checks(
-                bridge_caller=_fake_bridge_caller,
                 research_host_caller=_http_rh_caller,
                 web_search_prober=_ok_probe,
                 x_search_prober=_ok_probe,

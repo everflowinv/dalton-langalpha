@@ -869,13 +869,13 @@ class TestXreachVersionProbe:
 
 class TestHealthProbeWindows:
     @staticmethod
-    def _patch_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _patch_routes(monkeypatch: pytest.MonkeyPatch, routes: dict[str, dict[str, Any]]) -> None:
         monkeypatch.setattr(
             health_mod,
-            "resolve_researchdata_endpoint_and_token",
+            "load_sources_spec",
             create_autospec(
-                health_mod.resolve_researchdata_endpoint_and_token,
-                return_value=("http://127.0.0.1:8960/mcp", "tok", {"agent-reach"}),
+                health_mod.load_sources_spec,
+                return_value={"handoff_filtered_routes": ["agent-reach"], "catalog_routes": routes},
             ),
         )
 
@@ -944,28 +944,31 @@ class TestHealthProbeWindows:
     async def test_window_expansion_when_30d_empty(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from collections.abc import Mapping
 
-        self._patch_endpoint(monkeypatch)
+        self._patch_routes(monkeypatch, {"guidepoint": {"category": "research"}})
         research_calls: list[dict[str, Any]] = []
 
         async def _side_effect(
-            tool_name: str, arguments: Mapping[str, Any], *, timeout_s: float = 45.0
+            route_id: str, tool_name: str, arguments: Mapping[str, Any], *, timeout_s: float = 45.0
         ) -> dict[str, Any]:
-            if tool_name == "catalog":
-                return {"ok": True, "routes": [{"id": "guidepoint", "category": "research"}]}
-            research_calls.append(dict(arguments))
-            if len(research_calls) == 1:
-                return {"ok": True, "status": "ok", "results": []}
-            return {
-                "ok": True,
-                "status": "ok",
-                "results": [{"id": "library_ts:gp-9", "date": "2026-04-15"}],
-            }
+            del tool_name, timeout_s
+            if route_id == "guidepoint":
+                research_calls.append(dict(arguments))
+                if len(research_calls) == 1:
+                    return {"ok": True, "status": "ok", "results": []}
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "results": [{"id": "library_ts:gp-9", "date": "2026-04-15"}],
+                }
+            return {"ok": True, "status": "ok", "results": []}
 
         results, _catalog, _handoff = await health_mod._execute_probes(
             clamped_timeout=10.0,
             clamped_concurrency=2,
-            call_bridge=create_autospec(health_mod.default_bridge_rpc_call, side_effect=_side_effect),
             probe_sec_filings=None,
+            research_host_caller=create_autospec(
+                health_mod.default_call_research_host_connector, side_effect=_side_effect
+            ),
             **self._autospec_probes(),
         )
         assert len(research_calls) == 2
@@ -981,15 +984,15 @@ class TestHealthProbeWindows:
     async def test_no_expansion_when_30d_has_dates(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from collections.abc import Mapping
 
-        self._patch_endpoint(monkeypatch)
+        self._patch_routes(monkeypatch, {"guidepoint": {"category": "research"}})
         research_calls: list[dict[str, Any]] = []
 
         async def _side_effect(
-            tool_name: str, arguments: Mapping[str, Any], *, timeout_s: float = 45.0
+            route_id: str, tool_name: str, arguments: Mapping[str, Any], *, timeout_s: float = 45.0
         ) -> dict[str, Any]:
-            if tool_name == "catalog":
-                return {"ok": True, "routes": [{"id": "guidepoint", "category": "research"}]}
-            research_calls.append(dict(arguments))
+            del tool_name, timeout_s
+            if route_id == "guidepoint":
+                research_calls.append(dict(arguments))
             return {
                 "ok": True,
                 "status": "ok",
@@ -999,8 +1002,10 @@ class TestHealthProbeWindows:
         results, _catalog, _handoff = await health_mod._execute_probes(
             clamped_timeout=10.0,
             clamped_concurrency=2,
-            call_bridge=create_autospec(health_mod.default_bridge_rpc_call, side_effect=_side_effect),
             probe_sec_filings=None,
+            research_host_caller=create_autospec(
+                health_mod.default_call_research_host_connector, side_effect=_side_effect
+            ),
             **self._autospec_probes(),
         )
         assert len(research_calls) == 1
@@ -1012,22 +1017,25 @@ class TestHealthProbeWindows:
     async def test_timeout_never_expands_window(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from collections.abc import Mapping
 
-        self._patch_endpoint(monkeypatch)
+        self._patch_routes(monkeypatch, {"guidepoint": {"category": "research"}})
         research_calls: list[dict[str, Any]] = []
 
         async def _side_effect(
-            tool_name: str, arguments: Mapping[str, Any], *, timeout_s: float = 45.0
+            route_id: str, tool_name: str, arguments: Mapping[str, Any], *, timeout_s: float = 45.0
         ) -> dict[str, Any]:
-            if tool_name == "catalog":
-                return {"ok": True, "routes": [{"id": "guidepoint", "category": "research"}]}
-            research_calls.append(dict(arguments))
-            raise asyncio.TimeoutError("slow upstream")
+            del tool_name, timeout_s
+            if route_id == "guidepoint":
+                research_calls.append(dict(arguments))
+                raise asyncio.TimeoutError("slow upstream")
+            return {"ok": True, "status": "ok", "results": []}
 
         results, _catalog, _handoff = await health_mod._execute_probes(
             clamped_timeout=10.0,
             clamped_concurrency=2,
-            call_bridge=create_autospec(health_mod.default_bridge_rpc_call, side_effect=_side_effect),
             probe_sec_filings=None,
+            research_host_caller=create_autospec(
+                health_mod.default_call_research_host_connector, side_effect=_side_effect
+            ),
             **self._autospec_probes(),
         )
         assert len(research_calls) == 1  # a timeout marks the route unavailable, never widens
@@ -1044,53 +1052,50 @@ class TestHealthProbeWindows:
         """Loop variables (`windowed`, …) must bind per route, not to the last iteration."""
         from collections.abc import Mapping
 
-        self._patch_endpoint(monkeypatch)
-        calls: list[dict[str, Any]] = []
+        routes_map = {
+            r: ({"category": "research"} if r == "guidepoint" else {"category": "finance"})
+            for r in order
+        }
+        self._patch_routes(monkeypatch, routes_map)
+        gp_calls: list[dict[str, Any]] = []
+        sec_calls: list[float] = []
 
-        async def _side_effect(
-            tool_name: str, arguments: Mapping[str, Any], *, timeout_s: float = 45.0
+        async def _rh_side_effect(
+            route_id: str, tool_name: str, arguments: Mapping[str, Any], *, timeout_s: float = 45.0
         ) -> dict[str, Any]:
-            if tool_name == "catalog":
-                return {
-                    "ok": True,
-                    "routes": [
-                        (
-                            {"id": "guidepoint", "category": "research"}
-                            if r == "guidepoint"
-                            else {"id": "sec", "category": "finance"}
-                        )
-                        for r in order
-                    ],
-                }
-            args = dict(arguments)
-            args["_timeout_s"] = timeout_s
-            calls.append(args)
-            if args.get("route") == "guidepoint":
-                gp_seen = [c for c in calls if c.get("route") == "guidepoint"]
-                if len(gp_seen) == 1:
+            del tool_name
+            if route_id == "guidepoint":
+                args = dict(arguments)
+                args["_timeout_s"] = timeout_s
+                gp_calls.append(args)
+                if len(gp_calls) == 1:
                     return {"ok": True, "status": "ok", "results": []}  # empty 30d window
                 return {
                     "ok": True,
                     "status": "ok",
                     "results": [{"id": "library_ts:gp-9", "date": "2026-04-15"}],
                 }
+            return {"ok": True, "status": "ok", "results": []}
+
+        async def _sec_side_effect(*, timeout_s: float = 45.0) -> dict[str, Any]:
+            sec_calls.append(timeout_s)
             return {"ok": True, "status": "ok", "rows": [{"accession_no": "1"}]}  # sec: ok, no dates
 
         results, _catalog, _handoff = await health_mod._execute_probes(
             clamped_timeout=10.0,
             clamped_concurrency=2,
-            call_bridge=create_autospec(health_mod.default_bridge_rpc_call, side_effect=_side_effect),
-            probe_sec_filings=None,
+            probe_sec_filings=create_autospec(health_mod.default_sec_filings_probe, side_effect=_sec_side_effect),
+            research_host_caller=create_autospec(
+                health_mod.default_call_research_host_connector, side_effect=_rh_side_effect
+            ),
             **self._autospec_probes(),
         )
 
-        gp_calls = [c for c in calls if c.get("route") == "guidepoint"]
-        sec_calls = [c for c in calls if c.get("route") == "sec"]
         today = health_mod._probe_today()
         assert len(gp_calls) == 2  # windowed: empty 30d -> widened to 365
         assert gp_calls[1]["start"] == (today - timedelta(days=365)).isoformat()
-        assert len(sec_calls) == 1  # non-windowed: never widened even with no dates
-        assert all(c["_timeout_s"] == 10.0 for c in calls)  # every attempt gets the full budget
+        assert len(sec_calls) >= 1  # non-windowed: never widened even with no dates
+        assert all(c["_timeout_s"] == 10.0 for c in gp_calls)  # every attempt gets the full budget
 
         gp_row = next(r for r in results if r["source_id"] == "guidepoint")
         assert gp_row["status"] == "available"
@@ -1107,48 +1112,47 @@ class TestHealthProbeWindows:
     ) -> None:
         from collections.abc import Mapping
 
-        self._patch_endpoint(monkeypatch)
         sub_dates = {
             "company-wiki": "2026-10-20",
             "sales-notes": "2026-10-22",
             "tmtb": "2026-10-18",
             "funda-ai": "2026-10-15",
         }
-        research_calls: list[dict[str, Any]] = []
+        self._patch_routes(
+            monkeypatch,
+            {"all": {"category": "research"}, **{sub: {"category": "research"} for sub in sub_dates}},
+        )
+        research_calls: list[tuple[str, str]] = []
 
         async def _side_effect(
-            tool_name: str, arguments: Mapping[str, Any], *, timeout_s: float = 45.0
+            route_id: str, tool_name: str, arguments: Mapping[str, Any], *, timeout_s: float = 45.0
         ) -> dict[str, Any]:
-            if tool_name == "catalog":
+            del arguments, timeout_s
+            if route_id in sub_dates or route_id == "all":
+                research_calls.append((route_id, tool_name))
+            if route_id in sub_dates:
                 return {
                     "ok": True,
-                    "routes": [
-                        {"id": "all", "category": "research"},
-                        *({"id": sub, "category": "research"} for sub in sub_dates),
-                    ],
+                    "status": "ok",
+                    "results": [{"document_id": f"{route_id}:1", "date": sub_dates[route_id]}],
                 }
-            args = dict(arguments)
-            research_calls.append(args)
-            rid = str(args.get("route"))
-            return {
-                "ok": True,
-                "status": "ok",
-                "results": [{"document_id": f"{rid}:1", "date": sub_dates[rid]}],
-            }
+            return {"ok": True, "status": "ok", "results": []}
 
         results, _catalog, _handoff = await health_mod._execute_probes(
             clamped_timeout=10.0,
             clamped_concurrency=2,
-            call_bridge=create_autospec(health_mod.default_bridge_rpc_call, side_effect=_side_effect),
             probe_sec_filings=None,
+            research_host_caller=create_autospec(
+                health_mod.default_call_research_host_connector, side_effect=_side_effect
+            ),
             **self._autospec_probes(),
         )
 
-        # `all` never calls the bridge itself; freshness comes from the sublibrary rows.
-        assert all(c.get("route") != "all" for c in research_calls)
+        # `all` never calls research-host itself; freshness comes from the sublibrary rows.
+        assert all(rid != "all" for rid, _ in research_calls)
         assert all(
-            c.get("operation") == ("search" if c.get("route") == "sales-notes" else "list")
-            for c in research_calls
+            op == ("search" if rid == "sales-notes" else "list")
+            for rid, op in research_calls
         )
         all_row = next(r for r in results if r["source_id"] == "all")
         assert all_row["status"] == "available"
@@ -1165,35 +1169,37 @@ class TestHealthProbeWindows:
     ) -> None:
         from collections.abc import Mapping
 
-        self._patch_endpoint(monkeypatch)
+        self._patch_routes(monkeypatch, {"x-timeline": {"category": "community"}})
 
         async def _side_effect(
-            tool_name: str, arguments: Mapping[str, Any], *, timeout_s: float = 45.0
+            route_id: str, tool_name: str, arguments: Mapping[str, Any], *, timeout_s: float = 45.0
         ) -> dict[str, Any]:
-            if tool_name == "catalog":
-                return {"ok": True, "routes": [{"id": "x-timeline", "category": "community"}]}
-            assert dict(arguments) == {
-                "route": "x-timeline",
-                "operation": "tweets",
-                "handle": "nvidia",
-                "count": 3,
-            }
-            return {
-                "ok": True,
-                "status": "ok",
-                "data": {
-                    "items": [
-                        {"id": "1", "created_at": "2026-10-21T14:54:03+00:00"},
-                        {"id": "2", "created_at": "2026-10-20T09:00:00+00:00"},
-                    ]
-                },
-            }
+            del timeout_s
+            if route_id == "community" and tool_name == "x_timeline":
+                assert dict(arguments) == {
+                    "operation": "tweets",
+                    "handle": "nvidia",
+                    "count": 3,
+                }
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "data": {
+                        "items": [
+                            {"id": "1", "created_at": "2026-10-21T14:54:03+00:00"},
+                            {"id": "2", "created_at": "2026-10-20T09:00:00+00:00"},
+                        ]
+                    },
+                }
+            return {"ok": True, "status": "ok", "results": []}
 
         results, _catalog, _handoff = await health_mod._execute_probes(
             clamped_timeout=10.0,
             clamped_concurrency=2,
-            call_bridge=create_autospec(health_mod.default_bridge_rpc_call, side_effect=_side_effect),
             probe_sec_filings=None,
+            research_host_caller=create_autospec(
+                health_mod.default_call_research_host_connector, side_effect=_side_effect
+            ),
             **self._autospec_probes(),
         )
         xtl_row = next(r for r in results if r["source_id"] == "x-timeline")

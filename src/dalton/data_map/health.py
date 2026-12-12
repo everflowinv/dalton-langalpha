@@ -39,11 +39,6 @@ from src.dalton.data_map.builder import (
     today_cache_date,
 )
 from src.dalton.database import data_map as db_data_map
-from src.dalton.settings import (
-    HOST_IP,
-    get_dalton_bridge_token,
-    get_dalton_researchdata_url,
-)
 from src.server.database import pool as db_pool
 
 logger = logging.getLogger(__name__)
@@ -176,30 +171,6 @@ def extract_latest_date(
     return max(valid) if valid else None
 
 
-def resolve_researchdata_endpoint_and_token() -> tuple[str, str, set[str]]:
-    """Resolve the researchdata MCP HTTP endpoint, auth token, and handoff routes via `src/dalton/settings.py`.
-
-    Returns empty URL and token (without synthesizing ``:8960``) when
-    ``researchdata_bridge`` capability is disabled.
-    """
-    from src.dalton.capabilities import CapabilityId, has_capability
-
-    spec = load_sources_spec()
-    handoff = {
-        str(r).strip()
-        for r in (spec.get("handoff_filtered_routes") or [])
-        if str(r).strip()
-    }
-    if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
-        return "", "", handoff
-    url = get_dalton_researchdata_url()
-    if not url:
-        port = os.getenv("DALTON_BRIDGE_PORT", "8960").strip() or "8960"
-        url = f"http://{HOST_IP}:{port}/mcp"
-    token = get_dalton_bridge_token()
-    return url, token, handoff
-
-
 def _unwrap_mcp_proxy_payload(inner: Mapping[str, Any]) -> dict[str, Any]:
     """Unwrap AlphaEngine / Guidepoint MCP proxy response (`structuredContent` or `content[0].text`)."""
     sc = inner.get("structuredContent")
@@ -278,63 +249,6 @@ def _validate_bridge_payload(
         )
         raise RuntimeError(err_reason or "ToolError")
     return dict(parsed_payload)
-
-
-async def default_bridge_rpc_call(
-    tool_name: str,
-    arguments: Mapping[str, Any],
-    *,
-    timeout_s: float = DEFAULT_ITEM_TIMEOUT_S,
-) -> dict[str, Any]:
-    """Call `researchdata` MCP bridge over HTTP JSON-RPC and return the parsed tool payload."""
-    from src.dalton.capabilities import CapabilityId, has_capability
-
-    if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
-        raise RuntimeError("researchdata_bridge capability is disabled")
-    clamped_timeout = clamp_timeout_s(timeout_s)
-    url, token, _ = resolve_researchdata_endpoint_and_token()
-    if not url:
-        raise RuntimeError("researchdata bridge URL is not configured")
-    headers: dict[str, str] = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-
-    rpc_body = {
-        "jsonrpc": "2.0",
-        "id": f"health:{tool_name}:{arguments.get('route', 'catalog')}",
-        "method": "tools/call",
-        "params": {
-            "name": tool_name,
-            "arguments": dict(arguments),
-        },
-    }
-    async with httpx.AsyncClient(timeout=clamped_timeout) as client:
-        resp = await client.post(url, headers=headers, json=rpc_body)
-        resp.raise_for_status()
-        rpc_resp = resp.json()
-
-    if not isinstance(rpc_resp, Mapping):
-        raise RuntimeError("Invalid JSON-RPC response from researchdata bridge")
-    if isinstance(rpc_resp.get("error"), Mapping):
-        err_msg = sanitize_health_text(rpc_resp["error"].get("message") or "RPCError")
-        raise RuntimeError(f"RPCError:{err_msg}")
-
-    result_obj = rpc_resp.get("result")
-    if not isinstance(result_obj, Mapping):
-        raise RuntimeError("Missing result object in researchdata bridge response")
-
-    blocks = result_obj.get("content")
-    parsed_payload: dict[str, Any] = {}
-    if isinstance(blocks, list) and blocks and isinstance(blocks[0], Mapping):
-        text = blocks[0].get("text")
-        if isinstance(text, str) and text.strip():
-            loaded = json.loads(text)
-            if isinstance(loaded, Mapping):
-                parsed_payload = dict(loaded)
-    if not parsed_payload and isinstance(result_obj.get("structuredContent"), Mapping):
-        parsed_payload = dict(result_obj["structuredContent"])
-
-    return _validate_bridge_payload(parsed_payload, result_obj=result_obj)
 
 
 def _probe_today() -> date:
@@ -566,42 +480,15 @@ def resolve_research_host_probe_call(
 
 
 def resolve_route_probe_target(route_id: str) -> str:
-    """Return the active probe backend for `route_id`: 'research_host', 'dalton_macro', 'dalton_sec', or 'bridge'.
-
-    Pre-cutover Everflow returns 'bridge' for every route so existing behavior is unchanged.
-    In `b3b_steady` (Batch 3 connectors enabled, Batch 4 disabled), Batch 3b routes probe
-    their dedicated entry points while Batch 4 routes (`alphaengine`, `estimates`, `cn-hk`,
-    `market-regime`, community, office) continue probing the legacy bridge.
-    In `b4_forwarding` / `b4_discord_only` (Batch 4 connectors enabled via
-    `resolve_connector_cutover_state()`), all Batch 4 routes probe `research_host` directly.
-    """
-    from src.dalton.capabilities import (
-        is_batch3_connectors_enabled,
-        is_batch4_connectors_enabled,
-        is_extra_plugin_enabled,
-    )
-
+    """Return the active probe backend for `route_id`: 'research_host', 'dalton_macro', or 'dalton_sec'."""
     rid = str(route_id or "").strip()
-    if not is_batch3_connectors_enabled():
-        return "bridge"
-    if rid in RESEARCH_HOST_CONNECTOR_ROUTES:
+    if rid in RESEARCH_HOST_CONNECTOR_ROUTES or rid in BATCH4_RESEARCH_HOST_CONNECTOR_ROUTES:
         return "research_host"
     if rid in ("fred", "treasury"):
         return "dalton_macro"
     if rid == "sec":
         return "dalton_sec"
-    if rid in BATCH4_RESEARCH_HOST_CONNECTOR_ROUTES:
-        return "research_host" if is_batch4_connectors_enabled() else "bridge"
-    from src.dalton.plugin_loader import find_extra_plugin_by_route_id
-
-    extra_spec = find_extra_plugin_by_route_id(rid)
-    if (
-        extra_spec is not None
-        and extra_spec.connector_tier == "research_host"
-        and is_extra_plugin_enabled(extra_spec)
-    ):
-        return "research_host"
-    return "bridge"
+    return "research_host"
 
 
 async def default_call_research_host_connector(
@@ -1013,7 +900,6 @@ async def _execute_probes(
     *,
     clamped_timeout: float,
     clamped_concurrency: int,
-    call_bridge: Callable[..., Any],
     probe_web: Callable[..., Any],
     probe_x: Callable[..., Any],
     probe_market: Callable[..., Any],
@@ -1022,11 +908,8 @@ async def _execute_probes(
     research_host_caller: Callable[..., Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, set[str]]:
     from src.dalton.capabilities import (
-        RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP,
         CapabilityId,
         effective_capabilities,
-        is_batch4_connectors_enabled,
-        is_bridge_route_enabled,
         is_research_source_enabled,
     )
     from src.dalton.data_map.builder import _configured_x_search_enabled
@@ -1034,105 +917,23 @@ async def _execute_probes(
     from src.dalton.web_search_spec import resolve_web_search_provider_for_agent
 
     active_caps = effective_capabilities()
-    bridge_enabled = CapabilityId.RESEARCHDATA_BRIDGE in active_caps
-    b4_active = is_batch4_connectors_enabled()
     sem = asyncio.Semaphore(clamped_concurrency)
     spec = load_sources_spec()
-    _, _, handoff_routes = resolve_researchdata_endpoint_and_token()
+    handoff_routes = {
+        str(r).strip()
+        for r in (spec.get("handoff_filtered_routes") or [])
+        if str(r).strip()
+    }
 
-    # 1. Discover routes via catalog() only when legacy researchdata_bridge is active and Batch 4 has NOT cut over
+    # 1. Discover enabled routes from `sources.yaml` (all routes probe dedicated connectors / research-host).
     catalog_routes: list[dict[str, Any]] | None = None
     routes_to_probe: list[tuple[str, str]] = []
-    if bridge_enabled and not b4_active:
-        try:
-            cat_payload = await asyncio.wait_for(
-                call_bridge("catalog", {}, timeout_s=min(15.0, clamped_timeout)),
-                timeout=min(15.0, clamped_timeout),
-            )
-            raw_routes = cat_payload.get("routes") if isinstance(cat_payload, Mapping) else None
-            if isinstance(raw_routes, list):
-                catalog_routes = [
-                    dict(r)
-                    for r in raw_routes
-                    if isinstance(r, Mapping)
-                    and str(r.get("id") or "").strip()
-                    and str(r.get("id") or "").strip() not in handoff_routes
-                    and is_bridge_route_enabled(str(r.get("id") or "").strip(), capabilities=active_caps)
-                    and (
-                        str(r.get("kind") or "").strip().lower() not in ("agent_tool", "skill")
-                        or str(r.get("id") or "").strip() in BRIDGE_COMMUNITY_ROUTES
-                    )
-                ]
-        except Exception as exc:
-            logger.warning(
-                "catalog() discovery failed during health check (%s); falling back to sources.yaml routes",
-                type(exc).__name__,
-            )
-            catalog_routes = None
-
+    if not is_core_profile():
         yaml_routes = (
             dict(spec.get("catalog_routes") or {})
             if isinstance(spec.get("catalog_routes"), Mapping)
             else {}
         )
-        if catalog_routes is not None:
-            for r in catalog_routes:
-                rid = str(r.get("id") or "").strip()
-                cat = str(
-                    r.get("category")
-                    or (yaml_routes.get(rid) or {}).get("category")
-                    or "research"
-                ).strip()
-                if rid and rid not in handoff_routes and is_bridge_route_enabled(rid, capabilities=active_caps):
-                    routes_to_probe.append((rid, cat))
-        else:
-            for rid, entry in yaml_routes.items():
-                rid_s = str(rid).strip()
-                if (
-                    rid_s
-                    and rid_s not in handoff_routes
-                    and isinstance(entry, Mapping)
-                    and is_bridge_route_enabled(rid_s, capabilities=active_caps)
-                ):
-                    routes_to_probe.append((rid_s, str(entry.get("category") or "research").strip()))
-        # Supplement with enabled research-host-only connectors (e.g., `bbg`) in `b3b_steady`
-        # so both health probing and the cached data map share the merged catalog.
-        seen_probe_ids = {rid for rid, _cat in routes_to_probe}
-        for rid_s in RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP:
-            if (
-                rid_s not in seen_probe_ids
-                and rid_s not in handoff_routes
-                and is_research_source_enabled(rid_s, capabilities=active_caps)
-            ):
-                entry = yaml_routes.get(rid_s)
-                cat = (
-                    str(entry.get("category") or "macro").strip()
-                    if isinstance(entry, Mapping)
-                    else "macro"
-                )
-                routes_to_probe.append((rid_s, cat))
-                seen_probe_ids.add(rid_s)
-                if catalog_routes is not None:
-                    catalog_routes.append(
-                        {
-                            "id": rid_s,
-                            "category": cat,
-                            "title": (
-                                str(entry.get("title") or rid_s).strip()
-                                if isinstance(entry, Mapping)
-                                else rid_s
-                            ),
-                        }
-                    )
-    elif b4_active:
-        # Batch 4 cutover active (`b4_forwarding` / `b4_discord_only`): do NOT call legacy `:8960`
-        # `catalog()`; probe every enabled route declared in `sources.yaml` via its dedicated target.
-        yaml_routes = (
-            dict(spec.get("catalog_routes") or {})
-            if isinstance(spec.get("catalog_routes"), Mapping)
-            else {}
-        )
-        catalog_routes = None
         for rid, entry in yaml_routes.items():
             rid_s = str(rid).strip()
             if (
@@ -1144,7 +945,7 @@ async def _execute_probes(
                 routes_to_probe.append((rid_s, str(entry.get("category") or "research").strip()))
     else:
         catalog_routes = []
-        # Standalone Core (no legacy bridge): probe enabled research-host connectors
+        # Standalone Core: probe enabled research-host connectors
         # using the actually resolved research-host base URL (including Core's default
         # `http://research-host:8951`) or an injected caller.
         from src.dalton.settings import get_dalton_research_host_base_url
@@ -1159,8 +960,7 @@ async def _execute_probes(
 
     extra_plugin_route_ids: set[str] = set()
     can_probe_extra_rh = (
-        bridge_enabled
-        or b4_active
+        not is_core_profile()
         or research_host_caller is not None
         or bool(_get_rh_base_url())
     )
@@ -1264,7 +1064,7 @@ async def _execute_probes(
                     res = await rh_call(
                         conn_id, op_name, conn_args, timeout_s=clamped_timeout
                     )
-                elif probe_target == "dalton_macro" and call_bridge is default_bridge_rpc_call:
+                elif probe_target == "dalton_macro":
                     from plugins.dalton_macro import dalton_macro_mcp_server as macro_mod
 
                     if r_id == "treasury":
@@ -1283,10 +1083,11 @@ async def _execute_probes(
                             end=call_args.get("end"),
                             limit=int(call_args.get("limit") or 1),
                         )
-                elif probe_target == "dalton_sec" and call_bridge is default_bridge_rpc_call:
-                    res = await default_sec_filings_probe(timeout_s=clamped_timeout)
+                elif probe_target == "dalton_sec":
+                    sec_fn = probe_sec_filings or default_sec_filings_probe
+                    res = await sec_fn(timeout_s=clamped_timeout)
                 else:
-                    res = await call_bridge(t_name, call_args, timeout_s=clamped_timeout)
+                    raise RuntimeError(f"Unsupported probe target for route {r_id!r}: {probe_target!r}")
                 if isinstance(res, Mapping):
                     _validate_bridge_payload(res)
                     if r_id == "xueqiu":
@@ -1555,7 +1356,6 @@ async def run_all_health_checks(
     *,
     item_timeout_s: float = DEFAULT_ITEM_TIMEOUT_S,
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
-    bridge_caller: Callable[..., Any] | None = None,
     web_search_prober: Callable[..., Any] | None = None,
     x_search_prober: Callable[..., Any] | None = None,
     market_quote_prober: Callable[..., Any] | None = None,
@@ -1620,7 +1420,6 @@ async def run_all_health_checks(
                         "data_map": existing,
                     }
 
-        call_bridge = bridge_caller or default_bridge_rpc_call
         probe_web = web_search_prober or default_web_search_probe
         probe_x = x_search_prober or default_x_search_probe
         probe_market = market_quote_prober or default_market_quote_probe
@@ -1629,7 +1428,6 @@ async def run_all_health_checks(
         probe_results, catalog_routes, handoff_routes = await _execute_probes(
             clamped_timeout=clamped_timeout,
             clamped_concurrency=clamped_concurrency,
-            call_bridge=call_bridge,
             probe_web=probe_web,
             probe_x=probe_x,
             probe_market=probe_market,

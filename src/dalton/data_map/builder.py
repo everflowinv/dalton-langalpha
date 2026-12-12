@@ -24,12 +24,10 @@ from zoneinfo import ZoneInfo
 import yaml
 
 from src.dalton.capabilities import (
-    RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP,
     CapabilityId,
     effective_capabilities,
     has_any_research_connector_capability,
     has_capability,
-    is_bridge_route_enabled,
     is_research_source_enabled,
 )
 from src.dalton.database import data_map as db_data_map
@@ -371,11 +369,9 @@ def merge_catalog_routes(
     """
     active_caps = effective_capabilities() if capabilities is None else capabilities
     excluded = _normalize_excluded_sources(excluded_sources)
-    from src.dalton.capabilities import is_batch4_connectors_enabled
     from src.dalton.capabilities import extra_data_map_specs
 
     bridge_on = CapabilityId.RESEARCHDATA_BRIDGE in active_caps
-    b4_active = is_batch4_connectors_enabled()
     extra_dm_specs = [
         s
         for s in extra_data_map_specs()
@@ -395,10 +391,6 @@ def merge_catalog_routes(
         return []
 
     def _route_enabled(rid: str) -> bool:
-        if rid in RESEARCH_HOST_ONLY_ROUTE_CAPABILITY_MAP:
-            return is_research_source_enabled(rid, capabilities=active_caps)
-        if bridge_on and not b4_active:
-            return is_bridge_route_enabled(rid, capabilities=active_caps)
         return is_research_source_enabled(rid, capabilities=active_caps)
 
     loaded_spec = dict(spec) if isinstance(spec, Mapping) else load_sources_spec()
@@ -686,14 +678,9 @@ def _build_data_map_lines(
             )
 
     if routes:
-        from src.dalton.capabilities import (
-            is_batch3_connectors_enabled,
-            is_batch4_connectors_enabled,
-        )
+        from src.dalton.profile import is_core_profile
 
-        b3_active = is_batch3_connectors_enabled()
-        b4_active = is_batch4_connectors_enabled()
-        b3_route_entry_map: dict[str, str] = {
+        route_entry_map: dict[str, str] = {
             "sec": "dalton_sec",
             "fred": "dalton_macro",
             "treasury": "dalton_macro",
@@ -704,9 +691,6 @@ def _build_data_map_lines(
             "funda-ai": "dalton_funda_ai",
             "bbg": "dalton_bbg",
             "all": "dalton_research_all",
-        }
-        b4_route_entry_map: dict[str, str] = {
-            **b3_route_entry_map,
             "alphaengine": "dalton_alphaengine",
             "transcript": "dalton_alphaengine",
             "tmeet": "dalton_office",
@@ -721,22 +705,13 @@ def _build_data_map_lines(
             "discord-history": "dalton_discord_history",
         }
         lines.append("")
-        if b4_active:
-            lines.append(
-                "### 2. 已启用的研究连接器与金融/宏观/社区连接器（经 `ExecuteCode` 调用对应专用连接器）"
-            )
-        elif CapabilityId.RESEARCHDATA_BRIDGE in active_caps:
-            if b3_active:
-                lines.append(
-                    "### 2. 研究连接器与金融/宏观/社区路由（经 `ExecuteCode` 调用对应专用连接器或 `researchdata`）"
-                )
-            else:
-                lines.append(
-                    "### 2. 研究库与金融/宏观/社区路由（经 `ExecuteCode` 调用 `researchdata` 的 `research`、`finance`、`macro` 或 `community`）"
-                )
-        else:
+        if is_core_profile():
             lines.append(
                 "### 2. 已启用的研究连接器（经 `ExecuteCode` 调用对应连接器）"
+            )
+        else:
+            lines.append(
+                "### 2. 已启用的研究连接器与金融/宏观/社区连接器（经 `ExecuteCode` 调用对应专用连接器）"
             )
 
         for r in routes:
@@ -748,14 +723,8 @@ def _build_data_map_lines(
             declared_server = str(r.get("server_name") or "").strip()
             st_label = format_health_status(health_lookup.get(rid) or health_lookup.get(f"researchdata:{rid}"))
             rules_part = f"({rules_text})" if rules_text else ""
-            if b4_active:
-                entry_name = declared_server or b4_route_entry_map.get(rid, rid)
-                lines.append(f"- `{rid}`[{cat}/{title}|{st_label}|`{entry_name}`]:{desc}{rules_part}")
-            elif b3_active:
-                entry_name = declared_server or b3_route_entry_map.get(rid, "researchdata")
-                lines.append(f"- `{rid}`[{cat}/{title}|{st_label}|`{entry_name}`]:{desc}{rules_part}")
-            else:
-                lines.append(f"- `{rid}`[{cat}/{title}|{st_label}]:{desc}{rules_part}")
+            entry_name = declared_server or route_entry_map.get(rid, rid)
+            lines.append(f"- `{rid}`[{cat}/{title}|{st_label}|`{entry_name}`]:{desc}{rules_part}")
 
     unavail_idx = 3 if routes else 2
     lines.append("")

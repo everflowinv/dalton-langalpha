@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -309,6 +310,7 @@ def _wire_store(monkeypatch: pytest.MonkeyPatch, store: _InMemoryAutomationsStor
 
 @pytest.mark.asyncio
 async def test_manifest_includes_four_scopes_and_derives_statuses(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """1. Manifest contains all 4 scopes (company, home, host, ops) with accurate status derivation."""
@@ -321,12 +323,13 @@ async def test_manifest_includes_four_scopes_and_derives_statuses(
     # Enable one Home job (`dalton-data-health`) -> "on"; others remain "off"
     await system_jobs_mod.toggle_system_job(USER_ID, "dalton-data-health", enabled=True)
 
-    async def _fake_bridge(
-        method: str, path: str, *, timeout_s: float = 8.0
-    ) -> tuple[int, dict[str, Any] | None]:
-        if path == "/jobs/ops":
-            return 200, {
-                "ok": True,
+    status_file = tmp_path / "ops_jobs_status.json"
+    status_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "generated_at": datetime.now(UTC).isoformat(),
+                "ttl_seconds": 300,
                 "jobs": [
                     {
                         "key": "ops-db-backup",
@@ -336,19 +339,14 @@ async def test_manifest_includes_four_scopes_and_derives_statuses(
                         "last_run_at": "2026-10-23T03:00:00+08:00",
                         "last_result": "正常 (exit 0)",
                         "next_run_at": None,
-                        "can_toggle": False,
-                        "can_run_now": False,
                     }
                 ],
-            }
-        return 404, None
-
-    monkeypatch.setenv("DALTON_OPS_JOBS_VIA_BRIDGE", "true")
-    monkeypatch.setattr(
-        system_jobs_mod,
-        "_call_host_bridge",
-        create_autospec(system_jobs_mod._call_host_bridge, side_effect=_fake_bridge),
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
     )
+    monkeypatch.setenv("DALTON_OPS_STATUS_FILE", str(status_file))
 
     manifest = await system_jobs_mod.list_system_jobs(USER_ID)
     assert manifest["ok"] is True
@@ -502,21 +500,10 @@ async def test_data_health_preflight_runs_health_checks_and_skips_wake(
 async def test_ops_jobs_fallback_to_unknown_without_raising(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """5. When host bridge fails or is unreachable, ops jobs return status='unknown' without raising."""
+    """5. When ops status file is missing, ops jobs return status='unknown' without raising."""
     store = _InMemoryAutomationsStore()
     _wire_store(monkeypatch, store)
-
-    async def _failing_bridge(
-        method: str, path: str, *, timeout_s: float = 8.0
-    ) -> tuple[int, dict[str, Any] | None]:
-        raise RuntimeError("bridge connection refused")
-
-    monkeypatch.setenv("DALTON_OPS_JOBS_VIA_BRIDGE", "true")
-    monkeypatch.setattr(
-        system_jobs_mod,
-        "_call_host_bridge",
-        create_autospec(system_jobs_mod._call_host_bridge, side_effect=_failing_bridge),
-    )
+    monkeypatch.setenv("DALTON_OPS_STATUS_FILE", "/nonexistent/ops_jobs_status.json")
 
     manifest = await system_jobs_mod.list_system_jobs(USER_ID)
     assert manifest["ok"] is True
@@ -1023,8 +1010,6 @@ async def test_bridge_admin_token_separation_and_backend_callers(
     """Verify bridge separates MCP token (`DALTON_BRIDGE_TOKEN`) from admin token (`DALTON_BRIDGE_ADMIN_TOKEN`),
     fails closed when admin token is unset, and backend callers (`embedder.py`, `system_jobs.py`) use `get_dalton_bridge_admin_token()`.
     """
-    import httpx
-
     import src.dalton.settings as settings_mod
 
     env_file = tmp_path / "researchdata-bridge.env"
@@ -1167,39 +1152,13 @@ async def test_bridge_admin_token_separation_and_backend_callers(
     )
     assert code_mcp_still_ok == 200
 
-    # 5. Backend caller (`system_jobs.py`) uses `get_dalton_bridge_admin_token()`, while `data_map/health.py` uses `get_dalton_bridge_token()`
+    # 5. Settings token getters remain distinct (bridge callers retired in 1B)
     monkeypatch.setenv("DALTON_BRIDGE_TOKEN", "mcp-token-val")
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "admin-token-val")
     assert settings_mod.get_dalton_bridge_token() == "mcp-token-val"
     assert settings_mod.get_dalton_bridge_admin_token() == "admin-token-val"
-
-    captured_headers: dict[str, str] = {}
-    mock_resp = create_autospec(httpx.Response, instance=True)
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {"ok": True}
-
-    async def _fake_request(method: str, url: str, headers: dict[str, str] | None = None) -> Any:
-        captured_headers.update(headers or {})
-        return mock_resp
-
-    mock_client = create_autospec(httpx.AsyncClient, instance=True)
-    mock_client.__aenter__.return_value = mock_client
-    mock_client.__aexit__.return_value = None
-    mock_client.request.side_effect = _fake_request
-    monkeypatch.setattr(
-        system_jobs_mod.httpx,
-        "AsyncClient",
-        create_autospec(system_jobs_mod.httpx.AsyncClient, return_value=mock_client),
-    )
-
-    st_code, payload = await system_jobs_mod._call_host_bridge("GET", "/jobs/ops")
-    assert st_code == 200
-    assert payload == {"ok": True}
-    assert captured_headers.get("Authorization") == "Bearer admin-token-val"
-    assert captured_headers.get("X-Dalton-Bridge-Token") == "admin-token-val"
-
-    _, health_tok, _ = health_mod.resolve_researchdata_endpoint_and_token()
-    assert health_tok == "mcp-token-val"
+    assert not hasattr(system_jobs_mod, "_call_host_bridge")
+    assert not hasattr(health_mod, "resolve_researchdata_endpoint_and_token")
 
 
 def test_plugins_config_and_sandbox_env_exclude_bridge_admin_token(
@@ -2181,12 +2140,6 @@ async def test_data_jobs_visibility_permissions_http_and_service_and_cos_tool(
     }
     data_store.wire(monkeypatch, tiers)
 
-    monkeypatch.setattr(
-        system_jobs_mod,
-        "_call_host_bridge",
-        create_autospec(system_jobs_mod._call_host_bridge, return_value=(200, {"ok": True, "jobs": []})),
-    )
-
     # 1) classify_system_job_key handles data:<job_key> before sector: and rejects unknown keys
     assert system_jobs_mod.classify_system_job_key("data:cn-leverage-daily") == ("data", "cn-leverage-daily")
     assert system_jobs_mod.classify_system_job_key("DATA:JP-LEVERAGE-DAILY") == ("data", "jp-leverage-daily")
@@ -2972,14 +2925,6 @@ async def test_pr12_data_jobs_schedule_routes_rollback_and_cos_conversation_tool
         "external-guest": "external",
     }
     data_store.wire(monkeypatch, tiers)
-    monkeypatch.setattr(
-        system_jobs_mod,
-        "_call_host_bridge",
-        create_autospec(
-            system_jobs_mod._call_host_bridge,
-            return_value=(200, {"ok": True, "jobs": []}),
-        ),
-    )
 
     cos_sys_tool = {t.name: t for t in build_director_tools(role="chief_of_staff")}[
         "dalton_system_jobs"
@@ -3207,14 +3152,6 @@ async def test_old_data_task_exits_refuse_and_hide_a_deleted_row(
     _wire_store(monkeypatch, store)
     data_store = _InMemoryDataTaskStore()
     data_store.wire(monkeypatch, {USER_ID: "admin"})
-    monkeypatch.setattr(
-        system_jobs_mod,
-        "_call_host_bridge",
-        create_autospec(
-            system_jobs_mod._call_host_bridge,
-            return_value=(200, {"ok": True, "jobs": []}),
-        ),
-    )
     job_key = next(iter(system_jobs_mod._get_data_tasks_manifest_map()))
     _seed_data_def(
         data_store,
@@ -3272,14 +3209,6 @@ async def test_data_task_rollback_follows_notify_storage_mode(
     _wire_store(monkeypatch, store)
     data_store = _InMemoryDataTaskStore()
     data_store.wire(monkeypatch, {USER_ID: "admin", "internal-a": "internal"})
-    monkeypatch.setattr(
-        system_jobs_mod,
-        "_call_host_bridge",
-        create_autospec(
-            system_jobs_mod._call_host_bridge,
-            return_value=(200, {"ok": True, "jobs": []}),
-        ),
-    )
     legacy_key, task_row_key = list(system_jobs_mod._get_data_tasks_manifest_map())[:2]
     _seed_data_def(data_store, legacy_key, mode="legacy")
     _seed_data_def(data_store, task_row_key, mode="task_row")

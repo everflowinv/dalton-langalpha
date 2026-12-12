@@ -580,19 +580,16 @@ def resolve_tracker_calendar_bridge_target(
     *,
     bridge_url: str | None = None,
     admin_token: str | None = None,
-) -> tuple[str, str, dict[str, str], bool] | None:
+) -> tuple[str, str, dict[str, str]] | None:
     """Resolve tracker-calendar internal endpoint base URL, admin token, and headers by cutover state.
 
     Shared by ``runtime-info``, ``get_event``, and ``health_check`` probe steps:
-    - ``b4_forwarding`` / ``b4_discord_only`` -> ``dalton-research-host`` (``:8951``) +
-      ``DALTON_RESEARCH_ADMIN_TOKEN`` (unless explicit ``--bridge-url`` / ``admin_token`` passed).
-    - ``b3b_steady`` (or rollback) -> legacy bridge (``:8960``) + ``DALTON_BRIDGE_ADMIN_TOKEN``.
-    - ``cutover_mode_conflict`` -> ``None`` (fail-closed).
+    - Always resolves ``dalton-research-host`` (``:8951``) + ``DALTON_RESEARCH_ADMIN_TOKEN``
+      (unless explicit ``--bridge-url`` / ``admin_token`` passed).
+    - ``cutover_mode_conflict`` or unconfigured -> ``None`` (fail-closed).
     """
     from src.dalton.capabilities import ConnectorCutoverState, resolve_connector_cutover_state
     from src.dalton.settings import (
-        get_dalton_bridge_admin_token,
-        get_dalton_bridge_base_url,
         get_dalton_research_admin_token,
         get_dalton_research_host_base_url,
     )
@@ -600,20 +597,8 @@ def resolve_tracker_calendar_bridge_target(
     cutover_state = resolve_connector_cutover_state()
     if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
         return None
-    use_research_host = cutover_state in (
-        ConnectorCutoverState.B4_FORWARDING,
-        ConnectorCutoverState.B4_DISCORD_ONLY,
-    )
-    default_base = (
-        get_dalton_research_host_base_url()
-        if use_research_host
-        else get_dalton_bridge_base_url()
-    )
-    default_token = (
-        get_dalton_research_admin_token()
-        if use_research_host
-        else get_dalton_bridge_admin_token()
-    )
+    default_base = get_dalton_research_host_base_url()
+    default_token = get_dalton_research_admin_token()
     base = str(bridge_url or default_base or "").strip().rstrip("/")
     token = str(admin_token or default_token or "").strip()
     if not base or not token:
@@ -621,10 +606,9 @@ def resolve_tracker_calendar_bridge_target(
     headers = {
         "Authorization": f"Bearer {token}",
         "X-Dalton-Bridge-Token": token,
+        "X-Dalton-Research-Admin-Token": token,
     }
-    if use_research_host:
-        headers["X-Dalton-Research-Admin-Token"] = token
-    return base, token, headers, use_research_host
+    return base, token, headers
 
 
 async def fetch_bridge_tracker_runtime_info(
@@ -643,7 +627,7 @@ async def fetch_bridge_tracker_runtime_info(
     )
     if resolved is None:
         return None
-    base, _token, headers, _use_research_host = resolved
+    base, _token, headers = resolved
     url = f"{base}{BRIDGE_RUNTIME_INFO_PATH}"
     timeout_cfg = httpx.Timeout(
         connect=min(5.0, timeout_s),
@@ -705,7 +689,7 @@ async def fetch_bridge_legacy_gws_event(
     )
     if resolved is None:
         return None
-    base, _token, resolved_headers, _use_research_host = resolved
+    base, _token, resolved_headers = resolved
     url = f"{base}{BRIDGE_LEGACY_GWS_PATH}"
     headers = {
         **resolved_headers,
@@ -759,7 +743,7 @@ async def fetch_bridge_legacy_gws_health(
     )
     if resolved is None:
         return None
-    base, _token, resolved_headers, _use_research_host = resolved
+    base, _token, resolved_headers = resolved
     url = f"{base}{BRIDGE_LEGACY_GWS_PATH}"
     headers = {
         **resolved_headers,

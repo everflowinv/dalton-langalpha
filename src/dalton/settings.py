@@ -2066,32 +2066,15 @@ def get_dalton_research_host_base_url(host: str | None = None) -> str:
 def resolve_fund_automation_internal_target(host: str | None = None) -> tuple[str, str, str]:
     """Return ``(base_url, admin_token, token_header)`` for fund-automation internal routes.
 
-    - Non-Everflow profiles (e.g. ``DeploymentProfile.CORE``) always target
-      ``dalton-research-host`` with ``DALTON_RESEARCH_ADMIN_TOKEN`` and
-      ``X-Dalton-Research-Admin-Token``.
-    - Under ``DeploymentProfile.EVERFLOW``, targets ``dalton-research-host`` when
-      ``DALTON_RESEARCH_HOST_URL`` is explicitly configured or
-      ``CapabilityId.RESEARCHDATA_BRIDGE`` is disabled.
-    - Otherwise (Everflow legacy compatibility while ``RESEARCHDATA_BRIDGE`` is enabled
-      and no explicit research host URL is configured): falls back to the legacy bridge
-      with ``DALTON_BRIDGE_ADMIN_TOKEN`` and ``X-Dalton-Bridge-Token``.
+    Always targets ``dalton-research-host`` with ``DALTON_RESEARCH_ADMIN_TOKEN`` and
+    ``X-Dalton-Research-Admin-Token``. Under ``DeploymentProfile.EVERFLOW``, when neither
+    ``DALTON_RESEARCH_HOST_URL`` nor ``DALTON_RESEARCH_HOST_BASE_URL`` is set it returns an empty ``base_url`` so callers fail closed
+    instead of falling back to the legacy ``:8960`` bridge.
     """
-    from src.dalton.capabilities import CapabilityId, has_capability
-
-    if (
-        has_explicit_research_host_url()
-        or resolve_profile() is not DeploymentProfile.EVERFLOW
-        or not has_capability(CapabilityId.RESEARCHDATA_BRIDGE)
-    ):
-        return (
-            get_dalton_research_host_base_url(host=host).strip().rstrip("/"),
-            get_dalton_research_admin_token().strip(),
-            "X-Dalton-Research-Admin-Token",
-        )
     return (
-        get_dalton_bridge_base_url(host=host).strip().rstrip("/"),
-        get_dalton_bridge_admin_token().strip(),
-        "X-Dalton-Bridge-Token",
+        get_dalton_research_host_base_url(host=host).strip().rstrip("/"),
+        get_dalton_research_admin_token().strip(),
+        "X-Dalton-Research-Admin-Token",
     )
 
 

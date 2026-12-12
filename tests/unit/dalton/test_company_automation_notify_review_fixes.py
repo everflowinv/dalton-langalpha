@@ -520,11 +520,6 @@ async def test_legacy_script_two_route_updates_then_rollback_restores_target_and
     _wire_store(monkeypatch, store)
     data_store = _InMemoryDataTaskStore()
     data_store.wire(monkeypatch, {USER_ID: "admin", "internal-a": "internal"})
-    monkeypatch.setattr(
-        system_jobs_mod,
-        "_call_host_bridge",
-        AsyncMock(return_value=(200, {"ok": True, "jobs": []})),
-    )
     job_key = next(iter(system_jobs_mod._get_data_tasks_manifest_map()))
 
     # Legacy task starts with route A in PM prefs and empty row notify_routes
@@ -1151,11 +1146,6 @@ async def test_legacy_script_schedule_edit_then_notify_off_then_rollback_preserv
     _wire_store(monkeypatch, store)
     data_store = _InMemoryDataTaskStore()
     data_store.wire(monkeypatch, {USER_ID: "admin", "internal-a": "internal"})
-    monkeypatch.setattr(
-        system_jobs_mod,
-        "_call_host_bridge",
-        AsyncMock(return_value=(200, {"ok": True, "jobs": []})),
-    )
     job_key = next(iter(system_jobs_mod._get_data_tasks_manifest_map()))
 
     data_store.defs[job_key] = {

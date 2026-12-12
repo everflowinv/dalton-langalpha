@@ -38,7 +38,6 @@ from src.dalton.integrations.tracker_calendar import (
 )
 from src.dalton.sandbox_caller_identity import verify_caller_token
 from src.dalton.settings import (
-    get_dalton_bridge_admin_token,
     get_dalton_gcal_backend,
     get_dalton_research_admin_token,
     get_tracker_calendar_automation_id,
@@ -101,36 +100,13 @@ def _verify_bridge_token(request: Request) -> None:
                 "message": "Conflicting research bridge cutover configuration (cutover_mode_conflict).",
             },
         )
-    if cutover_state in (
-        ConnectorCutoverState.B4_FORWARDING,
-        ConnectorCutoverState.B4_DISCORD_ONLY,
-    ):
-        expected = get_dalton_research_admin_token()
-        if not expected:
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "research_admin_token_not_configured",
-                    "message": "DALTON_RESEARCH_ADMIN_TOKEN is not configured.",
-                },
-            )
-        supplied = _extract_admin_header_token(request)
-        if not supplied or not hmac.compare_digest(supplied, expected):
-            raise HTTPException(
-                status_code=401,
-                detail={
-                    "code": "invalid_bridge_token",
-                    "message": "Invalid or missing research admin token.",
-                },
-            )
-        return
-    expected = get_dalton_bridge_admin_token()
+    expected = get_dalton_research_admin_token()
     if not expected:
         raise HTTPException(
             status_code=503,
             detail={
-                "code": "bridge_token_not_configured",
-                "message": "DALTON_BRIDGE_ADMIN_TOKEN is not configured.",
+                "code": "research_admin_token_not_configured",
+                "message": "DALTON_RESEARCH_ADMIN_TOKEN is not configured.",
             },
         )
     supplied = _extract_admin_header_token(request)
@@ -139,7 +115,7 @@ def _verify_bridge_token(request: Request) -> None:
             status_code=401,
             detail={
                 "code": "invalid_bridge_token",
-                "message": "Invalid or missing bridge token.",
+                "message": "Invalid or missing research admin token.",
             },
         )
 

@@ -3238,12 +3238,12 @@ def test_r3_item4_public_research_host_stripped_and_everflow_ext_provides_legacy
 
     import host_connectors
 
-    for priv_key in (
-        "DALTON_BRIDGE_ADMIN_TOKEN",
+    assert "DALTON_BRIDGE_ADMIN_TOKEN" in host_connectors.EXTRA_HOST_ENV_KEYS
+    for removed_priv_key in (
         "DALTON_LEGACY_BRIDGE_MCP_URL",
         "DALTON_BRIDGE_TOKEN",
     ):
-        assert priv_key in host_connectors.EXTRA_HOST_ENV_KEYS
+        assert removed_priv_key not in host_connectors.EXTRA_HOST_ENV_KEYS
 
     reg = ConnectorRegistry()
     ext_cfg = ResearchHostConfig(
@@ -3253,13 +3253,11 @@ def test_r3_item4_public_research_host_stripped_and_everflow_ext_provides_legacy
         profile=DeploymentProfile.EVERFLOW,
         environ={
             "DALTON_BRIDGE_ADMIN_TOKEN": "bridge-adm-secret-r3",
-            "DALTON_LEGACY_BRIDGE_MCP_URL": "http://127.0.0.1:8960/mcp",
-            "DALTON_BRIDGE_TOKEN": "bridge-mcp-tok-r3",
         },
     )
     host_connectors.register(reg, ext_cfg, active_caps=frozenset({CapabilityId.ALPHAENGINE}))
     assert "bridge-adm-secret-r3" in reg.caller_admin_secrets
-    assert "alphaengine" in reg.federated_sources
+    assert "alphaengine" not in reg.federated_sources
 
     # 5. Out-of-package release scan wordlist stays at zero hits across public source dirs
     checker = _load_script_module(

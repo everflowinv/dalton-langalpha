@@ -12,7 +12,6 @@ from unittest.mock import create_autospec
 from psycopg import AsyncConnection
 import pytest
 
-from src.dalton import settings as dalton_settings
 from src.dalton.data_map import builder as map_builder
 from src.dalton.data_map import health as health_mod
 from src.dalton.database import data_map as db_data_map
@@ -123,8 +122,8 @@ def _sample_conversation_stats() -> dict[str, Any]:
     }
 
 
-def test_merge_catalog_routes_filters_handoff_and_marks_undocumented() -> None:
-    """Routes in `handoff_routes` are excluded; catalog routes missing in `sources.yaml` are marked `未写说明`."""
+def test_merge_catalog_routes_filters_handoff_and_unknown_routes() -> None:
+    """Routes in `handoff_routes` or unknown to `RESEARCH_SOURCE_CAPABILITY_MAP` are excluded."""
     merged = map_builder.merge_catalog_routes(
         catalog_routes=_sample_catalog_routes(),
         handoff_routes=FIXED_HANDOFF_ROUTES,
@@ -138,15 +137,11 @@ def test_merge_catalog_routes_filters_handoff_and_marks_undocumented() -> None:
     assert "web-news" not in ids
     assert "cn-hk" in ids
     assert "tmtb" in ids
-    assert "new-alt-route" in ids
-
-    undoc = next(r for r in merged if r["id"] == "new-alt-route")
-    assert undoc["description"] == "未写说明"
-    assert undoc["title"] == "实验研究源"
+    assert "new-alt-route" not in ids
 
 
 def test_render_data_map_markdown_contents_date_free_title_and_search_api() -> None:
-    """Rendered Data Map has date-free title, accurate cn-hk/HKEX notes, no `get_market_movers`, and respects `x_search_enabled`."""
+    """Rendered Data Map has date-free title, dedicated connector tags, accurate cn-hk/HKEX notes, no `get_market_movers`, and respects `x_search_enabled`."""
     md = map_builder.render_data_map_markdown(
         catalog_routes=_sample_catalog_routes(),
         handoff_routes=FIXED_HANDOFF_ROUTES,
@@ -159,16 +154,15 @@ def test_render_data_map_markdown_contents_date_free_title_and_search_api() -> N
     first_line = md.splitlines()[0]
     assert first_line == "## Dalton 数据地图"
 
-    # 2. Direct tools & health statuses
+    # 2. Direct tools & health statuses (with dedicated connector names)
     assert "### 1. 直接工具与对话归档" in md
     assert "- `WebSearch`(全网新闻|可用):" in md
-    assert "`tmtb`[research/TMT总结|可用]" in md
-    assert "`guidepoint`[research/专家访谈|不可用(DesktopLoginRequired)]" in md
-    assert "`xueqiu`[community/雪球讨论|可用]" in md
-    assert "`employee`[community/员工评论|可用]" in md
-    assert "`last30days`[community/跨平台社区情绪|未体检(成本高跳过探测)]" in md
+    assert "`tmtb`[research/TMT总结|可用|`dalton_tmtb`]" in md
+    assert "`guidepoint`[research/专家访谈|不可用(DesktopLoginRequired)|`dalton_guidepoint`]" in md
+    assert "`xueqiu`[community/雪球讨论|可用|`dalton_community`]" in md
+    assert "`employee`[community/员工评论|可用|`dalton_community`]" in md
+    assert "`last30days`[community/跨平台社区情绪|未体检(成本高跳过探测)|`dalton_community`]" in md
     assert "`company_options_screener`(公司与期权选股|未体检|" in md
-    assert "`new-alt-route`[research/实验研究源|未体检]:未写说明" in md
     assert "雪球(xueqiu):handoff过滤" not in md
     assert "员工评论(employee/Glassdoor/Blind):handoff过滤" not in md
 
@@ -404,21 +398,11 @@ def test_prompt_loader_injects_data_map_and_rules_into_both_roles() -> None:
 def test_resolve_endpoint_and_cn_hk_probe_spec(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Health check uses `get_dalton_researchdata_url` + `get_dalton_bridge_token`, and probes `cn-hk` with `300750` and `end <= today`."""
-    mock_url = create_autospec(
-        dalton_settings.get_dalton_researchdata_url,
-        return_value="http://127.0.0.1:8960/mcp/tok-abc",
-    )
-    mock_tok = create_autospec(
-        dalton_settings.get_dalton_bridge_token,
-        return_value="tok-abc",
-    )
-    monkeypatch.setattr(health_mod, "get_dalton_researchdata_url", mock_url)
-    monkeypatch.setattr(health_mod, "get_dalton_bridge_token", mock_tok)
-
-    url, token, handoff = health_mod.resolve_researchdata_endpoint_and_token()
-    assert url == "http://127.0.0.1:8960/mcp/tok-abc"
-    assert token == "tok-abc"
+    """Health check probes `cn-hk` with `300750` and `end <= today` and never resolves legacy `:8960` endpoint."""
+    del monkeypatch
+    assert not hasattr(health_mod, "resolve_researchdata_endpoint_and_token")
+    spec = map_builder.load_sources_spec()
+    handoff = {str(r).strip() for r in (spec.get("handoff_filtered_routes") or []) if str(r).strip()}
     assert "agent-reach" in handoff
     assert "xueqiu" not in handoff
     assert "employee" not in handoff
@@ -501,27 +485,29 @@ async def test_bridge_inner_proxy_error_and_web_search_empty_result(
     with pytest.raises(RuntimeError, match="Guidepoint session expired"):
         health_mod._validate_bridge_payload(inner_err_payload)
 
-    mock_resolve_endpoint = create_autospec(
-        health_mod.resolve_researchdata_endpoint_and_token,
-        return_value=("http://127.0.0.1:8960/mcp", "fixed-test-token", set(FIXED_HANDOFF_ROUTES)),
-    )
     monkeypatch.setattr(
         health_mod,
-        "resolve_researchdata_endpoint_and_token",
-        mock_resolve_endpoint,
+        "load_sources_spec",
+        create_autospec(
+            health_mod.load_sources_spec,
+            return_value={
+                "handoff_filtered_routes": list(FIXED_HANDOFF_ROUTES),
+                "catalog_routes": {"guidepoint": {"category": "research", "title": "专家访谈"}},
+            },
+        ),
     )
 
-    async def _bridge_with_inner_err(
+    async def _rh_with_inner_err(
+        route_id: str,
         tool_name: str,
         arguments: Mapping[str, Any],
         *,
         timeout_s: float = 45.0,
     ) -> dict[str, Any]:
-        if tool_name == "catalog":
-            return {"ok": True, "routes": [{"id": "guidepoint", "category": "research", "title": "专家访谈"}]}
+        del route_id, tool_name, arguments, timeout_s
         return inner_err_payload
 
-    mock_bridge = create_autospec(health_mod.default_bridge_rpc_call, side_effect=_bridge_with_inner_err)
+    mock_rh = create_autospec(health_mod.default_call_research_host_connector, side_effect=_rh_with_inner_err)
     mock_web = create_autospec(health_mod.default_web_search_probe, return_value={"latest_date": "2026-10-22"})
     mock_x = create_autospec(health_mod.default_x_search_probe, return_value={"latest_date": "2026-10-22"})
     mock_mkt = create_autospec(health_mod.default_market_quote_probe, return_value={"latest_date": None})
@@ -530,7 +516,7 @@ async def test_bridge_inner_proxy_error_and_web_search_empty_result(
 
     summary = await health_mod.run_all_health_checks(
         item_timeout_s=5.0,
-        bridge_caller=mock_bridge,
+        research_host_caller=mock_rh,
         web_search_prober=mock_web,
         x_search_prober=mock_x,
         market_quote_prober=mock_mkt,
@@ -667,38 +653,44 @@ async def test_health_check_isolation_separate_backends_and_dedicated_lock(
     assert "superSecretPw" not in cleaned
     assert "[REDACTED]" in cleaned
 
-    mock_resolve_endpoint = create_autospec(
-        health_mod.resolve_researchdata_endpoint_and_token,
-        return_value=("http://127.0.0.1:8960/mcp", "fixed-test-token", set(FIXED_HANDOFF_ROUTES)),
-    )
+    sample_catalog_map = {
+        str(r["id"]): {"category": str(r.get("category") or "research"), "title": str(r.get("title") or r["id"])}
+        for r in _sample_catalog_routes()
+        if str(r.get("id") or "") not in FIXED_HANDOFF_ROUTES
+    }
     monkeypatch.setattr(
         health_mod,
-        "resolve_researchdata_endpoint_and_token",
-        mock_resolve_endpoint,
+        "load_sources_spec",
+        create_autospec(
+            health_mod.load_sources_spec,
+            return_value={
+                "handoff_filtered_routes": list(FIXED_HANDOFF_ROUTES),
+                "catalog_routes": sample_catalog_map,
+            },
+        ),
     )
 
-    async def _fake_bridge_rpc(
+    async def _fake_rh_rpc(
+        route_id: str,
         tool_name: str,
         arguments: Mapping[str, Any],
         *,
         timeout_s: float = 45.0,
     ) -> dict[str, Any]:
-        if tool_name == "catalog":
-            return {"ok": True, "routes": _sample_catalog_routes()}
-        rid = str(arguments.get("route") or "")
-        if rid == "last30days":
+        del arguments, timeout_s
+        if route_id == "community" and tool_name == "last30days":
             raise AssertionError("last30days must not execute a real probe")
-        if rid == "guidepoint":
+        if route_id == "guidepoint":
             raise asyncio.TimeoutError("timed out")
-        if rid == "alphaengine":
+        if route_id == "alphaengine":
             raise RuntimeError("Bearer sk-secret999999999999 failed")
-        if rid == "xueqiu":
+        if route_id == "community" and tool_name == "xueqiu":
             return {
                 "ok": True,
                 "status": "ok",
                 "data": [{"id": "101", "created_at": "2026-10-22 10:00", "url": "https://xueqiu.com/1/101"}],
             }
-        if rid == "employee":
+        if route_id == "community" and tool_name == "employee":
             return {
                 "ok": True,
                 "status": "ok",
@@ -709,9 +701,9 @@ async def test_health_check_isolation_separate_backends_and_dedicated_lock(
                     "reviews": [{"id": "r1", "created_at": "2026-10-20"}],
                 },
             }
-        return {"ok": True, "date": "2026-10-21", "route": rid}
+        return {"ok": True, "date": "2026-10-21", "route": route_id}
 
-    mock_bridge_caller = create_autospec(health_mod.default_bridge_rpc_call, side_effect=_fake_bridge_rpc)
+    mock_rh_caller = create_autospec(health_mod.default_call_research_host_connector, side_effect=_fake_rh_rpc)
     mock_web_prober = create_autospec(
         health_mod.default_web_search_probe,
         return_value={"latest_date": None},
@@ -752,7 +744,7 @@ async def test_health_check_isolation_separate_backends_and_dedicated_lock(
     summary = await health_mod.run_all_health_checks(
         item_timeout_s=5.0,
         max_concurrency=3,
-        bridge_caller=mock_bridge_caller,
+        research_host_caller=mock_rh_caller,
         web_search_prober=mock_web_prober,
         x_search_prober=mock_x_prober,
         market_quote_prober=mock_mkt_prober,
@@ -785,7 +777,6 @@ async def test_health_check_isolation_separate_backends_and_dedicated_lock(
     assert by_id["alphaengine"]["status"] == "unavailable"
     assert "sk-secret999999999999" not in str(by_id["alphaengine"]["error_type"])
 
-    mock_resolve_endpoint.assert_called_once()
     mock_open_lock.assert_awaited_once()
     mock_try_lock.assert_awaited_once_with(conn=mock_lock_conn)
     mock_rel_lock.assert_awaited_once_with(conn=mock_lock_conn)
@@ -859,16 +850,6 @@ async def test_startup_health_check_loop_cross_day_exception_and_cancel(
         side_effect=lambda: current_day[0],
     )
     monkeypatch.setattr(health_mod, "today_cache_date", mock_today)
-
-    mock_resolve_endpoint = create_autospec(
-        health_mod.resolve_researchdata_endpoint_and_token,
-        return_value=("http://127.0.0.1:8960/mcp", "fixed-test-token", set(FIXED_HANDOFF_ROUTES)),
-    )
-    monkeypatch.setattr(
-        health_mod,
-        "resolve_researchdata_endpoint_and_token",
-        mock_resolve_endpoint,
-    )
 
     cached_by_date: dict[date, dict[str, Any]] = {
         date(2026, 10, 22): {"cache_date": "2026-10-22", "rendered_markdown": "## Dalton 数据地图"},
@@ -1126,18 +1107,17 @@ async def test_check_data_task_runs_health_and_run_all_health_checks_integration
         ),
     )
 
-    mock_resolve_endpoint = create_autospec(
-        health_mod.resolve_researchdata_endpoint_and_token,
-        return_value=("http://127.0.0.1:8960/mcp", "fixed-test-token", set(FIXED_HANDOFF_ROUTES)),
-    )
     monkeypatch.setattr(
         health_mod,
-        "resolve_researchdata_endpoint_and_token",
-        mock_resolve_endpoint,
+        "load_sources_spec",
+        create_autospec(
+            health_mod.load_sources_spec,
+            return_value={"handoff_filtered_routes": list(FIXED_HANDOFF_ROUTES), "catalog_routes": {}},
+        ),
     )
-    mock_bridge = create_autospec(
-        health_mod.default_bridge_rpc_call,
-        return_value={"ok": True, "routes": []},
+    mock_rh = create_autospec(
+        health_mod.default_call_research_host_connector,
+        return_value={"ok": True, "results": []},
     )
     mock_web = create_autospec(health_mod.default_web_search_probe, return_value={"latest_date": "2026-11-08"})
     mock_x = create_autospec(health_mod.default_x_search_probe, return_value={"latest_date": "2026-11-08"})
@@ -1148,7 +1128,7 @@ async def test_check_data_task_runs_health_and_run_all_health_checks_integration
     async def _run_check() -> dict[str, Any]:
         return await health_mod.run_all_health_checks(
             item_timeout_s=5.0,
-            bridge_caller=mock_bridge,
+            research_host_caller=mock_rh,
             web_search_prober=mock_web,
             x_search_prober=mock_x,
             market_quote_prober=mock_mkt,

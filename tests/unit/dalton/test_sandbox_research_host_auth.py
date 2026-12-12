@@ -105,16 +105,27 @@ def test_only_research_host_sandbox_token_ships_to_sandbox(monkeypatch: pytest.M
     assert _sandbox_research_host_headers({"Authorization": "Bearer ${DALTON_RESEARCH_HOST_TOKEN}"}) == {}
 
 
-def test_cnhk_probe_uses_configured_bridge_address(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without DALTON_BRIDGE_MCP_URL the probe reuses DALTON_RESEARCHDATA_URL, not 127.0.0.1."""
-    from src.dalton.autonomy.probes import cnhk
+def test_cnhk_probe_uses_research_host_never_legacy_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CN/HK probe uses DALTON_RESEARCH_HOST_URL and fails closed when unset (no legacy :8960 fallback)."""
+    from unittest.mock import create_autospec
 
-    monkeypatch.delenv("DALTON_BRIDGE_MCP_URL", raising=False)
+    from src.dalton.autonomy.probes import cnhk
+    from src.dalton import settings as dalton_settings
+
+    monkeypatch.setenv("DALTON_BRIDGE_MCP_URL", "http://127.0.0.1:8960/mcp/tok")
+    monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://host.docker.internal:8960/mcp/tok")
+    monkeypatch.delenv("DALTON_RESEARCH_HOST_URL", raising=False)
+    monkeypatch.delenv("DALTON_RESEARCH_HOST_BASE_URL", raising=False)
+    rh_url_mock = create_autospec(dalton_settings.get_dalton_research_host_base_url, return_value="")
+    monkeypatch.setattr(dalton_settings, "get_dalton_research_host_base_url", rh_url_mock)
+    mode, url, tok = cnhk._resolve_cnhk_probe_transport()
+    assert (mode, url, tok) == ("disabled", "", "")
+
+    rh_url_mock.return_value = "http://host.docker.internal:8951"
     monkeypatch.setattr(
-        "src.dalton.settings.get_dalton_researchdata_url",
-        lambda: "http://host.docker.internal:8960/mcp/tok",
+        dalton_settings,
+        "get_dalton_research_host_token",
+        create_autospec(dalton_settings.get_dalton_research_host_token, return_value="rh-tok"),
     )
-    monkeypatch.setattr(cnhk, "has_capability", lambda _cap: True, raising=False)
-    monkeypatch.setattr(cnhk, "resolve_connector_cutover_state", lambda *a, **k: "b3b_steady", raising=False)
-    mode, url, _ = cnhk._resolve_cnhk_probe_transport()
-    assert (mode, url) == ("bridge", "http://host.docker.internal:8960/mcp/tok")
+    mode2, url2, tok2 = cnhk._resolve_cnhk_probe_transport()
+    assert (mode2, url2, tok2) == ("research_host", "http://host.docker.internal:8951/mcp/cnhk", "rh-tok")

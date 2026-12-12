@@ -154,16 +154,23 @@ def test_health_probe_is_a_short_list_events_call() -> None:
 async def test_health_loop_leaves_private_calendar_unprobed(monkeypatch: pytest.MonkeyPatch) -> None:
     from src.dalton.data_map import health as health_mod
 
-    fake_resolve = create_autospec(
-        health_mod.resolve_researchdata_endpoint_and_token,
-        return_value=("http://127.0.0.1:9/mcp", "token", set()),
+    monkeypatch.setattr(
+        health_mod,
+        "load_sources_spec",
+        create_autospec(
+            health_mod.load_sources_spec,
+            return_value={
+                "handoff_filtered_routes": [],
+                "catalog_routes": {"gcal": {"category": "research"}},
+            },
+        ),
     )
-    monkeypatch.setattr(health_mod, "resolve_researchdata_endpoint_and_token", fake_resolve)
-    calls: list[tuple[str, dict[str, Any]]] = []
+    rh_calls: list[tuple[str, str]] = []
 
-    async def _call_bridge(tool: str, arguments: dict[str, Any], timeout_s: float = 0) -> dict[str, Any]:
-        calls.append((tool, dict(arguments)))
-        return {"routes": [{"id": "gcal", "category": "research", "kind": "bridge_calendar"}]}
+    async def _call_rh(route_id: str, tool_name: str, arguments: dict[str, Any], *, timeout_s: float = 0) -> dict[str, Any]:
+        del arguments, timeout_s
+        rh_calls.append((route_id, tool_name))
+        return {"ok": True}
 
     async def _probe(**kwargs: Any) -> dict[str, Any]:
         return {"ok": True}
@@ -174,17 +181,17 @@ async def test_health_loop_leaves_private_calendar_unprobed(monkeypatch: pytest.
     rows, _catalog, _handoff = await health_mod._execute_probes(
         clamped_timeout=5,
         clamped_concurrency=2,
-        call_bridge=_call_bridge,
         probe_web=_probe,
         probe_x=_probe,
         probe_market=_probe,
         probe_sec_filings=None,
         probe_conv=_probe_conv,
+        research_host_caller=create_autospec(health_mod.default_call_research_host_connector, side_effect=_call_rh),
     )
     gcal_row = next(row for row in rows if row.get("source_id") == "gcal")
     assert gcal_row["status"] == "unprobed"
     assert gcal_row["detail"]["reason"] == "私有日历不探测"
-    assert calls == [("catalog", {})]
+    assert ("office", "gcal") not in rh_calls
 
 
 @pytest.mark.asyncio
