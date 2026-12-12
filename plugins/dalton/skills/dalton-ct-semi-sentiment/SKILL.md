@@ -188,8 +188,6 @@ python3 .agents/skills/dalton-ct-semi-sentiment/scripts/sentiment_log.py \
 
 同一天已经有完全相同的一行时，脚本保留原文件。同一天已有不同的一行时返回 `log_conflict`，不要改日志，也不要换第二个 `report_run_id`。
 
-未确认就用同一标识和同一份正文再提交。同一 `report_run_id` 已保存不同正文时返回 `content_conflict`，不要改正文，也不要换第二个标识。`not_automation_run` 时停止，不追加日志，最终回复说明本次不是自动化运行，不附日报正文。
-
 文本确认发送且该记的日志已经记完，最终回复只写 `NO_REPLY`。
 
 失败时不传 `text`，一行说明哪一步、什么错：

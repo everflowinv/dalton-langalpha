@@ -101,7 +101,7 @@ automation_report(
 automation_report(action="status", report_run_id=RUN_ID)
 ```
 
-返回里的 `report_run_id` 一致、`content_kind` 为 `text`、`ok` 为 true、`delivery_confirmed` 为 true、`status` 为 `sent` 时，最终回复只写 `NO_REPLY`。未确认就用同一标识和同一份正文再提交。同一 `report_run_id` 已保存不同正文时返回 `content_conflict`，不要改正文，也不要换第二个标识。`not_automation_run` 时停止，最终回复说明本次不是自动化运行，不附扫描正文。
+返回里的 `report_run_id` 一致、`content_kind` 为 `text`、`ok` 为 true、`delivery_confirmed` 为 true、`status` 为 `sent` 时，最终回复只写 `NO_REPLY`。
 
 失败时不传 `text`，一行说明哪一步、什么错：
 

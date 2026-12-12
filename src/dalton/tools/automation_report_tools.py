@@ -71,6 +71,12 @@ def create_automation_report_tools() -> list[BaseTool]:
             JSON with batch status (`delivery_confirmed` is true only after all recipients succeed), status "card_invalid" with element errors, or recorded `data_gaps` for action "gaps".
 
         When status is "card_invalid", nothing was saved or sent; fix the reported elements and resubmit with the same report_run_id. Commit seen-state only when delivery_confirmed is true.
+
+        送达确认：返回同时满足 `ok` 为 true、`delivery_confirmed` 为 true、`status` 为 `sent`，且 `report_run_id` 与 `content_kind`（内容类型）同本次提交一致，即视为送达。确认送达后，再写日志、归档、写快照或记录去重状态。
+        先看返回的 `code`：`content_conflict`（这个 `report_run_id` 已保存另一份内容）或 `not_automation_run`（非自动化运行）时，立即结束本次提交，跳过查询、归档和快照，内容和 `report_run_id` 保持原样；`not_automation_run` 时在最终回复里说明本次为手动或非自动化触发，省略报告正文。
+        返回 `quiet` 为 true（例如提交了 `material="no"`，或未配置失败告警目标 `no_failure_targets`）：跳过发送，直接结束本轮。
+        投递未确认（以上情况之外）：用同一 `report_run_id` 调用一次 `action="status"`；仍未送达时，用同一 `report_run_id` 再提交一次，沿用原提交的内容字段和值；依然未送达就停止，保留草稿、原卡片和本地状态。内容已保存时，重试沿用这份内容，不换成 `failure_text`。
+        技能另有约定时，以技能为准。
         """
         chosen = str(action or "").strip()
         identity = extract_automation_turn_identity(config)

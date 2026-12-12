@@ -278,7 +278,7 @@ python3 .agents/skills/dalton-tob-industry-weekly/scripts/tob_industry_weekly.py
   --content-kind cards --delivery-confirmed --status sent
 ```
 
-`submit` 返回 `content_conflict`（同一 `report_run_id` 已有不同卡片）或 `not_automation_run`（非自动化运行）时立即停止，不查 `status`、不归档、不写快照，保留原卡片与原标识。确认发送后，最终回复只写 `NO_REPLY`。
+确认发送后，最终回复只写 `NO_REPLY`。
 
 卡片还没保存时，省略 `cards`，提交一行说明哪一步、什么错：
 
