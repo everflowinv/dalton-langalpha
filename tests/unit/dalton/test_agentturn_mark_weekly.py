@@ -419,32 +419,36 @@ def test_plan_window_and_tool_params(tmp_path: Path) -> None:
     ]
     ningde_sell = next(item for item in plan["alphaengine"] if item["key"] == "宁德时代|sell")
     assert ningde_sell["call"] == {
-        "route": "alphaengine",
-        "operation": "search_library",
-        "query": "宁德时代",
-        "start": "2026-10-31",
-        "end": "2026-11-08",
-        "limit": 8,
-        "params": {"sort": "relevance", "document_categories": SELL},
+        "server": "dalton_alphaengine",
+        "tool": "search_library",
+        "arguments": {
+            "query": "宁德时代",
+            "start": "2026-10-31",
+            "end": "2026-11-08",
+            "limit": 8,
+            "params": {"sort": "relevance", "document_categories": SELL},
+        },
     }
     ningde_news = next(item for item in plan["alphaengine"] if item["key"] == "宁德时代|news")
-    assert ningde_news["call"]["limit"] == 8
-    assert ningde_news["call"]["params"]["document_categories"] == NEWS
+    assert ningde_news["call"]["arguments"]["limit"] == 8
+    assert ningde_news["call"]["arguments"]["params"]["document_categories"] == NEWS
     for job in plan["alphaengine"]:
-        assert "date_from" not in job["call"]["params"]
-        assert "date_to" not in job["call"]["params"]
-        assert job["call"]["params"]["sort"] == "relevance"
+        job_args = job["call"]["arguments"]
+        assert "date_from" not in job_args["params"]
+        assert "date_to" not in job_args["params"]
+        assert job_args["params"]["sort"] == "relevance"
         if job["kind"] == "industry":
-            assert job["call"]["limit"] == 10
-            assert "document_categories" not in job["call"]["params"]
+            assert job_args["limit"] == 10
+            assert "document_categories" not in job_args["params"]
         else:
-            assert job["call"]["limit"] == 8
+            assert job_args["limit"] == 8
     assert plan["get_document"]["max"] == 6
-    assert plan["get_document"]["call"]["operation"] == "get_document"
-    assert plan["get_document"]["call"]["params"]["doc_id"] == "290001790954279_inst_134249"
-    assert plan["get_document"]["call"]["params"]["content_field"] == "original_text"
-    assert plan["get_document"]["call"]["params"]["offset"] == 0
-    assert plan["get_document"]["call"]["params"]["max_chars"] == 30000
+    assert plan["get_document"]["server"] == "dalton_alphaengine"
+    assert plan["get_document"]["tool"] == "get_document"
+    assert plan["get_document"]["arguments"]["params"]["doc_id"] == "290001790954279_inst_134249"
+    assert plan["get_document"]["arguments"]["params"]["content_field"] == "original_text"
+    assert plan["get_document"]["arguments"]["params"]["offset"] == 0
+    assert plan["get_document"]["arguments"]["params"]["max_chars"] == 30000
     internal = plan["internal"]
     assert internal["handled_by"] == "collect"
     assert internal["mail_sources"] == ["sales-notes", "tmtb", "funda-ai"]
@@ -1079,11 +1083,10 @@ def test_prev_run_reads_last_draft(tmp_path: Path) -> None:
     assert history.read_text(encoding="utf-8") == "{"
 
 
-def _is_ningde_sell(arguments: dict) -> bool:
+def _is_ningde_sell(tool_name: str, arguments: dict) -> bool:
     categories = (arguments.get("params") or {}).get("document_categories") or []
     return (
-        arguments.get("route") == "alphaengine"
-        and arguments.get("operation") == "search_library"
+        tool_name == "dalton_alphaengine.search_library"
         and arguments.get("query") == "宁德时代"
         and "sell_side_report" in categories
     )
@@ -1097,7 +1100,7 @@ def test_collect_raw_retries_budget_and_transport(tmp_path: Path, monkeypatch: p
     seen: list[tuple[str, dict]] = []
 
     def _record(tool_name: str, arguments: dict, timeout: int = 120) -> dict:
-        assert tool_name == "research" or tool_name.startswith("dalton_")
+        assert tool_name.startswith("dalton_")
         assert timeout == 120
         seen.append((tool_name, arguments))
         return json.loads(json.dumps(_EMPTY_RESEARCH))
@@ -1109,7 +1112,7 @@ def test_collect_raw_retries_budget_and_transport(tmp_path: Path, monkeypatch: p
     assert payload["exhausted_keys"] == 0
     assert payload["failed"] == 0
     assert len(seen) == 187
-    assert len([a for t, a in seen if t == "research" and a.get("route") == "alphaengine"]) == 81
+    assert len([a for t, a in seen if t == "dalton_alphaengine.search_library"]) == 81
     wiki_calls = [a for t, a in seen if t == "dalton_company_wiki.list"]
     assert len(wiki_calls) == 1
     assert wiki_calls[0]["limit"] == 100
@@ -1123,14 +1126,14 @@ def test_collect_raw_retries_budget_and_transport(tmp_path: Path, monkeypatch: p
 
     retry_ws = tmp_path / "retry"
     retry_ws.mkdir()
-    retry_seen: list[dict] = []
+    retry_seen: list[tuple[str, dict]] = []
     fail = {"sell": True}
 
     def _fail_sell(tool_name: str, arguments: dict, timeout: int = 120) -> dict:
-        assert tool_name == "research" or tool_name.startswith("dalton_")
+        assert tool_name.startswith("dalton_")
         assert timeout == 120
-        retry_seen.append(arguments)
-        if fail["sell"] and _is_ningde_sell(arguments):
+        retry_seen.append((tool_name, arguments))
+        if fail["sell"] and _is_ningde_sell(tool_name, arguments):
             return {"ok": False, "status": "error", "error": "ae_down", "data": None}
         return json.loads(json.dumps(_EMPTY_RESEARCH))
 
@@ -1153,7 +1156,7 @@ def test_collect_raw_retries_budget_and_transport(tmp_path: Path, monkeypatch: p
     assert second["remaining_keys"] == 0
     assert second["exhausted_keys"] == 0
     assert len(retry_seen) == marked + 1
-    assert _is_ningde_sell(retry_seen[-1])
+    assert _is_ningde_sell(*retry_seen[-1])
     raw = json.loads((retry_ws / second["raw"]).read_text(encoding="utf-8"))
     assert raw["宁德时代|sell"]["ok"] is True
     _no_leak(second, retry_ws)
@@ -1163,10 +1166,10 @@ def test_collect_raw_retries_budget_and_transport(tmp_path: Path, monkeypatch: p
     exhaust_seen: list[dict] = []
 
     def _always_fail_sell(tool_name: str, arguments: dict, timeout: int = 120) -> dict:
-        assert tool_name == "research" or tool_name.startswith("dalton_")
+        assert tool_name.startswith("dalton_")
         assert timeout == 120
         exhaust_seen.append(arguments)
-        if _is_ningde_sell(arguments):
+        if _is_ningde_sell(tool_name, arguments):
             return {"ok": False, "status": "error", "error": "ae_down", "data": None}
         return json.loads(json.dumps(_EMPTY_RESEARCH))
 

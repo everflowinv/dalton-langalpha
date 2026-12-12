@@ -102,7 +102,7 @@ def _load_connector_transport() -> Any | None:
 
 
 def call_research(**arguments: Any) -> dict[str, Any]:
-    """Call ``dalton_office.tmeet`` (dedicated Batch 4 connector), falling back via ``connector_transport`` in ``b3b_steady``."""
+    """Call ``dalton_office.tmeet`` (dedicated connector)."""
     route = str(arguments.get("route") or "tmeet").strip()
     op = str(arguments.get("operation") or "").strip()
     forwarded = {k: v for k, v in arguments.items() if k != "route"}

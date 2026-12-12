@@ -30,9 +30,9 @@ def _load_collect_module():
 
 
 def _fake_mcp_call(server_name: str, tool_name: str, arguments: dict[str, Any]) -> Any:
-    """call_mcp_tool_with_error_flag 的同签名替身：返回 research 工具的 (is_error, 值)。"""
-    assert server_name == "researchdata"
-    assert tool_name == "research"
+    """call_mcp_tool_with_error_flag 的同签名替身：返回专用连接器工具的 (is_error, 值)。"""
+    assert server_name == "dalton_company_wiki"
+    assert tool_name in ("list", "search")
     return False, {"ok": True, "status": "ok", "results": [{"document_id": "wiki:x", "title": "t"}]}
 
 
@@ -44,7 +44,21 @@ def _install_wrapper_modules(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     monkeypatch.setitem(sys.modules, "mcp_client", mcp_client)
     config = tmp_path / "mcp_client_config.json"
     config.write_text(
-        json.dumps({"workspace_id": "ws", "servers": {"researchdata": {}}}), encoding="utf-8"
+        json.dumps(
+            {
+                "workspace_id": "ws",
+                "servers": {
+                    "dalton_company_wiki": {
+                        "enabled": True,
+                        "tools": [
+                            {"name": "list", "inputSchema": {"properties": {"limit": {}}}},
+                            {"name": "search", "inputSchema": {"properties": {"query": {}, "limit": {}}}},
+                        ],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
     )
     monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(config))
 
@@ -52,12 +66,12 @@ def _install_wrapper_modules(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
 def test_routes_through_sandbox_mcp_client(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """默认经沙箱 mcp_client.call_mcp_tool_with_error_flag 调用。"""
+    """默认经沙箱 mcp_client.call_mcp_tool_with_error_flag 调用专用连接器。"""
     collect_mod = _load_collect_module()
     _install_wrapper_modules(monkeypatch, tmp_path)
 
     transport = collect_mod.resolve_researchdata_transport()
-    assert transport["mode"] == "wrapper"
+    assert transport["mode"] == "dedicated"
     assert callable(transport["call"])
 
     res = collect_mod.call_bridge_jsonrpc(
@@ -66,9 +80,9 @@ def test_routes_through_sandbox_mcp_client(
     assert res["ok"] is True
     assert res["status"] == "ok"
     assert res["data"]["results"][0]["document_id"] == "wiki:x"
-    # 按 (server, tool, arguments) 被调用，与 ExecuteCode 的调用约定一致
+    # 按 (server, tool, arguments) 被调用，走专用连接器
     sys.modules["mcp_client"].call_mcp_tool_with_error_flag.assert_called_once_with(
-        "researchdata", "research", {"route": "company-wiki", "operation": "list", "limit": 1}
+        "dalton_company_wiki", "list", {"limit": 1}
     )
 
 
@@ -131,7 +145,7 @@ def test_wrapper_rejects_mcp_error_flag_through_the_real_settle_chain(
             {"result": envelope}, s, t, a, with_flag=True
         ),
     )
-    res = collect_mod.call_bridge_jsonrpc("research", {"route": "company-wiki"})
+    res = collect_mod.call_bridge_jsonrpc("research", {"route": "company-wiki", "operation": "list"})
     assert res["ok"] is False
     assert res["error"] == "unauthorized"
     assert res["data"] == {"message": "unauthorized"}
@@ -152,7 +166,7 @@ def test_wrapper_rejects_mcp_error_flag_through_the_real_settle_chain(
             {"result": ok_envelope}, s, t, a, with_flag=True
         )
     )
-    res_ok = collect_mod.call_bridge_jsonrpc("research", {"route": "company-wiki"})
+    res_ok = collect_mod.call_bridge_jsonrpc("research", {"route": "company-wiki", "operation": "list"})
     assert res_ok["ok"] is True
     assert res_ok["data"]["results"][0]["document_id"] == "wiki:x"
 
@@ -170,7 +184,7 @@ def test_transport_prefers_the_flag_preserving_entry(
     )
 
     transport = collect_mod.resolve_researchdata_transport()
-    assert transport["mode"] == "wrapper"
+    assert transport["mode"] == "dedicated"
     assert transport["call"] is mcp_client.call_mcp_tool_with_error_flag
 
 
@@ -185,7 +199,7 @@ def test_wrapper_still_fails_on_value_level_error_fields(
 
     # 解包后的 {"error": ...}（无 ok/status 字段）
     flagged.return_value = (False, {"error": "rate limit exceeded: 429"})
-    res_unwrapped = collect_mod.call_bridge_jsonrpc("research", {"route": "company-wiki"})
+    res_unwrapped = collect_mod.call_bridge_jsonrpc("research", {"route": "company-wiki", "operation": "list"})
     assert res_unwrapped["ok"] is False
     assert res_unwrapped["status"] == "error"
     assert res_unwrapped["error"] == "rate limit exceeded: 429"
@@ -251,7 +265,7 @@ def test_wrapper_rejects_non_dict_result_as_format_error(
 
     for bad_value in (["unexpected", "list"], 42, None, True):
         flagged.return_value = (False, bad_value)
-        res = collect_mod.call_bridge_jsonrpc("research", {"route": "company-wiki"})
+        res = collect_mod.call_bridge_jsonrpc("research", {"route": "company-wiki", "operation": "list"})
         assert res["ok"] is False
         assert res["status"] == "invalid_format"
         assert res["error"]
@@ -316,3 +330,32 @@ def test_missing_flag_entry_point_is_a_clear_error_without_wrapper_module(
     assert "call_mcp_tool_with_error_flag" in collect_transport["error"]
 
     legacy_wrapper._call_mcp_tool.assert_not_called()
+
+
+def test_legacy_researchdata_only_config_does_not_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """工作区仅配置已退役的 researchdata 时，不落回旧桥，启动探测与单次调用均报未配置。"""
+    collect_mod = _load_collect_module()
+    mcp_client = types.ModuleType("mcp_client")
+    mcp_call = create_autospec(
+        mcp_client_runtime.call_mcp_tool_with_error_flag,
+        return_value=(False, {"ok": True, "status": "ok", "results": []}),
+    )
+    mcp_client.call_mcp_tool_with_error_flag = mcp_call
+    monkeypatch.setitem(sys.modules, "mcp_client", mcp_client)
+
+    cfg = tmp_path / "legacy_only.json"
+    cfg.write_text(json.dumps({"servers": {"researchdata": {"enabled": True}}}), encoding="utf-8")
+    monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg))
+
+    transport = collect_mod.resolve_researchdata_transport()
+    assert transport["mode"] is None
+    assert "专用研究连接器" in transport["error"]
+
+    res = collect_mod.call_bridge_jsonrpc(
+        "research", {"route": "company-wiki", "operation": "list"}
+    )
+    assert res["ok"] is False
+    assert res["status"] == "researchdata_transport_unconfigured"
+    mcp_call.assert_not_called()

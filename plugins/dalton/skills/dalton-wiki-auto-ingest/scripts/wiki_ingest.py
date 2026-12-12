@@ -108,7 +108,7 @@ def _load_connector_transport() -> Any | None:
 
 
 def call_research(**arguments: Any) -> dict[str, Any]:
-    """Call ``dalton_discord_history.research`` (dedicated transition connector), falling back via ``connector_transport`` in ``b3b_steady``."""
+    """Call ``dalton_discord_history.research`` (dedicated connector)."""
     try:
         from tools.dalton_discord_history import research  # type: ignore[import-not-found]
     except ImportError:

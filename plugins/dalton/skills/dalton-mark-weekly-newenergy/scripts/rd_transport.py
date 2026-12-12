@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
-"""researchdata transport for the Mark weekly skill.
+"""Dedicated MCP connector transport for the Mark weekly skill.
 
-Copied from plugins/dalton/skills/dalton-thesis-delta/scripts/collect.py:
-the sandbox wrapper resolver and callers, and the route item extraction
-(about lines 1000-1060). This directory does not import that file.
-
-The only call path is MCP connectors through the sandbox mcp_client runtime.
+The only call path is dedicated MCP connectors through the sandbox mcp_client runtime.
 
 Bash exports PYTHONPATH and PTC_WORKSPACE_CONFIG before it runs this skill's
 script, so `import mcp_client` works the same way it does inside an
@@ -20,8 +16,7 @@ import os
 from datetime import date, datetime
 from typing import Any
 
-RESEARCHDATA_SERVER = "researchdata"
-# If no connector is callable, collect reports researchdata_transport_unconfigured
+# If no dedicated connector is callable, collect reports researchdata_transport_unconfigured
 # once at startup.
 RESEARCHDATA_TRANSPORT_UNCONFIGURED = "researchdata_transport_unconfigured"
 _ITEM_KEYS = ("results", "items", "documents", "rows")
@@ -45,11 +40,7 @@ def clean_val(value: Any) -> Any:
 
 
 def resolve_researchdata_transport() -> dict[str, Any]:
-    """Pick the active connector call path.
-
-    Prefers dedicated Batch 3b/4 MCP connectors when mounted in `.agents/tools/mcp_client_config.json`;
-    falls back to the legacy `researchdata` wrapper only in `b3b_steady` / rollback.
-    """
+    """Verify dedicated MCP connectors are mounted in `.agents/tools/mcp_client_config.json`."""
     try:
         import mcp_client as mcp_client_module  # type: ignore
     except Exception as exc:  # noqa: BLE001 - a missing runtime cannot call MCP
@@ -85,6 +76,12 @@ def resolve_researchdata_transport() -> dict[str, Any]:
         }
     enabled = set((cfg.get("servers") or {}).keys())
     flagged = getattr(mcp_client_module, "call_mcp_tool_with_error_flag", None)
+    if not callable(flagged):
+        return {
+            "mode": None,
+            "call": None,
+            "error": "沙箱 mcp_client 运行时缺少 call_mcp_tool_with_error_flag",
+        }
     dedicated_servers = {
         "dalton_alphaengine",
         "dalton_company_wiki",
@@ -94,126 +91,12 @@ def resolve_researchdata_transport() -> dict[str, Any]:
         "dalton_funda_ai",
         "dalton_research_all",
     }
-    if (enabled & dedicated_servers) and callable(flagged):
-        return {"mode": "wrapper", "call": flagged, "error": ""}
-    if not callable(flagged):
-        return {
-            "mode": None,
-            "call": None,
-            "error": "沙箱 mcp_client 运行时缺少 call_mcp_tool_with_error_flag",
-        }
-    if RESEARCHDATA_SERVER not in enabled:
-        return {
-            "mode": None,
-            "call": None,
-            "error": f"工作区未启用专用研究连接器或 {RESEARCHDATA_SERVER} MCP 服务器（{config_path}）",
-        }
-    return {"mode": "wrapper", "call": flagged, "error": ""}
-
-
-def _extract_non_empty_error(obj: dict[str, Any]) -> str | None:
-    raw_err = obj.get("error")
-    if raw_err is None or raw_err is False:
-        return None
-    if isinstance(raw_err, str):
-        stripped = raw_err.strip()
-        return stripped or None
-    if isinstance(raw_err, (dict, list)):
-        return json.dumps(raw_err, ensure_ascii=False) if raw_err else None
-    text = str(raw_err).strip()
-    return text or None
-
-
-def _extract_mcp_content_error_text(obj: dict[str, Any]) -> str | None:
-    content = obj.get("content")
-    if not isinstance(content, list):
-        return None
-    for item in content:
-        if isinstance(item, dict):
-            text = str(item.get("text") or "").strip()
-            if text:
-                return text
-    return None
-
-
-def _normalize_dict_result(
-    value: dict[str, Any],
-    *,
-    outer_is_error: bool = False,
-    default_error: str = "wrapper_call_failed",
-) -> dict[str, Any]:
-    structured = value.get("structuredContent") if isinstance(value.get("structuredContent"), dict) else None
-    err_from_value = _extract_non_empty_error(value) or (
-        _extract_non_empty_error(structured) if structured else None
-    )
-    mcp_error = bool(
-        outer_is_error
-        or value.get("isError") is True
-        or value.get("is_error") is True
-        or (
-            structured
-            and (structured.get("isError") is True or structured.get("is_error") is True)
-        )
-    )
-    payload_ok = value.get("ok") if "ok" in value else (structured.get("ok") if structured else None)
-    raw_status = value.get("status") or (structured.get("status") if structured else None)
-    status_str = str(raw_status or "").strip()
-    is_ok = (
-        not mcp_error
-        and err_from_value is None
-        and payload_ok is not False
-        and status_str not in ("error", "failed")
-    )
-    if is_ok:
-        err_msg = None
-        final_status = status_str or "ok"
-    else:
-        reason = value.get("reason") or (structured.get("reason") if structured else None)
-        message = value.get("message") or (structured.get("message") if structured else None)
-        content_err = _extract_mcp_content_error_text(value)
-        err_msg = str(
-            err_from_value
-            or reason
-            or message
-            or content_err
-            or (status_str if status_str and status_str != "ok" else "")
-            or default_error
-        )
-        final_status = status_str if status_str and status_str != "ok" else "error"
-    return {"ok": is_ok, "status": final_status, "error": err_msg, "data": value}
-
-
-def _call_wrapper(call_fn: Any, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Call one researchdata tool through the sandbox wrapper.
-
-    call_mcp_tool_with_error_flag returns (is_error, value). is_error is the
-    only signal when the unpacked value has no error field.
-    """
-    try:
-        result = call_fn(RESEARCHDATA_SERVER, tool_name, arguments)
-    except Exception as exc:  # noqa: BLE001 - one MCP failure is recorded, the script keeps going
-        return {"ok": False, "status": "exception", "error": str(exc)[:300]}
-    is_error = False
-    value = result
-    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bool):
-        is_error, value = result
-    if isinstance(value, str):
-        raw_text = value.strip()
-        try:
-            value = json.loads(value)
-        except json.JSONDecodeError:
-            return {
-                "ok": False,
-                "status": "empty_wrapper_content",
-                "error": raw_text[:300] if raw_text else "wrapper returned non-JSON text",
-            }
-    if isinstance(value, dict):
-        return _normalize_dict_result(value, outer_is_error=is_error, default_error="wrapper_call_failed")
+    if enabled & dedicated_servers:
+        return {"mode": "dedicated", "call": flagged, "error": ""}
     return {
-        "ok": False,
-        "status": "invalid_format",
-        "error": f"wrapper returned non-dict result ({type(value).__name__}): {str(value)[:200]}",
-        "data": clean_val(value),
+        "mode": None,
+        "call": None,
+        "error": f"工作区未启用专用研究连接器 MCP 服务器（{config_path}）",
     }
 
 
@@ -238,10 +121,8 @@ def _load_connector_transport() -> Any | None:
 
 
 def call_bridge_jsonrpc(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
-    """Direct `<server>.<tool>` calls invoke dedicated Batch 3b connectors without
-    falling back to `researchdata`. Unmigrated routes (e.g. `alphaengine`) continue
-    through `researchdata`.
-    """
+    """Invoke dedicated MCP connectors directly (`<server>.<tool>`) or via `connector_transport` mapping."""
+    del timeout
     ct = _load_connector_transport()
     if "." in tool_name:
         server, mcp_tool = tool_name.split(".", 1)
@@ -256,15 +137,21 @@ def call_bridge_jsonrpc(tool_name: str, arguments: dict[str, Any], timeout: int 
         server, mapped_tool, mapped_args = ct.resolve_dedicated_for_legacy_call(tool_name, arguments)
         if server and mapped_tool:
             return ct.call_connector_tool(server, mapped_tool, mapped_args)
+        route = str(arguments.get("route") or "").strip().lower()
+        if route and hasattr(ct, "resolve_connector_transport"):
+            tr = ct.resolve_connector_transport(route)
+            if tr.get("error"):
+                return {
+                    "ok": False,
+                    "status": RESEARCHDATA_TRANSPORT_UNCONFIGURED,
+                    "error": tr["error"],
+                }
 
-    del timeout
     transport = resolve_researchdata_transport()
-    if transport["mode"] == "wrapper":
-        return _call_wrapper(transport["call"], tool_name, arguments)
     return {
         "ok": False,
         "status": RESEARCHDATA_TRANSPORT_UNCONFIGURED,
-        "error": transport["error"] or RESEARCHDATA_TRANSPORT_UNCONFIGURED,
+        "error": transport["error"] or f"无可用专用连接器处理 {tool_name}",
     }
 
 

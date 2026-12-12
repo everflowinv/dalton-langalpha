@@ -179,11 +179,8 @@ def find_stagnant_tail(
 
 
 def build_cn_hk_quote_request(ticker: str) -> tuple[str, dict[str, Any]]:
-    """构造 cn-hk quote 的 (tool_name, arguments)，与桥的 ROUTE_CONTRACT_SPECS 对齐。"""
-    return (
-        "finance",
-        {"route": "cn-hk", "operation": "quote", "ticker": ticker},  # b3b_steady-compat
-    )
+    """构造 `dalton_cnhk.quote` 备用报价请求（quote 只收 ticker）。"""
+    return ("dalton_cnhk.quote", {"ticker": ticker})
 
 
 def parse_cn_hk_quote(payload: Any) -> dict[str, Any] | None:
@@ -244,13 +241,11 @@ def _load_connector_transport() -> Any | None:
 
 
 def _wrapper_call(tool: str, arguments: dict[str, Any]) -> Any:
-    """Invoke `dalton_cnhk.quote` (dedicated Batch 4 connector) via `connector_transport` with `b3b_steady` fallback."""
+    """Invoke `dalton_cnhk.quote` (dedicated connector)."""
+    del tool
     ct = _load_connector_transport()
-    if ct is not None and hasattr(ct, "call_finance_route"):
-        route = str(arguments.get("route") or "cn-hk").strip()
-        op = str(arguments.get("operation") or "quote").strip()
-        call_args = {k: v for k, v in arguments.items() if k not in ("route", "operation")}
-        wrapped = ct.call_finance_route(route, op, call_args)
+    if ct is not None and hasattr(ct, "call_dedicated_connector"):
+        wrapped = ct.call_dedicated_connector("dalton_cnhk", "quote", {"ticker": arguments.get("ticker", "")})
         if isinstance(wrapped, dict) and isinstance(wrapped.get("data"), dict):
             return wrapped["data"]
         return wrapped
@@ -263,21 +258,14 @@ def _wrapper_call(tool: str, arguments: dict[str, Any]) -> Any:
 
 
 def call_cn_hk_quote(ticker: str) -> dict[str, Any] | None:
-    """调用 dalton_cnhk.quote（专用连接器优先，b3b_steady 经 connector_transport 回退），返回 `parse_cn_hk_quote` 的规格或 None。
+    """调用 `dalton_cnhk.quote` 专用连接器，返回 `parse_cn_hk_quote` 的规格或 None。
 
     arguments 之外的失败都吞掉并返回 None——备用源不可用时调用方保留原数据
     并如实注明，不让脚本崩溃。
     """
     tool_name, arguments = build_cn_hk_quote_request(ticker)
     try:
-        ct = _load_connector_transport()
-        if ct is not None and hasattr(ct, "call_finance_route"):
-            op = str(arguments.get("operation") or "quote").strip()
-            call_args = {k: v for k, v in arguments.items() if k not in ("route", "operation")}
-            wrapped = ct.call_finance_route("cn-hk", op, call_args)
-            payload = wrapped.get("data") if isinstance(wrapped, dict) and isinstance(wrapped.get("data"), dict) else wrapped
-        else:
-            payload = _wrapper_call(tool_name, arguments)
+        payload = _wrapper_call(tool_name, arguments)
     except Exception:
         return None
     if not isinstance(payload, dict) or payload.get("ok") is False:

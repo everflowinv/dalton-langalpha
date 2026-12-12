@@ -1,14 +1,19 @@
 """collect.py AlphaEngine 包含式覆盖边界与两步按日切分续采测试。
 
 替身规范：所有被测外部接口（mcp_client.call_mcp_tool_with_error_flag、
-resolve_researchdata_transport、now_et、fetch_consensus_snapshot）一律使用 ``create_autospec``，分页与协议校验
+now_et、fetch_consensus_snapshot）一律使用 ``create_autospec``，分页与协议校验
 逻辑直接放进 ``side_effect`` 闭包中，不使用无规格自定义替身类。
 """
 
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import json
+import shutil
+import sys
+import tempfile
+import types
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -34,24 +39,85 @@ def _load_collect_module():
 
 collect_mod = _load_collect_module()
 _REAL_NOW_ET = collect_mod.now_et
-_REAL_RESOLVE_TRANSPORT = collect_mod.resolve_researchdata_transport
+
+_DEDICATED_MCP_CONFIG_PATH: Path | None = None
+
+
+def _get_dedicated_mcp_config_path() -> Path:
+    global _DEDICATED_MCP_CONFIG_PATH
+    if _DEDICATED_MCP_CONFIG_PATH is not None and _DEDICATED_MCP_CONFIG_PATH.is_file():
+        return _DEDICATED_MCP_CONFIG_PATH
+    tmp_dir = Path(tempfile.mkdtemp(prefix="dalton_ae_resume_mcp_"))
+    atexit.register(shutil.rmtree, tmp_dir, True)
+    cfg_path = tmp_dir / "mcp_client_config.json"
+    search_tool = {
+        "name": "search",
+        "inputSchema": {"properties": {"query": {}, "start": {}, "end": {}, "limit": {}, "params": {}}},
+    }
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "workspace_id": "ws",
+                "servers": {
+                    "dalton_alphaengine": {
+                        "enabled": True,
+                        "tools": [
+                            {
+                                "name": "search_library",
+                                "inputSchema": {
+                                    "properties": {"query": {}, "start": {}, "end": {}, "limit": {}, "params": {}}
+                                },
+                            }
+                        ],
+                    },
+                    "dalton_company_wiki": {
+                        "enabled": True,
+                        "tools": [{"name": "list", "inputSchema": {"properties": {"limit": {}, "params": {}}}}],
+                    },
+                    "dalton_guidepoint": {
+                        "enabled": True,
+                        "tools": [
+                            {
+                                "name": "search_library",
+                                "inputSchema": {"properties": {"query": {}, "start": {}, "end": {}, "limit": {}}},
+                            }
+                        ],
+                    },
+                    "dalton_sales_notes": {"enabled": True, "tools": [search_tool]},
+                    "dalton_tmtb": {"enabled": True, "tools": [search_tool]},
+                    "dalton_funda_ai": {"enabled": True, "tools": [search_tool]},
+                    "dalton_sec": {
+                        "enabled": True,
+                        "tools": [
+                            {
+                                "name": "list_filings",
+                                "inputSchema": {
+                                    "properties": {"ticker": {}, "form": {}, "forms": {}, "limit": {}, "as_of": {}}
+                                },
+                            }
+                        ],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _DEDICATED_MCP_CONFIG_PATH = cfg_path
+    return cfg_path
 
 
 def _install_connector_replies(monkeypatch: pytest.MonkeyPatch, reply: Any) -> None:
-    """把 ``reply(arguments) -> payload`` 装成沙箱 mcp_client 调用路（create_autospec 替身）。"""
+    """把 ``reply(server_name, tool_name, arguments) -> payload`` 装成沙箱专用连接器调用路（create_autospec 替身）。"""
 
     def _flagged(server_name: str, tool_name: str, arguments: dict[str, Any]) -> tuple[bool, Any]:
-        payload = reply(arguments)
+        payload = reply(server_name, tool_name, arguments)
         return not bool(payload.get("ok", True)), payload
 
     fake_call = create_autospec(mcp_client_runtime.call_mcp_tool_with_error_flag, side_effect=_flagged)
-    monkeypatch.setattr(
-        collect_mod,
-        "resolve_researchdata_transport",
-        create_autospec(
-            _REAL_RESOLVE_TRANSPORT, return_value={"mode": "wrapper", "call": fake_call, "error": ""}
-        ),
-    )
+    fake_mcp = types.ModuleType("mcp_client")
+    fake_mcp.call_mcp_tool_with_error_flag = fake_call  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mcp_client", fake_mcp)
+    monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(_get_dedicated_mcp_config_path()))
 
 
 def _ae_page(
@@ -114,8 +180,8 @@ def _install_scripted_pages(
     expire_set = set(expire_cursors)
     mismatch_set = set(mismatch_cursors)
 
-    def _side_effect(arguments: dict[str, Any]) -> dict[str, Any]:
-        if str(arguments.get("route") or "") != "alphaengine":
+    def _side_effect(server_name: str, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if server_name != "dalton_alphaengine" or tool_name != "search_library":
             return {"ok": True, "status": "ok", "results": []}
 
         ae_requests.append(json.loads(json.dumps(arguments)))
@@ -168,8 +234,8 @@ def _install_date_range_pages(
     cur_unavail_days = set(cursor_unavail_end_days)
     overrides = dict(first_page_override or {})
 
-    def _side_effect(arguments: dict[str, Any]) -> dict[str, Any]:
-        if str(arguments.get("route") or "") != "alphaengine":
+    def _side_effect(server_name: str, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if server_name != "dalton_alphaengine" or tool_name != "search_library":
             return {"ok": True, "status": "ok", "results": []}
 
         ae_requests.append(json.loads(json.dumps(arguments)))

@@ -322,9 +322,8 @@ def test_cn_price_fallback_quote_request_matches_bridge_route_contract() -> None
     spec.loader.exec_module(guard_mod)
 
     tool_name, arguments = guard_mod.build_cn_hk_quote_request("02525")
-    assert tool_name == "finance"
-    assert arguments == {"route": "cn-hk", "operation": "quote", "ticker": "02525"}
-    assert_valid_bridge_call(tool_name, arguments)
+    assert tool_name == "dalton_cnhk.quote"
+    assert arguments == {"ticker": "02525"}
 
 
 def test_collect_six_internal_sources_and_sec_requests_match_bridge_route_contract() -> None:
@@ -634,11 +633,12 @@ def test_collect_source_failure_never_short_circuits_and_surfaces_status(
     assert "（`short_circuit_eligible`）**：`false`" in pkt_md
 
 
-def test_connector_transport_legacy_fallback_matches_bridge_route_contract(
+def test_connector_transport_rejects_missing_dedicated_connector_without_legacy_fallback(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Verify connector_transport.py legacy fallback calls conform to ROUTE_CONTRACT_SPECS."""
+    """When dedicated connectors are absent (even if legacy `researchdata` is mounted),
+    `connector_transport.py` returns a clear unconfigured error and NEVER falls back to `researchdata`."""
     import importlib.util
 
     ct_path = (
@@ -660,36 +660,39 @@ def test_connector_transport_legacy_fallback_matches_bridge_route_contract(
 
     from harness.core.sandbox import mcp_client_runtime
 
-    captured: list[tuple[str, dict[str, Any]]] = []
-
-    def _capture_call(
-        server_name: str,
-        tool_name: str,
-        arguments: dict[str, Any],
-    ) -> tuple[bool, Any]:
-        assert server_name == "researchdata"
-        assert_valid_bridge_call(tool_name, arguments)
-        captured.append((tool_name, dict(arguments)))
-        return False, {"ok": True, "status": "ok", "results": []}
+    mock_mcp_call = create_autospec(
+        mcp_client_runtime.call_mcp_tool_with_error_flag,
+        return_value=(False, {"ok": True, "status": "ok", "results": []}),
+    )
 
     cfg = tmp_path / "mcp_client_config.json"
     cfg.write_text(json.dumps({"servers": {"researchdata": {"enabled": True}}}), encoding="utf-8")
     monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg))
     fake_mcp = types.ModuleType("mcp_client")
-    fake_mcp.call_mcp_tool_with_error_flag = create_autospec(  # type: ignore[attr-defined]
-        mcp_client_runtime.call_mcp_tool_with_error_flag, side_effect=_capture_call
-    )
+    fake_mcp.call_mcp_tool_with_error_flag = mock_mcp_call  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "mcp_client", fake_mcp)
 
-    assert ct_mod.call_sec_operation("list-filings", {"ticker": "NVDA", "limit": 2})["ok"] is True
-    assert ct_mod.call_macro_operation("fred", {"series": "DGS10", "start": "2026-01-01", "end": "2026-06-01", "limit": 5})["ok"] is True
-    assert ct_mod.call_macro_operation("tga", {"start": "2026-01-01", "end": "2026-06-01", "limit": 5})["ok"] is True
-    assert ct_mod.call_research_route("company-wiki", "search", {"query": "NVDA", "limit": 3})["ok"] is True
+    tr = ct_mod.resolve_connector_transport("company-wiki")
+    assert tr["mode"] is None
+    assert tr["server"] is None
+    assert "dalton_company_wiki" in tr["error"]
 
-    assert [t for t, _ in captured] == ["finance", "macro", "macro", "research"]
-    assert captured[1][1]["route"] == "fred"
-    assert captured[2][1]["route"] == "treasury"
-    assert captured[2][1]["dataset"] == "tga"
+    calls = [
+        (ct_mod.call_sec_operation("list-filings", {"ticker": "NVDA", "limit": 2}), "dalton_sec"),
+        (ct_mod.call_macro_operation("fred", {"series": "DGS10", "start": "2026-01-01", "end": "2026-06-01", "limit": 5}), "dalton_macro"),
+        (ct_mod.call_research_route("company-wiki", "search", {"query": "NVDA", "limit": 3}), "dalton_company_wiki"),
+        (ct_mod.call_finance_route("estimates", "consensus", {"ticker": "NVDA"}), "dalton_estimates"),
+        (ct_mod.call_community_route("x-timeline", "tweets", {"handle": "foo"}), "dalton_community"),
+        (ct_mod.call_office_route("tmeet", "auth_status"), "dalton_office"),
+        (ct_mod.call_market_regime_route("snapshot"), "dalton_market_regime"),
+        (ct_mod.call_discord_history({"channel_id": "123"}), "dalton_discord_history"),
+    ]
+    for res, expected_server in calls:
+        assert res["ok"] is False
+        assert res["status"] == "unconfigured"
+        assert expected_server in res["error"]
+
+    mock_mcp_call.assert_not_called()
 
 
 def test_preflight_probe_services_legacy_requests_match_bridge_route_contract() -> None:

@@ -28179,7 +28179,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 **2. 补实际值（新披露的季度：先用自动填充，拿不准的行按待定清单手工补）**
 - **2a. 自动填充预填（可选辅助）**：有披露文件时优先尝试；缺少披露文件、任一步失败、尚无已确认映射或用户指定手工填数时，直接跳过并进入下方 **2b**，全程自动衔接。
-  1. **备齐披露文件**：将当期一手披露文件（定期报告、业绩新闻稿或公告）存入 `data/filings/<TICKER>/<期间>/`，或复用工作区 `work/uploads/`、`data/filings/` 中已有的披露文件。若上传文件仅有 PDF〔便携式文档格式〕，先转为保留表格结构的 Markdown 或 HTML 存入 `data/filings/<TICKER>/<期间>/`，或在下方 `snapshot` 命令中用 `--table <文件路径>` 显式传入；港股与 A 股法定公告原文可额外通过研究数据连接器的 `finance` 工具（`route="cn-hk"`、`operation="filings"`）获取并存盘（只用公告原文）。
+  1. **备齐披露文件**：将当期一手披露文件（定期报告、业绩新闻稿或公告）存入 `data/filings/<TICKER>/<期间>/`，或复用工作区 `work/uploads/`、`data/filings/` 中已有的披露文件。若上传文件仅有 PDF〔便携式文档格式〕，先转为保留表格结构的 Markdown 或 HTML 存入 `data/filings/<TICKER>/<期间>/`，或在下方 `snapshot` 命令中用 `--table <文件路径>` 显式传入；港股与 A 股法定公告原文可额外调用 `dalton_cnhk.filings` 获取并存盘（只用公告原文）。
   2. **生成快照、对行项、出预填计划**（三条纯本地命令，均只读模型）：
      - `python3 .agents/skills/dalton-model/scripts/model_actuals_autofill.py snapshot --workspace-dir . --ticker <TICKER> --period <期间> --input-dir data/filings/<TICKER>/<期间>`（整理披露快照到 `data/actuals/<TICKER>/<期间>.snapshot.json`；若转换后的 Markdown/HTML 表格在别处，追加 `--table <文件路径>`）；
      - `python3 .agents/skills/dalton-model/scripts/model_actuals_autofill.py map --workspace-dir . --ticker <TICKER> --model <原模型路径> --fingerprint <R>/model_dump/<TICKER>-fingerprint.json --snapshots data/actuals/<TICKER>/ --report <R>/model_dump/actuals-mapping-report.md`（生成或复核 `data/actuals/<TICKER>/mapping.json` 并推断工作表金额单位；读过财报后能确定的待定行可改为 `confirmed` 并写一句依据，拿不准的保持原状）；
@@ -28238,8 +28238,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ## 1. 先独立建模，再取数与隔离落格
 
 - **顺序原则**：先依据一手财报、管理层指引与研究认知设定分部与费用驱动假设，由公式算出本方收入、利润与 EPS（每股收益），再获取外部一致预期做对照。外部一致预期作为独立参考快照写入对照区，本方预测结果格与驱动公式始终与外部快照格保持隔离。
-- **一致预期**：在 `execute_code`（Python 代码执行工具）中先调 `researchdata.catalog()`，再调 `researchdata.finance(route="estimates", ticker=T)`，取本季、下季、本财年、下一财年的收入和 EPS（每股收益），以及分析师人数、高低区间。按指标逐个看 `field_status` 和数值：某个指标缺失不影响使用其他指标。返回里的 `implied_model` 是由一致预期 EPS 反推的利润（税率默认取最近一季），引用时仅标为「由一致预期 EPS 折算」作参考；营业利润和净利润预期另查卖方报告，模型税率保持独立假设。
-- **更远的年份、营业利润、净利润、分部数据**：通常只能从卖方报告或卖方模型里取，往往只有个别卖方。找卖方报告：用 `researchdata.research(route="alphaengine", ...)` 按公司名检索近期卖方报告（先查 `catalog(route="alphaengine")` 确认参数）；在对照表「来源类型」列填「个别卖方（机构名与日期）」；未查到时「外部预期」列留空，在「差异说明」列写「无公开预期」。
+- **一致预期**：在 `execute_code`（Python 代码执行工具）中调用 `dalton_estimates.consensus(ticker=T)`，取本季、下季、本财年、下一财年的收入和 EPS（每股收益），以及分析师人数、高低区间。按指标逐个看 `field_status` 和数值：某个指标缺失不影响使用其他指标。返回里的 `implied_model` 是由一致预期 EPS 反推的利润（税率默认取最近一季），引用时仅标为「由一致预期 EPS 折算」作参考；营业利润和净利润预期另查卖方报告，模型税率保持独立假设。
+- **更远的年份、营业利润、净利润、分部数据**：通常只能从卖方报告或卖方模型里取，往往只有个别卖方。找卖方报告：用 `dalton_alphaengine.search_library(...)` 按公司名检索近期卖方报告（查阅 `.agents/tools/docs/dalton_alphaengine/` 确认参数）；在对照表「来源类型」列填「个别卖方（机构名与日期）」；未查到时「外部预期」列留空，在「差异说明」列写「无公开预期」。
 - **先对齐口径再比较**：核对财年截止日（对应到模型的具体期间列）、币种、会计口径（报表 GAAP / IFRS〔公认会计准则 / 国际财务报告准则〕还是调整后 Non-GAAP〔非公认会计准则〕；模型缺同口径时，先沿用公司调节表的 SBC〔股权激励费用〕、摊销、投资损益等增设口径换算行）、每股还是每 ADS（美国存托股），以及外部数据是否已反映最新财报；换算对齐后再算差异，无法核实口径的在「差异说明」列注明。
 - 原始数据存到 `data/consensus/<YYYY-MM-DD_HHMM>.json`，对照表里写明来源和取数日期。
 - **换成比对文件**：脚本按下面的格式读取，期间和量级以文件写明的为准。取数工具返回的「本季 / 下季 / 本财年 / 下一财年」这类相对期间，由你按模型的财年和最近一次财报日期换成模型列上的期间；金额量级按来源说明写明。存为 `data/consensus/<YYYY-MM-DD_HHMM>_items.json`，`write-snapshot` 与 `diff` 都用这个文件：

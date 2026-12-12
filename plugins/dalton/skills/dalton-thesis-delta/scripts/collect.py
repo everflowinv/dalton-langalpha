@@ -680,7 +680,6 @@ def compute_consensus_deltas(
     return deltas, flags
 
 
-RESEARCHDATA_SERVER = "researchdata"
 # 调用路：工作区已挂载的专用连接器（dalton_*），经沙箱 mcp_client 运行时调用
 # （Bash 工具在运行本脚本前会 export PYTHONPATH 与 PTC_WORKSPACE_CONFIG，所以这里
 # 的 import 与代码单元里一样成立）。无可用调用路是配置错误，collect 启动时应报
@@ -689,10 +688,10 @@ RESEARCHDATA_TRANSPORT_UNCONFIGURED = "researchdata_transport_unconfigured"
 
 
 def resolve_researchdata_transport() -> dict[str, Any]:
-    """选定采集传输路：工作区已挂载专用连接器时直接就绪，否则回退至已挂载的 legacy `researchdata` 服务器。
+    """选定采集传输路：仅检查工作区已挂载的专用 MCP 连接器（不再回退旧桥）。
 
     Returns:
-        {"mode": "dedicated"|"wrapper"|None, "call": callable, "error": 不可用原因}。
+        {"mode": "dedicated"|None, "call": callable, "error": 不可用原因}。
     """
     config_path = os.environ.get(
         "PTC_WORKSPACE_CONFIG", ".agents/tools/mcp_client_config.json"
@@ -717,27 +716,6 @@ def resolve_researchdata_transport() -> dict[str, Any]:
     try:
         import mcp_client as mcp_client_module  # type: ignore
     except Exception:  # noqa: BLE001
-        mcp_client_module = None
-    flagged = (
-        getattr(mcp_client_module, "call_mcp_tool_with_error_flag", None)
-        if mcp_client_module is not None
-        else None
-    )
-    try:
-        with open(config_path, encoding="utf-8") as fh:
-            cfg_probe = json.load(fh)
-        if (
-            isinstance(cfg_probe, dict)
-            and isinstance(cfg_probe.get("servers"), dict)
-            and RESEARCHDATA_SERVER not in cfg_probe["servers"]
-            and (set(cfg_probe["servers"].keys()) & dedicated_servers)
-            and callable(flagged)
-        ):
-            return {"mode": "dedicated", "call": flagged, "error": ""}
-    except (OSError, ValueError):
-        pass
-
-    if mcp_client_module is None:
         return {
             "mode": None,
             "call": None,
@@ -772,19 +750,20 @@ def resolve_researchdata_transport() -> dict[str, Any]:
             ),
         }
     enabled = set((cfg.get("servers") or {}).keys())
+    flagged = getattr(mcp_client_module, "call_mcp_tool_with_error_flag", None)
     if not callable(flagged):
         return {
             "mode": None,
             "call": None,
             "error": "沙箱 mcp_client 运行时缺少 call_mcp_tool_with_error_flag",
         }
-    if RESEARCHDATA_SERVER not in enabled:
-        return {
-            "mode": None,
-            "call": None,
-            "error": f"工作区未启用专用研究连接器或 {RESEARCHDATA_SERVER} MCP 服务器（{config_path}）",
-        }
-    return {"mode": "wrapper", "call": flagged, "error": ""}
+    if enabled & dedicated_servers:
+        return {"mode": "dedicated", "call": flagged, "error": ""}
+    return {
+        "mode": None,
+        "call": None,
+        "error": f"工作区未启用专用研究连接器 MCP 服务器（{config_path}）",
+    }
 
 
 def _extract_non_empty_error(obj: dict[str, Any]) -> str | None:
@@ -885,42 +864,6 @@ def _normalize_dict_result(
     }
 
 
-def _call_wrapper(call_fn: Any, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """经包装模块调用一个 researchdata 工具，返回与 HTTP 桥路径同构的结果。
-
-    call_fn 是运行时的 call_mcp_tool_with_error_flag 时返回 (is_error, value)：
-    MCP isError=true 的应答解包后值里没有错误标志（如 {"message": "unauthorized"}），
-    is_error 是唯一判据，为真即失败并保留值里的错误文本。"""
-    try:
-        result = call_fn(RESEARCHDATA_SERVER, tool_name, arguments)
-    except Exception as e:  # noqa: BLE001 - MCP 调用失败按来源失败记录，不让脚本崩溃
-        return {"ok": False, "status": "exception", "error": str(e)[:300]}
-    is_error = False
-    value = result
-    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], bool):
-        is_error, value = result
-    if isinstance(value, str):
-        raw_text = value.strip()
-        try:
-            value = json.loads(value)
-        except json.JSONDecodeError:
-            return {
-                "ok": False,
-                "status": "empty_bridge_content",
-                "error": raw_text[:300] if raw_text else "wrapper returned non-JSON text",
-            }
-    if isinstance(value, dict):
-        return _normalize_dict_result(
-            value, outer_is_error=is_error, default_error="wrapper_call_failed"
-        )
-    return {
-        "ok": False,
-        "status": "invalid_format",
-        "error": f"wrapper returned non-dict result ({type(value).__name__}): {str(value)[:200]}",
-        "data": clean_val(value),
-    }
-
-
 def _load_connector_transport_helper() -> Any | None:
     import importlib.util
 
@@ -1000,7 +943,7 @@ def _call_dedicated_connector(
     mcp_tool: str,
     arguments: dict[str, Any],
 ) -> dict[str, Any]:
-    """直接调用独立 MCP 连接器（不回退到 legacy researchdata）。"""
+    """直接调用独立 MCP 连接器。"""
     ct = _load_connector_transport_helper()
     if ct is not None and hasattr(ct, "call_dedicated_connector"):
         return ct.call_dedicated_connector(server_name, mcp_tool, arguments)
@@ -1049,21 +992,29 @@ def _call_dedicated_connector(
 
 
 def call_bridge_jsonrpc(tool_name: str, arguments: dict[str, Any], timeout: int = 120) -> dict[str, Any]:
-    """按来源选择实际入口：专用连接器最高优先（`<server>.<tool>` 或 `connector_transport` 映射），仅在专用连接器缺席时回退至 legacy `researchdata`。"""
+    """按来源调用专用连接器（`<server>.<tool>` 或 `connector_transport` 映射）；专用连接器缺席时直接报错，不再回退旧桥。"""
+    del timeout
     if "." in tool_name:
         server_name, mcp_tool = tool_name.split(".", 1)
         return _call_dedicated_connector(server_name, mcp_tool, arguments)
     dedicated_res = _try_dedicated_connector_call(tool_name, arguments)
     if dedicated_res is not None:
         return dedicated_res
-    del timeout
+    route = str(arguments.get("route") or "").strip().lower()
+    ct = _load_connector_transport_helper()
+    if ct is not None and route and hasattr(ct, "resolve_connector_transport"):
+        tr = ct.resolve_connector_transport(route)
+        if tr.get("error"):
+            return {
+                "ok": False,
+                "status": RESEARCHDATA_TRANSPORT_UNCONFIGURED,
+                "error": tr["error"],
+            }
     transport = resolve_researchdata_transport()
-    if transport["mode"] == "wrapper":
-        return _call_wrapper(transport["call"], tool_name, arguments)
     return {
         "ok": False,
         "status": RESEARCHDATA_TRANSPORT_UNCONFIGURED,
-        "error": transport["error"] or RESEARCHDATA_TRANSPORT_UNCONFIGURED,
+        "error": transport["error"] or f"无可用专用连接器处理 {tool_name}（route={route or 'unknown'}）",
     }
 
 
@@ -1109,7 +1060,7 @@ def build_internal_route_request(
     since: str,
     until: str,
 ) -> tuple[str, dict[str, Any]]:
-    """构造六个研究来源的请求参数：已迁移的 5 个来源直接指向独立连接器，alphaengine 保持 researchdata。"""
+    """构造六个研究来源的请求参数，全部走对应的独立 MCP 连接器。"""
     aliases = meta.get("aliases") or [meta.get("ticker") or "", meta.get("name") or ""]
     query_str = " ".join(str(a) for a in aliases if a).strip() or str(meta.get("ticker") or "")
 
@@ -3066,7 +3017,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
     P = tracker_paths(ws_dir)
     ticker = args.ticker.upper().strip()
 
-    # 启动即核 researchdata 调用路；不可用是配置错误，一次性返回，不逐来源失败。
+    # 启动即核专用连接器调用路；不可用是配置错误，一次性返回，不逐来源失败。
     transport = resolve_researchdata_transport()
     if transport["mode"] is None:
         print(

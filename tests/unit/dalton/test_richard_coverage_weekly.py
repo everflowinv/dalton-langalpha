@@ -1320,24 +1320,63 @@ def test_compute_window_uses_spy_bars_skips_holidays_and_fails_closed_f4() -> No
 
 def test_transport_mcp_client_fallback_uses_call_mcp_tool_with_error_flag_f5(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    import types
+    from unittest.mock import create_autospec
+    from harness.core.sandbox import mcp_client_runtime
+
     transport = cli._transport
     calls: list[tuple] = []
 
-    class FakeMCPClient:
-        @staticmethod
-        def call_mcp_tool_with_error_flag(server: str, tool_name: str, arguments: dict) -> tuple[bool, object]:
-            calls.append((server, tool_name, arguments))
-            if arguments.get("fail"):
-                return True, json.dumps({"message": "bridge timeout"})
-            return False, json.dumps({"ok": True, "data": {"items": [{"id": "42"}]}})
+    def _fake_mcp(server_name: str, tool_name: str, arguments: dict) -> tuple[bool, object]:
+        calls.append((server_name, tool_name, arguments))
+        if arguments.get("fail"):
+            return True, json.dumps({"message": "bridge timeout"})
+        return False, json.dumps({"ok": True, "data": {"items": [{"id": "42"}]}})
 
-    monkeypatch.setattr(transport, "resolve_researchdata_transport", lambda: ("mcp_client", FakeMCPClient))
-    ok_res = transport.call_bridge_jsonrpc("community", {"route": "x-timeline"})
+    fake_mcp = types.ModuleType("mcp_client")
+    fake_mcp.call_mcp_tool_with_error_flag = create_autospec(  # type: ignore[attr-defined]
+        mcp_client_runtime.call_mcp_tool_with_error_flag, side_effect=_fake_mcp
+    )
+    monkeypatch.setitem(sys.modules, "mcp_client", fake_mcp)
+
+    cfg = tmp_path / "mcp_client_config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "dalton_community": {
+                        "enabled": True,
+                        "tools": [
+                            {
+                                "name": "x_timeline",
+                                "inputSchema": {"properties": {"operation": {}, "handle": {}, "fail": {}}},
+                            }
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg))
+
+    ok_res = transport.call_bridge_jsonrpc("community", {"route": "x-timeline", "operation": "tweets", "handle": "elonmusk"})
     assert ok_res["ok"] is True and transport.extract_route_items(ok_res) == [{"id": "42"}]
-    err_res = transport.call_bridge_jsonrpc("community", {"fail": True})
+    err_res = transport.call_bridge_jsonrpc("community", {"route": "x-timeline", "operation": "tweets", "fail": True})
     assert err_res["ok"] is False and err_res["error"] == "bridge timeout"
-    assert calls[0][0] == "researchdata" and calls[0][1] == "community"
+    assert calls[0][0] == "dalton_community" and calls[0][1] == "x_timeline"
+
+    # Dedicated connector absent (only retired `researchdata` present) -> clear error, no fallback
+    legacy_cfg = tmp_path / "legacy_only.json"
+    legacy_cfg.write_text(json.dumps({"servers": {"researchdata": {"enabled": True}}}), encoding="utf-8")
+    monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(legacy_cfg))
+    missing_res = transport.call_bridge_jsonrpc("community", {"route": "x-timeline", "operation": "tweets"})
+    assert missing_res["ok"] is False
+    assert missing_res["status"] == "unconfigured"
+    assert "dalton_community" in missing_res["error"]
+    assert len(calls) == 2
 
 
 @pytest.mark.asyncio

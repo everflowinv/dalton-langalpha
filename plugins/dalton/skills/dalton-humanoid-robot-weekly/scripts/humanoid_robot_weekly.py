@@ -137,8 +137,6 @@ def window(as_of: str | None = None, days: int = 7) -> dict[str, Any]:
 
 
 def _resolve_community_entry() -> str:
-    import os
-
     helper_path = (
         Path(__file__).resolve().parents[2]
         / "dalton-conventions"
@@ -153,12 +151,6 @@ def _resolve_community_entry() -> str:
             fn = getattr(mod, "resolve_batch4_plan_entry", None)
             if callable(fn):
                 return str(fn("dalton_community"))
-    raw_b4 = os.environ.get("DALTON_BATCH4_CONNECTORS_ENABLED", "").strip().lower()
-    raw_mode = os.environ.get("DALTON_BRIDGE_MCP_MODE", "").strip().lower()
-    if raw_b4 in {"1", "true", "yes", "on"} and raw_mode not in {"", "full"}:
-        return "dedicated"
-    if raw_b4 in {"", "0", "false", "no", "off"} and raw_mode in {"", "full"}:
-        return "legacy"
     return "unavailable"
 
 
@@ -195,17 +187,6 @@ def build_plan(as_of: str | None, days: int) -> dict[str, Any]:
                 {
                     "connector": "dalton_community",
                     "tool": "x_timeline",
-                    "operation": "tweets",
-                    "handle": handle,
-                    "since": start,
-                    "until": end,
-                    "count": 20,
-                }
-            )
-        elif comm_entry == "legacy":
-            timeline_calls.append(
-                {  # b3b_steady-compat
-                    "route": "x-timeline",
                     "operation": "tweets",
                     "handle": handle,
                     "since": start,
