@@ -1,14 +1,12 @@
-"""Keyword global search across a user's owned workspaces and personal memos.
+"""Keyword global search across a user's owned workspaces.
 
 Scope is strictly limited to workspaces owned by the current user
-(`workspaces.user_id = current_user AND workspaces.status != 'deleted'`) and
-the user's personal memo namespace (`store.prefix = '<user_id>.memos'`).
+(`workspaces.user_id = current_user AND workspaces.status != 'deleted'`).
 Colleague-shared workspaces are intentionally excluded.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import posixpath
 import re
@@ -25,8 +23,6 @@ logger = logging.getLogger(__name__)
 
 STATEMENT_TIMEOUT_SQL = "SET LOCAL statement_timeout = '5s'"
 CONTENT_STATEMENT_TIMEOUT_SQL = "SET LOCAL statement_timeout = '15s'"
-MEMO_INDEX_KEY = "memo.md"
-MEMO_USER_PATH_PREFIX = ".agents/user/memo"
 
 
 def escape_like(value: str) -> str:
@@ -136,25 +132,6 @@ async def _run_timed_query(
             return [dict(r) for r in (rows or []) if isinstance(r, dict)]
 
 
-_SQL_SEARCH_MEMOS = """
-    SELECT
-        s.prefix AS prefix,
-        s.key AS memo_key,
-        s.value AS value,
-        s.updated_at AS updated_at,
-        s.created_at AS created_at
-    FROM store s
-    WHERE s.prefix = %s
-      AND s.key != %s
-      AND (
-          COALESCE(s.value->>'content', '') ILIKE %s ESCAPE '\\'
-          OR COALESCE(s.value->>'original_filename', '') ILIKE %s ESCAPE '\\'
-          OR COALESCE(s.value->>'description', '') ILIKE %s ESCAPE '\\'
-      )
-    ORDER BY COALESCE(s.updated_at, s.created_at) DESC NULLS LAST
-    LIMIT %s
-"""
-
 def _build_workspace_files_sql(*, has_workspace_id: bool, include_content: bool) -> str:
     """Build the single parameterized workspace_files query without touching content_text when unneeded."""
     content_select = (
@@ -242,30 +219,20 @@ async def search_documents(
     content_timed_out_out: list[bool] | None = None,
     conn: Any = None,
 ) -> list[dict[str, Any]]:
-    """Search personal memos (``<user_id>.memos``) and owned ``workspace_files``."""
+    """Search owned ``workspace_files``."""
     norm_q = (query or "").strip()
     if len(norm_q) < 2:
         return []
     clamped_limit = max(1, min(int(limit), 50))
-    invalid_workspace_id = False
-    norm_workspace_id: str | None = None
     try:
         norm_workspace_id = parse_optional_uuid(workspace_id)
     except ValueError:
-        invalid_workspace_id = True
+        return []
 
     like_pattern = f"%{escape_like(norm_q)}%"
-    memo_prefix = f"{user_id}.memos"
 
     async with get_db_connection(conn) as db_conn:
-        memo_rows = await _run_timed_query(
-            db_conn,
-            _SQL_SEARCH_MEMOS,
-            (memo_prefix, MEMO_INDEX_KEY, like_pattern, like_pattern, like_pattern, clamped_limit),
-        )
-        if invalid_workspace_id:
-            file_rows: list[dict[str, Any]] = []
-        elif include_content:
+        if include_content:
             try:
                 file_rows = await _search_workspace_files_rows(
                     db_conn,
@@ -300,67 +267,6 @@ async def search_documents(
             )
 
     results: list[tuple[float, dict[str, Any]]] = []
-
-    for row in memo_rows:
-        row_prefix = row.get("prefix")
-        if row_prefix is not None and row_prefix != memo_prefix:
-            continue
-        memo_key = str(row.get("memo_key") or row.get("key") or "")
-        if not memo_key or memo_key == MEMO_INDEX_KEY:
-            continue
-        raw_val = row.get("value")
-        if isinstance(raw_val, str):
-            try:
-                val = json.loads(raw_val)
-            except ValueError:
-                val = {}
-        elif isinstance(raw_val, dict):
-            val = raw_val
-        else:
-            val = {}
-
-        content_str = str(val.get("content") or "")
-        filename_str = str(val.get("original_filename") or "")
-        desc_str = str(val.get("description") or "")
-
-        chosen_snippet = ""
-        chosen_highlights: list[list[int]] = []
-        for candidate in (content_str, desc_str, filename_str):
-            if not candidate:
-                continue
-            snip, hl = build_snippet(candidate, norm_q)
-            if hl:
-                chosen_snippet = snip
-                chosen_highlights = hl
-                break
-
-        if not chosen_highlights:
-            continue
-
-        hit_dt = (
-            _parse_ts(val.get("modified_at"))
-            or _parse_ts(val.get("created_at"))
-            or _parse_ts(row.get("updated_at"))
-            or _parse_ts(row.get("created_at"))
-        )
-        title = filename_str or desc_str or memo_key
-        source_ws_id = val.get("source_workspace_id")
-        results.append(
-            (
-                _ts_sort_key(hit_dt),
-                {
-                    "kind": "memo",
-                    "memo_key": memo_key,
-                    "workspace_id": str(source_ws_id) if source_ws_id else None,
-                    "path": f"{MEMO_USER_PATH_PREFIX}/{memo_key}",
-                    "title": title,
-                    "workspace_name": "",
-                    "timestamp": _format_ts(hit_dt),
-                    "snippet": chosen_snippet,
-                    "highlights": chosen_highlights,
-                },
-            )
-        )
 
     for row in file_rows:
         if not _row_owned_and_active(row, user_id):
@@ -401,7 +307,6 @@ async def search_documents(
                 _ts_sort_key(hit_dt),
                 {
                     "kind": "workspace_file",
-                    "memo_key": None,
                     "workspace_id": row_workspace_id,
                     "path": file_path,
                     "title": file_name or file_path,
@@ -426,7 +331,7 @@ async def global_search(
     include_content: bool = True,
     conn: Any = None,
 ) -> dict[str, Any]:
-    """Run keyword document search across personal memos and owned workspace files."""
+    """Run keyword document search across owned workspace files."""
     norm_q = (query or "").strip()
     if len(norm_q) < 2:
         raise ValueError("Search query must be at least 2 characters after trimming whitespace.")

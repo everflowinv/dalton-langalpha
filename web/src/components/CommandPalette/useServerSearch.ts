@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { getSearchPreview, searchConversations, type SearchKind, type SearchResponse } from '@/api/search';
 import { apiErrorStatus, retryUnlessClientError } from '@/api/errors';
-// DALTON-HOOK(global-search): fetch Dalton memos and workspace file content matches for Command Palette
+// DALTON-HOOK(global-search): fetch Dalton workspace file-content matches for Command Palette
 import { fetchGlobalSearch, type GlobalSearchDocumentItem } from '@/lib/dalton/searchApi';
 import { queryKeys } from '@/lib/queryKeys';
 import { matchesAllWords, queryWords } from '@/lib/textMatch';
@@ -163,57 +163,48 @@ interface DaltonDocumentsAnswered {
   contentTimedOut: boolean;
   q: string;
   workspaceId: string;
-  includeContent: boolean;
 }
 
 const EMPTY_DOCS: GlobalSearchDocumentItem[] = [];
 
 /**
- * DALTON-HOOK(global-search): Debounced Dalton document search (memos & workspace file content),
+ * DALTON-HOOK(global-search): Debounced Dalton workspace file-content search,
  * skipping queries shorter than 2 characters as required by `/api/v1/dalton/search`,
- * using 600ms debounce and AbortSignal cancellation on query/view changes for content searches.
+ * using 600ms debounce and AbortSignal cancellation on query/view changes.
  */
 export function useDaltonDocumentSearch(
   query: string,
   limit: number,
   enabled: boolean,
   workspaceId?: string,
-  includeContent = true,
 ) {
   const queryClient = useQueryClient();
   const live = enabled ? query.trim() : '';
   const validLive = live.length >= 2 ? live : '';
-  const delayMs = includeContent ? DALTON_CONTENT_DEBOUNCE_MS : SEARCH_DEBOUNCE_MS;
-  // DALTON-HOOK(global-search): debounce the mode with the words, so switching into a content
-  // view never fires the expensive content scan for words typed before the switch.
-  const restedKey = useDebouncedValue(`${includeContent ? 1 : 0}\u0000${validLive}`, delayMs);
-  const sep = restedKey.indexOf('\u0000');
-  const restedMode = restedKey.slice(0, sep) === '1';
-  const rested = restedKey.slice(sep + 1);
-  const queryRested = enabled && restedMode === includeContent && rested.length >= 2 ? rested : '';
+  const rested = useDebouncedValue(validLive, DALTON_CONTENT_DEBOUNCE_MS);
+  const queryRested = enabled && rested.length >= 2 ? rested : '';
   const scope = workspaceId ?? '';
 
   useEffect(() => {
-    if (!enabled || !includeContent || !queryRested) return;
-    const key = queryKeys.threads.daltonDocuments(queryRested, limit, scope, includeContent);
+    if (!enabled || !queryRested) return;
+    const key = queryKeys.threads.daltonDocuments(queryRested, limit, scope);
     return () => {
       void queryClient.cancelQueries({ queryKey: key }, { silent: true });
     };
-  }, [queryClient, queryRested, limit, scope, includeContent, enabled]);
+  }, [queryClient, queryRested, limit, scope, enabled]);
 
   const { data, isPlaceholderData, isFetching, isError, error } = useQuery({
-    queryKey: queryKeys.threads.daltonDocuments(queryRested, limit, scope, includeContent),
+    queryKey: queryKeys.threads.daltonDocuments(queryRested, limit, scope),
     queryFn: async ({ signal }): Promise<DaltonDocumentsAnswered> => {
       const res = await fetchGlobalSearch(queryRested, limit, signal, {
         workspaceId: workspaceId || undefined,
-        includeContent,
+        includeContent: true,
       });
       return {
         documents: res.documents,
         contentTimedOut: Boolean(res.content_timed_out),
         q: queryRested,
         workspaceId: scope,
-        includeContent,
       };
     },
     enabled: queryRested !== '',
@@ -222,7 +213,6 @@ export function useDaltonDocumentSearch(
     placeholderData: (previous) =>
       previous &&
       previous.workspaceId === scope &&
-      previous.includeContent === includeContent &&
       extendsQuery(queryRested, previous.q)
         ? previous
         : undefined,
@@ -234,14 +224,12 @@ export function useDaltonDocumentSearch(
     validLive !== '' &&
     data.q === validLive &&
     data.workspaceId === scope &&
-    data.includeContent === includeContent &&
     !isPlaceholderData;
   const kept =
     !!data &&
     validLive !== '' &&
     !current &&
     data.workspaceId === scope &&
-    data.includeContent === includeContent &&
     extendsQuery(validLive, data.q);
   const words = queryWords(validLive);
   const documents =

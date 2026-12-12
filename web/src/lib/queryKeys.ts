@@ -266,9 +266,9 @@ export const queryKeys = {
     // One turn as the palette's preview shows it; null is the newest turn.
     searchPreview: (threadId: string, turnIndex: number | null) =>
       [...queryKeys.threads.searchAll(), 'preview', threadId, turnIndex],
-    // DALTON-HOOK(global-search): Dalton memo & file-content search merged into Command Palette.
-    daltonDocuments: (q: string, limit = 20, workspaceId = '', includeContent = true) =>
-      [...queryKeys.threads.searchAll(), 'dalton-documents', q, limit, workspaceId, includeContent],
+    // DALTON-HOOK(global-search): Dalton workspace file-content search merged into Command Palette.
+    daltonDocuments: (q: string, limit = 20, workspaceId = '') =>
+      [...queryKeys.threads.searchAll(), 'dalton-documents', q, limit, workspaceId],
     // The thread's public link: whether it is shared, its URL, what visitors
     // may open. The chat header and every share panel read this one entry.
     share:       (threadId: string) => [...queryKeys.threads.all, 'share', threadId],

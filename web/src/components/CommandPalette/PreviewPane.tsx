@@ -35,7 +35,7 @@ export function PreviewPane({ target, words }: PaneProps) {
       {target?.kind === 'pack' ? (
         <PackPreview target={target} />
       ) : target?.kind === 'document' ? (
-        // DALTON-HOOK(global-search): render matched snippet preview for memos and workspace file content
+        // DALTON-HOOK(global-search): render matched snippet preview for workspace file content
         <DocumentPreview target={target} />
       ) : target ? (
         <ConversationPreview target={target} words={words} />
@@ -44,7 +44,7 @@ export function PreviewPane({ target, words }: PaneProps) {
   );
 }
 
-// DALTON-HOOK(global-search): matched snippet preview for memos and workspace file content
+// DALTON-HOOK(global-search): matched snippet preview for workspace file content
 function DocumentPreview({ target }: { target: Extract<PreviewTarget, { kind: 'document' }> }) {
   return (
     <div className="command-palette-pane-scroll">

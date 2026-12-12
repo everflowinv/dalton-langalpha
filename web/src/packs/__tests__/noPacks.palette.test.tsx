@@ -36,9 +36,6 @@ vi.mock('@/hooks/useSkills', () => ({ useSkills: () => ({ data: [] }) }));
 vi.mock('@/hooks/useHomeWorkspace', () => ({
   homeWorkspaceQuery: () =>
     queryOptions({ queryKey: ['workspaces', 'home'], queryFn: async () => ({ workspace_id: 'home', is_home: true, name: 'Home' }) }),
-  // DALTON-HOOK(global-search): useVerbs reads useHomeWorkspaceId and resolveChatWorkspace
-  useHomeWorkspaceId: () => 'home',
-  resolveChatWorkspace: vi.fn(async () => 'home'),
 }));
 vi.mock('@/contexts/ThemeContext', () => ({ useTheme: () => ({ theme: 'light' }) }));
 vi.mock('@/hooks/useAppearance', () => ({ useAppearance: () => ({ pickTheme: vi.fn() }) }));

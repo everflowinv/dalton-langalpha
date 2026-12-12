@@ -17,7 +17,6 @@ import {
   askRow,
   fileContentRow,
   fileRow,
-  memoRow,
   searchFileContentRow,
   threadOfHit,
   threadOfList,
@@ -29,7 +28,7 @@ import { usePaletteAccess } from './useVerbs'; // DALTON-HOOK(colleague-dispatch
 import { searchWithin } from './scope';
 import { arrangeSearch, daltonDocGroup, findItems, mergeThreads, serverGroup } from './search';
 import type { LocalSources } from './useLocalSources';
-// DALTON-HOOK(global-search): query Dalton memos and workspace file-content hits
+// DALTON-HOOK(global-search): query Dalton workspace file-content hits
 import { useConversationSearch, useDaltonDocumentSearch, useSearchPages, type SearchFailure } from './useServerSearch';
 import { isTermLens, type PaletteGroup, type PaletteItem, type PreviewTarget, type ViewSpec } from './types';
 
@@ -132,37 +131,31 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
   // conversations, in one request: its threads never page.
   const turnPages = useSearchPages(text, 'turns', view === 'turns' || view === 'about' || view === 'thread', within, view === 'about' ? ABOUT_FIRST : undefined);
   const filePages = useSearchPages(text, 'files', view === 'files', within);
-  // DALTON-HOOK(global-search): root/workspace views use include_content=false; only files/fileContent request content
+  // DALTON-HOOK(global-search): only `/` files view and drilled-in fileContent view request file-content search
   const daltonDocsEnabled =
     searching &&
-    (view === 'all' || view === 'files' || view === 'memos' || view === 'fileContent') &&
+    (view === 'files' || view === 'fileContent') &&
     place?.kind !== 'thread';
-  const daltonIncludeContent = view === 'files' || view === 'fileContent';
   const workspaceScopeId = place?.kind === 'workspace' ? place.workspaceId : undefined;
   const daltonDocs = useDaltonDocumentSearch(
     query,
     DALTON_DOC_LIMIT,
     daltonDocsEnabled,
     workspaceScopeId,
-    daltonIncludeContent,
   );
-  const buildDaltonDocGroups = (shownFileHits: readonly { workspace_id: string; path: string }[], cap?: number) => {
+  const buildDaltonDocGroups = (shownFileHits: readonly { workspace_id: string; path: string }[]) => {
     const shownKeys = new Set(shownFileHits.map((hit) => `${hit.workspace_id}:${hit.path}`));
-    const rawMemos = daltonDocs.documents.filter((doc) => doc.kind === 'memo');
-    const rawFileContent = daltonDocs.documents.filter(
-      (doc) =>
-        doc.kind === 'workspace_file' &&
-        (!place || place.kind !== 'workspace' || doc.workspace_id === place.workspaceId) &&
-        !shownKeys.has(`${doc.workspace_id ?? ''}:${doc.path}`),
-    );
-    const memoItems = (cap ? rawMemos.slice(0, cap) : rawMemos).map((doc) => memoRow(doc, v));
-    const fileContentItems = (cap ? rawFileContent.slice(0, cap) : rawFileContent).map((doc) => fileContentRow(doc, v));
+    const fileContentItems = daltonDocs.documents
+      .filter(
+        (doc) =>
+          doc.kind === 'workspace_file' &&
+          (!place || place.kind !== 'workspace' || doc.workspace_id === place.workspaceId) &&
+          !shownKeys.has(`${doc.workspace_id ?? ''}:${doc.path}`),
+      )
+      .map((doc) => fileContentRow(doc, v));
     return {
-      memoItems,
       fileContentItems,
-      memosMore: !!cap && rawMemos.length > cap,
-      fileContentMore: !!cap && rawFileContent.length > cap,
-      hasDocPreview: memoItems.some((item) => !!item.preview) || fileContentItems.some((item) => !!item.preview),
+      hasDocPreview: fileContentItems.some((item) => !!item.preview),
     };
   };
   const mergeDaltonFailure = (
@@ -257,12 +250,10 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
         // With nothing but Ask found here, Enter waits for the server's
         // answer rather than asking: what was typed most likely names
         // something it holds. A row found here stays the one Enter takes.
-        const onlyAsk = (found: number) => found === 0 && (capped.settling || daltonDocs.settling);
-        // DALTON-HOOK(global-search): root & workspace views show Memos (include_content=false) and an on-demand trigger row for File content
-        const shownFileHits = answer.files.slice(0, CAP.files);
-        const { memoItems, memosMore } = buildDaltonDocGroups(shownFileHits, CAP.files);
+        const onlyAsk = (found: number) => found === 0 && capped.settling;
+        // DALTON-HOOK(global-search): root & workspace views offer an on-demand trigger row for File content
         const fileContentTrigger = query.trim().length >= 2 && !capped.settling ? [searchFileContentRow(query, v)] : [];
-        const serverShown = mergeDaltonFailure(capped.failure, capped.failedKinds);
+        const serverShown = { failure: capped.failure, failedKinds: capped.failedKinds };
         if (place) {
           // A workspace's own threads, conversations and files, each group opening whole.
           const items = { threads: threads.hits, turns: turns.slice(0, CAP.turns), files: files.slice(0, CAP.files) };
@@ -270,8 +261,7 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
             ...(['threads', 'turns', 'files'] as const).map((kind) =>
               serverGroup(kind, items[kind].map((hit) => hit.item), more[kind], t),
             ),
-            daltonDocGroup('memos', memoItems, memosMore, t),
-            daltonDocGroup('fileContent', fileContentTrigger, false, t),
+            daltonDocGroup('fileContent', fileContentTrigger, t),
           ];
           return {
             groups: groups.filter((g) => g.items.length > 0),
@@ -284,8 +274,7 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
           threads: threads.hits,
           turns: turns.slice(0, CAP.turns),
           files: files.slice(0, CAP.files),
-          // DALTON-HOOK(global-search): include memo hits and on-demand File content trigger row in arrangeSearch
-          memos: memoItems,
+          // DALTON-HOOK(global-search): include on-demand File content trigger row in arrangeSearch
           fileContent: fileContentTrigger,
           kinds: PACK_KINDS.flatMap(({ kind, pack, entry }, i) => (offered.has(pack) ? [{ kind, label: entry.words(t).group, hits: kinds[i].hits }] : [])),
           workspaces: findItems(local.workspaces, words, CAP.workspaces),
@@ -295,7 +284,7 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
         };
         const here = [localThreads, ...found.kinds.map((kind) => kind.hits), found.workspaces, found.skills, found.places, found.actions];
         return {
-          groups: arrangeSearch(found, { ...more, memos: memosMore, fileContent: false }, t),
+          groups: arrangeSearch(found, more, t),
           rowsPending: kindsWaiting || recent.loading,
           serverMayLead: onlyAsk(here.reduce((n, hits) => n + hits.length, 0)),
           ...serverShown,
@@ -341,18 +330,17 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
       }
       case 'files': {
         if (!searching) return { groups: [], hint: t('palette.scope.filesHint') };
-        // DALTON-HOOK(global-search): `/` prefix & Files view include Memos, deduplicated File content, and timeout note
+        // DALTON-HOOK(global-search): `/` prefix & Files view include deduplicated File content and timeout note
         const rows = filePages.files.map((hit) => fileRow(hit, v));
-        const { memoItems, fileContentItems, hasDocPreview } = buildDaltonDocGroups(filePages.files);
+        const { fileContentItems, hasDocPreview } = buildDaltonDocGroups(filePages.files);
         const groups = [
           ...group('files', t('palette.group.files'), rows),
-          ...group('memos', t('palette.group.memos'), memoItems),
           ...group('fileContent', t('palette.group.fileContent'), fileContentItems),
         ];
         const settling = filePages.settling || daltonDocs.settling;
         const pending = filePages.pending || daltonDocs.pending;
         const { failure, failedKinds } = mergeDaltonFailure(filePages.failure, filePages.failedKinds);
-        const allItems = [...rows, ...memoItems, ...fileContentItems];
+        const allItems = [...rows, ...fileContentItems];
         return {
           groups,
           rowsPending: settling,
@@ -365,19 +353,6 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
             daltonDocs.contentTimedOut && allItems.length === 0
               ? null
               : noMatches(allItems, pending, failure ?? daltonDocs.failure),
-        };
-      }
-      case 'memos': {
-        // DALTON-HOOK(global-search): dedicated drilled-in view showing all personal memo hits
-        if (!searching) return { groups: [], hint: t('palette.scope.placeholders.memos') };
-        const { memoItems } = buildDaltonDocGroups([]);
-        return {
-          groups: group('memos', t('palette.group.memos'), memoItems),
-          rowsPending: daltonDocs.settling,
-          pending: daltonDocs.pending,
-          failure: daltonDocs.failure,
-          hasDocPreview: memoItems.some((item) => !!item.preview),
-          hint: noMatches(memoItems, daltonDocs.pending, daltonDocs.failure),
         };
       }
       case 'fileContent': {
@@ -469,9 +444,9 @@ export function useViewResult({ place, lens }: ViewSpec, query: string, v: Verbs
     ask,
     words,
     loadMore: pages?.loadMore ?? null,
-    // DALTON-HOOK(global-search): show preview in files/memos/fileContent views only when active row has a preview target
+    // DALTON-HOOK(global-search): show preview in files/fileContent views only when active row has a preview target
     preview:
-      view === 'files' || view === 'memos' || view === 'fileContent'
+      view === 'files' || view === 'fileContent'
         ? shown.hasDocPreview
           ? { requireTarget: true }
           : null

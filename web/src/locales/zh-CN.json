@@ -3190,13 +3190,11 @@
       "ask": "提问",
       "turns": "对话内容",
       "files": "文件",
-      "memos": "备忘文档",
       "fileContent": "文件内容"
     },
     "kind": {
       "workspace": "工作区",
-      "page": "页面",
-      "memo": "备忘文档"
+      "page": "页面"
     },
     "do": {
       "open": "打开",
@@ -3238,15 +3236,13 @@
       "threads": "暂时无法搜索对话标题。",
       "turns": "暂时无法搜索对话内容。",
       "files": "暂时无法搜索文件。",
-      "documents": "暂时无法搜索备忘文档和文件内容。"
+      "documents": "暂时无法搜索文件内容。"
     },
     "noMatches": "无匹配结果",
     "showAll": {
       "threads": "显示全部对话",
       "turns": "显示全部对话内容匹配",
-      "files": "显示全部文件",
-      "memos": "显示全部备忘文档",
-      "fileContent": "显示全部文件内容"
+      "files": "显示全部文件"
     },
     "preview": {
       "missing": "暂无可预览的内容。",
@@ -3272,7 +3268,6 @@
         "turns": "搜索对话中说过的内容",
         "workspaces": "搜索工作区",
         "actions": "搜索操作、页面与设置",
-        "memos": "搜索备忘文档",
         "fileContent": "搜索文件内容"
       },
       "kindIn": "在 {{place}} 中搜索{{kind}}",

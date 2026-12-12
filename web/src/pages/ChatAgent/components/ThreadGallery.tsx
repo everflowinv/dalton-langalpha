@@ -338,9 +338,7 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
   }, [workspaceId, setPanelOverride]);
 
   const navigate = useNavigate();
-  // DALTON-HOOK(global-search): keep urlWorkspaceId alias for cross-workspace global search navigation
-  const { workspaceId: urlWorkspaceId, threadId: currentThreadId } = useParams();
-  const routeWorkspaceId = urlWorkspaceId;
+  const { threadId: currentThreadId, workspaceId: routeWorkspaceId } = useParams();
 
   // Redirect to workspace gallery when workspace is not found or access is denied
   const showsThisWorkspace = routeWorkspaceId === workspaceId;
@@ -362,49 +360,6 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
     };
   }, [wsNotFound, accessDenied, navigate, wasShared, showsThisWorkspace, workspaceId]);
 
-  // Measured at the moment it opens when the observer has not reported yet:
-  // a ?file= link opens the panel from the first commit's effects, before it does.
-  const clampPanelWidth = useCallback(
-    (desired: number) =>
-      clampPanelWidthUtil(
-        desired,
-        containerWidthRef.current || containerRef.current?.offsetWidth || window.innerWidth,
-      ),
-    [],
-  );
-
-  // DALTON-HOOK(global-search): open file or memo in ThreadGallery's FilePanel when visible and workspace matches.
-  // Once per navigation (location.key): the effect's callbacks are not all stable,
-  // and reopening on every re-render would loop until the state is cleared.
-  const handledOpenFileKeyRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (currentThreadId || !workspaceId) return;
-    if (handledOpenFileKeyRef.current === location.key) return;
-    if (urlWorkspaceId && urlWorkspaceId !== workspaceId) return;
-    const navState = location.state as { openFilePath?: string; workspaceId?: string; [key: string]: unknown } | null;
-    const openFilePath = navState?.openFilePath;
-    if (!openFilePath) return;
-    if (navState?.workspaceId && navState.workspaceId !== workspaceId) return;
-    handledOpenFileKeyRef.current = location.key;
-    handleOpenFile(openFilePath, workspaceId);
-    setFilePanelWidth(clampPanelWidth(850));
-    setShowFilePanel(true);
-    navigate(location.pathname, {
-      replace: true,
-      state: { ...navState, openFilePath: undefined },
-    });
-  }, [
-    currentThreadId,
-    workspaceId,
-    urlWorkspaceId,
-    location.key,
-    location.state,
-    location.pathname,
-    handleOpenFile,
-    clampPanelWidth,
-    navigate,
-  ]);
-
   // Sort helper for file list display
   const sortFiles = useCallback((fileList: string[]) => {
     const dirPriority = (fp: string) => {
@@ -422,6 +377,16 @@ function ThreadGallery({ workspaceId, onBack, onThreadSelect }: ThreadGalleryPro
     });
   }, []);
 
+  // Measured at the moment it opens when the observer has not reported yet:
+  // a ?file= link opens the panel from the first commit's effects, before it does.
+  const clampPanelWidth = useCallback(
+    (desired: number) =>
+      clampPanelWidthUtil(
+        desired,
+        containerWidthRef.current || containerRef.current?.offsetWidth || window.innerWidth,
+      ),
+    [],
+  );
   // The panel opens at its usual width, or stays as wide as it was left.
   const openFilePanel = useCallback(() => {
     if (!showFilePanel) setFilePanelWidth(clampPanelWidth(850));

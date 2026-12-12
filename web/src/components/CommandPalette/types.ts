@@ -42,8 +42,8 @@ export interface TermLens {
 }
 
 /** What a view shows alone, and how it was asked for. */
-// DALTON-HOOK(global-search): dedicated drill-in views for Memos and File content groups
-export type Lens = KindLens | TermLens | { kind: 'memos' | 'fileContent'; via: 'drill' };
+// DALTON-HOOK(global-search): dedicated drill-in view for File content group
+export type Lens = KindLens | TermLens | { kind: 'fileContent'; via: 'drill' };
 
 export const isTermLens = (lens: Lens | null | undefined): lens is TermLens => !!lens && 'term' in lens;
 
@@ -129,10 +129,10 @@ export type PreviewTarget =
   | { kind: 'thread'; threadId: string }
   /** What a row of a pack's kind shows, drawn by that kind. */
   | PackPreviewTarget
-  // DALTON-HOOK(global-search): preview target for memo and file-content snippet matches
+  // DALTON-HOOK(global-search): preview target for file-content snippet matches
   | {
       kind: 'document';
-      docKind: 'memo' | 'workspace_file';
+      docKind: 'workspace_file';
       title: string;
       meta?: string;
       snippet: string;

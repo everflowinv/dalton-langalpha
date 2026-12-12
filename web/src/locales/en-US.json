@@ -3210,13 +3210,11 @@
       "ask": "Ask",
       "turns": "In conversations",
       "files": "Files",
-      "memos": "Memos",
       "fileContent": "File content"
     },
     "kind": {
       "workspace": "Workspace",
-      "page": "Page",
-      "memo": "Memo"
+      "page": "Page"
     },
     "do": {
       "open": "Open",
@@ -3258,15 +3256,13 @@
       "threads": "Couldn't search your thread titles right now.",
       "turns": "Couldn't search what was said in your conversations right now.",
       "files": "Couldn't search your files right now.",
-      "documents": "Couldn't search your memos and file contents right now."
+      "documents": "Couldn't search your file contents right now."
     },
     "noMatches": "No matches",
     "showAll": {
       "threads": "Show all threads",
       "turns": "Show all conversation matches",
-      "files": "Show all files",
-      "memos": "Show all memos",
-      "fileContent": "Show all file content"
+      "files": "Show all files"
     },
     "preview": {
       "missing": "Nothing to preview yet.",
@@ -3292,7 +3288,6 @@
         "turns": "Search what was said in your conversations",
         "workspaces": "Search workspaces",
         "actions": "Search actions, pages and settings",
-        "memos": "Search your memos",
         "fileContent": "Search inside your files"
       },
       "kindIn": "Search {{kind}} in {{place}}",
