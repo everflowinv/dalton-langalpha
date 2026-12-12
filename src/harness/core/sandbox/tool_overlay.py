@@ -587,20 +587,15 @@ async def install_tool_modules(
             project.workspace_id, project.dir_name or "", server_names
         )
     )
-    # DALTON-HOOK(standalone-core): stamp server-resolved deployment profile and
-    # connector cutover state into workspace mcp_client_config.json so standard sandboxes
-    # (which lack host env vars and src.dalton) read authoritative state without guessing.
-    from src.dalton.capabilities import resolve_connector_cutover_state
+    # DALTON-HOOK(standalone-core): stamp server-resolved deployment profile into
+    # workspace mcp_client_config.json so standard sandboxes (which lack host env
+    # vars and src.dalton) read the authoritative profile without guessing.
     from src.dalton.profile import resolve_profile
 
     try:
         ws_config["dalton_profile"] = resolve_profile().value
     except Exception:  # noqa: BLE001
         pass
-    try:
-        ws_config["dalton_cutover_state"] = resolve_connector_cutover_state().value
-    except Exception:  # noqa: BLE001
-        ws_config["dalton_cutover_state"] = "cutover_mode_conflict"
 
     args_path = f"{layout.internal}/.union_args.{uuid.uuid4().hex}.json"
     args: dict[str, Any] = {

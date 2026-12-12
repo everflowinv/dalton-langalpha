@@ -301,29 +301,16 @@ def _compute_builtin_remote_config_hash(sandbox: "Sandbox") -> str:
     ]
     if not parts:
         return ""
-    # DALTON-HOOK(standalone-core): fold server-resolved profile & cutover state
-    # into the remote built-in hash so cutover flips (e.g. b4_forwarding -> b4_discord_only
-    # or rollback) invalidate warm workspace overlays and refresh mcp_client_config.json.
-    from src.dalton.capabilities import resolve_connector_cutover_state
+    # DALTON-HOOK(standalone-core): fold server-resolved profile into the remote
+    # built-in hash so profile flips invalidate warm workspace overlays and refresh
+    # mcp_client_config.json.
     from src.dalton.profile import resolve_profile
 
     try:
         profile_val = resolve_profile().value
     except Exception:  # noqa: BLE001
         profile_val = "conflict"
-    try:
-        cutover_val = resolve_connector_cutover_state().value
-    except Exception:  # noqa: BLE001
-        cutover_val = "cutover_mode_conflict"
-    parts.append(
-        json.dumps(
-            {
-                "dalton_profile": profile_val,
-                "dalton_cutover_state": cutover_val,
-            },
-            sort_keys=True,
-        )
-    )
+    parts.append(json.dumps({"dalton_profile": profile_val}, sort_keys=True))
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
 

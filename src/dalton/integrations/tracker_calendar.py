@@ -19,9 +19,7 @@ from psycopg.rows import dict_row
 
 from src.dalton.capabilities import (
     CapabilityId,
-    ConnectorCutoverState,
     has_capability,
-    resolve_connector_cutover_state,
 )
 from src.dalton.database import user_integrations as integrations_db
 from src.dalton.database.user_integrations import IntegrationStatus
@@ -1126,17 +1124,6 @@ async def execute_tracker_calendar_legacy_gws(
 ) -> tuple[dict[str, Any], str]:
     """Forward a tracker calendar call to host `legacy-gws` on `dalton-research-host` (`:8951`)."""
     assert_no_advisory_lock_held("tracker_calendar.legacy_gws")
-    cutover_state = resolve_connector_cutover_state()
-    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
-        conflict_payload = _gcal_failure(
-            "cutover_mode_conflict",
-            "cutover_mode_conflict",
-            "研究桥切换配置冲突（DALTON_BATCH4_CONNECTORS_ENABLED 与 DALTON_BRIDGE_MCP_MODE 不一致）。",
-            "上游不可用",
-            data={"calendar_ok": False} if operation == "health_check" else None,
-        )
-        conflict_payload["http_status"] = 503
-        return (conflict_payload, "")
     if not has_capability(CapabilityId.FUND_AUTOMATIONS):
         return (
             _gcal_failure(

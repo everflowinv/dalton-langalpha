@@ -193,26 +193,15 @@ def _resolve_cnhk_probe_transport() -> tuple[str, str, str]:
     Returns:
     - `("research_host", "<base>/mcp/cnhk", "<research_host_token>")` when `CapabilityId.CN_HK`
       is enabled and `DALTON_RESEARCH_HOST_URL` is configured.
-    - `("conflict", "", "")` on `cutover_mode_conflict` (fail-closed).
     - `("disabled", "", "")` when disabled or unconfigured.
     """
-    from src.dalton.capabilities import (
-        CapabilityId,
-        ConnectorCutoverState,
-        has_capability,
-        resolve_connector_cutover_state,
-    )
+    from src.dalton.capabilities import CapabilityId, has_capability
     from src.dalton.settings import (
         get_dalton_research_host_base_url,
         get_dalton_research_host_token,
     )
 
-    state = resolve_connector_cutover_state()
-    if state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
-        return "conflict", "", ""
     if not has_capability(CapabilityId.CN_HK):
-        return "disabled", "", ""
-    if state is ConnectorCutoverState.CORE_SPLIT_PUBLIC:
         return "disabled", "", ""
     base_url = get_dalton_research_host_base_url().strip()
     if not base_url:
@@ -415,8 +404,6 @@ async def _query_bridge_cnhk_filings(
         return {"ok": True, "rows": []}
     mode, resolved_url, bearer_token = _resolve_cnhk_probe_transport()
     bridge_url = _resolve_bridge_url()
-    if mode == "conflict" and not bridge_url:
-        return {"ok": False, "error": "cutover_mode_conflict"}
     eff_bearer = bearer_token if (mode == "research_host" and bridge_url == resolved_url) else ""
     now_ts = float(wall_clock())
     eff_deadline_at = _resolve_request_deadline_at(

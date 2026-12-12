@@ -2738,19 +2738,9 @@ async def _fetch_default_research_host_facts(ticker: str) -> tuple[list[dict[str
 
     - ``CN_HK`` tickers call ``dalton-research-host`` ``/mcp/cnhk`` native ``filings`` tool.
     - Non-CN/HK tickers use ``_fetch_default_sec_facts()`` (public ``dalton_sec`` EDGAR connector).
-    - Fails closed on ``cutover_mode_conflict`` or unconfigured ``DALTON_RESEARCH_HOST_URL``.
+    - Fails closed when ``CapabilityId.CN_HK`` is disabled or ``DALTON_RESEARCH_HOST_URL`` is unconfigured.
     """
-    if not (
-        has_capability(CapabilityId.RESEARCHDATA_BRIDGE) or has_capability(CapabilityId.CN_HK)
-    ):
-        return [], "research_host capability disabled"
-
-    from src.dalton.capabilities import ConnectorCutoverState, resolve_connector_cutover_state
-
-    cutover_state = resolve_connector_cutover_state()
-    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
-        return [], "研究宿主连接器处于切换冲突态(cutover_mode_conflict)"
-    if cutover_state is ConnectorCutoverState.CORE_SPLIT_PUBLIC:
+    if not has_capability(CapabilityId.CN_HK):
         return [], "research_host capability disabled"
 
     def _is_cn_hk_ticker(tk: str) -> bool:
@@ -2760,8 +2750,7 @@ async def _fetch_default_research_host_facts(ticker: str) -> tuple[list[dict[str
             or t.endswith((".HK", ".SH", ".SZ", ".SS", ".BJ"))
         )
 
-    use_cn_hk = has_capability(CapabilityId.CN_HK) and _is_cn_hk_ticker(ticker)
-    if not use_cn_hk:
+    if not _is_cn_hk_ticker(ticker):
         return await _fetch_default_sec_facts(ticker)
     try:
         from src.dalton.settings import (
@@ -4750,10 +4739,8 @@ async def run_check_model_numbers(
                 elif sec_err:
                     sources_unavailable.append(sec_err)
 
-    # 5. Everflow-only research host connectors (strictly capability-gated)
-    research_host_allowed = has_capability(CapabilityId.RESEARCHDATA_BRIDGE) or has_capability(
-        CapabilityId.CN_HK
-    )
+    # 5. Research host CN/HK connector (strictly CapabilityId.CN_HK-gated)
+    research_host_allowed = has_capability(CapabilityId.CN_HK)
     if research_host_allowed:
         sources_enabled.append("research_host")
         if research_host_facts is not None:

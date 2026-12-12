@@ -2025,8 +2025,6 @@ def _is_valid_metrics_health(
         return False
     if str(health.get("bridge_mcp_mode") or "").strip().lower() == "conflict":
         return False
-    if str(health.get("cutover_state") or "").strip().lower() == "cutover_mode_conflict":
-        return False
     raw_boot = health.get("boot_id")
     if not isinstance(raw_boot, str) or not raw_boot.strip():
         return False

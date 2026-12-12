@@ -323,8 +323,7 @@ class TestBuiltinRemoteHash:
             )
 
         # DALTON-HOOK(standalone-core): _compute_builtin_remote_config_hash also folds
-        # profile and connector cutover state into the digest so cutover flips refresh overlays.
-        from src.dalton.capabilities import resolve_connector_cutover_state
+        # profile into the digest so profile flips refresh overlays (no dalton_cutover_state).
         from src.dalton.profile import resolve_profile
 
         before = "\n".join(
@@ -336,7 +335,6 @@ class TestBuiltinRemoteHash:
                 json.dumps(
                     {
                         "dalton_profile": resolve_profile().value,
-                        "dalton_cutover_state": resolve_connector_cutover_state().value,
                     },
                     sort_keys=True,
                 ),
