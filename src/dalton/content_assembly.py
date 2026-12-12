@@ -34,6 +34,11 @@ from pathlib import Path
 import re
 from typing import Any
 
+from src.dalton.capability_expr import (
+    CapabilityExprError,
+    eval_parsed_capability_expr,
+    parse_capability_expr,
+)
 from src.dalton.capabilities import (
     CapabilityId,
     ConnectorCutoverState,
@@ -45,11 +50,8 @@ from src.dalton.capabilities import (
 logger = logging.getLogger(__name__)
 
 
-class ContentAssemblyError(ValueError):
+class ContentAssemblyError(CapabilityExprError):
     """Raised when a conditional ``DALTON_CAP`` marker is malformed, unclosed, or invalid."""
-
-
-_VALID_EXPR_CHARS_RE = re.compile(r"^[a-z0-9_,|!]+$")
 
 _HTML_TOKEN_RE = re.compile(
     r"<!--\s*(?P<kind>/DALTON_CAP|DALTON_CAP_ELSE|DALTON_CAP:(?P<expr>.*?))\s*-->",
@@ -135,78 +137,49 @@ def evaluate_capability_expr(
     if line_no is not None:
         loc = f"{loc}:{line_no}"
 
-    raw = expr.strip()
-    if not raw:
-        raise ContentAssemblyError(f"{loc}: empty DALTON_CAP expression")
-    if not _VALID_EXPR_CHARS_RE.fullmatch(raw):
-        raise ContentAssemblyError(
-            f"{loc}: invalid DALTON_CAP expression {expr!r} "
-            "(only lowercase [a-z0-9_], ',', '|', '!' are allowed)"
-        )
+    clauses = parse_capability_expr(
+        expr,
+        path=path,
+        line_no=line_no,
+        error_cls=ContentAssemblyError,
+    )
 
-    or_parts = raw.split("|")
-    matched = False
-    for or_part in or_parts:
-        if not or_part:
-            raise ContentAssemblyError(
-                f"{loc}: invalid DALTON_CAP expression {expr!r} (empty OR operand)"
+    def _resolve_cap(cap_name: str) -> bool:
+        if cap_name in _RUNTIME_SWITCH_EVALUATORS:
+            return bool(_RUNTIME_SWITCH_EVALUATORS[cap_name]())
+        if cap_name == "batch4_connectors":
+            return _is_batch4_connectors_active(
+                active_caps,
+                runtime_flags=runtime_flags,
             )
-        and_terms = or_part.split(",")
-        all_ok = True
-        for term in and_terms:
-            if not term or term == "!":
-                raise ContentAssemblyError(
-                    f"{loc}: invalid DALTON_CAP expression {expr!r} (empty AND operand)"
+        if cap_name == "research_all":
+            if runtime_flags is not None and "research_all" in runtime_flags:
+                return bool(runtime_flags["research_all"])
+            # Static fallback when MCP tool discovery is unavailable:
+            # `dalton_research_all` is available when commercial research libraries are active
+            # (and absent in wiki-only standalone Core).
+            return any(
+                c in active_caps
+                for c in (
+                    CapabilityId.SALES_NOTES,
+                    CapabilityId.TMTB,
+                    CapabilityId.FUNDA_AI,
                 )
-            negate = term.startswith("!")
-            cap_name = term[1:] if negate else term
-            if "!" in cap_name or not cap_name:
-                raise ContentAssemblyError(
-                    f"{loc}: invalid DALTON_CAP expression {expr!r} (misplaced '!')"
-                )
-            if cap_name in _RUNTIME_SWITCH_EVALUATORS:
-                present = bool(_RUNTIME_SWITCH_EVALUATORS[cap_name]())
-            elif cap_name == "batch4_connectors":
-                present = _is_batch4_connectors_active(
-                    active_caps,
-                    runtime_flags=runtime_flags,
-                )
-            elif cap_name == "research_all":
-                if runtime_flags is not None and "research_all" in runtime_flags:
-                    present = bool(runtime_flags["research_all"])
-                else:
-                    # Static fallback when MCP tool discovery is unavailable:
-                    # `dalton_research_all` is available when commercial research libraries are active
-                    # (and absent in wiki-only standalone Core).
-                    present = any(
-                        c in active_caps
-                        for c in (
-                            CapabilityId.SALES_NOTES,
-                            CapabilityId.TMTB,
-                            CapabilityId.FUNDA_AI,
-                        )
-                    ) or bool(_primary_extra_internal_library_servers())
-            else:
-                try:
-                    cap = CapabilityId(cap_name)
-                except ValueError as exc:
-                    raise ContentAssemblyError(
-                        f"{loc}: unknown capability {cap_name!r} in DALTON_CAP expression {expr!r} "
-                        f"(valid: {_VALID_CAPABILITY_VALUES})"
-                    ) from exc
-                if cap is CapabilityId.UPSTREAM_RESEARCH_SKILLS:
-                    from src.dalton.capabilities import is_upstream_research_skills_enabled
+            ) or bool(_primary_extra_internal_library_servers())
+        try:
+            cap = CapabilityId(cap_name)
+        except ValueError as exc:
+            raise ContentAssemblyError(
+                f"{loc}: unknown capability {cap_name!r} in DALTON_CAP expression {expr!r} "
+                f"(valid: {_VALID_CAPABILITY_VALUES})"
+            ) from exc
+        if cap is CapabilityId.UPSTREAM_RESEARCH_SKILLS:
+            from src.dalton.capabilities import is_upstream_research_skills_enabled
 
-                    present = is_upstream_research_skills_enabled(capabilities=active_caps)
-                else:
-                    present = cap in active_caps
-            if negate:
-                present = not present
-            if not present:
-                all_ok = False
-        if all_ok:
-            matched = True
-    return matched
+            return is_upstream_research_skills_enabled(capabilities=active_caps)
+        return cap in active_caps
+
+    return eval_parsed_capability_expr(clauses, _resolve_cap)
 
 
 @dataclass
