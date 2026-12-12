@@ -4291,7 +4291,7 @@ async def _check_gated_draft(
                 (
                     f"本轮门禁结果为未通过，但本轮没有五词结论（{'/'.join(f'`{k}`' for k in kinds)}）的 `verdict`"
                     "；下一步：按论点的实际变化调用 `knowledge_append_verdict` 写其中之一"
-                    "（论点确实没有变化才写 `NO_CHANGE`）；已完成的赔率判断写在给 PM 的说明里。"
+                    "（论点确实没有变化才写 `NO_CHANGE`）；已完成的赔率判断写在给投资经理的说明里。"
                 )
             ], warnings
         missing: list[str] = []
@@ -4525,7 +4525,7 @@ async def _check_published_or_awaiting(
             "awaiting_pm 发布请求；下一步：调用 publish_report 提交发布，或按其返回文字处理"
             "（数字核验没过时按返回的核验摘要与 .audit.md 反馈修正后重提；"
             "独立审稿需修订、返回 requested revisions: … 及必改内容时按列出的必改项修订后重提；"
-            "独立审稿结论为 block（不得发布）时停止发布、草稿留在 drafts/ 并向 PM 说明（待人工处理后再重新提交，不传 request_id）；"
+            "独立审稿结论为 block（不得发布）时停止发布、草稿留在 drafts/ 并向投资经理说明（待人工处理后再重新提交，不传 request_id）；"
             "提示缺少独立审稿时草稿留在 drafts/ 并汇报未完成），不得汇报发布完成。"
         )
     ]

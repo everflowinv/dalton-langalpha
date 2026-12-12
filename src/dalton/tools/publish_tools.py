@@ -189,11 +189,11 @@ def create_publish_tools(filesystem_backend: Any = None) -> list[BaseTool]:
         config: RunnableConfig,
         tool_call_id: Annotated[str, InjectedToolCallId] = "",
     ) -> str:
-        """将定稿草稿正式发布为基金研究成果（.md 及可选 .xlsx 模型）：依次执行数字核验、独立审稿、基金经理（PM）审批与不可变归档。
+        """将定稿草稿正式发布为研究成果（.md 及可选 .xlsx 模型）：依次执行数字核验、独立审稿、投资经理审批与不可变归档。
 
         仅管理员与内部成员可用；外部成员会被直接拒绝（如实向用户说明该身份限制，起草与 check_draft 数字核验仍可用）。
         仅在草稿定稿后调用，起草阶段用 check_draft 做数字核验。仍有未核实或冲突数字时返回核验摘要与修复提示，审稿要求修订时返回需修订内容，均按提示修正后重新调用；审稿阻断时返回阻断说明（常规修订无法解决的事实错误、数字对不上或结论缺乏证据），须由人工处理后再提交。
-        Returns: 已归档文件路径，或未能发布的原因（核验/审稿反馈、待 PM 审批等）及下一步说明。
+        Returns: 已归档文件路径，或未能发布的原因（核验/审稿反馈、待投资经理审批等）及下一步说明。
         """
         user_id, workspace_id, thread_id, _ = _extract_run_identity(config)
         if not user_id or not workspace_id or not thread_id:

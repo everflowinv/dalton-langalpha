@@ -165,9 +165,9 @@ def _render_daily_plan_markdown(
                 f"- **{s.get('ticker') or '-'}**：{s.get('task') or ''} — 原因：{s.get('reason') or '超出额度/退避中'}"
             )
 
-    lines.extend(["", "## 4. 等待 PM 裁决事项（PM Attention）", ""])
+    lines.extend(["", "## 4. 等待投资经理裁决的事项", ""])
     if not pm_attention:
-        lines.append("- 当前无等待 PM 裁决事项。")
+        lines.append("- 当前没有等待投资经理裁决的事项。")
     else:
         for p in pm_attention:
             lines.append(f"- **{p.get('ticker') or '-'}**：{p.get('what') or p.get('title') or ''}")
@@ -445,11 +445,9 @@ def _build_system_jobs_description(
         if data_jobs_enabled
         else '`"list"` (all jobs), `"status"` (single job by `key`), `"enable"`, `"disable"`, `"run_now"`, or `"get_cash_fallback_cap"`.'
     )
-    key_examples = ['`"dalton-data-health"`', '`"company:NVDA"`']
+    key_examples = ['`"company:NVDA"`']
     if data_jobs_enabled:
-        key_examples.append('`"data:softbank-nav-monitor"`')
-    if ops_jobs_enabled:
-        key_examples.append('`"ops-db-backup"`')
+        key_examples.append('`"data:<job_key>"`')
     key_examples_str = ", ".join(key_examples)
     data_args_lines: list[str] = []
     if data_jobs_enabled:
@@ -478,7 +476,7 @@ def _build_system_jobs_description(
         "that the job runs asynchronously in the background and state where to check the result (`where_to_check`).\n\n"
         "Args:\n"
         f"    action: {action_desc}\n"
-        f'    key: Job key (e.g. {key_examples_str}). Required except for `"list"` and `"get_cash_fallback_cap"`.{data_args_block}\n\n'
+        f'    key: Job key as returned by `"list"` (e.g. {key_examples_str}); a known company workspace can also be queried directly as `company:<workspace UUID>`. Required except for `"list"` and `"get_cash_fallback_cap"`.{data_args_block}\n\n'
         "Returns:\n"
         f"    JSON object with job manifest/status (`on` | `off` | `partial` | `unknown`),{version_clause} async `run_now` dispatch details (`async`, `where_to_check`, `message`), or the cash cap settings."
     )
@@ -543,7 +541,7 @@ def build_director_tools(
         Args:
             dispatches: List of selected tasks (`{ticker, workspace_id, task, kind, est_usd, decision_impact, why}`), where `decision_impact` states which decision changes when resolved.
             skipped: List of deferred tasks (`{ticker, task, reason}`).
-            pm_attention: List of items awaiting PM review (`{ticker, what}`).
+            pm_attention: List of items waiting for the investment manager's decision (`{ticker, what}`).
             plan_date: Optional ISO date string (`YYYY-MM-DD`); defaults to today.
         """
         configurable = (config or {}).get("configurable") or {}
@@ -660,42 +658,29 @@ def build_director_tools(
         cursor: list[str] | None = None,
         config: RunnableConfig = None,
     ) -> str:
-        """Track cross-layer research requests between a sector workspace and company workspaces.
+        """Persist cross-layer research requests between a sector workspace and company workspaces.
 
-        The sector analyst reports a structured evidence request (target unit, question, evidence
-        needed, completion condition); you persist it here (`action="create"`), dispatch it to the
-        company analyst with `delegate_to_analyst(report_back=True)` yourself, record the dispatch
-        (`action="update"`, `status="dispatched"`, `dispatch_thread_id=...`), and when the report
-        comes back record the outcome (`status="fulfilled"`, `result=[{...}]` with completion state,
-        knowledge doc versions, artifact refs) before handing the result to the sector thread.
-        A dispatch that fails, is stopped, or lacks permission becomes `status="gap"` and STAYS
-        visible as a deficiency until re-dispatched or cancelled — never silently dropped.
-        `action="retry"` re-fires YOUR pending linkage gaps (`kind="linkage_retry"`, auto-recorded
-        when a cross-unit linkage could not be written to the target agenda). Retries run from this
-        Home thread with backend=None; the target's next turn start applies the pending agenda file,
-        so there is no conflict with its own end-of-turn reconcile. On update the MERGED
-        target/thread/status is validated, not just the newly passed fields. Dispatching still goes
-        through `delegate_to_analyst`; this tool only persists the dependency. Association ownership
-        is validated: `sector_unit_id` must be your own or a readable sector unit; `target_workspace_id`
-        a workspace you may delegate to; and `dispatch_thread_id` a thread that actually belongs to
-        that target workspace.
+        This tool records dependency state only; actual delegation goes through `delegate_to_analyst`.
+        Use `"create"` to open a request, `"update"` to record `dispatched`, `fulfilled`, `gap`, or
+        `cancelled` outcomes, `"list"` to inspect, and `"retry"` to re-send pending cross-unit linkage
+        gaps (`kind="linkage_retry"`). Failed, stopped, or unpermitted dispatches stay recorded as
+        `status="gap"` until re-dispatched or cancelled. `sector_unit_id` must be yours or readable,
+        `target_workspace_id` must be delegatable, and `dispatch_thread_id` must belong to that target.
 
         Args:
             action: `"create"` | `"list"` | `"update"` | `"retry"`.
-            limit: Batch size for `"retry"` (oldest gaps first; the response reports `remaining`).
-            cursor: Keyset cursor for `"retry"` paging — pass the previous call's `next_cursor`
-                (a `[created_at, request_id]` pair) so rows that stay `skipped_no_access` don't block
-                later recoverable ones; omit it to start from the oldest gap.
+            limit: Batch size for `"retry"` (oldest gaps first; returns `remaining`).
+            cursor: Optional `[created_at, request_id]` cursor from the prior `"retry"` `next_cursor`; omit to start from the oldest gap.
             request_id: Request UUID (required for `"update"`).
-            question: The research question to answer (required for `"create"`).
+            question: Research question to answer (required for `"create"`).
             sector_workspace_id: Reporting sector workspace UUID.
-            sector_unit_id: Reporting sector coverage unit UUID (must be yours or readable).
-            target_workspace_id: Company workspace the request is dispatched to (must be delegatable).
-            evidence_needed: Evidence items the company should collect (list of strings).
+            sector_unit_id: Reporting sector coverage unit UUID.
+            target_workspace_id: Target company workspace UUID.
+            evidence_needed: Evidence items to collect (list of strings).
             completion_condition: What counts as done.
             status: `"open"` | `"dispatched"` | `"fulfilled"` | `"gap"` | `"cancelled"`.
-            dispatch_thread_id: The delegate_to_analyst thread id (required when marking dispatched, unless already set; must belong to the target workspace).
-            result: Report outcome entries: completion state, knowledge doc + version refs, artifact refs.
+            dispatch_thread_id: `delegate_to_analyst` thread ID (required when marking `dispatched` unless already set).
+            result: Outcome entries (completion state, knowledge doc versions, artifact refs); required when marking `fulfilled` unless already set.
 
         Returns:
             JSON object with `ok` and the created/updated/listed request rows.
@@ -938,32 +923,24 @@ def build_director_tools(
     ) -> str:
         """Register, bind, unbind, archive, or list team coverage units.
 
-        Reach for this when the user starts covering a new sector or company: register the
-        unit (`action="register"`, optionally with `workspace_id`), bind an unbound unit to a
-        writable non-Home workspace (`action="bind"` — Phase 1 does not support rebinding a bound
-        unit to a different workspace; unbind first), unbind (`action="unbind"`), archive
-        (`action="archive"`), or check existing units (`action="list"`). Only internal/admin
-        members may call this.
-        A sector unit never takes a `ticker` (refused); a company unit's ticker is normalized.
-        One workspace holds at most one active unit, and one `(kind, slug)` / `ticker_key`
-        is globally unique across active units. Before `unbind` or `archive` on a bound unit,
-        disable tracking first so no managed tasks (`active`/`executing`) or unstarted
-        executions (`pending`/`waiting`) remain active.
+        Available to internal members and admins only. To move a bound unit, unbind it first.
+        Constraints: sector units take no `ticker`; each writable non-Home workspace holds at most
+        one active unit; `(kind, slug)` and the normalized `ticker` are globally unique across active units;
+        disable tracking before calling `"unbind"` or `"archive"` on a bound unit.
 
         Args:
             action: `"register"` | `"bind"` | `"unbind"` | `"archive"` | `"list"`.
             kind: `"sector"` or `"company"` (register only).
-            slug: Stable lowercase slug, 1-64 chars of `[a-z0-9._-]` (e.g. `ai-infrastructure`); globally unique per kind among active units (register only).
-            display_name: Human-readable name; defaults to the slug (register only).
-            ticker: Company ticker (e.g. `"NVDA"`); must be omitted for a sector.
-            research_tz: IANA zone for the unit's agenda due-times (register only).
-            unit_id: The unit UUID (bind/unbind/archive).
+            slug: Lowercase slug, 1–64 chars of `[a-z0-9._-]` (e.g. `ai-infrastructure`; register only).
+            display_name: Display name; defaults to `slug` (register only).
+            ticker: Company ticker (e.g. `"NVDA"`); omit for sector units.
+            research_tz: IANA timezone for agenda due times (register only).
+            unit_id: Coverage unit UUID (bind/unbind/archive).
             workspace_id: Writable non-Home workspace UUID (optional on register; required on bind).
-            include_archived: Include archived rows in `"list"`.
+            include_archived: Include archived units in `"list"`.
 
         Returns:
-            JSON with `ok`; success carries the unit row (`unit`, or `units` for `"list"`),
-            failure a stable `error` code with `message`.
+            JSON with `ok`, plus `unit` / `units` on success or `error` and `message` on failure.
         """
         from src.dalton.access_tiers import is_internal_or_admin
 
@@ -1096,13 +1073,13 @@ def build_director_tools(
         ticker: str | None = None,
         config: RunnableConfig = None,
     ) -> str:
-        """Append a PM/Director priority question directly to a company's `agenda` document (`origin='pm'`).
+        """Append a priority question from the user or the Research Director directly to a company's `agenda` document.
 
         Does not wake the company's sandbox, saving tokens for simple agenda updates.
 
         Args:
             workspace_id: Target company's workspace UUID.
-            question: The research question or priority focus from PM/Director.
+            question: The research question or priority focus from the user or the Research Director.
             value: "high" | "medium" | "low".
             urgency: "overdue" | "today" | "this_week" | "this_quarter" | "later".
             why: Context or rationale for adding this question.
@@ -1175,18 +1152,12 @@ def build_director_tools(
         event_id: str | None = None,
         config: RunnableConfig = None,
     ) -> str:
-        """Upsert a watch/catalyst event into a company's `agenda` document (`/watch/events`).
+        """Upsert a watch/catalyst event into a company's `agenda` document (`/watch/events`) without waking its sandbox.
 
-        Updates the item matching `event_id` when passed (returning an error if `event_id` does not
-        exist); otherwise matches an existing event with the same `type` and leading fiscal quarter
-        identifier in `note` (e.g. `FY26Q3`), or appends a new `W<N>` item. On update, any omitted
-        fields keep their existing values; on create, `date_status` must be explicitly provided.
-        Preserves the previous date in `note` when rescheduling (e.g. `原 10/27，改期`).
-        On validation failure, the returned message includes the expected schema structure
-        (失败时返回的信息里带有期望结构，照着补齐再提交).
-        Creates a minimal `agenda` document with the event when none exists yet (no separate
-        `knowledge_update` call needed for the first event).
-        Does not wake the company's sandbox.
+        Pass `event_id` to update that item; otherwise matches an existing event with the same
+        `type` and the same fiscal-quarter tag at the start of `note` (e.g. `FY26Q3`), or appends a new one. `date_status` is required when creating
+        an event; omitted fields keep their current values on update. When rescheduling, keep the
+        previous date in `note` (e.g. `原 10/27，改期`). Automatically creates `agenda` on first call.
 
         Args:
             workspace_id: Target company's workspace UUID.
@@ -1518,17 +1489,13 @@ def build_director_tools(
     ) -> str:
         """Publish the Home workspace's `dalton/earnings-calendar.json` to the server-side mirror.
 
-        Call it from the Home (Research Director) thread as the LAST step of a
-        `dalton-earnings-calendar` run, after Step 6 reconciliation: the sandbox cannot reach
-        the mirror endpoint itself (`calendar_state.py publish` dials the backend over HTTP and
-        fails there with Connection refused), so this server-side tool is the only publish path.
-        Reads the ledger, validates it (entries keyed by ticker, valid statuses, ≤1 MB), stores
-        it under the calling user, and returns the ledger's content hash. `dalton_check_done`
-        for `dalton-earnings-calendar` requires this round's mirror to carry the CURRENT
-        ledger's hash, so a ledger edited after publishing — or never published — reads as
-        未完成. On `ok=false` fix the named cause and call again: `ledger_not_found` means the
-        run has not written the ledger yet; `invalid_json` / `invalid_ledger` name the field to
-        fix. Never tell the PM the calendar was published while `ok=false`.
+        This is the only publish path; call it from the Home (Research Director) thread as the
+        last step of a `dalton-earnings-calendar` run after Step 6 reconciliation. Validates the
+        ledger, stores it for the calling user, and returns its content hash. `dalton_check_done`
+        requires the mirror to match the current ledger's hash, so re-publish after any edit.
+        On `ok=false`, fix the cause and retry: `ledger_not_found` means the ledger has not been
+        written yet; for `invalid_json` / `invalid_ledger`, fix what the returned `message` names.
+        Report the calendar as published only after `ok=true`.
 
         Returns:
             JSON `{ok, entries_count, reported_count, published_at, ledger_sha256}` on success; `{ok: false, error, message}` naming the cause otherwise.
@@ -1726,12 +1693,14 @@ def build_director_tools(
         override_pause_versions: dict[str, int] | None = None,
         config: RunnableConfig = None,
     ) -> str:
-        """Inspect, enable, or disable the standard autonomous tracking suite (`watch`, `delta`, `move-up`, `move-down`) for a company workspace — or the two sector tasks (`agenda`, `delta`) for a sector workspace.
-        Analysts are restricted to their current workspace (company or sector) and refused on any other subject; Chief of Staff can target any company workspace via `ticker` or `workspace_id`, and any sector workspace via `workspace_id` (a sector has no ticker).
+        """Inspect, enable, or disable the standard autonomous tracking suite (`watch`, `delta`, `move-up`, `move-down`) for a company workspace, or the two sector tasks (`agenda`, `delta`) for a sector workspace.
+
+        Analysts act on their current workspace only; the Research Director can target
+        any company (`ticker` or `workspace_id`) or sector (`workspace_id` only).
 
         Args:
             action: `"status"` to inspect tracking state and next run times, `"enable"` to create or resume the standard tracking suite, or `"disable"` to pause all of the subject's tasks (including `-earn-*` for companies, and tasks left on an older workspace for sectors) without deleting them.
-            ticker: Company ticker symbol (e.g. `"NVDA"`). Used by Chief of Staff when `workspace_id` is omitted; rejected for analysts if it does not match their current workspace, and refused on a sector workspace (sectors carry no ticker).
+            ticker: Company ticker symbol (e.g. `"NVDA"`). Used by the Research Director when `workspace_id` is omitted; omit for sectors, and match the active workspace for analysts.
             workspace_id: Target workspace UUID (company or sector). Defaults to the active workspace for analysts.
             source: `"user"` (default, explicit user/conversation enable with `force=True`) or `"coverage_finish"` (post-coverage auto-enable that respects `paused_by_user`).
 
