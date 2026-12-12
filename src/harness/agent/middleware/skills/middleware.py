@@ -59,6 +59,7 @@ from harness.agent.middleware.skills.registry import (
     builtin_skills,
     get_skill_registry,
 )
+from src.dalton.content_assembly import resolve_discovered_servers_for_assembly  # DALTON-HOOK(standalone-core)
 
 logger = structlog.get_logger(__name__)
 
@@ -179,6 +180,7 @@ class SkillsMiddleware(AgentMiddleware):
         skill_dirs: list[str] | None = None,
         disabled_skills: frozenset[str] | None = None,
         inject_manifest: bool = True,
+        mcp_registry: Any | None = None,  # DALTON-HOOK(standalone-core)
     ) -> None:
         """Initialize the middleware.
 
@@ -212,6 +214,7 @@ class SkillsMiddleware(AgentMiddleware):
         self._skill_dirs = skill_dirs
         self._disabled_skills = disabled_skills or frozenset()
         self._inject_manifest = inject_manifest
+        self._mcp_registry = mcp_registry  # DALTON-HOOK(standalone-core)
         # `is None`, not truthiness: an empty registry is a real answer now that
         # per-user disables can subtract every skill, and falling back there
         # would hand the build back exactly what it removed -- through the
@@ -374,6 +377,7 @@ class SkillsMiddleware(AgentMiddleware):
             already_loaded=already_loaded,
             message_id=target_id,
             registry=self.skill_registry,
+            discovered_servers=resolve_discovered_servers_for_assembly(self._mcp_registry),  # DALTON-HOOK(standalone-core)
         )
         if not result:
             return None

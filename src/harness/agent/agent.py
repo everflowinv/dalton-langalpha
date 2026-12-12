@@ -23,6 +23,7 @@ from harness.agent.limits import UNBOUNDED_RECURSION_LIMIT
 from harness.agent.main_state import MainAgentState
 # DALTON-HOOK(dalton-patch-tool-calls): dangling calls are reported as possibly run, not cancelled.
 from src.dalton.middleware.patch_tool_calls import DaltonPatchToolCallsMiddleware
+from src.dalton.content_assembly import select_skill_assembly_mcp_registry  # DALTON-HOOK(standalone-core)
 from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
 
 from harness.agent.middleware import (
@@ -419,6 +420,7 @@ class AgentBuilder:
         team_memory_enabled: bool = False,
         # DALTON-HOOK(research-writing): permanent Chinese research judgment and writing rules
         research_writing_enabled: bool = False,
+        workspace_mcp_registry: MCPRegistry | None = None,  # DALTON-HOOK(standalone-core)
         transcript_borrowed: tuple[BorrowedFiles, ...] = (),
         member_context: MemberContext | None = None,
     ) -> Any:
@@ -1044,6 +1046,7 @@ class AgentBuilder:
             if name not in withheld_from_subagents
         }
 
+        skill_assembly_mcp_registry = select_skill_assembly_mcp_registry(workspace_mcp_registry, sandbox)  # DALTON-HOOK(standalone-core)
         # One per stack rather than one shared instance, because the two stacks
         # differ in the one skill above. Both freeze the manifest into their
         # baseline rather than appending it per call.
@@ -1056,6 +1059,7 @@ class AgentBuilder:
             # A shipped skill the registry does not know reaches the manifest
             # through the filesystem scan, which only this set keeps it out of.
             disabled_skills=self.config.disabled_skills | self.config.withheld_skills,
+            mcp_registry=skill_assembly_mcp_registry,  # DALTON-HOOK(standalone-core)
         )
         skill_loader_middleware = skills_middleware(
             skill_registry=skill_registry, inject_manifest=False
@@ -1123,6 +1127,7 @@ class AgentBuilder:
                 self.config,
                 sandbox=sandbox,
                 mcp_registry=mcp_registry,
+                skill_assembly_mcp_registry=skill_assembly_mcp_registry,  # DALTON-HOOK(standalone-core)
                 execute_code=sub_code_tool,
                 bash=sub_bash_tool,
                 filesystem=subagent_filesystem_tools,
@@ -1368,6 +1373,7 @@ class AgentBuilder:
                 owner_id=owner_id,
                 workspace_owner_id=workspace_owner_id,
             ),
+            mcp_registry=skill_assembly_mcp_registry,  # DALTON-HOOK(standalone-core)
         )
         conversation_search_available = any(
             getattr(t, "name", None) == "conversation_search" for t in dalton_tools

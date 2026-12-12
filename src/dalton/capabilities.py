@@ -721,6 +721,7 @@ def _serialize_extra_plugin_specs_for_fingerprint(specs: Iterable[Any]) -> str:
                         "prefixes": list(rc.prefixes),
                         "probe_operation": rc.probe_operation,
                         "image_source": rc.image_source,
+                        **({"supplemental": True} if rc.supplemental else {}),
                     }
                     if rc is not None
                     else None
@@ -1827,6 +1828,7 @@ def extra_internal_library_servers(
     *,
     profile: DeploymentProfile | None = None,
     environ: Mapping[str, str] | None = None,
+    include_supplemental: bool = True,
 ) -> tuple[str, ...]:
     """Return MCP server names for enabled extra plugins with ``research_connector.role == 'internal_library'``."""
     out: list[str] = []
@@ -1834,6 +1836,8 @@ def extra_internal_library_servers(
     for spec in enabled_extra_plugin_dalton_specs(profile=profile, environ=environ):
         rc = spec.research_connector
         if rc is not None and rc.role == "internal_library" and rc.server_name:
+            if not include_supplemental and rc.supplemental:
+                continue
             if rc.server_name not in seen:
                 seen.add(rc.server_name)
                 out.append(rc.server_name)

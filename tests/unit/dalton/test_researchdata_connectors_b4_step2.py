@@ -3234,6 +3234,63 @@ def test_r4_content_assembly_b4_partial_and_zero_commercial_discovery(
         assert 'route="x-timeline"' not in zero_comm
         assert 'route="alphaengine"' not in zero_comm
 
+        # 2b. `dalton-thesis-delta` follows discovered independent connectors (no legacy bridge required)
+        td_skill_path = REPO_ROOT / "plugins/dalton/skills/dalton-thesis-delta/SKILL.md"
+        td_raw = td_skill_path.read_text(encoding="utf-8")
+        td_thr_path = REPO_ROOT / "plugins/dalton/skills/dalton-thesis-delta/config/default-thresholds.json"
+        td_thr_raw = td_thr_path.read_text(encoding="utf-8")
+        td_partial = ca_mod.assemble_text(
+            td_raw,
+            path=td_skill_path,
+            capabilities=ev_caps,
+            discovered_servers={
+                "dalton_alphaengine": {"enabled": True, "tools": ["search_library", "get_document"]},
+            },
+        )
+        assert "scripts/collect.py" in td_partial
+        assert "collect.py commit" in td_partial
+        assert "公开新闻与公开披露" in td_partial
+        td_thr_partial = json.loads(
+            ca_mod.assemble_text(
+                td_thr_raw,
+                path=td_thr_path,
+                capabilities=ev_caps,
+                discovered_servers={
+                    "dalton_alphaengine": {"enabled": True, "tools": ["search_library", "get_document"]},
+                },
+            )
+        )
+        assert "_skip_sellside_library" not in td_thr_partial
+
+        td_zero = ca_mod.assemble_text(
+            td_raw,
+            path=td_skill_path,
+            capabilities=ev_caps,
+            discovered_servers={
+                "dalton_sec": {"enabled": True, "tools": ["list_filings"]},
+                "dalton_discord_history": {"enabled": True, "tools": ["research"]},
+            },
+        )
+        assert "scripts/collect.py" not in td_zero
+        assert "collect.py commit" not in td_zero
+        assert "公开新闻与公开披露" in td_zero
+
+        # 2c. `dalton-bullbear-tracker/config/*.json` keeps pre-2a behavior until step 2b:
+        #     under `b4_discord_only` / `b4_forwarding` without `dalton_community`, `sources.x` stays False.
+        bbt_cfg_path = REPO_ROOT / "plugins/dalton/skills/dalton-bullbear-tracker/config/META.json"
+        bbt_cfg_raw = bbt_cfg_path.read_text(encoding="utf-8")
+        bbt_cfg_no_comm = json.loads(
+            ca_mod.assemble_text(
+                bbt_cfg_raw,
+                path=bbt_cfg_path,
+                capabilities=ev_caps,
+                discovered_servers={
+                    "dalton_alphaengine": {"enabled": True, "tools": ["search_library", "get_document"]},
+                },
+            )
+        )
+        assert bbt_cfg_no_comm["sources"]["x"] is False
+
     # 3. After retirement the legacy bridge calls never come back, even in b3b_steady
     _set_state_env(monkeypatch, "b3b_steady")
     ev_caps_steady = effective_capabilities(profile=DeploymentProfile.EVERFLOW)

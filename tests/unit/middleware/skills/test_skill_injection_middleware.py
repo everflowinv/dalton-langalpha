@@ -10,13 +10,14 @@ the middleware namespace, so they verify the *wiring* (what gets read from state
 what gets returned) independently of build_skill_content's own logic.
 """
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch  # DALTON-HOOK(standalone-core)
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from harness.agent.middleware.skills.content import (
     SkillPrefixResult,
+    build_skill_content,
     loaded_skill_marker,
 )
 from harness.agent.middleware.skills.middleware import (
@@ -210,14 +211,26 @@ async def test_injected_body_survives_patch_tool_calls_rewrite():
     # Exercise the real append path. The fake body carries the real mid-bound marker
     # for whatever message_id Skills threads through (the last human's id), so this also
     # proves _inject_requested_skills binds the marker to h1 — not a hardcoded constant.
-    def _fake_build(skills, *, skill_dirs, already_loaded, message_id, registry=None):
+    # DALTON-HOOK(standalone-core): keep autospec aligned with discovered_servers kwarg
+    def _fake_build(
+        skills,
+        skill_dirs=None,
+        already_loaded=None,
+        message_id=None,
+        *,
+        registry=None,
+        discovered_servers=None,
+    ):
         block = f"{loaded_skill_marker('chart-annotation', message_id)}\nBODY\n</loaded-skill>"
         return SkillPrefixResult(
             content=f"{block}\n\n[Instruction: AAPL:1d]",
             loaded_skill_names=["chart-annotation"],
         )
 
-    with patch(f"{MW}.build_skill_content", side_effect=_fake_build):
+    with patch(
+        f"{MW}.build_skill_content",
+        create_autospec(build_skill_content, side_effect=_fake_build),
+    ):
         out = await mw.abefore_agent(state, MagicMock(), config=config)
 
     augmented = out["messages"][0]
@@ -377,3 +390,38 @@ class TestManifestInjection:
         assert out.system_message is request.system_message
         # The manifest is still available to whoever freezes it.
         assert "Available Skills" in mw.build_manifest({})
+
+
+# DALTON-HOOK(standalone-core): verify workspace MCP discovery view reaches build_skill_content
+@pytest.mark.asyncio
+async def test_mcp_registry_discovery_view_passed_to_build_skill_content():
+    from harness.core.mcp_registry import MCPRegistry
+    from harness.core.mcp_schema import MCPToolInfo
+
+    empty_reg = create_autospec(MCPRegistry, instance=True)
+    empty_reg.config = None
+    empty_reg.get_all_tools.return_value = {}
+
+    wiki_reg = create_autospec(MCPRegistry, instance=True)
+    wiki_reg.config = None
+    wiki_reg.get_all_tools.return_value = {
+        "dalton_company_wiki": [
+            MCPToolInfo(name="search", description="", input_schema={}, server_name="dalton_company_wiki")
+        ]
+    }
+
+    hm = HumanMessage(content="run delta", id="u-disc")
+    state = {"messages": [hm], "loaded_skills": []}
+    config = _config(skill_contexts=[{"name": "dalton-thesis-delta"}], skill_dirs=["/skills"])
+
+    for reg, expected in (
+        (None, None),
+        (empty_reg, {}),
+        (wiki_reg, {"dalton_company_wiki": {"enabled": True, "tools": ["search"]}}),
+    ):
+        mw = SkillsMiddleware(mcp_registry=reg)
+        mock_build = create_autospec(build_skill_content, return_value=None)
+        with patch(f"{MW}.build_skill_content", mock_build):
+            await mw.abefore_agent(state, None, config=config)
+        assert mock_build.call_count == 1
+        assert mock_build.call_args.kwargs["discovered_servers"] == expected

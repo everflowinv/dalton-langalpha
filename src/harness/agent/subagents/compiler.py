@@ -40,6 +40,7 @@ from harness.agent.prompts import (
     workspace_path_vars,
 )
 from harness.agent.subagents.definition import SubagentDefinition
+from src.dalton.content_assembly import resolve_discovered_servers_for_assembly  # DALTON-HOOK(standalone-core)
 from src.llms.model_identity import client_label, model_label
 
 if TYPE_CHECKING:
@@ -204,6 +205,7 @@ class SubagentCompiler:
         *,
         sandbox: Any | None = None,
         mcp_registry: Any | None = None,
+        skill_assembly_mcp_registry: Any | None = None,  # DALTON-HOOK(standalone-core)
         tool_sets: dict[str, list[Any]] | None = None,
         user_profile: dict[str, Any] | None = None,
         current_time: str | None = None,
@@ -241,6 +243,7 @@ class SubagentCompiler:
         # the path table has to name the same one.
         self._project = project
         self._mcp_registry = mcp_registry
+        self._skill_assembly_mcp_registry = skill_assembly_mcp_registry if skill_assembly_mcp_registry is not None else mcp_registry  # DALTON-HOOK(standalone-core)
         self._tool_sets: dict[str, list[Any]] = tool_sets or {}
         # The keys a part adds from this turn's binding describe the main
         # agent's tools, which a subagent is not bound.
@@ -640,10 +643,11 @@ class SubagentCompiler:
         """Load SKILL.md content for preloaded skills."""
         if not defn.preload_skills:
             return ""
+        discovered_servers = resolve_discovered_servers_for_assembly(self._skill_assembly_mcp_registry)  # DALTON-HOOK(standalone-core)
         parts: list[str] = []
         for skill_name in defn.preload_skills:
             content = load_skill_content(
-                skill_name, self._skill_dirs, registry=self._skill_registry
+                skill_name, self._skill_dirs, registry=self._skill_registry, discovered_servers=discovered_servers  # DALTON-HOOK(standalone-core)
             )
             if content:
                 parts.append(f"## Skill: {skill_name}\n\n{content}")

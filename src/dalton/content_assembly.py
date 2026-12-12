@@ -40,9 +40,11 @@ from src.dalton.capability_expr import (
     parse_capability_expr,
 )
 from src.dalton.capabilities import (
+    INTERNAL_RESEARCH_CAPABILITIES,
     CapabilityId,
     ConnectorCutoverState,
     effective_capabilities,
+    extra_internal_library_servers,
     is_research_source_enabled,
     resolve_connector_cutover_state,
 )
@@ -99,7 +101,7 @@ _RUNTIME_SWITCH_EVALUATORS: dict[str, Any] = {
     "wechat_mp": lambda: is_research_source_enabled("wechat-mp"),
 }
 
-_ASSEMBLY_RUNTIME_FLAGS: frozenset[str] = frozenset({"research_all"})
+_ASSEMBLY_RUNTIME_FLAGS: frozenset[str] = frozenset({"research_all", "internal_research"})
 
 _VALID_CAPABILITY_VALUES: str = ", ".join(
     sorted(
@@ -147,6 +149,8 @@ def evaluate_capability_expr(
     def _resolve_cap(cap_name: str) -> bool:
         if cap_name in _RUNTIME_SWITCH_EVALUATORS:
             return bool(_RUNTIME_SWITCH_EVALUATORS[cap_name]())
+        if cap_name == "internal_research":
+            return has_internal_research_connectors(active_caps)
         if cap_name == "research_all":
             if runtime_flags is not None and "research_all" in runtime_flags:
                 return bool(runtime_flags["research_all"])
@@ -160,7 +164,7 @@ def evaluate_capability_expr(
                     CapabilityId.TMTB,
                     CapabilityId.FUNDA_AI,
                 )
-            ) or bool(_primary_extra_internal_library_servers())
+            ) or bool(extra_internal_library_servers(include_supplemental=False))
         try:
             cap = CapabilityId(cap_name)
         except ValueError as exc:
@@ -657,6 +661,7 @@ def assemble_json_text(
     *,
     path: Path | str | None = None,
     capabilities: frozenset[CapabilityId] | None = None,
+    discovered_servers: Mapping[str, Any] | Iterable[str] | None = None,
 ) -> str:
     """Apply structured capability pruning to known JSON contracts/schemas.
 
@@ -711,7 +716,7 @@ def assemble_json_text(
             )
             if sector_sources_on:
                 return text
-        elif CapabilityId.RESEARCHDATA_BRIDGE in active_caps:
+        elif has_internal_research_connectors(active_caps):
             return text
         doc = json.loads(text)
         if path_str.endswith("dalton-thesis-delta/contract.json"):
@@ -773,7 +778,10 @@ def assemble_json_text(
         "/dalton-bullbear-tracker/config/" in path_str
         or path_str.startswith("dalton-bullbear-tracker/config/")
     ):
-        bridge_on = CapabilityId.RESEARCHDATA_BRIDGE in active_caps
+        bridge_on = CapabilityId.RESEARCHDATA_BRIDGE in active_caps and (
+            discovered_servers is None
+            or _discovered_server_usable(discovered_servers, "researchdata")
+        )
         ae_on = CapabilityId.ALPHAENGINE in active_caps
         doc = json.loads(text)
         if isinstance(doc, dict):
@@ -855,21 +863,27 @@ def assemble_json_text(
     if path_str.endswith("/dalton-thesis-delta/config/default-thresholds.json") or (
         path_str == "dalton-thesis-delta/config/default-thresholds.json"
     ):
-        bridge_on = CapabilityId.RESEARCHDATA_BRIDGE in active_caps
-        ae_on = CapabilityId.ALPHAENGINE in active_caps
+        internal_research_on = has_internal_research_connectors(active_caps)
+        ae_on = internal_research_on and (CapabilityId.ALPHAENGINE in active_caps)
         all_internal_routes = ("company-wiki", "guidepoint", "funda-ai", "sales-notes", "tmtb")
-        enabled_internal_routes = [
-            r for r in all_internal_routes if is_research_source_enabled(r, capabilities=active_caps)
-        ]
+        enabled_internal_routes = (
+            [
+                r
+                for r in all_internal_routes
+                if is_research_source_enabled(r, capabilities=active_caps)
+            ]
+            if internal_research_on
+            else []
+        )
         all_internal_on = len(enabled_internal_routes) == len(all_internal_routes)
-        if bridge_on and ae_on and all_internal_on:
+        if ae_on and all_internal_on:
             return text
         doc = json.loads(text)
         if isinstance(doc, dict):
             # Core-visible skill config must stay free of proprietary source names:
             # emit neutral `_skip_sellside_library` and an allowlist `_enabled_internal_routes`
             # (never listing disabled proprietary names).
-            if not (bridge_on and ae_on):
+            if not ae_on:
                 doc["_skip_sellside_library"] = True
             if not all_internal_on:
                 doc["_enabled_internal_routes"] = enabled_internal_routes
@@ -900,7 +914,6 @@ _SERVER_REQUIRED_ANY_TOOLS: dict[str, frozenset[str]] = {
     "dalton_market_regime": frozenset({"snapshot", "us_topbottom", "crowding", "cn_leverage"}),
     "dalton_community": frozenset({"xueqiu", "employee", "last30days", "x_timeline"}),
     "dalton_discord_history": frozenset({"research"}),
-    "researchdata": frozenset({"research"}),
 }
 
 _BATCH4_COMMERCIAL_SERVER_CAPS: dict[str, CapabilityId] = {
@@ -950,8 +963,8 @@ def _discovered_server_usable(
 def filter_capabilities_by_discovered_servers(
     active_caps: frozenset[CapabilityId],
     discovered_servers: Mapping[str, Any] | Iterable[str],
-) -> tuple[frozenset[CapabilityId], bool, bool]:
-    """Narrow research/bridge capabilities to actually discovered usable MCP servers.
+) -> frozenset[CapabilityId]:
+    """Narrow research connector capabilities to actually discovered usable MCP servers.
 
     Each dedicated connector capability (`company_wiki`, `sales_notes`, `tmtb`,
     `funda_ai`, `guidepoint`) is kept ONLY when that specific connector server is
@@ -959,23 +972,14 @@ def filter_capabilities_by_discovered_servers(
     individual connector capabilities (tracked separately via the `research_all`
     assembly flag).
 
-    Returns ``(effective_caps, has_dedicated_research, has_legacy_bridge)``.
+    Returns the filtered capability set.
     """
     filtered = set(active_caps)
-    has_legacy_bridge = (
-        CapabilityId.RESEARCHDATA_BRIDGE in active_caps
-        and _discovered_server_usable(discovered_servers, "researchdata")
-    )
-    if not has_legacy_bridge:
-        filtered.discard(CapabilityId.RESEARCHDATA_BRIDGE)
 
-    has_dedicated_research = False
     for srv_name, cap in _DEDICATED_RESEARCH_SERVER_CAPS.items():
         if cap not in active_caps:
             continue
-        if _discovered_server_usable(discovered_servers, srv_name):
-            has_dedicated_research = True
-        else:
+        if not _discovered_server_usable(discovered_servers, srv_name):
             filtered.discard(cap)
 
     if CapabilityId.GUIDEPOINT in active_caps:
@@ -991,12 +995,12 @@ def filter_capabilities_by_discovered_servers(
     if cutover_state in (
         ConnectorCutoverState.B4_FORWARDING,
         ConnectorCutoverState.B4_DISCORD_ONLY,
-    ) and not has_legacy_bridge:
+    ):
         for srv_name, cap in _BATCH4_COMMERCIAL_SERVER_CAPS.items():
             if cap in active_caps and not _discovered_server_usable(discovered_servers, srv_name):
                 filtered.discard(cap)
 
-    return frozenset(filtered), has_dedicated_research, has_legacy_bridge
+    return frozenset(filtered)
 
 
 def assemble_text(
@@ -1009,13 +1013,13 @@ def assemble_text(
     """Assemble *text* according to file suffix, active capabilities, and discovered MCP servers."""
     base_caps = effective_capabilities() if capabilities is None else capabilities
     if discovered_servers is not None:
-        effective_caps, _, _ = filter_capabilities_by_discovered_servers(
+        effective_caps = filter_capabilities_by_discovered_servers(
             base_caps,
             discovered_servers,
         )
         has_any_research_cap = any(
             cap in base_caps for cap in _DEDICATED_RESEARCH_SERVER_CAPS.values()
-        ) or bool(_primary_extra_internal_library_servers())
+        ) or bool(extra_internal_library_servers(include_supplemental=False))
         has_research_all = has_any_research_cap and _discovered_server_usable(
             discovered_servers, "dalton_research_all"
         )
@@ -1035,7 +1039,12 @@ def assemble_text(
             runtime_flags=runtime_flags,
         )
     if suffix == ".json":
-        return assemble_json_text(text, path=path, capabilities=effective_caps)
+        return assemble_json_text(
+            text,
+            path=path,
+            capabilities=effective_caps,
+            discovered_servers=discovered_servers,
+        )
     return assemble_markdown_text(
         text,
         path=path,
@@ -1101,18 +1110,34 @@ def build_minimal_discovered_mcp_servers(
     return minimal, "ok"
 
 
-_OPTIONAL_INTERNAL_LIBRARY_SERVERS: frozenset[str] = frozenset({"dalton_wechat_mp"})
+def resolve_discovered_servers_for_assembly(
+    mcp_registry: Any | None,
+) -> dict[str, dict[str, Any]] | None:
+    """Return minimal discovered servers dict when ``mcp_registry`` discovery succeeded, else ``None``."""
+    discovered, status = build_minimal_discovered_mcp_servers(mcp_registry)
+    return discovered if status == "ok" else None
 
 
-def _primary_extra_internal_library_servers() -> tuple[str, ...]:
-    """Return enabled extra internal-library servers excluding optional supplemental ones."""
-    from src.dalton.capabilities import extra_internal_library_servers
+def select_skill_assembly_mcp_registry(
+    workspace_mcp_registry: Any | None,
+    sandbox: Any | None,
+) -> Any | None:
+    """Return workspace-level MCP registry for skill/contract assembly, falling back to ``sandbox.mcp_registry``."""
+    if workspace_mcp_registry is not None:
+        return workspace_mcp_registry
+    return getattr(sandbox, "mcp_registry", None)
 
-    return tuple(
-        srv
-        for srv in extra_internal_library_servers()
-        if srv not in _OPTIONAL_INTERNAL_LIBRARY_SERVERS
-    )
+
+def has_internal_research_connectors(
+    active_caps: frozenset[CapabilityId],
+) -> bool:
+    """Return True iff at least one built-in internal research capability is active.
+
+    Used by skill markdown (`DALTON_CAP:internal_research`), collect config
+    (`dalton-thesis-delta/config/default-thresholds.json`), and completion
+    contract (`dalton-thesis-delta/contract.json`) so all three stay aligned.
+    """
+    return any(cap in active_caps for cap in INTERNAL_RESEARCH_CAPABILITIES)
 
 
 def decide_topic_research_internal_memory(
@@ -1125,7 +1150,7 @@ def decide_topic_research_internal_memory(
     active_direct_servers = [
         srv for srv, cap in _DEDICATED_RESEARCH_SERVER_CAPS.items() if cap in active_caps
     ]
-    for extra_srv in _primary_extra_internal_library_servers():
+    for extra_srv in extra_internal_library_servers(include_supplemental=False):
         if extra_srv not in active_direct_servers:
             active_direct_servers.append(extra_srv)
     direct_ok = any(

@@ -8,6 +8,7 @@ params and verifies files, hashes and validators in the workspace; nothing here 
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 import json
 import re
 import shlex
@@ -73,26 +74,47 @@ def skill_contract_path(name: str) -> Path:
     return SKILLS_DIR / directory / "contract.json"
 
 
-def load_workflow_contract(name: str) -> dict[str, Any]:
-    return _load_contract_at(workflow_contract_path(name), expected_name=name)
+def load_workflow_contract(
+    name: str,
+    *,
+    discovered_servers: Mapping[str, Any] | Iterable[str] | None = None,
+) -> dict[str, Any]:
+    return _load_contract_at(
+        workflow_contract_path(name),
+        expected_name=name,
+        discovered_servers=discovered_servers,
+    )
 
 
-def load_skill_contract(name: str) -> dict[str, Any]:
+def load_skill_contract(
+    name: str,
+    *,
+    discovered_servers: Mapping[str, Any] | Iterable[str] | None = None,
+) -> dict[str, Any]:
     # The contract names its skill by directory, whichever spelling the caller used.
     path = skill_contract_path(name)
-    return _load_contract_at(path, expected_name=path.parent.name)
+    return _load_contract_at(
+        path,
+        expected_name=path.parent.name,
+        discovered_servers=discovered_servers,
+    )
 
 
-def load_contract(name: str) -> dict[str, Any]:
+def load_contract(
+    name: str,
+    *,
+    discovered_servers: Mapping[str, Any] | Iterable[str] | None = None,
+) -> dict[str, Any]:
     """Resolve ``name`` as a workflow first, then as a skill.
 
-    Workflow names and skill names never collide in practice (workflows are
-    bare slugs, skills carry the ``dalton-`` prefix), so order is cosmetic.
+    Workflow contracts (e.g. ``topic-research``) use their signed launch-time
+    ``args.json`` snapshot rather than live discovery; skill contracts align
+    with ``discovered_servers`` when provided.
     """
     if workflow_contract_path(name).is_file():
         return load_workflow_contract(name)
     if skill_contract_path(name).is_file():
-        return load_skill_contract(name)
+        return load_skill_contract(name, discovered_servers=discovered_servers)
     raise ContractError(
         f"找不到 '{name}' 的完成契约（尝试过 {workflow_contract_path(name)} 与 "
         f"{skill_contract_path(name)}）。"
@@ -111,13 +133,18 @@ def list_skill_contracts() -> list[str]:
     return sorted(p.parent.name for p in SKILLS_DIR.glob("*/contract.json"))
 
 
-def _load_contract_at(path: Path, *, expected_name: str) -> dict[str, Any]:
+def _load_contract_at(
+    path: Path,
+    *,
+    expected_name: str,
+    discovered_servers: Mapping[str, Any] | Iterable[str] | None = None,
+) -> dict[str, Any]:
     if not path.is_file():
         raise ContractError(f"完成契约不存在：{path}")
     try:
         from src.dalton.content_assembly import read_assembled_text
 
-        doc = json.loads(read_assembled_text(path))
+        doc = json.loads(read_assembled_text(path, discovered_servers=discovered_servers))
     except (OSError, ValueError) as error:
         raise ContractError(f"完成契约不可读（{path}）：{error}") from error
     errors = validate_contract(doc)

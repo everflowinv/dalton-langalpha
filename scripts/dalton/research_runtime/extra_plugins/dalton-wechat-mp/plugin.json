@@ -27,6 +27,7 @@
         "route_id": "wechat-mp",
         "server_name": "dalton_wechat_mp",
         "role": "internal_library",
+        "supplemental": true,
         "prefixes": ["wxmp"],
         "probe_operation": "list",
         "image_source": true,

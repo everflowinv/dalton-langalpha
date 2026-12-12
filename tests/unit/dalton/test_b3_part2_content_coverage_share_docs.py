@@ -134,7 +134,7 @@ class TestContentAssembly:
     def test_strict_stack_parser_handles_nesting_and_rejects_malformed_directives(self) -> None:
         # Nested blocks work for both active and inactive outer branches
         nested = (
-            "A<!-- DALTON_CAP:researchdata_bridge -->"
+            "A<!-- DALTON_CAP:internal_research -->"
             "B<!-- DALTON_CAP:alphaengine -->C<!-- DALTON_CAP_ELSE -->D<!-- /DALTON_CAP -->E"
             "<!-- DALTON_CAP_ELSE -->F<!-- /DALTON_CAP -->G"
         )
@@ -142,7 +142,7 @@ class TestContentAssembly:
             assemble_markdown_text(
                 nested,
                 path="sample.md",
-                capabilities=frozenset({CapabilityId.RESEARCHDATA_BRIDGE, CapabilityId.ALPHAENGINE}),
+                capabilities=frozenset({CapabilityId.COMPANY_WIKI, CapabilityId.ALPHAENGINE}),
             )
             == "ABCEG"
         )
@@ -150,7 +150,7 @@ class TestContentAssembly:
             assemble_markdown_text(
                 nested,
                 path="sample.md",
-                capabilities=frozenset({CapabilityId.RESEARCHDATA_BRIDGE}),
+                capabilities=frozenset({CapabilityId.COMPANY_WIKI}),
             )
             == "ABDEG"
         )
@@ -386,6 +386,25 @@ class TestContentAssembly:
         from src.dalton.tools import check_done_tools as check_done
 
         _set_profile(monkeypatch, "core")
+        # Core default enables `company_wiki`, so `dalton-thesis-delta` uses `collect.py` + `commit`
+        # unless `company_wiki` is disabled or no research connector is discovered.
+        td_default_md = load_skill_content("dalton-thesis-delta", [str(DALTON_SKILLS_DIR)])
+        assert td_default_md is not None
+        assert "scripts/collect.py" in td_default_md
+        assert "collect.py commit" in td_default_md
+        td_empty_disc_md = load_skill_content(
+            "dalton-thesis-delta",
+            [str(DALTON_SKILLS_DIR)],
+            discovered_servers={},
+        )
+        assert td_empty_disc_md is not None
+        assert "scripts/collect.py" not in td_empty_disc_md
+        assert "collect.py collect" not in td_empty_disc_md
+        assert "collect.py commit" not in td_empty_disc_md
+
+        # `dalton-sector-delta` keeps its 4-connector subset (excludes company_wiki), so Core default
+        # skips `collect_sector.py`; disabling `company_wiki` puts both skills on public-only mode.
+        monkeypatch.setenv("DALTON_CAP_COMPANY_WIKI", "false")
         for skill_name, script_name in (
             ("dalton-thesis-delta", "collect.py"),
             ("dalton-sector-delta", "collect_sector.py"),
