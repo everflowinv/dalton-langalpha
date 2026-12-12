@@ -20,6 +20,7 @@ from mcp.types import CallToolResult
 from harness.core.sandbox.sandbox import Sandbox
 
 from src.dalton.mcp_gateway import agent_tools_more, guards, server as mcp_server_mod
+from src.dalton.workspace_write_guard import resolved_write_check
 from src.server.auth.oauth_resource import OAuthPrincipal
 from src.server.database.workspace_names import WorkspaceNameTaken
 from src.server.dependencies.principal import Principal
@@ -28,6 +29,7 @@ from src.server.models.chat import ChatRequest
 from src.server.services import account as account_service
 from src.server.services import membership as membership_service
 from src.server.services import workspace_files as workspace_files_service
+from src.server.services.shared_workspaces.access import Access
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -685,46 +687,33 @@ class TestWriteWorkspaceFile:
             spec_set=True,
             return_value=ws_row,
         )
-        sandbox_double = create_autospec(Sandbox, instance=True, spec_set=True)
-        sandbox_double.validate_path.return_value = True
+        observed_check: list[Any] = []
 
-        @contextlib.asynccontextmanager
-        async def _fake_acquire(workspace_id: str, user_id: str, cause: Any = "files"):
-            yield sandbox_double, ws_row
+        async def _capture_crud_write(
+            workspace_id: str,
+            x_user_id: str,
+            path: str = "",
+            body: Any = None,
+        ) -> dict[str, Any]:
+            observed_check.append(resolved_write_check.get())
+            return {
+                "workspace_id": workspace_id,
+                "path": path,
+                "size": expected_bytes,
+                "version": "v1",
+            }
 
-        acquire_mock = create_autospec(
-            agent_tools_more.workspace_files_crud.acquire_sandbox_to_change,
-            spec_set=True,
-            side_effect=_fake_acquire,
-        )
-        contained_mock = create_autospec(
-            workspace_files_service.contained_sandbox_path,
-            spec_set=True,
-            return_value="/workspace/ws-1/notes/thesis.md",
-        )
         crud_write = create_autospec(
             agent_tools_more.workspace_files_crud.write_workspace_file,
             spec_set=True,
-            return_value={
-                "workspace_id": ws_id,
-                "path": "notes/thesis.md",
-                "size": expected_bytes,
-                "version": "v1",
-            },
+            side_effect=_capture_crud_write,
         )
         monkeypatch.setattr(agent_tools_more, "require_workspace_access", ws_guard)
-        monkeypatch.setattr(
-            agent_tools_more.workspace_files_crud,
-            "acquire_sandbox_to_change",
-            acquire_mock,
-        )
-        monkeypatch.setattr(
-            workspace_files_service, "contained_sandbox_path", contained_mock
-        )
         monkeypatch.setattr(
             agent_tools_more.workspace_files_crud, "write_workspace_file", crud_write
         )
 
+        assert resolved_write_check.get() is None
         tokens = _bind_principal(user_id="ext-user-1", scopes=("workspace:write",))
         try:
             res = await mcp_env["server"].call_tool(
@@ -741,6 +730,9 @@ class TestWriteWorkspaceFile:
         await guards.flush_audit_tasks()
 
         assert res.is_error is False
+        assert observed_check == [agent_tools_more._validate_resolved_write_path]
+        assert resolved_write_check.get() is None
+
         body = _decode_result(res)
         assert body["workspace_id"] == ws_id
         assert body["path"] == "notes/thesis.md"
@@ -763,6 +755,51 @@ class TestWriteWorkspaceFile:
         assert "content" not in args_summary
 
     @pytest.mark.asyncio
+    async def test_write_resets_resolved_write_check_after_route_error(
+        self, mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws_id = str(uuid4())
+        ws_guard = create_autospec(
+            agent_tools_more.require_workspace_access,
+            spec_set=True,
+            return_value={"workspace_id": ws_id, "user_id": "ext-user-1", "status": "running"},
+        )
+        observed_check: list[Any] = []
+
+        async def _failing_crud_write(
+            workspace_id: str,
+            x_user_id: str,
+            path: str = "",
+            body: Any = None,
+        ) -> dict[str, Any]:
+            observed_check.append(resolved_write_check.get())
+            raise HTTPException(status_code=409, detail="file_changed")
+
+        crud_write = create_autospec(
+            agent_tools_more.workspace_files_crud.write_workspace_file,
+            spec_set=True,
+            side_effect=_failing_crud_write,
+        )
+        monkeypatch.setattr(agent_tools_more, "require_workspace_access", ws_guard)
+        monkeypatch.setattr(
+            agent_tools_more.workspace_files_crud, "write_workspace_file", crud_write
+        )
+
+        assert resolved_write_check.get() is None
+        tokens = _bind_principal(user_id="ext-user-1", scopes=("workspace:write",))
+        try:
+            res = await mcp_env["server"].call_tool(
+                "write_workspace_file",
+                {"workspace_id": ws_id, "path": "notes/a.md", "content": "hi"},
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert res.is_error is True
+        assert observed_check == [agent_tools_more._validate_resolved_write_path]
+        assert resolved_write_check.get() is None
+
+    @pytest.mark.asyncio
     async def test_owner_symlink_pointing_into_agents_dir_is_rejected(
         self, mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -779,6 +816,11 @@ class TestWriteWorkspaceFile:
             agent_tools_more.require_workspace_access,
             spec_set=True,
             return_value=ws_row,
+        )
+        reached_mock = create_autospec(
+            agent_tools_more.workspace_files_crud.reached_workspace_on_computer,
+            spec_set=True,
+            return_value=(ws_row, Access(owner_id)),
         )
         sandbox_double = create_autospec(Sandbox, instance=True, spec_set=True)
         sandbox_double.validate_path.return_value = True
@@ -800,11 +842,12 @@ class TestWriteWorkspaceFile:
             spec_set=True,
             return_value="/workspace/ws-owner/.agents/skills/pwn.md",
         )
-        crud_write = create_autospec(
-            agent_tools_more.workspace_files_crud.write_workspace_file,
-            spec_set=True,
-        )
         monkeypatch.setattr(agent_tools_more, "require_workspace_access", ws_guard)
+        monkeypatch.setattr(
+            agent_tools_more.workspace_files_crud,
+            "reached_workspace_on_computer",
+            reached_mock,
+        )
         monkeypatch.setattr(
             agent_tools_more.workspace_files_crud,
             "acquire_sandbox_to_change",
@@ -812,9 +855,6 @@ class TestWriteWorkspaceFile:
         )
         monkeypatch.setattr(
             workspace_files_service, "contained_sandbox_path", contained_mock
-        )
-        monkeypatch.setattr(
-            agent_tools_more.workspace_files_crud, "write_workspace_file", crud_write
         )
 
         tokens = _bind_principal(user_id=owner_id, scopes=("workspace:write",))
@@ -833,7 +873,84 @@ class TestWriteWorkspaceFile:
         assert res.is_error is True
         body = _decode_result(res)
         assert body["error"] == "forbidden"
-        crud_write.assert_not_called()
+        sandbox_double.awrite_file_text_guarded.assert_not_called()
+        assert resolved_write_check.get() is None
+
+    @pytest.mark.asyncio
+    async def test_symlink_pointing_to_workspace_root_returns_invalid_argument(
+        self, mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws_id = str(uuid4())
+        owner_id = "ext-user-1"
+        ws_row = {
+            "workspace_id": ws_id,
+            "user_id": owner_id,
+            "status": "running",
+            "dir_name": "ws-owner",
+            "computer_root_dir": "/workspace",
+        }
+        ws_guard = create_autospec(
+            agent_tools_more.require_workspace_access,
+            spec_set=True,
+            return_value=ws_row,
+        )
+        reached_mock = create_autospec(
+            agent_tools_more.workspace_files_crud.reached_workspace_on_computer,
+            spec_set=True,
+            return_value=(ws_row, Access(owner_id)),
+        )
+        sandbox_double = create_autospec(Sandbox, instance=True, spec_set=True)
+        sandbox_double.validate_path.return_value = True
+        # Matches real split-computer virtualize_path when canonical target equals work_dir.
+        sandbox_double.virtualize_path.return_value = "/ws-owner"
+
+        @contextlib.asynccontextmanager
+        async def _fake_acquire(workspace_id: str, user_id: str, cause: Any = "files"):
+            yield sandbox_double, ws_row
+
+        acquire_mock = create_autospec(
+            agent_tools_more.workspace_files_crud.acquire_sandbox_to_change,
+            spec_set=True,
+            side_effect=_fake_acquire,
+        )
+        contained_mock = create_autospec(
+            workspace_files_service.contained_sandbox_path,
+            spec_set=True,
+            return_value="/workspace/ws-owner",
+        )
+        monkeypatch.setattr(agent_tools_more, "require_workspace_access", ws_guard)
+        monkeypatch.setattr(
+            agent_tools_more.workspace_files_crud,
+            "reached_workspace_on_computer",
+            reached_mock,
+        )
+        monkeypatch.setattr(
+            agent_tools_more.workspace_files_crud,
+            "acquire_sandbox_to_change",
+            acquire_mock,
+        )
+        monkeypatch.setattr(
+            workspace_files_service, "contained_sandbox_path", contained_mock
+        )
+
+        tokens = _bind_principal(user_id=owner_id, scopes=("workspace:write",))
+        try:
+            res = await mcp_env["server"].call_tool(
+                "write_workspace_file",
+                {
+                    "workspace_id": ws_id,
+                    "path": "notes/root-link.md",
+                    "content": "should not target root",
+                },
+            )
+        finally:
+            _unbind_principal(tokens)
+
+        assert res.is_error is True
+        body = _decode_result(res)
+        assert body["error"] == "invalid_argument"
+        sandbox_double.awrite_file_text_guarded.assert_not_called()
+        assert resolved_write_check.get() is None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -865,8 +982,14 @@ class TestWriteWorkspaceFile:
             spec_set=True,
             return_value=ws_row,
         )
+        reached_mock = create_autospec(
+            agent_tools_more.workspace_files_crud.reached_workspace_on_computer,
+            spec_set=True,
+            return_value=(ws_row, Access(owner_id)),
+        )
         sandbox_double = create_autospec(Sandbox, instance=True, spec_set=True)
         sandbox_double.validate_path.return_value = True
+        sandbox_double.awrite_file_text_guarded.return_value = "5 1700000000 1700000000 12345"
 
         @contextlib.asynccontextmanager
         async def _fake_acquire(workspace_id: str, user_id: str, cause: Any = "files"):
@@ -882,16 +1005,16 @@ class TestWriteWorkspaceFile:
             spec_set=True,
             return_value=resolved_abs,
         )
-        crud_write = create_autospec(
-            agent_tools_more.workspace_files_crud.write_workspace_file,
+        keep_updated_mock = create_autospec(
+            agent_tools_more.workspace_files_crud.keep_updated_after_change,
             spec_set=True,
-            return_value={
-                "workspace_id": ws_id,
-                "path": expected_rel,
-                "size": 5,
-            },
         )
         monkeypatch.setattr(agent_tools_more, "require_workspace_access", ws_guard)
+        monkeypatch.setattr(
+            agent_tools_more.workspace_files_crud,
+            "reached_workspace_on_computer",
+            reached_mock,
+        )
         monkeypatch.setattr(
             agent_tools_more.workspace_files_crud,
             "acquire_sandbox_to_change",
@@ -901,7 +1024,9 @@ class TestWriteWorkspaceFile:
             workspace_files_service, "contained_sandbox_path", contained_mock
         )
         monkeypatch.setattr(
-            agent_tools_more.workspace_files_crud, "write_workspace_file", crud_write
+            agent_tools_more.workspace_files_crud,
+            "keep_updated_after_change",
+            keep_updated_mock,
         )
 
         tokens = _bind_principal(user_id=owner_id, scopes=("workspace:write",))
@@ -920,8 +1045,9 @@ class TestWriteWorkspaceFile:
         assert res.is_error is False
         body = _decode_result(res)
         assert body["path"] == expected_rel
-        crud_write.assert_awaited_once()
-        assert crud_write.await_args.kwargs["path"] == expected_rel
+        sandbox_double.awrite_file_text_guarded.assert_awaited_once()
+        assert sandbox_double.awrite_file_text_guarded.await_args.args[0] == resolved_abs
+        assert resolved_write_check.get() is None
 
 
 # ---------------------------------------------------------------------------

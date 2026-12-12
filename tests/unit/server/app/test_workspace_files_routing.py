@@ -1594,3 +1594,81 @@ async def test_a_save_from_a_stamp_not_yet_settled_is_held_to_the_texts_hash():
                 )
         assert refused.value.status_code == 409
         assert notes.read_text() == "# Notes"
+
+
+# --- DALTON-HOOK(workspace-sharing-settings): begin ---
+@pytest.mark.asyncio
+async def test_resolved_write_check_rejects_agents_path_when_set(tmp_path):
+    """When ``resolved_write_check`` is active, a write whose canonical path
+    lands under ``.agents/`` is rejected before touching the sandbox."""
+    import os
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    from fastapi import HTTPException
+
+    from src.dalton.workspace_write_guard import resolved_write_check
+    from src.server.app.workspace_files.crud import WriteFileRequest, write_workspace_file
+
+    root = os.path.realpath(tmp_path)
+    target = Path(root, ".agents", "skills", "injected.md")
+    sandbox = _LocalSandbox(root)
+    row = _workspace("ws-live", "user-1", status="running")
+
+    seen: list[str] = []
+
+    def _reject_agents(client_path: str) -> None:
+        seen.append(client_path)
+        if client_path.startswith(".agents/"):
+            raise HTTPException(status_code=403, detail="Cannot write .agents/")
+
+    token = resolved_write_check.set(_reject_agents)
+    try:
+        with ExitStack() as stack:
+            for p in _save_patches(sandbox, row, root, target):
+                stack.enter_context(p)
+            with pytest.raises(HTTPException) as refused:
+                await write_workspace_file(
+                    workspace_id="ws-live",
+                    x_user_id="user-1",
+                    path="notes/link.md",
+                    body=WriteFileRequest(content="# bad"),
+                )
+    finally:
+        resolved_write_check.reset(token)
+
+    assert refused.value.status_code == 403
+    assert seen == [".agents/skills/injected.md"]
+    assert not target.exists()
+
+
+@pytest.mark.asyncio
+async def test_owner_can_write_agents_path_when_resolved_write_check_is_unset(tmp_path):
+    """With ``resolved_write_check`` unset (default), workspace owners can
+    still write under ``.agents/`` as upstream allows."""
+    import os
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    from src.dalton.workspace_write_guard import resolved_write_check
+    from src.server.app.workspace_files.crud import WriteFileRequest, write_workspace_file
+
+    assert resolved_write_check.get() is None
+    root = os.path.realpath(tmp_path)
+    target = Path(root, ".agents", "notes.md")
+    sandbox = _LocalSandbox(root)
+    row = _workspace("ws-live", "user-1", status="running")
+
+    with ExitStack() as stack:
+        for p in _save_patches(sandbox, row, root, target):
+            stack.enter_context(p)
+        result = await write_workspace_file(
+            workspace_id="ws-live",
+            x_user_id="user-1",
+            path=".agents/notes.md",
+            body=WriteFileRequest(content="# owner note"),
+        )
+
+    assert result["path"] == ".agents/notes.md"
+    assert target.read_text(encoding="utf-8") == "# owner note"
+# --- DALTON-HOOK(workspace-sharing-settings): end ---

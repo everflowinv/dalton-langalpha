@@ -17,6 +17,7 @@ import anyio
 from fastapi import APIRouter, Body, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 
+from src.dalton.workspace_write_guard import run_resolved_write_check  # DALTON-HOOK(workspace-sharing-settings)
 from src.server.services.shared_workspaces.access import workspace_access
 from src.server.database.shared_workspaces import is_holder
 from src.server.utils.api import CurrentUserId
@@ -832,6 +833,7 @@ async def write_workspace_file(
             raise HTTPException(
                 status_code=403, detail="Cannot write system or hidden files"
             )
+        run_resolved_write_check(client_path, normalized=normalized, work_dir=paths.work_dir)  # DALTON-HOOK(workspace-sharing-settings)
         virtual_resolved = _virtual_file(client_path)
         if virtual_resolved:
             raise HTTPException(status_code=400, detail=virtual_resolved.read_only)

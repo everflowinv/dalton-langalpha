@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 import anyio
 import structlog
 
+from src.dalton.workspace_write_guard import PARENT_MOVED_EXIT, pinned_parent_shell  # DALTON-HOOK(write-pinned-parent)
 from src.observability import safe_record, workspace_fs_bytes
 
 from harness.core.sandbox.file_version import version_line
@@ -139,10 +140,12 @@ async def _exec_text_write_once(
     if guard is not None:
         cleanup += '; [ -z "$held" ] || rm -rf -- "$held" 2>/dev/null || true'
     trap = f"trap '{cleanup}' EXIT HUP INT TERM"
+    pin_parent = pinned_parent_shell(normalized_path, PARENT_MOVED_EXIT) if guard is not None else []  # DALTON-HOOK(write-pinned-parent)
     if staged is None:
         payload = base64.b64encode(content).decode("ascii")
         staging = [
             'mkdir -p -- "$(dirname -- "$target")"',
+            *pin_parent,  # DALTON-HOOK(write-pinned-parent)
             'tmp=$(mktemp "${target}.tmp.XXXXXX")',
             trap,
             f"base64 -d > \"$tmp\" <<'{_INLINE_TEXT_MARKER}'",
@@ -154,6 +157,7 @@ async def _exec_text_write_once(
             f"tmp={shlex.quote(staged)}",
             trap,
             'mkdir -p -- "$(dirname -- "$target")"',
+            *pin_parent,  # DALTON-HOOK(write-pinned-parent)
         ]
     lock = (
         [
@@ -308,7 +312,8 @@ async def _exec_text_write_once(
         )
         return False, None, ""
 
-    if guard is not None and exit_code == _GUARD_REFUSED_EXIT:
+    # DALTON-HOOK(write-pinned-parent): parent dir mismatch (73) surfaces as WritePreconditionFailed
+    if guard is not None and exit_code in (_GUARD_REFUSED_EXIT, PARENT_MOVED_EXIT):
         raise WritePreconditionFailed(normalized_path)
     if exit_code == _SHORT_PAYLOAD_EXIT:
         raise _ShortPayload(normalized_path)

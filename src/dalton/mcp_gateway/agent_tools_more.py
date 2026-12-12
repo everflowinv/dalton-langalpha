@@ -31,7 +31,6 @@ from urllib.parse import quote
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
-from fastapi import HTTPException
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from harness.core.paths import AGENT_SYSTEM_DIRS, HIDDEN_DIR_NAMES
@@ -49,6 +48,7 @@ from src.dalton.mcp_gateway.oauth import _db_get_grant, get_mcp_public_base_url
 from src.dalton.mcp_gateway.server import current_mcp_grant_id, current_mcp_principal
 from src.dalton.settings import get_dalton_public_app_url
 from src.dalton.sharing import require_workspace_access
+from src.dalton.workspace_write_guard import resolved_write_check
 from src.server.app import calendar as calendar_app
 from src.server.app.workspace_files import crud as workspace_files_crud
 from src.server.database import conversation as conv_db
@@ -534,7 +534,7 @@ def validate_relative_write_path(raw_path: str) -> str:
     return "/".join(parts)
 
 
-def _validate_resolved_write_path(client_path: str) -> str:
+def _validate_resolved_write_path(client_path: str) -> None:
     """Validate a sandbox-resolved workspace-relative path segment-by-segment without stripping."""
     if not isinstance(client_path, str) or not client_path:
         raise McpToolError("invalid_argument", "path 必须指向工作区内的有效文件。")
@@ -569,45 +569,6 @@ def _validate_resolved_write_path(client_path: str) -> str:
             retryable=False,
             audit_status="forbidden",
         )
-
-    return client_path
-
-
-async def _resolve_canonical_write_path(
-    *,
-    workspace_id: str,
-    user_id: str,
-    workspace: dict[str, Any],
-    rel_path: str,
-) -> str:
-    """Resolve symlinks inside the workspace sandbox and re-check system dirs for all callers."""
-    if workspace_files_crud.is_unbound(workspace):
-        raise HTTPException(status_code=400, detail="Home is not on a computer yet")
-    if workspace_files_crud.served_from_mirror(workspace.get("status")):
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"Cannot write files — workspace is {workspace.get('status')}. "
-                "Wait for it to be running."
-            ),
-        )
-
-    is_shared_ws = workspace_files_crud.is_holder(workspace.get("user_id"))
-    sandbox_owner_id = (
-        user_id if is_shared_ws else str(workspace.get("user_id") or user_id)
-    )
-    paths = workspace_files_crud.RoutePaths.of(workspace, user_id)
-    async with workspace_files_crud.acquire_sandbox_to_change(
-        workspace_id, sandbox_owner_id
-    ) as (sandbox, held_ws):
-        paths = paths.at(held_ws)
-        normalized = await workspace_files_crud.contained_target(
-            sandbox, rel_path, paths.work_dir, paths.previous_dirs
-        )
-        if normalized.rstrip("/") == paths.work_dir.rstrip("/"):
-            raise McpToolError("invalid_argument", "path 必须指向工作区内的有效文件。")
-        client_path = await paths.resolved(sandbox, normalized)
-    return _validate_resolved_write_path(client_path)
 
 
 def build_company_model_prompt(
@@ -867,23 +828,21 @@ def register_more_agent_tools(server: MCPServer) -> None:
                     retryable=False,
                 )
 
-            ws = await require_workspace_access(
+            await require_workspace_access(
                 ws_id, principal.user_id, channel="web", need="write"
             )
-            canonical_rel_path = await _resolve_canonical_write_path(
-                workspace_id=ws_id,
-                user_id=principal.user_id,
-                workspace=ws,
-                rel_path=clean_rel_path,
-            )
 
-            res = await workspace_files_crud.write_workspace_file(
-                workspace_id=ws_id,
-                x_user_id=principal.user_id,
-                path=canonical_rel_path,
-                body=workspace_files_crud.WriteFileRequest(content=content_str),
-            )
-            resolved_path = str((res or {}).get("path") or canonical_rel_path)
+            token = resolved_write_check.set(_validate_resolved_write_path)
+            try:
+                res = await workspace_files_crud.write_workspace_file(
+                    workspace_id=ws_id,
+                    x_user_id=principal.user_id,
+                    path=clean_rel_path,
+                    body=workspace_files_crud.WriteFileRequest(content=content_str),
+                )
+            finally:
+                resolved_write_check.reset(token)
+            resolved_path = str((res or {}).get("path") or clean_rel_path)
             bytes_written = int(
                 res["size"]
                 if isinstance(res, dict) and res.get("size") is not None
