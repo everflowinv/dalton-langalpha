@@ -1156,9 +1156,8 @@ async def _lifespan(
     # DALTON-HOOK(chat-large-upload): start bounded chat upload expiry/abort cleanup loop
     from src.dalton.chat_upload_storage import is_chat_upload_storage_configured
     from src.dalton.services.chat_uploads import run_chat_upload_cleanup_loop
-    from src.dalton.settings import get_dalton_settings
 
-    if get_dalton_settings().enabled and is_chat_upload_storage_configured():
+    if is_chat_upload_storage_configured():
         _dalton_chat_upload_cleanup_task = asyncio.create_task(
             run_chat_upload_cleanup_loop(),
             name="dalton-chat-upload-cleanup",
@@ -1166,21 +1165,20 @@ async def _lifespan(
 
     # DALTON-HOOK(team-model-catalog): run one-time legacy native_sync_overlay.json import under
     # exclusive advisory lock and start Redis Pub/Sub + 60s PG poll catalog prewarm follower.
-    if get_dalton_settings().enabled:
-        try:
-            from src.dalton.services.team_model_catalog.legacy_import import (
-                run_startup_legacy_sync_import,
-            )
-
-            await run_startup_legacy_sync_import()
-        except Exception as exc:
-            logger.warning(f"Team model catalog startup legacy import skipped/failed: {exc}")
-        from src.dalton.services.team_model_catalog.follow import run_catalog_follow_loop
-
-        _dalton_team_catalog_follow_task = asyncio.create_task(
-            run_catalog_follow_loop(),
-            name="dalton-team-model-catalog-follow",
+    try:
+        from src.dalton.services.team_model_catalog.legacy_import import (
+            run_startup_legacy_sync_import,
         )
+
+        await run_startup_legacy_sync_import()
+    except Exception as exc:
+        logger.warning(f"Team model catalog startup legacy import skipped/failed: {exc}")
+    from src.dalton.services.team_model_catalog.follow import run_catalog_follow_loop
+
+    _dalton_team_catalog_follow_task = asyncio.create_task(
+        run_catalog_follow_loop(),
+        name="dalton-team-model-catalog-follow",
+    )
 
     # DALTON-HOOK(dalton-auth): Step 2 reads tiers directly from PostgreSQL; shadow audit task retired
     _dalton_tier_shadow_audit_task = None

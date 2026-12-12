@@ -26,10 +26,8 @@ from src.dalton.monitors.models import (
     RepublishMonitorRequest,
     UpdateMonitorRequest,
 )
-from src.dalton.settings import DaltonConfig
 from src.dalton.tools import build_dalton_tools, monitor_tools
 from src.dalton.tools.monitor_tools import (
-    DALTON_DISABLED_MESSAGE,
     EXTERNAL_SCOPE_FORBIDDEN_MESSAGE,
     PUBLIC_LINK_FORBIDDEN_MESSAGE,
     PUBLIC_REPUBLISH_FORBIDDEN_MESSAGE,
@@ -282,28 +280,6 @@ def test_switch_off_does_not_register_dalton_monitor(
     monkeypatch.setenv(SWITCH_ENV, "0")
     names = {t.name for t in build_dalton_tools(role)}
     assert "dalton_monitor" not in names
-
-
-@pytest.mark.asyncio
-async def test_dalton_disabled_direct_call_is_refused(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    disabled_cfg = DaltonConfig(enabled=False)
-    monkeypatch.setattr(
-        monitor_tools,
-        "get_dalton_settings",
-        create_autospec(monitor_tools.get_dalton_settings, return_value=disabled_cfg),
-    )
-    publish_spy = create_autospec(monitor_service.publish_workspace_monitor)
-    monkeypatch.setattr(monitor_service, "publish_workspace_monitor", publish_spy)
-
-    tool = build_dalton_monitor_tool()
-    res = await _invoke(
-        tool, {"action": "publish", "path": "dashboard.html"}, config=_run_config()
-    )
-    assert res["ok"] is False
-    assert res["error"] == DALTON_DISABLED_MESSAGE
-    publish_spy.assert_not_called()
 
 
 @pytest.mark.parametrize("role", ["analyst", "chief_of_staff"])

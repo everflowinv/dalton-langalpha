@@ -2103,7 +2103,7 @@ class TestDaltonAuthRound6WriteIsolation:
         monkeypatch.setattr(ws_db, "get_workspace", mock_get_ws)
 
         # 1. Ownership check runs FIRST and rejects foreign workspace
-        default_settings = DaltonConfig(enabled=True)
+        default_settings = DaltonConfig()
         monkeypatch.setattr(
             preflight_mod,
             "get_dalton_settings",

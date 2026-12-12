@@ -653,10 +653,6 @@ async def test_personal_targets_use_the_binding_check(monkeypatch: pytest.Monkey
     assert canonical_route_target("feishu", ASIA) == FEISHU_CHAT
     assert canonical_route_target("feishu", "oc_a6b59323f034cb246c80e1b3684e71d1") == FEISHU_CHAT
 
-    class _Settings:
-        enabled = True
-
-    monkeypatch.setattr(dtn_db, "get_dalton_settings", lambda: _Settings())
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-batch4")
     from tests.unit.dalton.conftest import wire_db_roster_doubles
@@ -952,10 +948,6 @@ async def test_discord_copy_exemption_covers_only_snapshotted_discord_targets(
     snapshot_rel = discord_mirror_snapshot("us-etf-monthly-flows")
     assert snapshot_rel
 
-    class _Settings:
-        enabled = True
-
-    monkeypatch.setattr(dtn_db, "get_dalton_settings", lambda: _Settings())
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-batch4")
     from tests.unit.dalton.conftest import wire_db_roster_doubles

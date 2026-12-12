@@ -2821,17 +2821,6 @@ async def internal_channel_runtime_credentials_endpoint(
         )
 
     from src.dalton.deployment_credentials import build_channel_gateway_runtime_credentials
-    from src.dalton.settings import get_dalton_settings
-
-    if not get_dalton_settings().enabled:
-        return JSONResponse(
-            status_code=503,
-            content={
-                "code": "dalton_disabled",
-                "message": "Dalton mode is disabled.",
-            },
-            headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
-        )
 
     payload = build_channel_gateway_runtime_credentials()
     return JSONResponse(
@@ -2848,18 +2837,6 @@ async def internal_channel_runtime_credentials_endpoint(
 async def internal_ops_alert_targets_endpoint() -> JSONResponse:
     """Return global ops alert targets for the channel gateway (read-only, service-token auth)."""
     from src.dalton.ops_notify_targets import read_ops_notify_targets
-    from src.dalton.settings import get_dalton_settings
-
-    if not get_dalton_settings().enabled:
-        return JSONResponse(
-            status_code=503,
-            content={
-                "ok": False,
-                "code": "dalton_disabled",
-                "message": "Dalton mode is disabled.",
-            },
-            headers=_RUNTIME_CREDENTIALS_NO_STORE_HEADERS,
-        )
 
     try:
         snapshot = await read_ops_notify_targets(

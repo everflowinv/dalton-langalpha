@@ -26,7 +26,6 @@ from src.dalton.deployment_credentials.snapshot import (
 from src.dalton.services.channel_vault_credentials import (
     DEDICATED_FEISHU_VAULT_KEYS,
 )
-from src.dalton.settings import get_dalton_settings
 
 _NO_STORE_HEADERS: dict[str, str] = {
     "Cache-Control": "no-store",
@@ -84,17 +83,6 @@ async def internal_dedicated_feishu_vault_credentials_endpoint(
             content={
                 "code": "invalid_request",
                 "message": "Caller user identity override is not permitted.",
-            },
-            headers=_NO_STORE_HEADERS,
-        )
-
-    if not get_dalton_settings().enabled:
-        return JSONResponse(
-            status_code=503,
-            content={
-                "code": "dalton_disabled",
-                "message": "Dalton mode is disabled.",
-                "missing": [],
             },
             headers=_NO_STORE_HEADERS,
         )

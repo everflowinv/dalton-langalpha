@@ -80,7 +80,6 @@ from src.dalton.auth.supabase_admin import SupabaseAdminError, SupabaseAdminResu
 from src.dalton.services.member_purge import claim_next_member_purge, run_member_purge_row
 from src.dalton.services.member_removal_worker import MemberRemovalWorker
 from src.dalton.services.member_restore import MemberRestoreConflictError, restore_member
-from src.dalton.settings import DaltonConfig
 from src.server.database.home_workspace import get_home_workspace_id
 from src.server.services.history.replay import lines as replay_lines
 from src.server.services.workspace_manager import WorkspaceManager
@@ -1385,11 +1384,6 @@ async def test_pg_content_steps_delete_private_threads_and_sweep_keeps_colleague
         deleted_keys.append(object_key)
         return True
 
-    monkeypatch.setattr(
-        chat_uploads_svc,
-        "get_dalton_settings",
-        create_autospec(chat_uploads_svc.get_dalton_settings, return_value=DaltonConfig(enabled=True)),
-    )
     monkeypatch.setattr(
         chat_upload_storage,
         "is_chat_upload_storage_configured",

@@ -2464,14 +2464,6 @@ class TestAnalystOutboundGuardAndKeepUpdated:
         )
         monkeypatch.setattr(
             monitor_tools_mod,
-            "get_dalton_settings",
-            create_autospec(
-                monitor_tools_mod.get_dalton_settings,
-                return_value=SimpleNamespace(enabled=True),
-            ),
-        )
-        monkeypatch.setattr(
-            monitor_tools_mod,
             "is_artifact_publishing_enabled",
             create_autospec(
                 monitor_tools_mod.is_artifact_publishing_enabled,
@@ -3638,14 +3630,6 @@ class TestAnalystOutboundGuardAndKeepUpdated:
         guard_mod._clear_tracked_blocked_runs_for_test()
         monkeypatch.setattr(
             monitor_tools_mod,
-            "get_dalton_settings",
-            create_autospec(
-                monitor_tools_mod.get_dalton_settings,
-                return_value=SimpleNamespace(enabled=True),
-            ),
-        )
-        monkeypatch.setattr(
-            monitor_tools_mod,
             "is_artifact_publishing_enabled",
             create_autospec(
                 monitor_tools_mod.is_artifact_publishing_enabled,
@@ -4364,14 +4348,6 @@ class TestR6SharingAuthGating:
         monkeypatch.setattr(guard_mod, "is_run_outbound_blocked", blocked_spy)
         monkeypatch.setattr(
             monitor_tools_mod,
-            "get_dalton_settings",
-            create_autospec(
-                monitor_tools_mod.get_dalton_settings,
-                return_value=SimpleNamespace(enabled=True),
-            ),
-        )
-        monkeypatch.setattr(
-            monitor_tools_mod,
             "is_artifact_publishing_enabled",
             create_autospec(
                 monitor_tools_mod.is_artifact_publishing_enabled, return_value=True
@@ -4935,14 +4911,6 @@ class TestR6SharingAuthGating:
             create_autospec(
                 dalton_settings_mod.is_dalton_sharing_auth_enabled,
                 return_value=True,
-            ),
-        )
-        monkeypatch.setattr(
-            monitor_tools_mod,
-            "get_dalton_settings",
-            create_autospec(
-                monitor_tools_mod.get_dalton_settings,
-                return_value=SimpleNamespace(enabled=True),
             ),
         )
         monkeypatch.setattr(

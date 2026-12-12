@@ -474,11 +474,11 @@ AUTO_REGISTER_MAX_DISPLAY_NAME_LEN = 120
 
 
 async def is_workspace_coverage_registration_active(user_id: str | None) -> bool:
-    """Return True when Dalton + coverage_units are enabled and caller is internal or admin."""
+    """Return True when coverage_units are enabled and caller is internal or admin."""
     from src.dalton.access_tiers import is_internal_or_admin
-    from src.dalton.settings import get_dalton_settings, is_coverage_units_enabled
+    from src.dalton.settings import is_coverage_units_enabled
 
-    if not get_dalton_settings().enabled or not is_coverage_units_enabled():
+    if not is_coverage_units_enabled():
         return False
     uid = str(user_id or "").strip()
     if not uid:
@@ -494,17 +494,17 @@ async def authorize_coverage_unit_registration(
     """Enforce the shared coverage-unit write gate for ``POST /coverage/units`` and workspace auto-registration.
 
     Requires:
-    1. Dalton mode and ``coverage_units`` enabled (else HTTP 404);
+    1. ``coverage_units`` enabled (else HTTP 404);
     2. First-party session or service identity (refuses scoped PAT / OAuth / computer tokens);
     3. Non-empty user ID (else HTTP 401);
     4. Internal or admin team member via ``is_internal_or_admin`` (else HTTP 403).
     """
     from fastapi import HTTPException
     from src.dalton.access_tiers import is_internal_or_admin
-    from src.dalton.settings import get_dalton_settings, is_coverage_units_enabled
+    from src.dalton.settings import is_coverage_units_enabled
     from src.server.dependencies.principal import Principal
 
-    if not get_dalton_settings().enabled or not is_coverage_units_enabled():
+    if not is_coverage_units_enabled():
         raise HTTPException(status_code=404, detail="coverage units disabled")
     if isinstance(caller, Principal):
         if not caller.unlimited:

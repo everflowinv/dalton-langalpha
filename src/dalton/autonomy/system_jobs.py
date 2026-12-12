@@ -55,7 +55,6 @@ from src.dalton.llm.model_prefs import (
 from src.llms.preferences import TuningError
 from src.dalton.settings import (
     get_dalton_backend_var_dir,
-    get_dalton_config,
     get_deployment_timezone,
     get_ops_status_file_override,
     get_ops_status_max_age_seconds,
@@ -122,19 +121,13 @@ async def is_pm_user_async(user_id: str) -> bool:
 
 
 def require_pm_user(user_id: str) -> None:
-    """Raise ``PermissionError`` if Dalton is disabled or ``user_id`` is not an administrator."""
-    cfg = get_dalton_config()
-    if not cfg.enabled:
-        raise PermissionError("Dalton mode disabled")
+    """Raise ``PermissionError`` if ``user_id`` is not an administrator."""
     if not is_pm_user(user_id):
         raise PermissionError("Only PM users may perform this action")
 
 
 async def require_pm_user_async(user_id: str) -> None:
     """Async counterpart of :func:`require_pm_user`."""
-    cfg = get_dalton_config()
-    if not cfg.enabled:
-        raise PermissionError("Dalton mode disabled")
     if not await is_pm_user_async(user_id):
         raise PermissionError("Only PM users may perform this action")
 

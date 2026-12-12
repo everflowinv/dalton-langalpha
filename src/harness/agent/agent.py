@@ -1163,27 +1163,24 @@ class AgentBuilder:
             if role == "analyst":
                 _extra_gp_tools: list[Any] = []
                 try:
-                    from src.dalton.settings import get_dalton_settings
                     from src.dalton.tools.publish_tools import create_publish_tools
 
-                    _d_settings = get_dalton_settings()
                     check_language = next(
                         tool
                         for tool in create_publish_tools(filesystem_backend)
                         if getattr(tool, "name", "") == "check_language"
                     )
                     _extra_gp_tools.append(check_language)
-                    if _d_settings.enabled:
-                        from src.dalton.tools.model_audit_tools import (
-                            create_model_audit_tools,
-                        )
+                    from src.dalton.tools.model_audit_tools import (
+                        create_model_audit_tools,
+                    )
 
-                        check_model_numbers = next(
-                            tool
-                            for tool in create_model_audit_tools(filesystem_backend)
-                            if getattr(tool, "name", "") == "check_model_numbers"
-                        )
-                        _extra_gp_tools.append(check_model_numbers)
+                    check_model_numbers = next(
+                        tool
+                        for tool in create_model_audit_tools(filesystem_backend)
+                        if getattr(tool, "name", "") == "check_model_numbers"
+                    )
+                    _extra_gp_tools.append(check_model_numbers)
                 except Exception as e:
                     logger.debug("[DALTON_TOOLS] workflow subagent tools not bound: %s", e)
 
