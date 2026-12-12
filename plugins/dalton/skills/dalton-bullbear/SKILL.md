@@ -29,9 +29,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - **首次覆盖时执行叙事收敛（全列 → 删减 → 下挖底层驱动）**：初次覆盖一家公司、知识层尚无 `debate`（分歧档案）时，先把市场上流传的叙事**全部列出**（不加筛选，含互相矛盾的说法）；再**删减到 2–3 个可研究、真正决定价值的驱动变量（driver）**，逐条写明删除理由；每个驱动变量再**往下挖一层底层驱动**，写明观察指标与数据来源。收敛结果作为本轮"主要分歧"段的输入，并写入知识层 `debate` 与 `drivers`（驱动变量档案）初稿；后续季度重估只做增量更新，不再重跑全量收敛。
 
 2. **一致预期与隐含费用空间**
-<!-- DALTON_CAP:batch4_connectors -->   - <!-- DALTON_CAP:estimates -->在 PTC（`execute_code`）中调用 `dalton_estimates.consensus(ticker=T)`<!-- DALTON_CAP_ELSE -->通过公开市场数据工具（行情与一致预期接口或 `WebSearch`）<!-- /DALTON_CAP -->，获取本财年（`0y`）与下一财年（`+1y`）EPS、收入一致预期、7/30/90 天 EPS 修正轨迹、近 30 天上调/下调次数，以及近 4 次财报次日涨跌。
-<!-- DALTON_CAP_ELSE -->   - <!-- DALTON_CAP:researchdata_bridge -->在 PTC（`execute_code`）中先调一次 `researchdata.catalog()`，再调 `researchdata.finance(route="estimates", ticker=T)`<!-- DALTON_CAP_ELSE -->通过公开市场数据工具（行情与一致预期接口或 `WebSearch`）<!-- /DALTON_CAP -->，获取本财年（`0y`）与下一财年（`+1y`）EPS、收入一致预期、7/30/90 天 EPS 修正轨迹、近 30 天上调/下调次数，以及近 4 次财报次日涨跌。
-<!-- /DALTON_CAP -->   - 每次取数将原始 JSON（附 `_meta{route, fetched_at, source}`）存盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`。
+   - <!-- DALTON_CAP:estimates -->在 PTC（`execute_code`）中调用 `dalton_estimates.consensus(ticker=T)`<!-- DALTON_CAP_ELSE -->通过公开市场数据工具（行情与一致预期接口或 `WebSearch`）<!-- /DALTON_CAP -->，获取本财年（`0y`）与下一财年（`+1y`）EPS、收入一致预期、7/30/90 天 EPS 修正轨迹、近 30 天上调/下调次数，以及近 4 次财报次日涨跌。
+   - 每次取数将原始 JSON（附 `_meta{route, fetched_at, source}`）存盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`。
    - 运行隐含费用测算脚本（或调用同名函数）：
      ```bash
      python .agents/skills/dalton-bullbear/scripts/implied_model.py --estimates-json data/consensus/<latest>.json
@@ -50,20 +49,15 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
      3. `"capex"` / `"费用"` / `"指引"` / `"预测"`<!-- /DALTON_CAP --><!-- DALTON_CAP:wechat_mp -->
    - **公众号文章库（`dalton_wechat_mp`，按需补充）**：可按上述关键词调用 `dalton_wechat_mp.search` 补充检索，引用与来源口径见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md`。<!-- /DALTON_CAP -->
 
-<!-- DALTON_CAP:batch4_connectors --><!-- DALTON_CAP:alphaengine -->4. **AlphaEngine 卖方研报与机构会议检索**
+<!-- DALTON_CAP:alphaengine -->4. **AlphaEngine 卖方研报与机构会议检索**
    - 中英文 query 各搜一次（`dalton_alphaengine.search_library(query=..., start=..., end=..., params={"sort": "relevance"})`；若按文档类别过滤，可直接传 `params={"document_categories": [...], "sort": "relevance"}`，或显式调 `dalton_alphaengine.list_filters(params={"filter_type": "document_types", "document_code": "summary"})` 获取细粒度 `type_ids`——注意无参 `list_filters()` 只返回友好 `categories`，不会返回 `type_ids`；时间窗默认近 92 天）。
    - 挑 3–6 篇高相关报告调 `dalton_alphaengine.get_document` 读正文，优先外资行（MS、GS、UBS、JPM、Citi、BofA、Jefferies、Bernstein 等）的财报前瞻与预测调整报告。<!-- DALTON_CAP_ELSE -->4. **公开卖方观点与机构会议检索**
    - 使用 `WebSearch` 与公开财报电话会纪要、投资者日材料及行业评论，中英文 query 各搜一次（时间窗默认近 92 天），重点整理主流机构对财报前瞻与盈利预测调整的核心观点。<!-- /DALTON_CAP -->
-<!-- DALTON_CAP_ELSE --><!-- DALTON_CAP:alphaengine -->4. **AlphaEngine 卖方研报与机构会议检索**
-   - 中英文 query 各搜一次（`researchdata.research(route="alphaengine", operation="search_library", query=..., start=..., end=..., params={"sort": "relevance"})`；若按文档类别过滤，可直接传 `params={"document_categories": [...], "sort": "relevance"}`，或显式调 `researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "document_types", "document_code": "summary"})` 获取细粒度 `type_ids`——注意无参 `list_filters()` 只返回友好 `categories`，不会返回 `type_ids`；时间窗默认近 92 天）。
-   - 挑 3–6 篇高相关报告调 `operation="get_document"` 读正文，优先外资行（MS、GS、UBS、JPM、Citi、BofA、Jefferies、Bernstein 等）的财报前瞻与预测调整报告。<!-- DALTON_CAP_ELSE -->4. **公开卖方观点与机构会议检索**
-   - 使用 `WebSearch` 与公开财报电话会纪要、投资者日材料及行业评论，中英文 query 各搜一次（时间窗默认近 92 天），重点整理主流机构对财报前瞻与盈利预测调整的核心观点。<!-- /DALTON_CAP -->
-<!-- /DALTON_CAP -->   - 若涉及 AI 收入占比、大单 TCV/RPO 或 AI 降本提效，遵循 `references/ai-revenue-rules.md` 核对口径。
+   - 若涉及 AI 收入占比、大单 TCV/RPO 或 AI 降本提效，遵循 `references/ai-revenue-rules.md` 核对口径。
 
 5. **一手指引与公告核对**
-<!-- DALTON_CAP:batch4_connectors -->   - 美股用 `dalton_sec`（`list_filings`、`search_filing_text`、`read_filing_item`）核对最新 8-K / 10-Q / 10-K 的业绩指引原文与电话会纪要，记录 accession（SEC 申报受理号）与期间；港股与 A 股<!-- DALTON_CAP:cn_hk -->调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=..., end=..., limit=20)`（查不到或需要仅英文版公告时用 `WebSearch` 查 `site:hkexnews.hk`）<!-- DALTON_CAP_ELSE -->通过 `WebSearch` 查披露易（`site:hkexnews.hk`）、巨潮资讯或交易所官网<!-- /DALTON_CAP -->核对最新定期报告与业绩公告原文。港股/A 股核实与复权币种口径、电话会分析师提问口径，取数与写作前先读 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §6、§12 并按其执行。
-<!-- DALTON_CAP_ELSE -->   - <!-- DALTON_CAP:researchdata_bridge -->美股用 `dalton_sec.list_filings` 与 `researchdata.finance(route="sec")` 核对最新 8-K / 10-Q / 10-K 的业绩指引原文与电话会纪要，记录 accession（SEC 申报受理号）与期间；港股与 A 股调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=..., end=..., limit=20)`（查不到或需要仅英文版公告时用 `WebSearch` 查 `site:hkexnews.hk`）<!-- DALTON_CAP_ELSE -->美股用 `dalton_sec.list_filings` 与 SEC EDGAR 原文核对最新 8-K / 10-Q / 10-K 的业绩指引原文与电话会纪要，记录 accession（SEC 申报受理号）与期间；港股与 A 股通过 `WebSearch` 查披露易（`site:hkexnews.hk`）、巨潮资讯或交易所官网<!-- /DALTON_CAP -->核对最新定期报告与业绩公告原文。港股/A 股核实与复权币种口径、电话会分析师提问口径，取数与写作前先读 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §6、§12 并按其执行。
-<!-- /DALTON_CAP -->
+   - 美股用 `dalton_sec`（`list_filings`、`search_filing_text`、`read_filing_item`）核对最新 8-K / 10-Q / 10-K 的业绩指引原文与电话会纪要，记录 accession（SEC 申报受理号）与期间；港股与 A 股<!-- DALTON_CAP:cn_hk -->调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=..., end=..., limit=20)`（查不到或需要仅英文版公告时用 `WebSearch` 查 `site:hkexnews.hk`）<!-- DALTON_CAP_ELSE -->通过 `WebSearch` 查披露易（`site:hkexnews.hk`）、巨潮资讯或交易所官网<!-- /DALTON_CAP -->核对最新定期报告与业绩公告原文。港股/A 股核实与复权币种口径、电话会分析师提问口径，取数与写作前先读 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §6、§12 并按其执行。
+
 6. **按固定七段结构在对话中回复**（除非 PM 要求写文件，否则直接在对话中输出；写作前先读 `.agents/skills/dalton-conventions/references/risk-reward.md` §2、§4、§6、`.agents/skills/dalton-conventions/references/nonlinear.md` 与 `.agents/skills/dalton-conventions/references/writing.md` §2 并按其执行（涵盖正文中文写法、赔率卡算法、三层保护规则与缺口披露位置）；收尾先调用 `knowledge_update(doc="thesis", dry_run=True)` 查看赔率计算摘要，再正式写入，正文数字与 `thesis` 一致）：
 
 ```markdown

@@ -10458,7 +10458,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - **首次覆盖时执行叙事收敛（全列 → 删减 → 下挖底层驱动）**：初次覆盖一家公司、知识层尚无 `debate`（分歧档案）时，先把市场上流传的叙事**全部列出**（不加筛选，含互相矛盾的说法）；再**删减到 2–3 个可研究、真正决定价值的驱动变量（driver）**，逐条写明删除理由；每个驱动变量再**往下挖一层底层驱动**，写明观察指标与数据来源。收敛结果作为本轮"主要分歧"段的输入，并写入知识层 `debate` 与 `drivers`（驱动变量档案）初稿；后续季度重估只做增量更新，不再重跑全量收敛。
 
 2. **一致预期与隐含费用空间**
-   - 在 PTC（`execute_code`）中先调一次 `researchdata.catalog()`，再调 `researchdata.finance(route="estimates", ticker=T)`，获取本财年（`0y`）与下一财年（`+1y`）EPS、收入一致预期、7/30/90 天 EPS 修正轨迹、近 30 天上调/下调次数，以及近 4 次财报次日涨跌。
+   - 在 PTC（`execute_code`）中调用 `dalton_estimates.consensus(ticker=T)`，获取本财年（`0y`）与下一财年（`+1y`）EPS、收入一致预期、7/30/90 天 EPS 修正轨迹、近 30 天上调/下调次数，以及近 4 次财报次日涨跌。
    - 每次取数将原始 JSON（附 `_meta{route, fetched_at, source}`）存盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`。
    - 运行隐含费用测算脚本（或调用同名函数）：
      ```bash
@@ -10474,12 +10474,12 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - **Sales color 专项规则**：按公司名和代码分别检索，邮件按 `canonical_id` 去重（缺失时依次按 `original_document_id`、`email_id` 去重），研报按 `doc_id` 去重，再用对应连接器的 `read`（或 `dalton_research_all.read`）读取正文（多票日报按 `next_offset` 翻页摘出本公司段落）。按正文里的 sales/trading（销售/交易台）身份声明归类，而非数据库分类（如 `Sector Specialist Commentary`、`TECH SKETCH` 可能归在 `foreign_report` 下）。
 
 4. **AlphaEngine 卖方研报与机构会议检索**
-   - 中英文 query 各搜一次（`researchdata.research(route="alphaengine", operation="search_library", query=..., start=..., end=..., params={"sort": "relevance"})`；若按文档类别过滤，可直接传 `params={"document_categories": [...], "sort": "relevance"}`，或显式调 `researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "document_types", "document_code": "summary"})` 获取细粒度 `type_ids`——注意无参 `list_filters()` 只返回友好 `categories`，不会返回 `type_ids`；时间窗默认近 92 天）。
-   - 挑 3–6 篇高相关报告调 `operation="get_document"` 读正文，优先外资行（MS、GS、UBS、JPM、Citi、BofA、Jefferies、Bernstein 等）的财报前瞻与预测调整报告。
+   - 中英文 query 各搜一次（`dalton_alphaengine.search_library(query=..., start=..., end=..., params={"sort": "relevance"})`；若按文档类别过滤，可直接传 `params={"document_categories": [...], "sort": "relevance"}`，或显式调 `dalton_alphaengine.list_filters(params={"filter_type": "document_types", "document_code": "summary"})` 获取细粒度 `type_ids`——注意无参 `list_filters()` 只返回友好 `categories`，不会返回 `type_ids`；时间窗默认近 92 天）。
+   - 挑 3–6 篇高相关报告调 `dalton_alphaengine.get_document` 读正文，优先外资行（MS、GS、UBS、JPM、Citi、BofA、Jefferies、Bernstein 等）的财报前瞻与预测调整报告。
    - 若涉及 AI 收入占比、大单 TCV/RPO 或 AI 降本提效，遵循 `references/ai-revenue-rules.md` 核对口径。
 
 5. **一手指引与公告核对**
-   - 美股用 `dalton_sec.list_filings` 与 `researchdata.finance(route="sec")` 核对最新 8-K / 10-Q / 10-K 的业绩指引原文与电话会纪要，记录 accession（SEC 申报受理号）与期间；港股与 A 股调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=..., end=..., limit=20)`（查不到或需要仅英文版公告时用 `WebSearch` 查 `site:hkexnews.hk`）核对最新定期报告与业绩公告原文。港股/A 股核实与复权币种口径、电话会分析师提问口径，取数与写作前先读 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §6、§12 并按其执行。
+   - 美股用 `dalton_sec`（`list_filings`、`search_filing_text`、`read_filing_item`）核对最新 8-K / 10-Q / 10-K 的业绩指引原文与电话会纪要，记录 accession（SEC 申报受理号）与期间；港股与 A 股调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=..., end=..., limit=20)`（查不到或需要仅英文版公告时用 `WebSearch` 查 `site:hkexnews.hk`）核对最新定期报告与业绩公告原文。港股/A 股核实与复权币种口径、电话会分析师提问口径，取数与写作前先读 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §6、§12 并按其执行。
 
 6. **按固定七段结构在对话中回复**（除非 PM 要求写文件，否则直接在对话中输出；写作前先读 `.agents/skills/dalton-conventions/references/risk-reward.md` §2、§4、§6、`.agents/skills/dalton-conventions/references/nonlinear.md` 与 `.agents/skills/dalton-conventions/references/writing.md` §2 并按其执行（涵盖正文中文写法、赔率卡算法、三层保护规则与缺口披露位置）；收尾先调用 `knowledge_update(doc="thesis", dry_run=True)` 查看赔率计算摘要，再正式写入，正文数字与 `thesis` 一致）：
 
@@ -10604,7 +10604,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - **核对合同用途范围**：若大额合同同时涵盖传统云/软件/硬件与 AI 服务，而公司未披露合同内的 AI / 非 AI 金额拆分，必须在摘要与正文的**同一句写明“合同未拆分 AI 与非 AI 金额”**，不得将整个 TCV 暗示为纯 AI 收入贡献。
 
 2. **Filing 全文穿透核查（产品名与合作方名）**
-   - 使用 `researchdata.finance(route="sec", operation="search-text", ...)` 及 `read-item` 在最新 10-K / 10-Q / 20-F 全文中分别检索**具体 AI 产品名称**与**披露的合作方名称**，回读收入确认（Revenue Recognition）、关联交易（Related Party Transactions）、分部报告（Segment Reporting）及承诺与或有事项（Commitments and Contingencies）附注。
+   - 使用 `dalton_sec`（`search_filing_text`、`read_filing_item`、`list_filings`、`get_company_facts`） 在最新 10-K / 10-Q / 20-F 全文中分别检索**具体 AI 产品名称**与**披露的合作方名称**，回读收入确认（Revenue Recognition）、关联交易（Related Party Transactions）、分部报告（Segment Reporting）及承诺与或有事项（Commitments and Contingencies）附注。
    - 逐项核实并记录进证据底稿，再与管理层在电话会上的“多年锁定 / 强劲需求”说法对照：
      1. **不可撤销 RPO（Non-cancellable RPO）** vs 可随时缩减的意向性额度；
      2. **退出 / 终止 / 续选条款（Termination / Opt-out / Renewal Clauses）**：客户是否有权无罚金提前终止或将额度转作他用；
@@ -10927,9 +10927,9 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ## 3. 信源检索清单（主稿阶段必查）
 
 1. **研究库**：调用已启用的连接器（`dalton_sales_notes.search`、`dalton_tmtb.search`、`dalton_funda_ai.search`、`dalton_company_wiki.search`，或 `dalton_research_all.search` 跨库初筛）查公司名、核心产品、capex/费用/指引。公司 Wiki 中的专家访谈与管理层交流已通过合规流程，标明日期、专家身份（隐去个人姓名）及可靠性后照常引用。
-2. **AlphaEngine**：卖方研报与纪要可用 `params={"document_categories": ["foreign_report", "sell_side_report", "sell_side_comment", "meeting_minutes"], "sort": "relevance"}` 调用 `researchdata.research(route="alphaengine", operation="search_library", query=..., start=..., end=..., params=...)`，本机构会议必须拆成独立调用 `researchdata.research(route="alphaengine", operation="search_library", query=..., start=..., end=..., params={"meeting_scope": "institution", "sort": "relevance"})`（`institution_meetings` / `personal_meetings` 与非会议分类同用会触发 `E_SCOPE_CONFLICT`）；若需细粒度 `type_ids`，必须显式调用 `researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "document_types", "document_code": "summary"})`（无参 `list_filters()` 只返回友好 `categories`，不返回 `type_ids`）；重要结论调 `operation="get_document"` 读正文（保留完整字符串 `doc_id` 含 `_inst_` 后缀）。
+2. **AlphaEngine**：卖方研报与纪要可用 `params={"document_categories": ["foreign_report", "sell_side_report", "sell_side_comment", "meeting_minutes"], "sort": "relevance"}` 调用 `dalton_alphaengine.search_library(query=..., start=..., end=..., params=...)`，本机构会议必须拆成独立调用 `dalton_alphaengine.search_library(query=..., start=..., end=..., params={"meeting_scope": "institution", "sort": "relevance"})`（`institution_meetings` / `personal_meetings` 与非会议分类同用会触发 `E_SCOPE_CONFLICT`）；若需细粒度 `type_ids`，必须显式调用 `dalton_alphaengine.list_filters(params={"filter_type": "document_types", "document_code": "summary"})`（无参 `list_filters()` 只返回友好 `categories`，不返回 `type_ids`）；重要结论调 `dalton_alphaengine.get_document` 读正文（保留完整字符串 `doc_id` 含 `_inst_` 后缀）。
 3. **Guidepoint**：英文检索（`dalton_guidepoint.search_library(query=..., start=..., end=...)`），原文引用 ≤20 个英文词并附出处。
-4. **一手披露**：`dalton_sec.list_filings` 与 `researchdata.finance(route="sec")` 读最新定期报告与电话会（`route="transcript"`）。
+4. **一手披露**：`dalton_sec.list_filings` 与 `dalton_sec.get_company_facts` 读最新定期报告与电话会（`dalton_alphaengine.transcript`）。
 5. **AI 收入与费用专项**：涉及 AI 商业化或 AI 提效时，按 `references/ai-revenue-rules.md` 执行。
 
 ---
@@ -11261,9 +11261,9 @@ AlphaEngine 新文档先看摘要。只挑带新数字的，最多 2 篇读全�
 
 ### 第 4 条（SEC 新公告）
 
-- 8-K 先看条目号（item），`finance(route="sec", operation="eight-k", ticker="AMZN", limit=2)`。
-- 财报 8-K 用 `finance(route="sec", operation="attachments", ticker="AMZN", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
-- 10-Q 用 `finance(route="sec", operation="search-text", ticker="AMZN", form="10-Q", ...)` 查关键词：`Anthropic`、`OpenAI`、`remaining performance obligations`（剩余履约义务）、`Other income`、`finance leases`（融资租赁）、`severance`（遣散费）。
+- 8-K 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="AMZN", limit=2)`。
+- 财报 8-K 用 `dalton_sec.get_filing_attachments(ticker="AMZN", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
+- 10-Q 用 `dalton_sec.search_filing_text(ticker="AMZN", form="10-Q", ...)` 查关键词：`Anthropic`、`OpenAI`、`remaining performance obligations`（剩余履约义务）、`Other income`、`finance leases`（融资租赁）、`severance`（遣散费）。
 - 融资文件 S-3ASR、424B2、424B5、FWP，以及 8-K Item 8.01 发债，同样读附件，记下金额、币种、期限和利率。单笔 100 亿美元以上，或新品种（可转债、售后回租、表外特殊目的实体（SPV）），算重要。
 
 ### 第 7 条（专家访谈）
@@ -11330,7 +11330,7 @@ AlphaEngine 新文档先看摘要。只挑带新数字的，最多 2 篇读全�
 ### 第 4 条（SEC 新公告）
 
 - 重点核查 `424B4`、`8-K`、`S-1`、`S-1/A`、`10-Q`、Form `4`（内部人持股变动表）。
-- 8-K 先看条目号（item），`finance(route="sec", operation="eight-k", ticker="ANT", limit=2)`；有财报或重大公告时用 `finance(route="sec", operation="attachments", ticker="ANT", form="8-K")` 列出附件并读 99.1 新闻稿。
+- 8-K 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="ANT", limit=2)`；有财报或重大公告时用 `dalton_sec.get_filing_attachments(ticker="ANT", form="8-K")` 列出附件并读 99.1 新闻稿。
 - 招股与上市文件（`424B4`、`S-1`、`S-1/A`）重点读发行定价、募资额、股份数量、锁定期与解禁时间表、客户集中度与算力承诺。
 - `10-Q` 重点核查收入增速、算力成本与云厂商合作承诺、现金消耗与流动性、管理层口径变化。
 - Form `4` 重点核查高管、联合创始人及主要机构股东的持股变动与减持节奏。
@@ -11385,7 +11385,7 @@ X 重点跟踪 Anthropic 官方账号（如 `@AnthropicAI`）及管理层账号�
 
 日常跟踪只改工作区 `research/tracker/thesis.md`。导入档案 `research/tracker/imported-<ticker小写>/thesis.md` 保持原字节。工作区根目录的财报 `thesis.md` 和 `data/thesis.json` 不是这份工作底稿，不覆盖，也不把工作底稿写进通用知识 JSON。
 
-网页检索与抓取用 WebSearch 与 WebFetch。内部研究（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）调用对应的独立研究连接器，AlphaEngine 和 SEC 公告调用研究数据工具（`researchdata`）；本公司规则里的 SEC 调用是 `finance`。卡片文件由 `scripts/render_card.py` 构造，发送由 `automation_report` 完成。
+网页检索与抓取用 WebSearch 与 WebFetch。内部研究（`dalton_company_wiki`、`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`、`dalton_research_all`）、AlphaEngine（`dalton_alphaengine`）和 SEC 公告（`dalton_sec`）调用对应的独立连接器。卡片文件由 `scripts/render_card.py` 构造，发送由 `automation_report` 完成。
 
 ## 工作底稿要保住的内容
 
@@ -11562,8 +11562,8 @@ AlphaEngine 新文档先看摘要。只挑带新数字的，最多 2 篇读全�
 
 ### 第 4 条（SEC 新公告）
 
-- 8-K 先看条目号（item），`finance(route="sec", operation="eight-k", ticker="GOOGL", limit=2)`。
-- 财报 8-K 用 `finance(route="sec", operation="attachments", ticker="GOOGL", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
+- 8-K 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="GOOGL", limit=2)`。
+- 财报 8-K 用 `dalton_sec.get_filing_attachments(ticker="GOOGL", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
 - 融资文件 S-3ASR、424B2、424B5、FWP 同样读附件，记下金额、品种和利率。10-Q 重点核查随行就市增发（ATM）进度和股票回购，不设额外检索词表。
 
 ### 第 7 条（专家访谈）
@@ -11628,8 +11628,8 @@ AlphaEngine 新文档先看摘要。只挑带新数字的，最多 3 篇读全�
 
 ### 第 4 条（SEC 新公告）
 
-- 8-K 先看条目号（item），`finance(route="sec", operation="eight-k", ticker="META", limit=2)`。
-- 财报 8-K 用 `finance(route="sec", operation="attachments", ticker="META", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
+- 8-K 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="META", limit=2)`。
+- 财报 8-K 用 `dalton_sec.get_filing_attachments(ticker="META", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
 - 融资文件 S-3ASR、424B2、424B5、FWP 同样读附件，记下金额、品种和利率。META 不设专门的 10-Q 检索词表。
 
 ### 第 7 条（专家访谈）
@@ -11692,9 +11692,9 @@ AlphaEngine 新文档先看摘要。只挑带新数字的，最多两篇读全�
 
 ### 第 4 条（SEC 新公告）
 
-- 8-K 先看条目号（item），`finance(route="sec", operation="eight-k", ticker="MSFT", limit=2)`。
-- 财报 8-K 用 `finance(route="sec", operation="attachments", ticker="MSFT", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
-- 10-Q 用 `finance(route="sec", operation="search-text", ...)` 查关键词：`Anthropic`、`remaining performance obligation`（剩余履约义务）、`finance leases`（融资租赁）、`severance`（遣散费）。
+- 8-K 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="MSFT", limit=2)`。
+- 财报 8-K 用 `dalton_sec.get_filing_attachments(ticker="MSFT", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
+- 10-Q 用 `dalton_sec.search_filing_text(...)` 查关键词：`Anthropic`、`remaining performance obligation`（剩余履约义务）、`finance leases`（融资租赁）、`severance`（遣散费）。
 - 融资文件 S-3ASR、424B2、424B5、FWP 同样读附件，记下金额、品种和利率。微软在本轮周期还没发过债，首次发债算重要。
 
 ### 第 7 条（专家访谈）
@@ -11761,8 +11761,8 @@ AlphaEngine 新文档先看摘要。只挑带新数字的，最多 2 篇读全�
 ### 第 4 条（SEC 新公告）
 
 - 重点核查 `8-K` 与 `99.1` 附件。
-- `8-K` 先看条目号（item），`finance(route="sec", operation="eight-k", ticker="SPCX", limit=2)`。
-- 用 `finance(route="sec", operation="attachments", ticker="SPCX", form="8-K")` 列出最新一份的附件，再读 `99.1` 新闻稿，提取收入、盈利、算力、资本开支与估值/融资条款。
+- `8-K` 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="SPCX", limit=2)`。
+- 用 `dalton_sec.get_filing_attachments(ticker="SPCX", form="8-K")` 列出最新一份的附件，再读 `99.1` 新闻稿，提取收入、盈利、算力、资本开支与估值/融资条款。
 
 ### 第 7 条（专家访谈）
 
