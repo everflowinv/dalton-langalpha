@@ -1204,23 +1204,6 @@ class TestToolsListResearchDescription:
         assert catalog_tool["description"].startswith("List routes.")
         assert "route" in catalog_tool["inputSchema"]["properties"]
 
-    def test_plugin_json_instruction_shares_single_source_with_bridge(self) -> None:
-        plugin_path = (
-            Path(__file__).resolve().parents[3] / "plugins" / "dalton_data" / "plugin.json"
-        )
-        plugin_data = json.loads(plugin_path.read_text(encoding="utf-8"))
-        srv = plugin_data["extensions"]["ai.langalpha"]["servers"]["researchdata"]
-        assert srv["instruction"] == rb.build_researchdata_plugin_instruction()
-        assert "直接调用该连接器" in srv["instruction"]
-        assert "catalog(route=...)" in srv["instruction"]
-        assert "事实查公告（filings）" in srv["instruction"]
-        assert "调用失败（含参数错误）" in srv["instruction"]
-        assert "execute_code" in srv["instruction"]
-        assert "ExecuteCode" not in srv["instruction"]
-        assert "未拆分的 alphaengine" not in srv["instruction"]
-        assert "Keep date windows narrow" not in srv["instruction"]
-        assert "AlphaEngine full text is quota-limited, so read only what you need" not in srv["instruction"]
-
 
 class TestDaltonSkillRegistrySingleSource:
     def test_all_dalton_skills_match_skill_md_frontmatter(self) -> None:

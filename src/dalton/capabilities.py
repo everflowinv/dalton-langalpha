@@ -1116,7 +1116,6 @@ def has_any_research_connector_capability(
 
 MCP_SERVER_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProxyType(
     {
-        "researchdata": CapabilityId.RESEARCHDATA_BRIDGE,
         "dalton_sec": CORE_CAPABILITY,
         "dalton_macro": CORE_CAPABILITY,
         "dalton_company_wiki": CapabilityId.COMPANY_WIKI,
@@ -1155,7 +1154,6 @@ BUNDLED_PLUGIN_CAPABILITY_MAP: Mapping[str, CapabilityRequirement] = MappingProx
     {
         "alternative-data": CORE_CAPABILITY,
         "dalton": CORE_CAPABILITY,
-        "dalton-data": CapabilityId.RESEARCHDATA_BRIDGE,
         "dalton-sec": CORE_CAPABILITY,
         "dalton-macro": CORE_CAPABILITY,
         "dalton-company-wiki": CapabilityId.COMPANY_WIKI,
@@ -2035,18 +2033,10 @@ def is_mcp_server_enabled_by_capability(
         return True
     cutover_state = resolve_connector_cutover_state(profile=profile, environ=environ)
     if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT and (
-        cleaned == "researchdata"
-        or cleaned in BATCH3_CONNECTOR_MCP_SERVERS
+        cleaned in BATCH3_CONNECTOR_MCP_SERVERS
         or cleaned in BATCH4_CONNECTOR_MCP_SERVERS
     ):
         return False
-    if cleaned == "researchdata":
-        if cutover_state in (
-            ConnectorCutoverState.B4_FORWARDING,
-            ConnectorCutoverState.B4_DISCORD_ONLY,
-            ConnectorCutoverState.CUTOVER_MODE_CONFLICT,
-        ):
-            return False
     if cleaned in BATCH3_CONNECTOR_MCP_SERVERS and not is_batch3_connectors_enabled(
         profile=profile, environ=environ
     ):
@@ -2117,18 +2107,10 @@ def is_bundled_plugin_enabled_by_capability(
     normalized = cleaned.replace("_", "-") if "_" in cleaned else cleaned
     cutover_state = resolve_connector_cutover_state(profile=profile, environ=environ)
     if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT and (
-        normalized == "dalton-data"
-        or normalized in BATCH3_CONNECTOR_BUNDLED_PLUGINS
+        normalized in BATCH3_CONNECTOR_BUNDLED_PLUGINS
         or normalized in BATCH4_CONNECTOR_BUNDLED_PLUGINS
     ):
         return False
-    if normalized == "dalton-data":
-        if cutover_state in (
-            ConnectorCutoverState.B4_FORWARDING,
-            ConnectorCutoverState.B4_DISCORD_ONLY,
-            ConnectorCutoverState.CUTOVER_MODE_CONFLICT,
-        ):
-            return False
     if normalized in BATCH3_CONNECTOR_BUNDLED_PLUGINS and not is_batch3_connectors_enabled(
         profile=profile, environ=environ
     ):

@@ -267,16 +267,54 @@ class TestDaltonSecBundleSplit:
         assert ext_servers["dalton_sec"]["tool_exposure_mode"] == "summary"
         assert "get_company_facts" in ext_servers["dalton_sec"]["instruction"]
 
-    def test_dalton_data_retains_only_researchdata_proprietary_bundle(self) -> None:
-        data_dir = REPO_ROOT / "plugins" / "dalton_data"
-        plugin_doc = json.loads((data_dir / "plugin.json").read_text(encoding="utf-8"))
-        mcp_doc = json.loads((data_dir / "mcp.json").read_text(encoding="utf-8"))
+    def test_dalton_data_is_data_jobs_only_and_excluded_from_bundles(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from harness.config.plugins import bundles
 
-        assert plugin_doc["name"] == "dalton-data"
-        assert plugin_doc["license"] == "Proprietary"
+        data_dir = REPO_ROOT / "plugins" / "dalton_data"
+        assert (data_dir / "data_jobs" / "manifest.yaml").is_file()
+        for retired in ("plugin.json", "mcp.json", "_bootstrap.py", "skill_overrides.yaml"):
+            assert not (data_dir / retired).exists()
         assert not (data_dir / "dalton_sec_mcp_server.py").exists()
-        assert set(mcp_doc["mcpServers"].keys()) == {"researchdata"}
-        assert set(plugin_doc["extensions"]["ai.langalpha"]["servers"].keys()) == {"researchdata"}
+
+        # Without DALTON_EXTRA_PLUGINS_DIR, bundles() must never yield an empty dalton_data bundle
+        monkeypatch.delenv("DALTON_EXTRA_PLUGINS_DIR", raising=False)
+        for app_env in ("core", "dalton"):
+            _set_env(monkeypatch, app_env=app_env)
+            bundle_names = {b.name for b in bundles()}
+            assert "dalton_data" not in bundle_names
+            assert "dalton_sec" in bundle_names
+
+    def test_skills_only_bundle_dir_without_manifest_is_discovered_by_bundled_skill_dirs(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from harness.config import plugins as plugins_mod
+
+        root = tmp_path / "plugins"
+        skill_md = root / "skills_only_pkg" / "skills" / "demo-skill" / "SKILL.md"
+        skill_md.parent.mkdir(parents=True)
+        skill_md.write_text("---\nname: demo-skill\ndescription: demo\n---\n", encoding="utf-8")
+
+        data_only = root / "dalton_data" / "data_jobs"
+        data_only.mkdir(parents=True)
+        (data_only / "manifest.yaml").write_text("tasks: []\n", encoding="utf-8")
+
+        monkeypatch.delenv("DALTON_EXTRA_PLUGINS_DIR", raising=False)
+        monkeypatch.setattr(plugins_mod, "BUNDLES_DIR", root)
+        monkeypatch.setattr(
+            plugins_mod,
+            "bundle_folders",
+            create_autospec(plugins_mod.bundle_folders, return_value=[root]),
+        )
+
+        expected_skills_dir = root / "skills_only_pkg" / "skills"
+        assert plugins_mod.bundled_skill_dirs() == [expected_skills_dir]
+        assert plugins_mod.bundled_skill_dirs(on_disk=True) == [expected_skills_dir]
+        assert [b.name for b in plugins_mod.bundles()] == ["skills_only_pkg"]
 
     def test_health_sec_probe_imports_from_dalton_sec_bundle(self) -> None:
         health_src = (REPO_ROOT / "src" / "dalton" / "data_map" / "health.py").read_text(
@@ -534,18 +572,32 @@ class TestPluginToggleThreeWayConsistency:
             assert "dalton-sec" in by_name
             assert by_name["dalton-sec"]["enabled"] is True
 
-            # Toggling capability-disabled dalton-data returns 404 (both off and on)
-            assert (
-                await client.patch("/api/v1/plugins/dalton-data/enabled", json={"enabled": False})
-            ).status_code == 404
-            assert (
-                await client.patch("/api/v1/plugins/dalton-data/enabled", json={"enabled": True})
-            ).status_code == 404
+            # Toggling retired dalton-data or capability-disabled dalton-guidepoint returns 404
+            for hidden_plugin in ("dalton-data", "dalton-guidepoint"):
+                assert (
+                    await client.patch(
+                        f"/api/v1/plugins/{hidden_plugin}/enabled", json={"enabled": False}
+                    )
+                ).status_code == 404
+                assert (
+                    await client.patch(
+                        f"/api/v1/plugins/{hidden_plugin}/enabled", json={"enabled": True}
+                    )
+                ).status_code == 404
 
             resolved_fresh = await mcp_config_svc.resolve_mcp_config(base_mcp, user_id, "ws-1")
             active_names = {s.name for s in resolved_fresh.servers}
             assert "researchdata" not in active_names
             assert "dalton_sec" in active_names
+
+            # Even with a disable row present, PATCH capability-disabled plugin enabled=true stays 404 in Core
+            store.disables.add((user_id, "bundle", "dalton-guidepoint"))
+            assert (
+                await client.patch(
+                    "/api/v1/plugins/dalton-guidepoint/enabled", json={"enabled": True}
+                )
+            ).status_code == 404
+            store.disables.discard((user_id, "bundle", "dalton-guidepoint"))
 
             # 1) Legacy pre-split disable: ('bundle', 'dalton-data') in DB, no d045 override
             store.disables.add((user_id, "bundle", "dalton-data"))
@@ -555,10 +607,13 @@ class TestPluginToggleThreeWayConsistency:
             assert "dalton-data" not in by_name
             assert by_name["dalton-sec"]["enabled"] is False
 
-            # Even with legacy disable row present, PATCH dalton-data enabled=true stays 404 in Core
+            # Even with legacy disable row present, PATCH retired split-parent dalton-data enabled=true
+            # stays 404 and leaves the legacy row + inherited dalton-sec disable intact.
             assert (
                 await client.patch("/api/v1/plugins/dalton-data/enabled", json={"enabled": True})
             ).status_code == 404
+            assert (user_id, "bundle", "dalton-data") in store.disables
+            assert "dalton-sec" in (await account_disables_db.list_account_disables(user_id)).bundles
 
             resp_builtin = await client.get("/api/v1/mcp/builtin-servers")
             builtin_by_name = {s["name"]: s for s in resp_builtin.json()["servers"]}
@@ -616,21 +671,28 @@ class TestPluginToggleThreeWayConsistency:
         app, _, base_mcp = self._wire_app_and_store(monkeypatch, store)
         user_id = "test-user-123"
 
-        # Legacy disable on dalton-data disables both dalton-data and dalton-sec
+        # Legacy disable on retired dalton-data still inherits to dalton-sec
         store.disables.add((user_id, "bundle", "dalton-data"))
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.get("/api/v1/plugins")
             by_name = {p["name"]: p for p in resp.json()["plugins"]}
-            assert by_name["dalton-data"]["enabled"] is False
+            assert "dalton-data" not in by_name
             assert by_name["dalton-sec"]["enabled"] is False
+
+            # Toggling retired split-parent dalton-data returns 404 even with legacy row in Everflow
+            assert (
+                await client.patch("/api/v1/plugins/dalton-data/enabled", json={"enabled": True})
+            ).status_code == 404
+            assert (user_id, "bundle", "dalton-data") in store.disables
+            assert "dalton-sec" in (await account_disables_db.list_account_disables(user_id)).bundles
 
             resolved_before = await mcp_config_svc.resolve_mcp_config(base_mcp, user_id, "ws-1")
             names_before = {s.name for s in resolved_before.servers}
             assert "researchdata" not in names_before
             assert "dalton_sec" not in names_before
 
-            # Re-enable dalton-sec only -> researchdata stays withdrawn, dalton_sec returns
+            # Re-enable dalton-sec only -> legacy dalton-data row stays intact, dalton_sec returns
             resp_on = await client.patch(
                 "/api/v1/plugins/dalton-sec/enabled", json={"enabled": True}
             )
@@ -638,8 +700,9 @@ class TestPluginToggleThreeWayConsistency:
 
             resp_after = await client.get("/api/v1/plugins")
             by_name_after = {p["name"]: p for p in resp_after.json()["plugins"]}
-            assert by_name_after["dalton-data"]["enabled"] is False
+            assert "dalton-data" not in by_name_after
             assert by_name_after["dalton-sec"]["enabled"] is True
+            assert (user_id, "bundle", "dalton-data") in store.disables
 
             resolved_after = await mcp_config_svc.resolve_mcp_config(base_mcp, user_id, "ws-1")
             names_after = {s.name for s in resolved_after.servers}
@@ -804,9 +867,9 @@ class TestMcpConfigMergeFiltering:
                 "servers": [
                     # Full definition injected by YAML must still be filtered out when capability is off
                     {
-                        "name": "researchdata",
+                        "name": "dalton_guidepoint",
                         "transport": "http",
-                        "url": "http://127.0.0.1:8960/mcp",
+                        "url": "http://127.0.0.1:8951/mcp/guidepoint",
                         "enabled": True,
                     },
                     {"name": "price_data", "enabled": True},
@@ -814,6 +877,7 @@ class TestMcpConfigMergeFiltering:
             }
         )
         names = {s.name for s in cfg.servers}
+        assert "dalton_guidepoint" not in names
         assert "researchdata" not in names
         assert "dalton_sec" in names
         # price_data ships with the finance pack's market-data bundle.
@@ -824,36 +888,39 @@ class TestMcpConfigMergeFiltering:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         _set_env(monkeypatch, app_env="dalton")
-        monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "false")
+        monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+        monkeypatch.setenv("DALTON_CAP_COMPANY_WIKI", "false")
         cfg = create_mcp_config(
             {
                 "tool_discovery_enabled": True,
                 "servers": [
                     # Matches agent_config.dalton.yaml partial override shape
-                    {"name": "researchdata", "call_timeout_s": 625},
+                    {"name": "dalton_company_wiki", "call_timeout_s": 625},
                 ],
             }
         )
         names = {s.name for s in cfg.servers}
-        assert "researchdata" not in names
+        assert "dalton_company_wiki" not in names
         assert "dalton_sec" in names
 
-    def test_everflow_profile_keeps_researchdata_and_dalton_sec(
+    def test_everflow_profile_merges_partial_override_for_enabled_connector_and_dalton_sec(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         _set_env(monkeypatch, app_env="dalton")
+        monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
         cfg = create_mcp_config(
             {
                 "tool_discovery_enabled": True,
                 "servers": [
-                    {"name": "researchdata", "call_timeout_s": 625},
+                    {"name": "dalton_company_wiki", "call_timeout_s": 625},
                 ],
             }
         )
         by_name = {s.name: s for s in cfg.servers}
-        assert "researchdata" in by_name
-        assert by_name["researchdata"].call_timeout_s == 625
+        assert "researchdata" not in by_name
+        assert "dalton_company_wiki" in by_name
+        assert by_name["dalton_company_wiki"].call_timeout_s == 625
         assert "dalton_sec" in by_name
         assert by_name["dalton_sec"].args[-1] == "plugins/dalton_sec/dalton_sec_mcp_server.py"
 

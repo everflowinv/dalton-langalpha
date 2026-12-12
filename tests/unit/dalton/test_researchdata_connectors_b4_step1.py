@@ -186,8 +186,6 @@ def test_group_a_cutover_state_machine_and_fail_closed_conflict(
     # Default Everflow state = b3b_steady: Batch 4 commercial connectors NOT mounted in production,
     # and `dalton_discord_history` defaults OFF until `DALTON_DISCORD_HISTORY_MCP_URL` is explicitly set.
     assert resolve_connector_cutover_state() == ConnectorCutoverState.B3B_STEADY
-    assert is_mcp_server_enabled_by_capability("researchdata") is True
-    assert is_bundled_plugin_enabled_by_capability("dalton-data") is True
     for srv in BATCH4_COMMERCIAL_MCP_SERVERS:
         assert is_mcp_server_enabled_by_capability(srv) is False
     for plg in BATCH4_COMMERCIAL_BUNDLED_PLUGINS:
@@ -206,15 +204,13 @@ def test_group_a_cutover_state_machine_and_fail_closed_conflict(
     assert is_bundled_plugin_enabled_by_capability("dalton-discord-history") is False
     monkeypatch.delenv("DALTON_DISCORD_HISTORY_MCP_URL", raising=False)
 
-    # b4_forwarding: Batch 4 mounted, legacy researchdata/dalton-data unmounted
+    # b4_forwarding: Batch 4 mounted
     monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")
     monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "forward_migrated")
     monkeypatch.setenv(
         "DALTON_DISCORD_HISTORY_MCP_URL", "http://host.docker.internal:8962/mcp/discord-history"
     )
     assert resolve_connector_cutover_state() == ConnectorCutoverState.B4_FORWARDING
-    assert is_mcp_server_enabled_by_capability("researchdata") is False
-    assert is_bundled_plugin_enabled_by_capability("dalton-data") is False
     for srv in BATCH4_COMMERCIAL_MCP_SERVERS:
         assert is_mcp_server_enabled_by_capability(srv) is True
     for plg in BATCH4_COMMERCIAL_BUNDLED_PLUGINS:
@@ -225,18 +221,15 @@ def test_group_a_cutover_state_machine_and_fail_closed_conflict(
     # b4_discord_only: same mounting as b4_forwarding
     monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "discord_only")
     assert resolve_connector_cutover_state() == ConnectorCutoverState.B4_DISCORD_ONLY
-    assert is_mcp_server_enabled_by_capability("researchdata") is False
     assert is_mcp_server_enabled_by_capability("dalton_alphaengine") is True
     assert is_mcp_server_enabled_by_capability("dalton_discord_history") is True
 
-    # cutover_mode_conflict #1: BATCH4=true + MODE=full -> fail-closed for research bridge / host servers,
+    # cutover_mode_conflict #1: BATCH4=true + MODE=full -> fail-closed for research host servers,
     # while channel-gateway `dalton_discord_history` stays unaffected by research cutover conflict.
     monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "full")
     assert resolve_connector_cutover_state() == ConnectorCutoverState.CUTOVER_MODE_CONFLICT
     conflicts = find_capability_env_conflicts()
     assert any(c.get("reason") == "cutover_mode_conflict" for c in conflicts)
-    assert is_mcp_server_enabled_by_capability("researchdata") is False
-    assert is_bundled_plugin_enabled_by_capability("dalton-data") is False
     for srv in (*BATCH4_COMMERCIAL_MCP_SERVERS, "dalton_company_wiki", "dalton_guidepoint"):
         assert is_mcp_server_enabled_by_capability(srv) is False
     assert is_mcp_server_enabled_by_capability("dalton_discord_history") is True
@@ -248,7 +241,6 @@ def test_group_a_cutover_state_machine_and_fail_closed_conflict(
     assert resolve_connector_cutover_state() == ConnectorCutoverState.CUTOVER_MODE_CONFLICT
     conflicts2 = find_capability_env_conflicts()
     assert any(c.get("reason") == "cutover_mode_conflict" for c in conflicts2)
-    assert is_mcp_server_enabled_by_capability("researchdata") is False
     assert is_mcp_server_enabled_by_capability("dalton_office") is False
 
 

@@ -147,8 +147,8 @@ def test_agent_config_dalton_yaml_batch4_tiered_timeouts() -> None:
         "dalton_market_regime": 65,
         "dalton_community": 625,
         "dalton_discord_history": 90,
-        "researchdata": 625,
     }
+    assert "researchdata" not in servers
     for srv_name, timeout_s in expected.items():
         assert srv_name in servers, f"Missing MCP server in agent_config.dalton.yaml: {srv_name}"
         assert servers[srv_name].get("call_timeout_s") == timeout_s, (
@@ -548,8 +548,8 @@ def test_content_assembly_three_states_and_rollback(
 def test_old_sandbox_reconnect_and_server_gating_three_states(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`is_mcp_server_enabled_by_capability` toggles Batch 4 commercial servers vs `researchdata`
-    across cutover states while `dalton_discord_history` stays decoupled on channel-gateway gating."""
+    """`is_mcp_server_enabled_by_capability` toggles Batch 4 commercial servers across cutover states
+    while `dalton_discord_history` stays decoupled on channel-gateway gating."""
     b4_servers = (
         "dalton_alphaengine",
         "dalton_office",
@@ -560,20 +560,17 @@ def test_old_sandbox_reconnect_and_server_gating_three_states(
     )
 
     _set_state_env(monkeypatch, "b3b_steady")
-    assert cap_mod.is_mcp_server_enabled_by_capability("researchdata") is True
     for srv in b4_servers:
         assert cap_mod.is_mcp_server_enabled_by_capability(srv) is False
     assert cap_mod.is_mcp_server_enabled_by_capability("dalton_discord_history") is True
 
     for b4_state in ("b4_forwarding", "b4_discord_only"):
         _set_state_env(monkeypatch, b4_state)
-        assert cap_mod.is_mcp_server_enabled_by_capability("researchdata") is False
         for srv in b4_servers:
             assert cap_mod.is_mcp_server_enabled_by_capability(srv) is True
         assert cap_mod.is_mcp_server_enabled_by_capability("dalton_discord_history") is True
 
     _set_state_env(monkeypatch, "rollback_to_b3b")
-    assert cap_mod.is_mcp_server_enabled_by_capability("researchdata") is True
     for srv in b4_servers:
         assert cap_mod.is_mcp_server_enabled_by_capability(srv) is False
     assert cap_mod.is_mcp_server_enabled_by_capability("dalton_discord_history") is True
