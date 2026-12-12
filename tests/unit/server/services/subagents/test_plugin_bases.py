@@ -19,7 +19,7 @@ pytestmark = pytest.mark.asyncio
 async def test_user_installed_plugin_with_dalton_cap_literal_stays_untouched_in_subagent_list(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """User-installed plugin subagents bypass Dalton content assembly and researchdata pruning."""
+    """User-installed plugin subagents bypass Dalton content assembly and connector pruning."""
     monkeypatch.setenv("APP_ENV", "core")
     monkeypatch.delenv("DALTON_PROFILE", raising=False)
     monkeypatch.delenv("DALTON_CAPABILITIES", raising=False)
@@ -50,7 +50,7 @@ async def test_user_installed_plugin_with_dalton_cap_literal_stays_untouched_in_
                     "Base<!-- DALTON_CAP:researchdata_bridge --> proprietary<!-- /DALTON_CAP -->"
                 ),
                 "tools": ["web", "code"],
-                "preferred_connectors": ["researchdata", "sec"],
+                "preferred_connectors": ["dalton_guidepoint", "sec"],
             },
             "instructions": (
                 "Keep me.<!-- DALTON_CAP:researchdata_bridge --> Drop me in core.<!-- /DALTON_CAP -->"
@@ -105,7 +105,7 @@ async def test_user_installed_plugin_with_dalton_cap_literal_stays_untouched_in_
     assert compiled_user["description"] == user_description
     assert user_instructions in compiled_user["system_prompt"]
 
-    # Bundled plugin subagent still runs Dalton assembly and strips researchdata in Core
+    # Bundled plugin subagent still runs Dalton assembly and strips capability-disabled connectors in Core
     assert "bundled-evidence" in by_name
     assert by_name["bundled-evidence"]["description"] == "Base"
     assert by_name["bundled-evidence"]["instructions"] == "Keep me."

@@ -3672,12 +3672,6 @@ async def test_p2_r2_single_company_search_rule_in_docs_plugin_and_catalog(
     assert rb.TRANSCRIPT_DATE_WINDOW_RULE in tr_entry["rules"]
     assert rb.TRANSCRIPT_DATE_WINDOW_RULE not in rb.TRANSCRIPT_CATALOG_RULE
 
-    plugin_json = json.loads((repo_root / "plugins/dalton_data/plugin.json").read_text(encoding="utf-8"))
-    srv_inst = plugin_json["extensions"]["ai.langalpha"]["servers"]["researchdata"]["instruction"]
-    assert srv_inst == rb.build_researchdata_plugin_instruction()
-    assert "先设 limit（条数上限）20 以内" in srv_inst
-    assert "将 start/end（起止日期）收窄到业绩会前后几天" in srv_inst
-
     # Verify catalog() response against REAL registry routes carries each rule exactly once
     bridge = _make_bridge(tmp_path, monkeypatch)
 
@@ -4100,13 +4094,6 @@ def test_p2_r3_space_rule_no_keywords_and_description_length() -> None:
     ae_rules_text = "\n".join(ae_entry["rules"])
     assert "用空格隔开写在同一个查询里" in ae_rules_text
     assert "keywords" not in ae_rules_text
-
-    plugin_json = json.loads((repo_root / "plugins/dalton_data/plugin.json").read_text(encoding="utf-8"))
-    srv_inst = plugin_json["extensions"]["ai.langalpha"]["servers"]["researchdata"]["instruction"]
-    assert srv_inst == rb.build_researchdata_plugin_instruction()
-    # Guidepoint section mentions params.keywords, but AlphaEngine section before Guidepoint does not
-    ae_segment = srv_inst.split("Guidepoint 仅返回问答摘录")[0]
-    assert "keywords" not in ae_segment
 
 
 def test_p2_r3_usage_report_pages_scanned_and_definitions(

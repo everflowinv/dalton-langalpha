@@ -1104,10 +1104,11 @@ async def test_everflow_cutover_env_gate_and_legacy_bridge_single_authority(
     from harness.config.plugins import bundled_mcp_servers
 
     # 1. Pre-cutover Everflow (DALTON_RESEARCH_HOST_URL unset): new Batch 3 servers MUST NOT appear
+    #    and retired `researchdata` is no longer declared as a bundled MCP server.
     _clean_profile_env(monkeypatch, profile="everflow")
     pre_servers = {s.name: s for s in bundled_mcp_servers()}
     pre_names = set(pre_servers.keys())
-    assert "researchdata" in pre_names
+    assert "researchdata" not in pre_names
     assert "dalton_sec" in pre_names
     assert "DALTON_SEC_EXTENDED_TOOLS" not in (pre_servers["dalton_sec"].env or {})
     for b3_srv in (

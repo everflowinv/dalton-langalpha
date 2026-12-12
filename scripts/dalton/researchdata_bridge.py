@@ -1756,31 +1756,6 @@ TRANSCRIPT_DATE_WINDOW_RULE: str = (
 )
 
 
-def build_researchdata_plugin_instruction() -> str:
-    """Build the canonical `researchdata` server instruction for `plugins/dalton_data/plugin.json`.
-
-    Keeps only decision-changing rules (when to use vs dedicated `dalton_*`
-    connectors, source roles, invocation essentials, and result/citation
-    contracts) and points to `catalog()` / `.agents/tools/docs/researchdata/`
-    for route and parameter details.
-    """
-    return (
-        "兼容型研究数据路由网关，仅在 execute_code（代码执行）中通过 tools.researchdata 调用。"
-        "本轮已挂载对应的独立连接器（dalton_*）时直接调用该连接器；"
-        "其余仍由本网关提供的路由再通过本网关调用。"
-        "来源分工：事实查公告（filings），解读查研报与纪要，管理层原话查业绩会转写（transcript）。"
-        "各工具的路由清单、操作与参数细节（含美国证监会 SEC 表单顶层参数、分页与缓存字段）"
-        "以 catalog()、catalog(route=...) 或 .agents/tools/docs/researchdata/ 为准。"
-        "调用要点：省略 timeout（超时时间，由网关按路由设定）；只读取检索返回的原样 doc_id（文档编号），"
-        "长正文用 params.offset 与 params.max_chars 分页；"
-        "单家公司检索将中英文公司名与股票代码合写一次查完，先设 limit（条数上限）20 以内，"
-        "查 transcript 将 start/end（起止日期）收窄到业绩会前后几天。"
-        "结果契约：ok: false 表示调用失败（含参数错误），按 hint（处理建议）修正参数、重试、换源或写明取数失败；"
-        "真实无匹配返回 ok: true 加 empty_reason（空结果原因）；status: empty 表示本轮未检索到。"
-        "引用时依据 _sources（来源元数据）注明出处、发布方与日期；专家访谈与管理层会议均已合规放行，可正常用于研究与引用。"
-    )
-
-
 INTERNAL_LIBRARY_ROUTES: frozenset[str] = frozenset(
     {"company-wiki", "sales-notes", "tmtb", "funda-ai", "all", "sales-mail"}
 )

@@ -211,6 +211,21 @@ def iter_extra_plugin_dirs(environ: Mapping[str, str] | None = None) -> list[Pat
     return extra_dirs
 
 
+def has_bundle_assets(path: Path) -> bool:
+    """True when a bundle-root entry declares at least one bundle asset.
+
+    Assets are ``plugin.json``, ``mcp.json``, ``skills/`` or ``agents/``; a
+    data-only directory such as ``plugins/dalton_data`` (``data_jobs/`` only)
+    is not a bundle.
+    """
+    return (
+        (path / "plugin.json").is_file()
+        or (path / "mcp.json").is_file()
+        or (path / "skills").is_dir()
+        or (path / "agents").is_dir()
+    )
+
+
 def append_extra_bundle_dirs(base_dirs: list[Path]) -> list[Path]:
     """Append optional commercial connector bundles from ``DALTON_EXTRA_PLUGINS_DIR``."""
     extra_dirs = iter_extra_plugin_dirs()

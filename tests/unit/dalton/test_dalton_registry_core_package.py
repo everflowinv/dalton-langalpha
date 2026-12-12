@@ -264,18 +264,57 @@ def test_declared_capabilities_match_the_pinned_table():
     ("profile", "active", "enabled"),
     [
         ("core", {CapabilityId.TRANSCRIPTION}, True),
-        ("core", {CapabilityId.RESEARCHDATA_BRIDGE}, False),
-        ("everflow", {CapabilityId.RESEARCHDATA_BRIDGE}, True),
+        ("core", {CapabilityId.ALPHAENGINE}, False),
+        ("everflow", {CapabilityId.ALPHAENGINE}, True),
         ("everflow", {CapabilityId.TRANSCRIPTION}, False),
     ],
 )
 def test_profile_override_replaces_required_capabilities(
-    monkeypatch: pytest.MonkeyPatch, profile: str, active: set, enabled: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    profile: str,
+    active: set,
+    enabled: bool,
 ):
+    from harness.agent.middleware.skills import dalton_registry
+
+    override_file = tmp_path / "skill_overrides.yaml"
+    override_file.write_text(
+        "profile: everflow\n"
+        "skills:\n"
+        "  dalton-transcript-polish:\n"
+        "    requires_capabilities: [alphaengine]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(dalton_registry, "_SKILL_OVERRIDE_FILES", (override_file,))
+    loaded = dalton_registry._load_skill_overrides()
+    monkeypatch.setattr(dalton_registry, "_PROFILE_OVERRIDES", loaded)
+    monkeypatch.setattr(
+        dalton_registry,
+        "_OVERRIDDEN_SKILLS",
+        frozenset(name for skills in loaded.values() for name in skills),
+    )
+
     _set_profile(monkeypatch, profile)
     assert (
         is_dalton_skill_enabled("dalton-transcript-polish", capabilities=frozenset(active))
         is enabled
+    )
+
+
+@pytest.mark.parametrize("profile", ["core", "everflow"])
+def test_transcript_polish_follows_skill_md_capabilities_without_overrides(
+    monkeypatch: pytest.MonkeyPatch, profile: str
+):
+    _set_profile(monkeypatch, profile)
+    assert (
+        is_dalton_skill_enabled(
+            "dalton-transcript-polish", capabilities=frozenset({CapabilityId.TRANSCRIPTION})
+        )
+        is True
+    )
+    assert (
+        is_dalton_skill_enabled("dalton-transcript-polish", capabilities=frozenset()) is False
     )
 
 

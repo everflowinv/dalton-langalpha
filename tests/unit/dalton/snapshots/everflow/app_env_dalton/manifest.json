@@ -709,7 +709,7 @@
     },
     "dalton-transcript-polish": {
       "command": "transcribe",
-      "enabled_in_registry": true,
+      "enabled_in_registry": false,
       "hidden": true,
       "in_list_skills": false,
       "in_sandbox": false,
@@ -1111,21 +1111,6 @@
       "tool_exposure_mode": "summary",
       "transport": "stdio",
       "url": null
-    },
-    {
-      "args": [],
-      "call_timeout_s": 625.0,
-      "command": null,
-      "enabled": true,
-      "env_keys": [],
-      "header_keys": [
-        "Authorization"
-      ],
-      "name": "researchdata",
-      "source": "builtin",
-      "tool_exposure_mode": "detailed",
-      "transport": "http",
-      "url": "${DALTON_RESEARCHDATA_URL}"
     },
     {
       "args": [

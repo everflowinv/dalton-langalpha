@@ -1298,7 +1298,7 @@ class TestSetupBackgroundLoopsGate:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        # Core: data_jobs, default transcription reconcile, and researchdata MCP reconnect all off
+        # Core: data_jobs, default transcription reconcile, and disabled builtin MCP reconnect all off
         _clean_cap_env(monkeypatch, app_env="core")
         monkeypatch.setattr(
             svc_transcriptions,
@@ -1310,8 +1310,8 @@ class TestSetupBackgroundLoopsGate:
         )
         assert is_data_jobs_scheduler_enabled() is False
         assert svc_transcriptions.is_transcription_reconciliation_enabled() is False
-        assert filter_reconnectable_builtin_mcp({"researchdata"}) == set()
-        assert filter_reconnectable_builtin_mcp({"researchdata", "firecrawl"}) == {"firecrawl"}
+        assert filter_reconnectable_builtin_mcp({"dalton_guidepoint"}) == set()
+        assert filter_reconnectable_builtin_mcp({"dalton_guidepoint", "firecrawl"}) == {"firecrawl"}
 
         # Batch 2: enabling transcription + storage in Core activates reconciliation without bridge
         monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
@@ -1335,11 +1335,11 @@ class TestSetupBackgroundLoopsGate:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Item 1 (codex high 1, grok 3): when researchdata + firecrawl both fail in Core, only firecrawl reconnects."""
-        rd_cfg = MCPServerConfig(
-            name="researchdata",
+        """Item 1 (codex high 1, grok 3): when dalton_guidepoint + firecrawl both fail in Core, only firecrawl reconnects."""
+        gp_cfg = MCPServerConfig(
+            name="dalton_guidepoint",
             transport="http",
-            url="http://127.0.0.1:8960/mcp",
+            url="http://127.0.0.1:8951/mcp/guidepoint",
             enabled=True,
         )
         fc_cfg = MCPServerConfig(
@@ -1349,10 +1349,10 @@ class TestSetupBackgroundLoopsGate:
             enabled=True,
         )
         core_cfg = create_autospec(CoreConfig, instance=True)
-        core_cfg.mcp = MCPConfig(servers=[rd_cfg, fc_cfg])
+        core_cfg.mcp = MCPConfig(servers=[gp_cfg, fc_cfg])
         fake_reg = create_autospec(MCPRegistry, instance=True)
         fake_reg.config = core_cfg
-        fake_reg.failed_builtin_remote = {"researchdata", "firecrawl"}
+        fake_reg.failed_builtin_remote = {"dalton_guidepoint", "firecrawl"}
         fake_reg.awaiting_credential = set()
 
         reconnected: list[str] = []
@@ -1371,7 +1371,7 @@ class TestSetupBackgroundLoopsGate:
             create_autospec(mcp_registry_mod._reconnect_one, side_effect=_fake_reconnect_one),
         )
 
-        # Core: both failed -> task starts, ONLY firecrawl is reconnected (never researchdata)
+        # Core: both failed -> task starts, ONLY firecrawl is reconnected (never dalton_guidepoint)
         _clean_cap_env(monkeypatch, app_env="core")
         task = start_mcp_builtin_reconnect_task(logging.getLogger("test.reconnect"))
         assert task is not None
@@ -1379,23 +1379,24 @@ class TestSetupBackgroundLoopsGate:
         await task
         assert reconnected == ["firecrawl"]
 
-        # Core: calling reconnect_builtin_remote() directly also skips researchdata
+        # Core: calling reconnect_builtin_remote() directly also skips dalton_guidepoint
         reconnected.clear()
         await mcp_registry_mod.reconnect_builtin_remote()
         assert reconnected == ["firecrawl"]
 
-        # Core: only researchdata failed -> no task created at all
-        fake_reg.failed_builtin_remote = {"researchdata"}
+        # Core: only dalton_guidepoint failed -> no task created at all
+        fake_reg.failed_builtin_remote = {"dalton_guidepoint"}
         assert start_mcp_builtin_reconnect_task(logging.getLogger("test.reconnect")) is None
 
-        # Everflow: both failed -> both researchdata and firecrawl reconnect
+        # Everflow (with research host configured): both failed -> both dalton_guidepoint and firecrawl reconnect
         _clean_cap_env(monkeypatch, app_env="dalton")
-        fake_reg.failed_builtin_remote = {"researchdata", "firecrawl"}
+        monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+        fake_reg.failed_builtin_remote = {"dalton_guidepoint", "firecrawl"}
         reconnected.clear()
         ef_task = start_mcp_builtin_reconnect_task(logging.getLogger("test.reconnect"))
         assert ef_task is not None
         await ef_task
-        assert sorted(reconnected) == ["firecrawl", "researchdata"]
+        assert sorted(reconnected) == ["dalton_guidepoint", "firecrawl"]
 
     @pytest.mark.asyncio
     async def test_mcp_builtin_reconnect_preserves_whitespace_server_names(
@@ -1409,17 +1410,17 @@ class TestSetupBackgroundLoopsGate:
             url="https://example.invalid/mcp",
             enabled=True,
         )
-        rd_cfg = MCPServerConfig(
-            name="researchdata",
+        gp_cfg = MCPServerConfig(
+            name="dalton_guidepoint",
             transport="http",
-            url="http://127.0.0.1:8960/mcp",
+            url="http://127.0.0.1:8951/mcp/guidepoint",
             enabled=True,
         )
         core_cfg = create_autospec(CoreConfig, instance=True)
-        core_cfg.mcp = MCPConfig(servers=[ws_cfg, rd_cfg])
+        core_cfg.mcp = MCPConfig(servers=[ws_cfg, gp_cfg])
         fake_reg = create_autospec(MCPRegistry, instance=True)
         fake_reg.config = core_cfg
-        fake_reg.failed_builtin_remote = {"custom remote ", "researchdata"}
+        fake_reg.failed_builtin_remote = {"custom remote ", "dalton_guidepoint"}
         fake_reg.awaiting_credential = set()
 
         reconnected: list[str] = []
@@ -1439,8 +1440,8 @@ class TestSetupBackgroundLoopsGate:
         )
 
         _clean_cap_env(monkeypatch, app_env="core")
-        assert filter_reconnectable_builtin_mcp({"custom remote ", "researchdata"}) == {"custom remote "}
-        assert filter_reconnect_targets({"custom remote ", "researchdata"}, frozenset({"custom remote "})) == {
+        assert filter_reconnectable_builtin_mcp({"custom remote ", "dalton_guidepoint"}) == {"custom remote "}
+        assert filter_reconnect_targets({"custom remote ", "dalton_guidepoint"}, frozenset({"custom remote "})) == {
             "custom remote "
         }
 
@@ -1586,7 +1587,7 @@ class TestSetupBackgroundLoopsGate:
         )
 
         fake_reg = create_autospec(MCPRegistry, instance=True)
-        fake_reg.failed_builtin_remote = {"researchdata"}
+        fake_reg.failed_builtin_remote = {"dalton_guidepoint"}
         monkeypatch.setattr(
             mcp_registry_mod,
             "get_global_registry",
@@ -1628,6 +1629,7 @@ class TestSetupBackgroundLoopsGate:
 
         # 1) Everflow all enabled -> all 3 capability-gated background loops launch; DriveTrashSweep stays off (drive feature default off)
         _enable_all_capabilities(monkeypatch)
+        monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
         names_all_on = await _run_lifespan()
         assert "dalton-transcription-reconcile" in names_all_on
         assert "dalton-data-task-scheduler" in names_all_on
@@ -1636,6 +1638,7 @@ class TestSetupBackgroundLoopsGate:
 
         # 2) Disable TRANSCRIPTION only -> transcription reconcile does NOT launch
         _enable_all_capabilities(monkeypatch)
+        monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
         monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "false")
         names_no_asr = await _run_lifespan()
         assert "dalton-transcription-reconcile" not in names_no_asr
@@ -1644,20 +1647,22 @@ class TestSetupBackgroundLoopsGate:
 
         # 3) Disable DATA_JOBS only -> data task scheduler does NOT launch
         _enable_all_capabilities(monkeypatch)
+        monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
         monkeypatch.setenv("DALTON_CAP_DATA_JOBS", "false")
         names_no_dj = await _run_lifespan()
         assert "dalton-data-task-scheduler" not in names_no_dj
         assert "dalton-transcription-reconcile" in names_no_dj
         assert "mcp-builtin-reconnect" in names_no_dj
 
-        # 4) Disable RESEARCHDATA_BRIDGE only -> researchdata-only mcp-builtin-reconnect does NOT launch;
-        #    TRANSCRIPTION is decoupled from RESEARCHDATA_BRIDGE (§6.3), so transcription reconcile still launches.
+        # 4) Disable GUIDEPOINT only -> dalton_guidepoint-only mcp-builtin-reconnect does NOT launch;
+        #    transcription reconcile and data task scheduler still launch.
         _enable_all_capabilities(monkeypatch)
-        monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "false")
-        names_no_bridge = await _run_lifespan()
-        assert "mcp-builtin-reconnect" not in names_no_bridge
-        assert "dalton-transcription-reconcile" in names_no_bridge
-        assert "dalton-data-task-scheduler" in names_no_bridge
+        monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+        monkeypatch.setenv("DALTON_CAP_GUIDEPOINT", "false")
+        names_no_gp = await _run_lifespan()
+        assert "mcp-builtin-reconnect" not in names_no_gp
+        assert "dalton-transcription-reconcile" in names_no_gp
+        assert "dalton-data-task-scheduler" in names_no_gp
 
         # 5) Core profile (default) -> none of the 3 launch, and DriveTrashSweep stays off
         _clean_cap_env(monkeypatch, app_env="core")
@@ -2515,12 +2520,15 @@ class TestBundledPluginsAndMcpRegistrationGate:
         disk_server_names: set[str] = set()
 
         for bundle_dir in sorted(p for p in plugins_dir.iterdir() if p.is_dir() and not p.name.startswith((".", "_"))):
-            manifest = json.loads((bundle_dir / "plugin.json").read_text(encoding="utf-8"))
+            manifest_path = bundle_dir / "plugin.json"
+            mcp_path = bundle_dir / "mcp.json"
+            if not manifest_path.is_file() and not mcp_path.is_file():
+                continue
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             bname = manifest.get("name")
             assert isinstance(bname, str) and bname, f"{bundle_dir.name}/plugin.json missing name"
             disk_bundle_names.add(bname)
 
-            mcp_path = bundle_dir / "mcp.json"
             if mcp_path.is_file():
                 mcp_doc = json.loads(mcp_path.read_text(encoding="utf-8"))
                 disk_server_names.update((mcp_doc.get("mcpServers") or {}).keys())
@@ -2549,10 +2557,10 @@ class TestBundledPluginsAndMcpRegistrationGate:
             + ", ".join(unregistered_servers)
         )
 
-        # Independent proprietary check: dalton-data & researchdata may never be marked CORE_CAPABILITY
-        assert BUNDLED_PLUGIN_CAPABILITY_MAP["dalton-data"] is CapabilityId.RESEARCHDATA_BRIDGE
+        # Retired dalton-data / researchdata are absent from registries; dalton-sec remains CORE_CAPABILITY
+        assert "dalton-data" not in BUNDLED_PLUGIN_CAPABILITY_MAP
         assert BUNDLED_PLUGIN_CAPABILITY_MAP["dalton-sec"] is CORE_CAPABILITY
-        assert MCP_SERVER_CAPABILITY_MAP["researchdata"] is CapabilityId.RESEARCHDATA_BRIDGE
+        assert "researchdata" not in MCP_SERVER_CAPABILITY_MAP
         assert MCP_SERVER_CAPABILITY_MAP["dalton_sec"] is CORE_CAPABILITY
 
     @pytest.mark.parametrize(

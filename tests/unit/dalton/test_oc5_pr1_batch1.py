@@ -295,16 +295,15 @@ async def test_install_bridge_first_run_mcp_plugin_auth_repeat_merge_and_symlink
     assert tok_1 not in combined_out_1
     assert admin_tok_1 not in combined_out_1
 
-    # 2. First-install MCP plugin config (`plugins/dalton_data/mcp.json`) authentication check
+    # 2. Retired `researchdata` is no longer declared in bundled MCP servers;
+    #    first-install `DALTON_BRIDGE_TOKEN` still authenticates against `ResearchDataBridge` HTTP `/mcp`.
     with monkeypatch.context() as mp:
         mp.setenv("DALTON_RESEARCHDATA_URL", repo_vals_1["DALTON_RESEARCHDATA_URL"])
         mp.setenv("DALTON_BRIDGE_TOKEN", repo_vals_1["DALTON_BRIDGE_TOKEN"])
         mp.setenv("SEC_USER_AGENT", repo_vals_1["SEC_USER_AGENT"])
         servers = {s.name: s for s in bundled_mcp_servers()}
-        assert "researchdata" in servers
-        rd_cfg = servers["researchdata"]
-        assert rd_cfg.url == "http://host.docker.internal:8960/mcp"
-        assert rd_cfg.headers == {"Authorization": f"Bearer {tok_1}"}
+        assert "researchdata" not in servers
+        auth_headers = {"Authorization": f"Bearer {tok_1}"}
 
         mp.setenv("DALTON_BRIDGE_ENV_FILE", str(bridge_env))
         bridge_cfg = rb.BridgeConfig()
@@ -322,12 +321,12 @@ async def test_install_bridge_first_run_mcp_plugin_auth_repeat_merge_and_symlink
         bridge_inst.cfg.mcp_script = mcp_script
         bridge_inst.cfg.python_bin = sys.executable
 
-        # Authenticated request using parsed plugin headers succeeds
+        # Authenticated request using first-install bearer token succeeds
         code_ok, body_ok = await _send_raw_bridge_http(
             bridge_inst,
             "POST",
             "/mcp",
-            headers={**rd_cfg.headers, "Content-Type": "application/json"},
+            headers={**auth_headers, "Content-Type": "application/json"},
             body_obj={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         )
         assert code_ok == 200

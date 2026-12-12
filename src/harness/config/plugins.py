@@ -179,6 +179,10 @@ def _bundle_dirs() -> list[Path]:
         for path in entries:
             if not path.is_dir() or path.name.startswith((".", "_")):
                 continue
+            from src.dalton.plugin_loader import has_bundle_assets  # DALTON-HOOK(standalone-core): skip data-only dirs
+
+            if not has_bundle_assets(path):  # DALTON-HOOK(standalone-core)
+                continue
             if (first := found.get(path.name)) is not None:
                 from src.config.pack_roots import shown
 

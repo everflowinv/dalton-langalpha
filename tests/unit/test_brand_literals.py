@@ -233,10 +233,6 @@ _DALTON_BRAND_KEEPS: dict[str, tuple[tuple[str, ...], str]] = {
         ),
         "Dalton skill doc describing upstream seed template",
     ),
-    "plugins/dalton_data/README.md": (
-        ("Provides Dalton investment research MCP servers for LangAlpha (configured in `plugins/dalton_data/mcp.json` and `plugins/dalton_data/plugin.json`, with Dalton runtime overrides in `agent_config.dalton.yaml`):",),
-        "Dalton plugin package README",
-    ),
     "plugins/dalton_sec/README.md": (
         ("Standalone Apache-2.0 Agent Plugins 1.0.0 package providing public SEC EDGAR XBRL facts and filing discovery for LangAlpha / Dalton (enabled in both Standalone Core and Everflow deployments).",),
         "Dalton plugin package README",

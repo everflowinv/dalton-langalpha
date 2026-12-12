@@ -423,38 +423,6 @@ def test_no_legacy_researchdata_calls_for_migrated_6_routes() -> None:
     )
 
 
-def test_dalton_data_plugin_json_excludes_migrated_6_routes() -> None:
-    """`plugins/dalton_data/plugin.json` must not advertise the 6 migrated routes under `researchdata`."""
-    plugin_path = REPO_ROOT / "plugins" / "dalton_data" / "plugin.json"
-    data = json.loads(plugin_path.read_text(encoding="utf-8"))
-    rd = data["extensions"]["ai.langalpha"]["servers"]["researchdata"]
-    instruction = str(rd.get("instruction") or "")
-    description = str(rd.get("description") or "")
-
-    # Directs callers to dedicated `dalton_*` connectors when mounted and defers
-    # route lists to `catalog()` rather than hardcoding routes already split in Batch 4.
-    assert "dalton_*" in instruction
-    assert "catalog()" in instruction
-    assert "transcript" in instruction
-
-    # Must NOT direct the model to call any of the 6 migrated routes via researchdata
-    forbidden_patterns = (
-        r"→\s*guidepoint",
-        r"→\s*company-wiki",
-        r"→\s*sales-notes",
-        r"→\s*tmtb",
-        r"→\s*funda-ai",
-        r"→\s*all\b",
-        r"Guidepoint\s+expert\s+calls",
-        r"sales\s+notes",
-    )
-    combined = f"{description}\n{instruction}"
-    for pat in forbidden_patterns:
-        assert not re.search(pat, combined, re.IGNORECASE), (
-            f"plugins/dalton_data/plugin.json still advertises migrated route pattern {pat!r}"
-        )
-
-
 def test_guard_scanner_catches_all_six_routes_nested_omitted_op_and_dynamic_vars() -> None:
     """Self-test the scanner on positive and negative synthetic inputs."""
     for route in MIGRATED_ROUTES:
@@ -648,7 +616,7 @@ def test_sector_delta_and_thesis_delta_capability_gating(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify sector-delta works without `researchdata_bridge` and thesis-delta/bullbear honor per-route caps."""
+    """Verify sector-delta works with split connectors only and thesis-delta/bullbear honor per-route caps."""
     from src.dalton.capabilities import CapabilityId
     from src.dalton.content_assembly import assemble_text
 
@@ -706,7 +674,7 @@ def test_sector_delta_and_thesis_delta_capability_gating(
     for forbidden in ("guidepoint", "sales-notes", "tmtb", "funda-ai", "alphaengine"):
         assert forbidden not in core_thr_txt
 
-    # 3. bullbear-tracker keeps internal=True when researchdata_bridge=False and company_wiki=True
+    # 3. bullbear-tracker keeps internal=True when only company_wiki is enabled
     bb_cfg = json.dumps(
         {
             "sources": {

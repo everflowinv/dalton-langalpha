@@ -265,8 +265,10 @@ async def sync_plugin_disable_override_in_tx(
 
 
 def ensure_bundled_plugin_capability(bundle_name: str) -> None:
-    """Raise HTTP 404 when toggling a bundled plugin whose capability is disabled."""
+    """Raise HTTP 404 when toggling a capability-disabled or retired split-parent bundled plugin."""
     from fastapi import HTTPException
 
-    if not is_bundled_plugin_enabled_by_capability(bundle_name):
+    if bundle_name in _ALL_LEGACY_SPLIT_PARENTS or not is_bundled_plugin_enabled_by_capability(
+        bundle_name
+    ):
         raise HTTPException(status_code=404, detail="Plugin not found")

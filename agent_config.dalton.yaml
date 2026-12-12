@@ -50,8 +50,6 @@ mcp:
   servers:
     - name: "price_data"
       enabled: true
-    - name: "researchdata"
-      call_timeout_s: 625
     - name: "dalton_company_wiki"
       call_timeout_s: 625
     - name: "dalton_research_all"

@@ -448,7 +448,6 @@ def _dalton_base_bundle_dirs() -> list[str]:
     candidates = (
         ("dalton", "dalton"),
         ("dalton_company_wiki", "dalton-company-wiki"),
-        ("dalton_data", "dalton-data"),
         ("dalton_macro", "dalton-macro"),
         ("dalton_research_all", "dalton-research-all"),
         ("dalton_sec", "dalton-sec"),
@@ -467,7 +466,6 @@ def _dalton_expected_no_pack_servers() -> list[str]:
     # Exact server order follows enabled base bundles (Dalton bundles add their servers alongside base).
     dalton_servers_by_bundle = {
         "dalton_company_wiki": ["dalton_company_wiki"],
-        "dalton_data": ["researchdata"],
         "dalton_macro": ["dalton_macro"],
         "dalton_research_all": ["dalton_research_all"],
         "dalton_sec": ["dalton_sec"],
@@ -501,7 +499,6 @@ def _dalton_expected_shipped_bundles() -> set[str]:
     for pkg in (
         "dalton",
         "dalton-company-wiki",
-        "dalton-data",
         "dalton-macro",
         "dalton-research-all",
         "dalton-sec",

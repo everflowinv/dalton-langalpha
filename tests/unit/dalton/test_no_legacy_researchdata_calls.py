@@ -3,7 +3,7 @@
 Implements `docs/dalton/features/researchdata-connectors.md` §7.1 #6:
 Scans:
   - `src/` (including `src/**/*.j2` Jinja2 templates)
-  - `plugins/` (excluding `plugins/dalton_data/`: its legacy bridge declarations are retired in Step C; `data_jobs/` stays as the live task manifest)
+  - `plugins/` (including `plugins/dalton_data/` now that legacy bridge declarations are retired)
   - `workflows/`
   - `web/src/`
   - `scripts/dalton/`
@@ -117,12 +117,6 @@ _SKIP_DIR_NAMES: frozenset[str] = frozenset(
     {"__pycache__", "node_modules", ".venv", "venv", ".git", ".pytest_cache", "dist"}
 )
 
-# Only the legacy bridge plugin directory is a prefix exemption (its bridge declarations are retired in Step C; `data_jobs/` stays).
-# No `scripts/dalton/*/` directory prefixes are exempted.
-_INFRA_EXEMPT_PREFIXES: tuple[str, ...] = (
-    "plugins/dalton_data/",
-)
-
 # Narrowed fixed infrastructure files (bridge implementation, centralized dual-state
 # transport adapters, migration scripts, Step 3 pending probes, Step C pending configs).
 # Weekly plan scripts (`china_consumer_weekly.py`, `global_consumer_weekly.py`,
@@ -225,9 +219,7 @@ _DYNAMIC_ROUTE_DICT_RE = re.compile(
 
 
 def _is_exempt(rel_posix: str) -> bool:
-    if rel_posix in _INFRA_EXEMPT_FILES:
-        return True
-    return any(rel_posix.startswith(prefix) for prefix in _INFRA_EXEMPT_PREFIXES)
+    return rel_posix in _INFRA_EXEMPT_FILES
 
 
 def _iter_scan_files() -> list[Path]:
@@ -573,9 +565,6 @@ def test_assembled_batch4_skills_agents_and_workflows_have_zero_legacy_calls() -
 
 def test_exemptions_never_include_skills_docs_agents_workflows_or_broad_script_dirs() -> None:
     """Guarantee zero skill Markdown/YAML, agent definitions, JS workflows, or broad script directories are exempted."""
-    assert _INFRA_EXEMPT_PREFIXES == ("plugins/dalton_data/",), (
-        f"Broad directory prefixes must not be exempted: {_INFRA_EXEMPT_PREFIXES}"
-    )
     assert "scripts/dalton/check_bridge.sh" not in _INFRA_EXEMPT_FILES
     for rel in _INFRA_EXEMPT_FILES:
         assert not (
