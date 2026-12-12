@@ -14,11 +14,7 @@ from typing import Any
 
 from src.dalton.capabilities import (
     CapabilityId,
-    ConnectorCutoverState,
     effective_capabilities,
-    is_research_host_connector_enabled_by_cutover,
-    is_research_host_internal_route_enabled_by_cutover,
-    resolve_connector_cutover_state,
 )
 from src.dalton.config_env import parse_and_resolve_dotenv
 from src.dalton.research_host.connector_registry import ConnectorRegistry
@@ -211,14 +207,6 @@ def register(
     if bridge_admin_token:
         registry.register_caller_admin_secret(bridge_admin_token)
     cfg_profile = getattr(config, "profile", None)
-    try:
-        cutover_state = resolve_connector_cutover_state(profile=cfg_profile, environ=cfg_env)
-    except Exception:
-        cutover_state = ConnectorCutoverState.CUTOVER_MODE_CONFLICT
-    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
-        # Fail-closed: refuse to register any old or new commercial connectors under conflicting cutover keys.
-        return
-
     caps = (
         effective_capabilities(
             profile=cfg_profile,
@@ -289,63 +277,56 @@ def register(
             code_root=code_root,
             environ=cfg_env,
         )
-        b4_ae_enabled = is_research_host_connector_enabled_by_cutover(
-            "alphaengine", profile=cfg_profile, environ=cfg_env
+        ae_conn.initialize_from_ownership(timeout_s=2.0)
+        registry.register_connector(ae_conn)
+        registry.register_health_probe("alphaengine", ae_conn.health)
+        registry.register_lock_handoff(
+            "alphaengine",
+            ae_conn.handle_acquire_lock,
+            capability=CapabilityId.ALPHAENGINE,
         )
-        if b4_ae_enabled:
-            ae_conn.initialize_from_ownership(timeout_s=2.0)
-            registry.register_connector(ae_conn)
-            registry.register_health_probe("alphaengine", ae_conn.health)
-            registry.register_lock_handoff(
-                "alphaengine",
-                ae_conn.handle_acquire_lock,
-                capability=CapabilityId.ALPHAENGINE,
-            )
-            registry.register_lock_prepare_handoff(
+        registry.register_lock_prepare_handoff(
+            "alphaengine",
+            CapabilityId.ALPHAENGINE,
+            ae_conn.handle_prepare_handoff,
+        )
+        registry.register_shutdown_hook(ae_conn.shutdown)
+
+        async def _ae_federated_leg(
+            query: str,
+            start: str | None,
+            end: str | None,
+            limit: int,
+            params: dict[str, Any],
+            caller_key: str,
+        ) -> dict[str, Any]:
+            if ae_conn.lock_held and not ae_conn.standby:
+                return await ae_conn.call_tool(
+                    "search_library",
+                    {"query": query, "start": start, "end": end, "limit": min(max(1, int(limit)), 50), "params": params},
+                    active_caps=frozenset({CapabilityId.ALPHAENGINE}),
+                    caller_key=caller_key,
+                )
+            return {
+                "ok": False,
+                "status": "standby",
+                "error_code": "lock_not_acquired",
+                "reason": "AlphaEngine connector is in standby (lock not acquired)",
+                "results": [],
+                "count": 0,
+            }
+
+        if ae_conn.lock_held:
+            registry.register_federated_source(
                 "alphaengine",
                 CapabilityId.ALPHAENGINE,
-                ae_conn.handle_prepare_handoff,
+                search_fn=_ae_federated_leg,
+                allowed_params=ALPHAENGINE_ALLOWED_PARAMS,
+                top_level_block=True,
+                fuse_local=False,
+                provenance_identity="internal_note",
+                external_readable=True,
             )
-            registry.register_shutdown_hook(ae_conn.shutdown)
-
-            async def _ae_federated_leg(
-                query: str,
-                start: str | None,
-                end: str | None,
-                limit: int,
-                params: dict[str, Any],
-                caller_key: str,
-            ) -> dict[str, Any]:
-                if ae_conn.lock_held and not ae_conn.standby:
-                    return await ae_conn.call_tool(
-                        "search_library",
-                        {"query": query, "start": start, "end": end, "limit": min(max(1, int(limit)), 50), "params": params},
-                        active_caps=frozenset({CapabilityId.ALPHAENGINE}),
-                        caller_key=caller_key,
-                    )
-                return {
-                    "ok": False,
-                    "status": "standby",
-                    "error_code": "lock_not_acquired",
-                    "reason": "AlphaEngine connector is in standby (lock not acquired)",
-                    "results": [],
-                    "count": 0,
-                }
-
-            if ae_conn.lock_held:
-                registry.register_federated_source(
-                    "alphaengine",
-                    CapabilityId.ALPHAENGINE,
-                    search_fn=_ae_federated_leg,
-                    allowed_params=ALPHAENGINE_ALLOWED_PARAMS,
-                    top_level_block=True,
-                    fuse_local=False,
-                    provenance_identity="internal_note",
-                    external_readable=True,
-                )
-        else:
-            # Keep AlphaEngine strictly in standby (never acquire lock or open SQLite).
-            registry.register_health_probe("alphaengine", ae_conn.health)
 
         effective_usage_file = usage_file or ae_conn.usage_file
         registry.register_health_field(
@@ -459,21 +440,14 @@ def register(
         registry.register_prefix_reader("funda", CapabilityId.FUNDA_AI, _funda_read, source_id="funda-ai")
 
     # 5. Office (`tmeet` + `gcal` + `/internal/tracker-calendar/{runtime-info,legacy-gws}`)
-    if CapabilityId.FUND_AUTOMATIONS in caps and is_research_host_connector_enabled_by_cutover(
-        "office", profile=cfg_profile, environ=cfg_env
-    ):
+    if CapabilityId.FUND_AUTOMATIONS in caps:
         office_conn = OfficeConnector(
             data_root=data_root,
             admin_token=str(getattr(config, "admin_token", "") or ""),
             environ=cfg_env,
         )
         registry.register_connector(office_conn)
-        if is_research_host_internal_route_enabled_by_cutover(
-            "tracker-calendar/runtime-info", profile=cfg_profile, environ=cfg_env
-        ) and is_research_host_internal_route_enabled_by_cutover(
-            "tracker-calendar/legacy-gws", profile=cfg_profile, environ=cfg_env
-        ):
-            office_conn.register_internal_routes(registry)
+        office_conn.register_internal_routes(registry)
 
     # 5b. Market Digest (6 routes) & AI + Finance Daily (5 routes) internal admin endpoints.
     # Registered unconditionally so `internal_route_endpoint` enforces `CapabilityId.FUND_AUTOMATIONS`
@@ -484,34 +458,24 @@ def register(
     ).register_internal_routes(registry)
     AiFinanceInternalRoutes(
         registry=registry,
-        profile=cfg_profile,
-        cutover_environ=cfg_env,
         admin_token=str(getattr(config, "admin_token", "") or ""),
         host_env_file=host_env_file,
     ).register_internal_routes(registry)
 
     # 6. Estimates (`/mcp/estimates`)
-    if CapabilityId.ESTIMATES in caps and is_research_host_connector_enabled_by_cutover(
-        "estimates", profile=cfg_profile, environ=cfg_env
-    ):
+    if CapabilityId.ESTIMATES in caps:
         registry.register_connector(EstimatesConnector(code_root=code_root))
 
     # 7. CN/HK FinData (`/mcp/cnhk`)
-    if CapabilityId.CN_HK in caps and is_research_host_connector_enabled_by_cutover(
-        "cnhk", profile=cfg_profile, environ=cfg_env
-    ):
+    if CapabilityId.CN_HK in caps:
         registry.register_connector(CnHkConnector(code_root=code_root))
 
     # 8. Market Regime (`/mcp/market-regime`)
-    if CapabilityId.DATA_JOBS in caps and is_research_host_connector_enabled_by_cutover(
-        "market-regime", profile=cfg_profile, environ=cfg_env
-    ):
+    if CapabilityId.DATA_JOBS in caps:
         registry.register_connector(MarketRegimeConnector(data_root=data_root, environ=cfg_env))
 
     # 9. Community (`/mcp/community`)
-    if CapabilityId.COMMUNITY_SOURCES in caps and is_research_host_connector_enabled_by_cutover(
-        "community", profile=cfg_profile, environ=cfg_env
-    ):
+    if CapabilityId.COMMUNITY_SOURCES in caps:
         registry.register_connector(
             CommunityConnector(data_root=data_root, code_root=code_root, environ=cfg_env)
         )

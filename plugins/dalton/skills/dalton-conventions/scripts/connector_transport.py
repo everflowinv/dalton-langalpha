@@ -154,16 +154,6 @@ BATCH4_SERVERS: tuple[str, ...] = (
 )
 
 
-_VALID_CUTOVER_STATES: frozenset[str] = frozenset(
-    {
-        "core_split_public",
-        "b4_forwarding",
-        "b4_discord_only",
-        "cutover_mode_conflict",
-    }
-)
-
-
 def _load_mcp_config_dict(config_path: str | None = None) -> tuple[dict[str, Any] | None, str]:
     """Read top-level JSON object from workspace `.agents/tools/mcp_client_config.json`."""
     path = config_path or os.environ.get(
@@ -184,62 +174,32 @@ def _load_mcp_config_dict(config_path: str | None = None) -> tuple[dict[str, Any
     return cfg, ""
 
 
-def resolve_cutover_state_name(*, config_path: str | None = None) -> str:
-    """Resolve the unified connector cutover state name without failing if ``src`` is unavailable.
+def _resolve_profile_name(*, config_path: str | None = None) -> str:
+    """Resolve the active deployment profile (``"everflow"`` or ``"core"``; ``""`` on conflict).
 
     Precedence:
-    1. Server-resolved ``dalton_cutover_state`` / ``dalton_profile`` stamped into workspace
-       ``mcp_client_config.json`` (authoritative in standard sandboxes that carry neither host
-       env vars nor ``src.dalton``).
-    2. Explicit deployment/cutover environment variables (``DALTON_PROFILE``, ``APP_ENV``,
-       ``DALTON_BATCH4_CONNECTORS_ENABLED``, ``DALTON_BRIDGE_MCP_MODE``). Core mode is entered
-       ONLY when an explicit core profile marker is present.
-    3. Default when unreadable / unset: dedicated connectors active (``b4_discord_only``).
+    1. Server-resolved ``dalton_profile`` (``"everflow"`` or ``"core"``) stamped into
+       workspace ``mcp_client_config.json`` by the backend tool overlay.
+    2. ``src.dalton.profile.resolve_profile()`` when ``src.dalton`` is importable
+       (returns ``""`` on ``ValueError`` / profile conflict).
+    3. Fail-closed default when neither ``dalton_profile`` nor ``src.dalton.profile``
+       is available: ``"core"`` (only public ``dalton_sec`` is allowed).
     """
     cfg, _err = _load_mcp_config_dict(config_path=config_path)
     if isinstance(cfg, dict):
-        cfg_state = str(cfg.get("dalton_cutover_state") or "").strip().lower()
-        if cfg_state in _VALID_CUTOVER_STATES:
-            return cfg_state
         cfg_profile = str(cfg.get("dalton_profile") or "").strip().lower()
-        if cfg_profile == "core":
-            return "core_split_public"
-
-    profile = os.environ.get("DALTON_PROFILE", "").strip().lower()
-    app_env = os.environ.get("APP_ENV", "").strip().lower()
-    raw_b4 = os.environ.get("DALTON_BATCH4_CONNECTORS_ENABLED", "").strip().lower()
-    raw_mode = os.environ.get("DALTON_BRIDGE_MCP_MODE", "").strip().lower()
-
-    if not any((profile, app_env, raw_b4, raw_mode)):
-        return "b4_discord_only"
+        if cfg_profile in ("everflow", "core"):
+            return cfg_profile
 
     try:
-        from src.dalton.capabilities import resolve_connector_cutover_state
-
-        return str(resolve_connector_cutover_state().value)
-    except ValueError:
-        return "cutover_mode_conflict"
+        from src.dalton.profile import resolve_profile
     except Exception:
-        pass
+        return "core"
 
-    if profile not in {"", "everflow", "core"}:
-        return "cutover_mode_conflict"
-    if profile == "core" and app_env not in {"", "core"}:
-        return "cutover_mode_conflict"
-    if profile == "everflow" and app_env == "core":
-        return "cutover_mode_conflict"
-    if profile == "core" or app_env == "core":
-        return "core_split_public"
-
-    if raw_b4 in {"", "1", "true", "yes", "on"}:
-        if raw_mode == "forward_migrated":
-            return "b4_forwarding"
-        if raw_mode in {"", "discord_only"}:
-            return "b4_discord_only"
-        return "cutover_mode_conflict"
-    if raw_b4 in {"0", "false", "no", "off"}:
-        return "cutover_mode_conflict"
-    return "cutover_mode_conflict"
+    try:
+        return str(resolve_profile().value)
+    except ValueError:
+        return ""
 
 
 def _is_server_enabled_in_config(servers: dict[str, Any] | None, name: str) -> bool:
@@ -260,21 +220,21 @@ def resolve_batch4_plan_entry(
 ) -> str:
     """Resolve whether a weekly plan script should emit a dedicated entry for ``server_name``.
 
-    Returns ``"dedicated"`` or ``"unavailable"`` (never falls back to the retired legacy bridge):
-    - In ``core_split_public``, only ``dalton_sec`` is allowed.
+    Returns ``"dedicated"`` or ``"unavailable"``:
+    - In ``core`` profile, only ``dalton_sec`` is allowed.
     - When workspace MCP config is readable, it confirms whether the target server is actually
       mounted and enabled — a missing server in a read config is NEVER promoted to mounted.
     """
-    state = resolve_cutover_state_name(config_path=config_path)
+    profile = _resolve_profile_name(config_path=config_path)
     servers, _err = load_mcp_servers_config(config_path=config_path)
 
     if server_name == "dalton_sec":
-        if state in ("core_split_public", "b4_forwarding", "b4_discord_only"):
+        if profile in ("core", "everflow"):
             if servers is None or _is_server_enabled_in_config(servers, "dalton_sec"):
                 return "dedicated"
         return "unavailable"
 
-    if state in ("b4_forwarding", "b4_discord_only"):
+    if profile == "everflow":
         if servers is None or _is_server_enabled_in_config(servers, server_name):
             return "dedicated"
     return "unavailable"
@@ -285,12 +245,11 @@ def is_batch4_server_active(
     *,
     config_path: str | None = None,
 ) -> bool:
-    """Return True only when cutover state allows Batch 4 AND the target server is mounted (or no config exists)."""
+    """Return True when profile is Everflow and the target server is mounted (or no config exists)."""
     if server_name:
         return resolve_batch4_plan_entry(server_name, config_path=config_path) == "dedicated"
 
-    state = resolve_cutover_state_name(config_path=config_path)
-    if state not in ("b4_forwarding", "b4_discord_only"):
+    if _resolve_profile_name(config_path=config_path) != "everflow":
         return False
     servers, _err = load_mcp_servers_config(config_path=config_path)
     if servers is not None:

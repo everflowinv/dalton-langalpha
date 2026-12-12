@@ -20,12 +20,7 @@ import time
 from typing import Any
 import uuid
 
-from src.dalton.capabilities import (
-    CapabilityId,
-    ConnectorCutoverState,
-    resolve_connector_cutover_state,
-)
-from src.dalton.profile import DeploymentProfile
+from src.dalton.capabilities import CapabilityId
 from src.dalton.research_host.app import DEFAULT_INTERNAL_BODY_READ_TIMEOUT_S
 from src.dalton.research_host.auth import CURRENT_CALLER_IDENTITY
 from src.dalton.research_host.connector_registry import ConnectorRegistry
@@ -752,16 +747,10 @@ class AiFinanceInternalRoutes:
         self,
         *,
         registry: ConnectorRegistry,
-        profile: DeploymentProfile | None = None,
-        cutover_environ: Mapping[str, str] | None = None,
         admin_token: str = "",
         host_env_file: Path | None = None,
     ) -> None:
         self._registry = registry
-        self._profile = profile
-        self._cutover_env: Mapping[str, str] | None = (
-            dict(cutover_environ) if cutover_environ is not None else None
-        )
         self._admin_token: str = str(admin_token or "").strip()
         self._host_env_file: Path | None = (
             Path(host_env_file).expanduser().resolve() if host_env_file is not None else None
@@ -778,15 +767,6 @@ class AiFinanceInternalRoutes:
             or os.environ.get("DALTON_RESEARCH_ADMIN_TOKEN", "").strip()
             or os.environ.get("DALTON_BRIDGE_ADMIN_TOKEN", "").strip()
         )
-
-    def _resolve_cutover_state_value(self) -> str:
-        try:
-            return resolve_connector_cutover_state(
-                profile=self._profile,
-                environ=self._cutover_env,
-            ).value
-        except Exception:
-            return ConnectorCutoverState.CUTOVER_MODE_CONFLICT.value
 
     def _build_in_process_transport(
         self,
@@ -832,10 +812,6 @@ class AiFinanceInternalRoutes:
             return envelope if isinstance(envelope, dict) else {"error": {"message": "invalid_jsonrpc"}}
 
         def transport(tool: str, arguments: dict[str, Any], timeout: float = 150) -> dict[str, Any]:
-            cutover_state = self._resolve_cutover_state_value()
-            if cutover_state == ConnectorCutoverState.CUTOVER_MODE_CONFLICT.value:
-                raise access.AeCallError("cutover_mode_conflict")
-
             def submit(params: dict[str, Any]) -> Any:
                 return asyncio.run_coroutine_threadsafe(
                     _call_in_process_alphaengine(params, float(timeout)),
@@ -931,15 +907,6 @@ class AiFinanceInternalRoutes:
             logger.warning("ai-finance prepare-probe config failed: %s", type(exc).__name__)
             return _ai_finance_unavailable("config_invalid")
 
-        cutover_state = self._resolve_cutover_state_value()
-        if cutover_state == ConnectorCutoverState.CUTOVER_MODE_CONFLICT.value:
-            return 503, {
-                "ok": False,
-                "probe": True,
-                "code": "cutover_mode_conflict",
-                "cutover_state": cutover_state,
-                "error": "AI-finance callback blocked by cutover_mode_conflict.",
-            }
         transport_target = "research_host_8951"
         loop = asyncio.get_running_loop()
         probe_identity: dict[str, str] = {
@@ -967,7 +934,6 @@ class AiFinanceInternalRoutes:
                 "probe": True,
                 "code": str(err_code),
                 "config_loaded": True,
-                "cutover_state": cutover_state,
                 "transport_target": transport_target,
                 "error": f"AI-finance AlphaEngine callback failed ({err_code}).",
             }
@@ -976,7 +942,6 @@ class AiFinanceInternalRoutes:
             "code": "ok",
             "probe": True,
             "config_loaded": True,
-            "cutover_state": cutover_state,
             "transport_target": transport_target,
             "auth_status": auth_status,
         }

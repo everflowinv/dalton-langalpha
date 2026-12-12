@@ -581,22 +581,18 @@ def resolve_tracker_calendar_bridge_target(
     bridge_url: str | None = None,
     admin_token: str | None = None,
 ) -> tuple[str, str, dict[str, str]] | None:
-    """Resolve tracker-calendar internal endpoint base URL, admin token, and headers by cutover state.
+    """Resolve tracker-calendar internal endpoint base URL, admin token, and headers.
 
     Shared by ``runtime-info``, ``get_event``, and ``health_check`` probe steps:
     - Always resolves ``dalton-research-host`` (``:8951``) + ``DALTON_RESEARCH_ADMIN_TOKEN``
       (unless explicit ``--bridge-url`` / ``admin_token`` passed).
-    - ``cutover_mode_conflict`` or unconfigured -> ``None`` (fail-closed).
+    - Unconfigured -> ``None`` (fail-closed).
     """
-    from src.dalton.capabilities import ConnectorCutoverState, resolve_connector_cutover_state
     from src.dalton.settings import (
         get_dalton_research_admin_token,
         get_dalton_research_host_base_url,
     )
 
-    cutover_state = resolve_connector_cutover_state()
-    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
-        return None
     default_base = get_dalton_research_host_base_url()
     default_token = get_dalton_research_admin_token()
     base = str(bridge_url or default_base or "").strip().rstrip("/")
