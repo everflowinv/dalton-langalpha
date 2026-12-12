@@ -368,9 +368,9 @@ class SubagentCompiler:
                 CapabilityId.FUNDA_AI,
             )
             if not any(has_capability(cap) for cap in proprietary_research_caps) and (
-                "fund research library, wiki, " in assembled_desc
+                "team research library, wiki, " in assembled_desc
             ):
-                assembled_desc = assembled_desc.replace("fund research library, wiki, ", "")
+                assembled_desc = assembled_desc.replace("team research library, wiki, ", "")
         else:
             assembled_desc = definition.description
         result: dict[str, Any] = {
