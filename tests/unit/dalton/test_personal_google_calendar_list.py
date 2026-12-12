@@ -48,7 +48,6 @@ def _env(monkeypatch: pytest.MonkeyPatch):
             },
         )
     )
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("PUBLIC_APP_URL", "https://dalton.example.com")
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "unit-test-encryption-key-0123456789")
     monkeypatch.setenv("DALTON_AUTH_MODE", "oss")

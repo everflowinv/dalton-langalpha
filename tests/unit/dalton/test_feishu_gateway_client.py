@@ -48,7 +48,6 @@ def _setup_gateway_env(
     researchdata_bridge: bool = False,
 ) -> None:
     monkeypatch.setenv("DALTON_PROFILE", "core")
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true" if channel_gateway else "false")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "true" if channel_feishu else "false")
     monkeypatch.setenv("DALTON_CAP_FEISHU_DOCS", "true" if feishu_docs else "false")
@@ -529,7 +528,6 @@ def test_feishu_docs_depends_on_channel_gateway_not_researchdata_bridge() -> Non
             "DALTON_CAP_RESEARCHDATA_BRIDGE": "true",
             "DALTON_CAP_FEISHU_DOCS": "true",
         },
-        dalton_enabled=True,
     )
     assert CapabilityId.RESEARCHDATA_BRIDGE in caps_bridge_only
     assert CapabilityId.FEISHU_DOCS not in caps_bridge_only
@@ -540,7 +538,6 @@ def test_feishu_docs_depends_on_channel_gateway_not_researchdata_bridge() -> Non
             "DALTON_CAP_CHANNEL_GATEWAY": "true",
             "DALTON_CAP_FEISHU_DOCS": "true",
         },
-        dalton_enabled=True,
     )
     assert CapabilityId.RESEARCHDATA_BRIDGE not in caps_gateway_only
     assert CapabilityId.CHANNEL_GATEWAY in caps_gateway_only
@@ -553,7 +550,6 @@ def test_runtime_credentials_snapshot_exports_feishu_creds_for_feishu_docs_only(
     """When CHANNEL_FEISHU is off but FEISHU_DOCS is on, gateway still receives app_id/app_secret
     while keeping inbound `feishu.enabled=False`."""
     monkeypatch.setenv("DALTON_PROFILE", "core")
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "false")
     monkeypatch.setenv("DALTON_CAP_FEISHU_DOCS", "true")

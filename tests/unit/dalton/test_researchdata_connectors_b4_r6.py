@@ -73,7 +73,6 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch, *, app_env: str = "dalton") -> N
     for key in (
         "APP_ENV",
         "DALTON_PROFILE",
-        "DALTON_ENABLED",
         "DALTON_BATCH4_CONNECTORS_ENABLED",
         "DALTON_BRIDGE_MCP_MODE",
         "DALTON_RESEARCH_HOST_URL",

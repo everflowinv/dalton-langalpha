@@ -250,7 +250,6 @@ async def test_drive_off_by_default_in_everflow_and_core_profiles(
 
     monkeypatch.setenv("DALTON_PROFILE", dalton_profile)
     monkeypatch.setenv("APP_ENV", app_env)
-    monkeypatch.delenv("DALTON_ENABLED", raising=False)
     monkeypatch.setattr("src.config.settings.HOST_MODE", "oss")
     config_core.clear_config_cache()
     _clear_dalton_config_caches()
@@ -590,7 +589,6 @@ def test_drive_kill_switch_blocks_when_colleague_access_or_cli_tokens_enabled(
     cfg = InfrastructureConfig(features={"drive": FeatureFlagOverride(enabled=True)})
     monkeypatch.setattr(feature_catalog, "get_infrastructure_config", lambda: cfg)
     monkeypatch.setattr("src.config.settings.HOST_MODE", "oss")
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("APP_ENV", "core")
     monkeypatch.delenv("DALTON_PROFILE", raising=False)
     monkeypatch.delenv("DALTON_AUTH_MODE", raising=False)

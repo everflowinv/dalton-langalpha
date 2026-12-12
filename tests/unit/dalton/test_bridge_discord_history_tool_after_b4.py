@@ -29,7 +29,6 @@ def _forwarding_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Production Batch 4 forwarding state: Everflow, Batch 4 on, bridge MCP forwarding migrated routes."""
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("DALTON_HOST_PLATFORM", "macos")
     monkeypatch.setenv("DALTON_BATCH3_CONNECTORS_ENABLED", "true")
     monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")

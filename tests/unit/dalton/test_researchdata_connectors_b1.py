@@ -104,7 +104,6 @@ def _clear_b1_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
         "APP_ENV",
         "DALTON_PROFILE",
-        "DALTON_ENABLED",
         "DALTON_HOST_PLATFORM",
         "DALTON_EMBEDDING_PROVIDER",
         "DALTON_EMBEDDING_MODEL",
@@ -221,14 +220,13 @@ def test_resolve_host_platform_and_batch1_depends_on_unchanged(
             "DALTON_CAP_RESEARCHDATA_BRIDGE": "true",
             "DALTON_CAP_ALPHAENGINE": "true",
         },
-        dalton_enabled=True,
     )
     assert CapabilityId.ALPHAENGINE not in caps_core_linux
 
 
 def test_deploy_main_ensure_everflow_host_platform_env(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
-    env_file.write_text("APP_ENV=dalton\nDALTON_ENABLED=1\n", encoding="utf-8")
+    env_file.write_text("APP_ENV=dalton\n", encoding="utf-8")
     os.chmod(env_file, 0o600)
 
     res_add = subprocess.run(

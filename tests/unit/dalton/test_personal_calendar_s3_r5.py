@@ -65,7 +65,6 @@ from src.server.models.chat import ChatRequest, ThreadOrigin
 
 @pytest.fixture(autouse=True)
 def _enable_dalton(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
 
 

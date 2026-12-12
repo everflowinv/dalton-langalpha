@@ -45,7 +45,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _set_profile(monkeypatch: pytest.MonkeyPatch, profile: str) -> None:
-    for var in ("APP_ENV", "DALTON_PROFILE", "BRAND_NAME", "DALTON_ENABLED"):
+    for var in ("APP_ENV", "DALTON_PROFILE", "BRAND_NAME"):
         monkeypatch.delenv(var, raising=False)
     if profile == "core":
         monkeypatch.setenv("APP_ENV", "core")

@@ -146,7 +146,6 @@ _CLEAR_CAP_ENV_VARS: tuple[str, ...] = (
     "APP_ENV",
     "DALTON_PROFILE",
     "DALTON_HOST_PLATFORM",
-    "DALTON_ENABLED",
     "DALTON_OPS_JOBS_VIA_BRIDGE",
     "DALTON_OPS_STATUS_FILE",
     "DALTON_RESEARCHDATA_URL",
@@ -309,7 +308,6 @@ class TestCapabilityRegistry:
             profile=DeploymentProfile.CORE,
             environ={},
             yaml_capabilities={"data_jobs": True},
-            dalton_enabled=True,
             transcription_storage_configured=False,
         )
         assert CapabilityId.DATA_JOBS in caps_yaml
@@ -319,7 +317,6 @@ class TestCapabilityRegistry:
             profile=DeploymentProfile.CORE,
             environ={"DALTON_CAP_DATA_JOBS": "false"},
             yaml_capabilities={"data_jobs": True},
-            dalton_enabled=True,
             transcription_storage_configured=False,
         )
         assert CapabilityId.DATA_JOBS not in caps_explicit_off
@@ -329,7 +326,6 @@ class TestCapabilityRegistry:
             profile=DeploymentProfile.CORE,
             environ={"DALTON_CAP_DATA_JOBS": "true"},
             yaml_capabilities={"data_jobs": False},
-            dalton_enabled=True,
             transcription_storage_configured=False,
         )
         assert CapabilityId.DATA_JOBS in caps_explicit_on
@@ -2779,7 +2775,6 @@ class TestDeploymentCredentialsReadContract:
             "FRONTEND_URL",
         ):
             monkeypatch.delenv(key, raising=False)
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         monkeypatch.setattr(setup_env, "_at_start", None)
         key_specs.cache_clear()
         reset_active_snapshot_for_test()
@@ -3156,11 +3151,7 @@ class TestUpstreamResearchSkillsGate:
             skills_outside_sandbox,
         )
         from harness.config.plugins import bundles
-        from src.dalton.capabilities import (
-            effective_capabilities,
-            is_bundled_plugin_enabled_by_capability,
-            is_upstream_research_skills_enabled,
-        )
+        from src.dalton.capabilities import is_upstream_research_skills_enabled
 
         _clean_cap_env(monkeypatch, app_env="core")
         assert is_upstream_research_skills_enabled() is True
@@ -3242,22 +3233,8 @@ class TestUpstreamResearchSkillsGate:
         for sup_name in SUPERSEDED_UPSTREAM_SKILLS:
             assert get_skill(sup_name) is None, sup_name
 
-        # Pure OSS (DALTON_ENABLED=false): direct call, explicit effective_capabilities(),
-        # bundle loader, and registry all agree capability-gated upstream research skills stay enabled
         from harness.config.plugins import bundled_skill_dirs
 
-        _clean_cap_env(monkeypatch, app_env="dalton")
-        monkeypatch.setenv("DALTON_ENABLED", "false")
-        oss_caps = effective_capabilities()
-        assert oss_caps == frozenset()
-        assert is_upstream_research_skills_enabled() is True
-        assert is_upstream_research_skills_enabled(capabilities=oss_caps) is True
-        assert is_bundled_plugin_enabled_by_capability("langalpha-research") is True
-        assert is_bundled_plugin_enabled_by_capability("langalpha-research", capabilities=oss_caps) is True
-        assert "langalpha_research" in {b.name for b in bundles()}
-        assert any(d.parent.name == "langalpha_research" for d in bundled_skill_dirs())
-        assert get_skill("dcf-model") is not None
-        assert get_skill("onboarding") is not None
         # Core explicit override disabling upstream_research_skills hides the 2+1
         _clean_cap_env(monkeypatch, app_env="core")
         monkeypatch.setenv("DALTON_CAP_UPSTREAM_RESEARCH_SKILLS", "false")
@@ -3499,16 +3476,6 @@ class TestUpstreamResearchSkillsGate:
         assert "`dcf-model`" in core_xlsx and "`dalton-model`" in core_xlsx and "`dalton-comps-analysis`" in core_xlsx
         assert "`3-statements`" not in core_xlsx and "`comps-analysis`" not in core_xlsx
         assert "`market-watch`" in core_order
-
-        # Pure OSS (DALTON_ENABLED=false): matches the same non-hidden model references
-        _clean_cap_env(monkeypatch, app_env="dalton")
-        monkeypatch.setenv("DALTON_ENABLED", "false")
-        oss_xlsx = read_assembled_text(xlsx_path)
-        oss_order = read_assembled_text(order_path)
-        assert "`dcf-model`" in oss_xlsx and "`dalton-model`" in oss_xlsx and "`dalton-comps-analysis`" in oss_xlsx
-        assert "`3-statements`" not in oss_xlsx and "`comps-analysis`" not in oss_xlsx
-        assert "`market-watch`" in oss_order and "`thesis-tracker`" not in oss_order
-        assert "`dalton-thesis-delta`" in oss_order and "`dalton-agenda`" in oss_order
 
     def test_superseded_path_rewrite_skips_user_skills_and_user_subagents(
         self,

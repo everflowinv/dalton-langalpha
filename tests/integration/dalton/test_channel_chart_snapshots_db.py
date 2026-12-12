@@ -337,7 +337,6 @@ async def snap_db_env(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Route DB connections to real Postgres pool, enable channel capabilities, and clean up on teardown."""
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.delenv("DALTON_PROFILE", raising=False)
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")

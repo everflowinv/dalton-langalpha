@@ -146,7 +146,6 @@ def _clean_profile_env(
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("APP_ENV", "core" if profile == "core" else "dalton")
     monkeypatch.setenv("DALTON_PROFILE", profile)
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("DALTON_HOST_PLATFORM", "linux" if profile == "core" else "macos")
 
 

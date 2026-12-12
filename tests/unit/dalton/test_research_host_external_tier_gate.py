@@ -1029,7 +1029,6 @@ async def test_third_party_plugin_appears_in_sources_list_with_default_off(
     )
 
     env = {
-        "DALTON_ENABLED": "true",
         "APP_ENV": "dalton",
         "DALTON_PROFILE": "everflow",
         "DALTON_RESEARCH_HOST_URL": "http://127.0.0.1:8951",
@@ -1274,7 +1273,6 @@ async def test_external_sandbox_tools_plugins_and_data_map_hide_unreadable_sourc
     from types import SimpleNamespace
     from src.dalton import research_source_access as rsa
 
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     cache = rsa.get_backend_external_access_cache()
     cache.update_overrides({})
 
@@ -1754,7 +1752,6 @@ async def test_federated_and_connector_manifests_healthz_builtin_mcp_and_empty_s
     from src.server.app import mcp_builtin
     from src.server.models.mcp_server import EnabledInput
 
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     cache = rsa.get_backend_external_access_cache()
     cache.update_overrides({})
 
@@ -1876,7 +1873,6 @@ async def test_shared_workspace_filters_tools_by_turn_member_tier_not_holder(
     from src.dalton import research_source_access as rsa
     from src.server.database import shared_workspaces
 
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     cache = rsa.get_backend_external_access_cache()
     cache.update_overrides({})
 
@@ -2472,7 +2468,6 @@ async def test_write_overrides_aborts_on_decrypt_failure_and_office_copy_mention
         _rev, everflow_list = await rsa.list_research_sources_with_overrides(
             profile=DeploymentProfile.EVERFLOW,
             environ={
-                "DALTON_ENABLED": "true",
                 "APP_ENV": "dalton",
                 "DALTON_PROFILE": "everflow",
                 "DALTON_BATCH4_CONNECTORS_ENABLED": "true",
@@ -2564,7 +2559,6 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
 
     # 20b. Without Everflow plugins & connectors (Core profile): only Core source (or empty when wiki disabled)
     core_env_wiki_on = {
-        "DALTON_ENABLED": "true",
         "APP_ENV": "core",
         "DALTON_PROFILE": "core",
         "DALTON_RESEARCH_HOST_URL": "http://127.0.0.1:8951",
@@ -2607,7 +2601,6 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
     _rev, no_runtime_sources = await rsa.list_research_sources_with_overrides(
         profile=DeploymentProfile.EVERFLOW,
         environ={
-            "DALTON_ENABLED": "true",
             "APP_ENV": "dalton",
             "DALTON_PROFILE": "everflow",
             "DALTON_EXTRA_PLUGINS_DIR": "",
@@ -2619,7 +2612,6 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
 
     # 20c. Everflow deployment: exact 12 sources + defaults + bilingual copy match previous behavior
     everflow_env = {
-        "DALTON_ENABLED": "true",
         "APP_ENV": "dalton",
         "DALTON_PROFILE": "everflow",
         "DALTON_RESEARCH_HOST_URL": "http://127.0.0.1:8951",
@@ -2763,7 +2755,6 @@ async def test_r5_separation_core_empty_or_core_only_everflow_parity_and_live_fa
     # 20e. Remote host fallback: when connectors cannot be imported directly, backend reads /admin/sources
     #      (with admin token) for Settings, sandbox filtering, AND data_map; when /admin/sources fails,
     #      undeclared research-host MCP servers fail closed (hidden from external users).
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("DALTON_PROFILE", "core")
     monkeypatch.setenv("APP_ENV", "core")
     monkeypatch.setenv("DALTON_RESEARCH_HOST_EXTRA_MODULES", "")
@@ -2905,7 +2896,6 @@ async def test_discord_history_hidden_for_external_users_without_changing_settin
     from harness.core.mcp_schema import MCPToolInfo
     from src.dalton import research_source_access as rsa
 
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     rsa.invalidate_backend_external_access_cache()
@@ -2921,7 +2911,6 @@ async def test_discord_history_hidden_for_external_users_without_changing_settin
     _rev, ef_sources = await rsa.list_research_sources_with_overrides(
         profile=DeploymentProfile.EVERFLOW,
         environ={
-            "DALTON_ENABLED": "true",
             "APP_ENV": "dalton",
             "DALTON_PROFILE": "everflow",
             "DALTON_HOST_PLATFORM": "macos",
@@ -3056,7 +3045,6 @@ async def test_discord_history_sandbox_token_delivered_only_to_internal_and_sent
     from src.server.database.shared_workspaces import HOLDER_PREFIX
 
     secret_token = "dh-dedicated-token-0123456789abcdef0123456789abcdef"
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_DISCORD_HISTORY_MCP_TOKEN", secret_token)
@@ -3293,7 +3281,6 @@ async def test_external_user_and_shared_workspace_omit_discord_history_from_comp
     from src.server.services import org_connectors as org_connectors_svc
 
     secret_token = "dh-shared-ws-must-never-get-this-token-32chars"
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_DISCORD_HISTORY_MCP_TOKEN", secret_token)

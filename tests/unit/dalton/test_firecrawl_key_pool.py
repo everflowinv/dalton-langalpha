@@ -93,7 +93,7 @@ def test_agent_config_core_yaml_fetch_chain_includes_firecrawl() -> None:
     assert parsed["fetch_chain"] == ["inhouse", "firecrawl"]
 
 
-def test_dalton_enabled_reads_snapshot_and_collects_firecrawl_env_backups_at_boot(
+def test_reads_snapshot_and_collects_firecrawl_env_backups_at_boot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Startup snapshot collects Firecrawl backups and ignores later os.environ drift."""

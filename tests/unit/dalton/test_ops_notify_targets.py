@@ -160,7 +160,6 @@ class _FakeDeploymentSettingsStore:
 
 
 def _enable_all_channel_caps(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "core")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "1")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "1")

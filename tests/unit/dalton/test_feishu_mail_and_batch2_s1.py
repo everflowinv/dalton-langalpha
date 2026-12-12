@@ -360,7 +360,6 @@ def test_is_google_mail_write_scope_classification() -> None:
 async def test_google_callback_rejects_unrequested_write_scopes_merged_by_include_granted_scopes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-key-feishu-r3")
 
@@ -726,7 +725,6 @@ async def test_feishu_mail_allow_send_mail_rejected_400_in_authorize_and_prefere
     """Item #7: In Batch 2 Step 1, allow_send_mail=true returns 400 on both authorize and PATCH."""
     from src.dalton.app import integrations_router as ir
 
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     app = FastAPI()
     app.include_router(ir.router)
     app.dependency_overrides[ir.require_integration_web_session] = lambda: ir.IntegrationSessionContext(
@@ -802,7 +800,6 @@ async def test_google_callback_allows_sibling_persisted_write_scope_and_refresh_
     2. Refresh returning an ungranted write scope (not in current row ∪ other persisted connections
        under same project+account) refuses to save tokens/scopes, marks needs_reauth, and prompts reauth.
     """
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-enc-key")
     now = datetime.now(UTC)
 
@@ -953,7 +950,6 @@ async def test_r3_m5_feishu_mail_callback_and_refresh_reject_send_write_scopes(
     assert is_feishu_mail_write_scope("mail:user_mailbox.message") is True
 
     # 2. Callback rejects Feishu token containing mail:user_mailbox.message:send
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-key-feishu-r3")
     now = datetime.now(UTC)

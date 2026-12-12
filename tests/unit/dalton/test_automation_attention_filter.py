@@ -649,16 +649,9 @@ async def test_company_agent_and_script_viewer_scoped_dismiss(
     assert exc_info.value.status_code == 403
 
 
-def test_capabilities_exposes_delivery_dismiss_support_matching_dalton_flag(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: False)
-    payload_core = dalton_capabilities.get_capabilities_payload()
-    assert payload_core["delivery_dismiss_supported"] is False
-
-    monkeypatch.setattr("src.dalton.settings.is_dalton_enabled", lambda: True)
-    payload_dalton = dalton_capabilities.get_capabilities_payload()
-    assert payload_dalton["delivery_dismiss_supported"] is True
+def test_capabilities_exposes_delivery_dismiss_support_always_true() -> None:
+    payload = dalton_capabilities.get_capabilities_payload()
+    assert payload["delivery_dismiss_supported"] is True
 
 
 @pytest.mark.asyncio

@@ -89,7 +89,6 @@ from tests.fakes.notify_sender import post_notify_spec
 
 @pytest.fixture(autouse=True)
 def _enable_dalton_clean_tracing(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     for var in (
         "LANGSMITH_TRACING",

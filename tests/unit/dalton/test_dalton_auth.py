@@ -336,7 +336,6 @@ class TestSwitchOnDaltonSupabaseAuth:
         # Any Dalton deployment (including APP_ENV=dalton + DALTON_AUTH_MODE=oss dev config)
         # keeps upstream deployment setup routes disabled.
         monkeypatch.setenv("APP_ENV", "dalton")
-        monkeypatch.setenv("DALTON_ENABLED", "1")
         monkeypatch.setenv("DALTON_AUTH_MODE", "oss")
         assert self_hosted() is False
         with pytest.raises(HTTPException) as exc_dalton_oss:

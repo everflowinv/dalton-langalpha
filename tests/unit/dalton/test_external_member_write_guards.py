@@ -331,7 +331,7 @@ def test_capability_registry_decision_11() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Upstream Platform Mode & DALTON_ENABLED=false Regressions (§4.1)
+# 3. Upstream Platform Mode Regressions (§4.1)
 # ---------------------------------------------------------------------------
 
 

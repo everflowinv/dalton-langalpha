@@ -418,7 +418,6 @@ def effective_capabilities(
     profile: DeploymentProfile | None = None,
     environ: Mapping[str, str] | None = None,
     yaml_capabilities: Mapping[str, bool] | None = None,
-    dalton_enabled: bool | None = None,
     transcription_storage_configured: bool | None = None,
     host_platform: str | None = None,
     research_host_configured: bool | None = None,
@@ -436,23 +435,9 @@ def effective_capabilities(
     parent capability or runtime prerequisite (such as dedicated ASR storage
     for ``transcription``) is unsatisfied is forced off.
     """
-    from src.dalton.settings import (
-        get_yaml_capabilities,
-        is_dalton_enabled,
-    )
+    from src.dalton.settings import get_yaml_capabilities
 
     env = os.environ if environ is None else environ
-
-    if dalton_enabled is None:
-        if environ is not None and "DALTON_ENABLED" in env:
-            dalton_on = parse_env_bool(env["DALTON_ENABLED"])
-        else:
-            dalton_on = is_dalton_enabled()
-    else:
-        dalton_on = bool(dalton_enabled)
-
-    if not dalton_on:
-        return frozenset()
 
     active_profile = (
         resolve_profile(
@@ -820,7 +805,6 @@ def get_capabilities_payload() -> dict[str, Any]:
     from src.dalton.settings import (
         get_brand_name,
         is_artifact_publishing_enabled,
-        is_dalton_enabled,
     )
 
     profile = resolve_profile()
@@ -841,7 +825,7 @@ def get_capabilities_payload() -> dict[str, Any]:
         # File and chart comments share the publishing switch; the UI hides them when off.
         "artifact_comments": bool(is_artifact_publishing_enabled()),
         # Completed-run delivery-failure dismiss is backed by Dalton's execution delivery hook.
-        "delivery_dismiss_supported": bool(is_dalton_enabled()),
+        "delivery_dismiss_supported": True,
         # The skill the chat's market-watch toggle sends, from the skills' declared feature.
         "market_watch_skill": active_feature_skill("market_watch"),
     }
@@ -862,18 +846,13 @@ def require_personal_integration_capability(
       credentials / public origin / encryption to be ready (503
       ``personal_integrations_not_ready`` with explicit admin-configuration
       guidance when not ready).
-    - ``mode == "manage"``: requires Dalton enabled (404 otherwise); always
-      allows access when any personal integration capability is enabled, when
-      ``has_existing_records`` is True (so users can disconnect/retry revokes
-      even after an admin disables a capability), or when
-      ``allow_feishu_event_configured`` is True and ``feishu_event`` credentials
-      are ready.
+    - ``mode == "manage"``: allows access when any personal integration
+      capability is enabled, when ``has_existing_records`` is True (so users
+      can disconnect/retry revokes even after an admin disables a capability),
+      or when ``allow_feishu_event_configured`` is True and ``feishu_event``
+      credentials are ready.
     """
     from fastapi import HTTPException
-    from src.dalton.settings import is_dalton_enabled
-
-    if not is_dalton_enabled():
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
 
     active = effective_capabilities()
     if mode == "manage":
@@ -961,12 +940,9 @@ def require_personal_integration_capability(
 
 
 def require_capability(*caps: CapabilityId) -> None:
-    """Raise HTTP 404 when Dalton or any required capability is disabled."""
+    """Raise HTTP 404 when any required capability is disabled."""
     from fastapi import HTTPException
-    from src.dalton.settings import is_dalton_enabled
 
-    if not is_dalton_enabled():
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
     active = effective_capabilities()
     for cap in caps:
         if cap not in active:
@@ -977,18 +953,14 @@ def require_capability(*caps: CapabilityId) -> None:
 
 
 def require_subscription_oauth_enabled() -> None:
-    """Raise HTTP 404 when Dalton is enabled and ``native_oauth_sync`` is disabled.
+    """Raise HTTP 404 when ``native_oauth_sync`` is disabled.
 
     Gates upstream subscription OAuth endpoints (``/api/v1/oauth/{codex,claude,grok}/*``)
     in Core deployments where subscription sign-ins are disabled and all ``*-oauth``
-    models are pruned from the catalog. When Dalton is disabled (upstream OSS),
-    returns without error so upstream behavior is unchanged.
+    models are pruned from the catalog.
     """
     from fastapi import HTTPException
-    from src.dalton.settings import is_dalton_enabled
 
-    if not is_dalton_enabled():
-        return
     if not has_capability(CapabilityId.NATIVE_OAUTH_SYNC):
         raise HTTPException(
             status_code=404,
@@ -1378,7 +1350,6 @@ CAPABILITY_CONTROL_ENV_KEYS: frozenset[str] = frozenset(
         "APP_ENV",
         "DALTON_PROFILE",
         "DALTON_HOST_PLATFORM",
-        "DALTON_ENABLED",
         "DALTON_RESEARCH_HOST_URL",
         "DALTON_RESEARCH_HOST_BASE_URL",
         "DALTON_BATCH4_CONNECTORS_ENABLED",
@@ -1734,17 +1705,6 @@ def is_extra_plugin_enabled(
       and must not collide with built-in research-host routes.
     """
     env = os.environ if environ is None else environ
-    if "DALTON_ENABLED" in env:
-        dalton_on = parse_env_bool(env["DALTON_ENABLED"])
-    else:
-        try:
-            from src.dalton.settings import is_dalton_enabled
-
-            dalton_on = is_dalton_enabled()
-        except ImportError:
-            dalton_on = True
-    if not dalton_on:
-        return False
 
     if getattr(spec, "server_name_conflict", False):
         return False
@@ -2126,18 +2086,9 @@ def is_upstream_research_skills_enabled(
 ) -> bool:
     """Return True when the upstream ``langalpha-research`` bundle (and upstream ``onboarding``) is active.
 
-    - Pure upstream OSS (``DALTON_ENABLED=false``): always True so upstream defaults stay intact
-      regardless of whether the caller passes ``capabilities=effective_capabilities()`` or ``None``.
     - Standalone Core (``DALTON_PROFILE=core``): defaults True.
     - Everflow (``DALTON_PROFILE=everflow``): defaults False (overridable via ``DALTON_CAP_UPSTREAM_RESEARCH_SKILLS``).
     """
-    from src.dalton.settings import is_dalton_enabled
-
-    if environ is not None and "DALTON_ENABLED" in environ:
-        if not parse_env_bool(environ["DALTON_ENABLED"]):
-            return True
-    elif not is_dalton_enabled():
-        return True
     if capabilities is not None:
         return CapabilityId.UPSTREAM_RESEARCH_SKILLS in capabilities
     active = effective_capabilities(profile=profile, environ=environ)
@@ -2822,12 +2773,9 @@ def drive_disabled_reasons() -> tuple[str, ...]:
     from src.dalton.settings import (
         is_colleague_dispatch_enabled,
         is_computer_cli_tokens_enabled,
-        is_dalton_enabled,
         is_dalton_sharing_auth_enabled,
     )
 
-    if not is_dalton_enabled():
-        return ()
     reasons: list[str] = []
     if is_dalton_sharing_auth_enabled() or is_colleague_dispatch_enabled():
         reasons.append("colleague_sharing")
@@ -2840,14 +2788,10 @@ def is_drive_blocked_by_dalton(*, explicit_enable: bool = True) -> bool:
     """Return True when Dalton requires Drive to stay off.
 
     When ``explicit_enable`` is False (no explicit ``features.drive.enabled: true``
-    override in infrastructure config), Drive stays off by default whenever Dalton
-    is enabled (both Everflow and Core profiles). When ``explicit_enable`` is True,
-    Drive is still forced off if any blocking Dalton switch is active.
+    override in infrastructure config), Drive stays off by default in both Everflow
+    and Core profiles. When ``explicit_enable`` is True, Drive is still forced off
+    if any blocking Dalton switch is active.
     """
-    from src.dalton.settings import is_dalton_enabled
-
-    if not is_dalton_enabled():
-        return False
     if not explicit_enable:
         return True
     return bool(drive_disabled_reasons())

@@ -87,7 +87,6 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch, *, app_env: str = "dalton") -> N
         if key.startswith("DALTON_CAP_") or key in (
             "APP_ENV",
             "DALTON_PROFILE",
-            "DALTON_ENABLED",
             "DALTON_HOST_PLATFORM",
             "DALTON_BATCH3_CONNECTORS_ENABLED",
             "DALTON_BATCH4_CONNECTORS_ENABLED",
@@ -116,7 +115,6 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch, *, app_env: str = "dalton") -> N
         monkeypatch.setenv("DALTON_PROFILE", "core")
     else:
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
-        monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("DALTON_HOST_PLATFORM", "macos")
 
 

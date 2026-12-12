@@ -45,7 +45,6 @@ _REAL_HITL = tool_mod.hitl_confirm
 
 @pytest.fixture
 def store(monkeypatch: pytest.MonkeyPatch) -> _Store:
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-encryption-key-32-bytes-long")
     mod.invalidate_mandate_cache()
     st = _Store()

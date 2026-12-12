@@ -1472,11 +1472,8 @@ if mode == "missing-rh-tokens":
     print(" ".join(missing))
 elif mode == "wiki-enabled":
     def _pass_wiki_enabled(f_env: dict[str, str], f_unc: set[str]) -> bool:
-        if "DALTON_ENABLED" in f_unc or "DALTON_CAP_COMPANY_WIKI" in f_unc:
+        if "DALTON_CAP_COMPANY_WIKI" in f_unc:
             return True
-        if "DALTON_ENABLED" in f_env:
-            if f_env["DALTON_ENABLED"].strip().lower() not in TRUTHY_VALUES:
-                return False
         if "DALTON_CAP_COMPANY_WIKI" in f_env:
             cleaned = f_env["DALTON_CAP_COMPANY_WIKI"].strip().lower()
             if cleaned:

@@ -4,7 +4,6 @@
 # names, removes host fake-IP proxy exemptions, and defaults timezone to UTC
 # (overridable via DALTON_TIMEZONE).
 
-enabled: true
 timezone: "UTC"
 
 brand:

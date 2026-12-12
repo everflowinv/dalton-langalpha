@@ -434,7 +434,6 @@ def test_d068_local_auth_resolves_credential_holder_or_earliest_admin() -> None:
 async def test_post_migration_report_delivery_and_legacy_feishu_endpoint_read_saved_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")

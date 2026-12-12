@@ -879,21 +879,12 @@ async def test_monitor_grant_route_refuses_suspended_viewer_or_owner(
 
     from fastapi.testclient import TestClient
 
-    from src.dalton import settings as dalton_settings
     from src.dalton.monitors import grants as monitor_grants
     from src.dalton.monitors import router as monitor_router_mod
     from src.dalton.monitors import service as monitor_service
     from src.dalton.monitors.models import MonitorRecord
     from src.server.database.artifacts import StoredVersionFile
 
-    monkeypatch.setattr(
-        monitor_router_mod,
-        "get_dalton_settings",
-        create_autospec(
-            dalton_settings.get_dalton_settings,
-            return_value=SimpleNamespace(enabled=True),
-        ),
-    )
     monkeypatch.setattr(monitor_grants._MONITOR_CODEC, "_key", b"m" * 32)
     monitor_id = "11111111-1111-4111-8111-111111111111"
     grant = await monitor_grants.mint_monitor_grant(monitor_id, "viewer-u", acl_revision=1)

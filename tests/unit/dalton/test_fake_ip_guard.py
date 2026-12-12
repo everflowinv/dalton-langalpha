@@ -105,11 +105,6 @@ def test_default_network_config_exempts_nothing():
     assert DaltonNetworkConfig().fake_ip_cidrs == []
 
 
-def test_disabled_dalton_exempts_nothing(monkeypatch):
-    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: False)
-    assert dalton_settings.get_fake_ip_networks() == ()
-
-
 @pytest.mark.parametrize(
     "ip",
     ["::ffff:10.1.2.3", "::ffff:198.18.1.1", "::ffff:127.0.0.1", "::ffff:169.254.169.254",

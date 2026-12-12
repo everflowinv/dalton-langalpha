@@ -1378,7 +1378,6 @@ def _build_autospec_db(store: InMemoryWeixinMultiAccountStore) -> tuple[Any, Any
 def wx_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     store = InMemoryWeixinMultiAccountStore()
     fake_get_db, fake_conn = _build_autospec_db(store)
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
@@ -2510,7 +2509,6 @@ async def test_report_text_targets_notify_test_plan_and_per_target_completion_tr
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify §5.1 report text target, notify test plan for Weixin, and per-target gateway/bridge split."""
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
 

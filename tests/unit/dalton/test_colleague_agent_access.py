@@ -3772,10 +3772,10 @@ class TestCapabilityAndPrompts:
         get_dalton_config.cache_clear()
         monkeypatch.delenv("DALTON_CAP_COLLEAGUE_SHARING", raising=False)
         assert CapabilityId.COLLEAGUE_SHARING in effective_capabilities(
-            profile=DeploymentProfile.EVERFLOW, environ={}, dalton_enabled=True
+            profile=DeploymentProfile.EVERFLOW, environ={}
         )
         assert CapabilityId.COLLEAGUE_SHARING not in effective_capabilities(
-            profile=DeploymentProfile.CORE, environ={}, dalton_enabled=True
+            profile=DeploymentProfile.CORE, environ={}
         )
 
         # local auth mode (Batch 4b wires dalton_user_roles): sharing follows the capability

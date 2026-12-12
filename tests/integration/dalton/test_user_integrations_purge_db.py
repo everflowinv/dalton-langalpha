@@ -140,7 +140,6 @@ async def _open_wired_live_pool(
 ):
     """Open an isolated AsyncConnectionPool with the given size and wire all Dalton & server DB call sites to it."""
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-byok-key-for-gws-r1-integration")
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("REDIS_CACHE_ENABLED", "false")
 
     local_pool = AsyncConnectionPool(

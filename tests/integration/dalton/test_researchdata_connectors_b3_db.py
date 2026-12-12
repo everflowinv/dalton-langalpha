@@ -51,7 +51,6 @@ async def test_wiki_ingest_ledger_idempotency_with_research_host_db(
 
     monkeypatch.setenv("APP_ENV", "core")
     monkeypatch.setenv("DALTON_PROFILE", "core")
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("DALTON_CAP_COMPANY_WIKI", "true")
 
     def _core_wiki_caps() -> frozenset[CapabilityId]:
@@ -152,7 +151,6 @@ async def test_scoped_data_map_cache_isolates_core_wiki_from_everflow_db(
     for key in list(os.environ):
         if key.startswith("DALTON_CAP_"):
             monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("DALTON_ENABLED", "true")
 
     # 1. Core default (includes open-source company_wiki; researchdata_bridge remains OFF)
     monkeypatch.setenv("APP_ENV", "core")

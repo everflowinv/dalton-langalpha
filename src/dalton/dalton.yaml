@@ -1,5 +1,4 @@
 # Dalton on LangAlpha behavioral defaults (P0.1, P0.8, PK §0.5, P0N.1, P0N.5, P0G)
-enabled: true
 timezone: "Asia/Shanghai"
 
 # Public brand: name shown in the UI, prompts and channel cards (BRAND_NAME env

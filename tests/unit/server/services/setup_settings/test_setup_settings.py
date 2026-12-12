@@ -188,7 +188,7 @@ class TestStatusIsRead:
     """The status reads the table and writes nothing: not a row, not this
     worker's environment, not its config."""
 
-    # DALTON-HOOK(deployment-credentials): runs under Dalton-always-on without a DALTON_ENABLED=0 fixture
+    # DALTON-HOOK(deployment-credentials): runs under Dalton-always-on
     @pytest.fixture(autouse=True)
     def no_daemon(self):
         with _daemon(False):
@@ -904,7 +904,7 @@ class TestDaltonDeploymentSettingsHooks:
         from src.dalton.deployment_credentials import catalog as dc_catalog
         from src.dalton.deployment_credentials import store as dc_store
 
-        # DALTON-HOOK(deployment-credentials): Dalton is always enabled; no DALTON_ENABLED env override needed
+        # DALTON-HOOK(deployment-credentials): Dalton is always enabled
         monkeypatch.setenv("DAYTONA_API_KEY", "dtn-env-key-0001")
         monkeypatch.setenv("E2B_API_KEY", "e2b-env-key-0001")
         monkeypatch.setenv("FMP_API_KEY", "fmp-env-key-0001")

@@ -219,7 +219,6 @@ def _make_stored_file(
 def _enable_local_dalton_auth(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
     monkeypatch.setenv("DALTON_AUTH_MODE", "local")
-    monkeypatch.setenv("DALTON_ENABLED", "1")
 
 
 # =============================================================================
@@ -701,7 +700,6 @@ async def test_shared_documents_refuse_hidden_owner_and_revoked_viewer(
     fake_ledger: FakeRemovalLedger,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setattr(
         shared_docs,
         "get_user_tier",
@@ -829,10 +827,9 @@ async def test_serves_public_links_closes_for_hidden_owner_and_fails_closed(
     fake_ledger.raise_error = RuntimeError("ledger unavailable")
     assert await account_service.serves_public_links(OWNER_ID) is False
 
-    # Platform mode with teams disabled + DALTON_ENABLED=1 STILL checks removal ledger
+    # Platform mode with teams disabled STILL checks removal ledger
     fake_ledger.clear()
     monkeypatch.setattr(app_settings, "HOST_MODE", "platform")
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setattr(
         account_service.membership,
         "teams_door_open",
@@ -880,7 +877,6 @@ async def test_admits_member_blocks_viewer_and_owner_on_both_dalton_and_platform
 
     # --- Branch B: Platform member branch (teams_door_open() == True) ---
     monkeypatch.setattr(app_settings, "HOST_MODE", "platform")
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     teams_door_mock.return_value = True
     org = Org(id="org-1", name="Acme", suspended=False)
     monkeypatch.setattr(
@@ -949,9 +945,8 @@ async def test_artifact_proxy_owner_grant_gates_by_workspace_owner_and_reads_blo
     assert fetched_vfile.owner_id == ADMIN_ID
     assert any("w.user_id AS owner_id" in sql for sql in captured_sql)
 
-    # Gate applies whenever DALTON_ENABLED=1, including HOST_MODE=platform (no extra workspace queries)
+    # Gate applies including HOST_MODE=platform (no extra workspace queries)
     monkeypatch.setattr(app_settings, "HOST_MODE", "platform")
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setattr(artifact_grants._OWNER, "_key", b"o" * 32)
     monkeypatch.setattr(
         account_service,
@@ -1368,7 +1363,6 @@ class _FakeAutomationClaimDB:
 async def test_claim_due_automations_skips_ledger_users_and_preserves_empty_ledger(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setattr(
         backend_drain,
         "is_draining_in_txn",

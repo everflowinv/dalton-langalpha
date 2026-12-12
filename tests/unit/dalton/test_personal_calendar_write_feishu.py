@@ -59,7 +59,6 @@ _UPDATE_APPROVAL_STATE = db_mod.update_action_approval_state
 
 @pytest.fixture(autouse=True)
 def _enable_dalton(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
 
 

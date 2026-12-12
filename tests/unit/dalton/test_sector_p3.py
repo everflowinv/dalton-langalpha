@@ -1713,7 +1713,6 @@ def _install_router_doubles(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     import src.dalton.app.router as router_mod
     from src.dalton.database import coverage_units as cu_db
 
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_CAP_COLLEAGUE_SHARING", "true")
     monkeypatch.setenv("DALTON_PM_USER_IDS", USER_ID)
     observed: dict[str, Any] = {"company_resolve": 0}

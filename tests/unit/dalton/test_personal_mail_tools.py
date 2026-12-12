@@ -882,7 +882,6 @@ def test_dalton_mail_mounting_gates_for_core_capabilities_roles_and_external_tie
             "DALTON_PROFILE",
             "DALTON_CAP_FEISHU_MAIL",
             "DALTON_CAP_GOOGLE_GMAIL",
-            "DALTON_ENABLED",
         ):
             monkeypatch.delenv(var, raising=False)
         for k, v in env.items():
@@ -891,13 +890,13 @@ def test_dalton_mail_mounting_gates_for_core_capabilities_roles_and_external_tie
         get_dalton_config.cache_clear()
 
     # Core default: both mail capabilities are False -> dalton_mail NOT mounted
-    _reset_env(DALTON_PROFILE="core", DALTON_ENABLED="true")
+    _reset_env(DALTON_PROFILE="core")
     for role in ("chief_of_staff", "analyst"):
         names = [t.name for t in build_dalton_tools(role, user_tier="internal")]
         assert "dalton_mail" not in names
 
     # Core + FEISHU_MAIL enabled: mounted for both roles and automation turns
-    _reset_env(DALTON_PROFILE="core", DALTON_ENABLED="true", DALTON_CAP_FEISHU_MAIL="true")
+    _reset_env(DALTON_PROFILE="core", DALTON_CAP_FEISHU_MAIL="true")
     for role in ("chief_of_staff", "analyst"):
         names = [
             t.name
@@ -909,7 +908,7 @@ def test_dalton_mail_mounting_gates_for_core_capabilities_roles_and_external_tie
         assert "dalton_mail" not in ext_names
 
     # Core + GOOGLE_GMAIL enabled: mounted for both roles
-    _reset_env(DALTON_PROFILE="core", DALTON_ENABLED="true", DALTON_CAP_GOOGLE_GMAIL="true")
+    _reset_env(DALTON_PROFILE="core", DALTON_CAP_GOOGLE_GMAIL="true")
     for role in ("chief_of_staff", "analyst"):
         names = [t.name for t in build_dalton_tools(role, user_tier="admin")]
         assert "dalton_mail" in names
@@ -1385,7 +1384,6 @@ def test_dalton_mail_not_mounted_when_langsmith_tracing_active(
         "DALTON_PROFILE",
         "DALTON_CAP_FEISHU_MAIL",
         "DALTON_CAP_GOOGLE_GMAIL",
-        "DALTON_ENABLED",
         "LANGSMITH_TRACING",
         "LANGSMITH_TRACING_V2",
         "LANGCHAIN_TRACING_V2",
@@ -1393,7 +1391,6 @@ def test_dalton_mail_not_mounted_when_langsmith_tracing_active(
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("DALTON_PROFILE", "core")
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("DALTON_CAP_FEISHU_MAIL", "true")
     monkeypatch.setenv("DALTON_CAP_GOOGLE_GMAIL", "true")
     monkeypatch.setenv("LANGSMITH_TRACING", "true")

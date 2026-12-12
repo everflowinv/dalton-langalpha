@@ -7,7 +7,7 @@ state machine, ``DALTON_ASR_STORAGE_*`` MinIO multipart storage under
 ``pull_direct`` — without any LLM or external messaging calls.
 
 Suggested invocation by main:
-    DALTON_ENABLED=true DALTON_CHAT_UPLOAD_REQUIRE_INFRA=1 \\
+    DALTON_CHAT_UPLOAD_REQUIRE_INFRA=1 \\
       uv run pytest tests/integration/dalton/test_chat_large_upload_e2e.py -m integration -v --tb=short
 """
 
@@ -448,7 +448,6 @@ async def chat_upload_infra(monkeypatch, chat_upload_db_pool):
     monkeypatch.setenv("TMP", str(agy_tmp_dir))
     tempfile.tempdir = str(agy_tmp_dir)
 
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("STORAGE_PROVIDER", "none")
 
     endpoint = (os.environ.get("DALTON_ASR_STORAGE_ENDPOINT_URL") or "").strip()

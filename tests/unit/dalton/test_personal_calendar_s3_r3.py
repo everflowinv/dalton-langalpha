@@ -107,7 +107,6 @@ from src.tools.secretary._commands import hitl_confirm as real_hitl_confirm
 
 @pytest.fixture(autouse=True)
 def _enable_dalton(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
 
 
@@ -399,7 +398,6 @@ async def test_p0_backend_channel_gateway_personal_private_automation_fallback_a
     # 1D. dalton/notify/dispatch.py redirects group targets to owner DM and sends sanitized notice to group
     # Restore real on_automation_settled for 1D
     monkeypatch.undo()
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setattr(
         guard_mod,

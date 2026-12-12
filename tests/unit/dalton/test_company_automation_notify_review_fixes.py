@@ -176,7 +176,6 @@ def test_company_agent_notify_patch_endpoint_toggle_routes_conflict_and_capabili
     """Items 1 & 8: PATCH /company-automations/{id}/notify handles toggle, routes, 409 conflict, and channel capability gate."""
     aid = str(uuid4())
     store = _FakeAgentStore(_company_agent_row(aid))
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "1")
     monkeypatch.setattr("src.server.database.pool.get_db_connection", store.connect)
@@ -254,7 +253,6 @@ async def test_company_agent_and_task_row_script_use_saved_task_config_not_owner
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Item 2: company agent completion, report verification, retry, and task_row script use saved task config."""
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "1")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "1")
@@ -787,7 +785,6 @@ async def test_real_settlement_tool_only_placeholder_excerpt_skips_notify_empty_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Item 5a: real settle_by_run writes placeholder result_excerpt but skips notify with skipped/empty_content."""
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "1")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "1")
@@ -901,7 +898,6 @@ async def test_feishu_heading_only_text_skips_with_empty_content(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Item 5b: when Feishu card extraction produces no body (e.g. heading-only '## 结论'), Feishu target is skipped."""
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "1")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "1")
@@ -949,7 +945,6 @@ async def test_company_report_submit_uses_locked_task_row_notify_fields(
     """Round 3 #1: real submit_automation_report preserves task-row notify fields via lock_report_execution."""
     import json
 
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "1")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "1")
@@ -1364,7 +1359,6 @@ async def test_price_move_verdict_without_summary_still_delivers_all_channels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Round 3 #3: price_move with THESIS_STRENGTHENED and empty summary delivers to Feishu, Discord, and Weixin."""
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "1")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "1")
