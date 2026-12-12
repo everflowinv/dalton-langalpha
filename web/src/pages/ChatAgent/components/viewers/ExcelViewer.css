@@ -290,6 +290,23 @@
   font-family: var(--font-content);
 }
 
+/* DALTON-HOOK(excel-preview-overflow): allow left-aligned text cells to overflow across empty cells to their right */
+.excel-grid td.is-overflow {
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.excel-grid .excel-cell-overflow {
+  display: block;
+  position: relative;
+  z-index: 1;
+  width: max-content;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 .excel-grid td.is-uncalculated {
   color: var(--excel-ink-muted);
   font-style: italic;
