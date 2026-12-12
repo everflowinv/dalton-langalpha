@@ -525,9 +525,9 @@ def assemble_markdown_text(
                 "以行业名与成员公司名检索内部研究库",
                 "以行业名与成员公司名检索行业公开资讯与增量资料",
             )
-        if "searches the fund research library, wiki, SEC and market data" in out:
+        if "searches the team research library, wiki, SEC and market data" in out:
             out = out.replace(
-                "searches the fund research library, wiki, SEC and market data",
+                "searches the team research library, wiki, SEC and market data",
                 "searches SEC filings, public sources and market data",
             )
     return out
