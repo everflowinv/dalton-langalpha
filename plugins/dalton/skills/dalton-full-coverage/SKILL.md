@@ -25,9 +25,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 - `ticker`：规范股票代码（如 `META`、`MSFT`）
 - `company`：公司名称
-<!-- DALTON_CAP:batch4_connectors -->- `market`：市场（支持 `US`、`HK`、`CN`；<!-- DALTON_CAP:cn_hk -->港股与 A 股的一手公告与财务初值通过 `dalton_cnhk`（`filings` / `ask`）获取，平台财务表仅作二手初值线索，核心财务数字必须回法定公告原文核实，港股披露易未覆盖时用 `WebSearch` 查 `site:hkexnews.hk` 原文链接<!-- DALTON_CAP_ELSE -->港股与 A 股的一手公告与核心财务数字通过 `WebSearch` 查港交所披露易（`site:hkexnews.hk`）、巨潮资讯及交易所官网法定公告原文核实<!-- /DALTON_CAP -->；回报与估值核对复权、分红、拆股与币种）
-<!-- DALTON_CAP_ELSE -->- `market`：市场（支持 `US`、`HK`、`CN`；<!-- DALTON_CAP:researchdata_bridge -->港股与 A 股的一手公告与财务初值通过 `researchdata.finance(route="cn-hk", operation="filings"|"ask", ...)` 获取，平台财务表仅作二手初值线索，核心财务数字必须回法定公告原文核实，港股披露易未覆盖时用 `WebSearch` 查 `site:hkexnews.hk` 原文链接<!-- DALTON_CAP_ELSE -->港股与 A 股的一手公告与核心财务数字通过 `WebSearch` 查港交所披露易（`site:hkexnews.hk`）、巨潮资讯及交易所官网法定公告原文核实<!-- /DALTON_CAP -->；回报与估值核对复权、分红、拆股与币种）
-<!-- /DALTON_CAP -->- `workspace_dir`：当前公司工作区路径
+- `market`：市场（支持 `US`、`HK`、`CN`；<!-- DALTON_CAP:cn_hk -->港股与 A 股的一手公告与财务初值通过 `dalton_cnhk`（`filings` / `ask`）获取，平台财务表仅作二手初值线索，核心财务数字必须回法定公告原文核实，港股披露易未覆盖时用 `WebSearch` 查 `site:hkexnews.hk` 原文链接<!-- DALTON_CAP_ELSE -->港股与 A 股的一手公告与核心财务数字通过 `WebSearch` 查港交所披露易（`site:hkexnews.hk`）、巨潮资讯及交易所官网法定公告原文核实<!-- /DALTON_CAP -->；回报与估值核对复权、分红、拆股与币种）
+- `workspace_dir`：当前公司工作区路径
 - `as_of`：基准日期（`YYYY-MM-DD`；可不传或传 `"latest"`，`RunWorkflow` 会自动取最近一个美股交易日，`resume` 续跑时自动沿用上一 run 的值）
 - `profile`：`"tob"`（面向企业）或 `"toc"`（面向消费者），决定 D 支线做从业者信号表还是多平台产品体验表
 - `form`：`"10-K"`（美国本土发行人）、`"20-F"`（外国私人发行人）或 `"annual_report"`（港股/A 股年度报告）
@@ -149,7 +148,7 @@ Workflow 返回后，主智能体按以下 6 步完成收尾（完成契约在�
 - `references/frame.md`：阶段 0.8 公司专属 12 问问题清单（`questions.md`，内部工作底稿）规则。
 - `references/branch-common.md`：A/B/C/D 四条取证支线通用规则。
 - `references/branch-a-industry.md`：支线 A（行业与竞争）取证规则。
-- `references/branch-b-sellside-expert.md`：支线 B（卖方<!-- DALTON_CAP:researchdata_bridge -->、内部库<!-- /DALTON_CAP -->与专家访谈）取证规则。
+- `references/branch-b-sellside-expert.md`：支线 B（卖方<!-- DALTON_CAP:sales_notes|tmtb|funda_ai -->、内部库<!-- /DALTON_CAP -->与专家访谈）取证规则。
 - `references/branch-c-primary.md`：支线 C（一手文件精读与 C4 12 季指引可信度表）取证规则。
 - `references/branch-d-offstreet.md`：支线 D（场外信号、产品体验与从业者反馈）取证规则。
 - `references/memo-writing.md`：备忘录写作目标、章节结构与各节要求、引用与数字纪律、写作与校验流程。
