@@ -324,98 +324,31 @@ if [[ "$INCLUDE_CI" -eq 0 ]]; then
   fi
 fi
 
-# Strip Everflow-only `DALTON_CAP:researchdata_bridge`, `DALTON_CAP:cn_hk`, and
-# `DALTON_CAP:batch4_connectors` branches (using a stack-based parser so nested cutover
-# blocks are handled cleanly) from exported skill docs, YAML configs, and JS workflows so
-# proprietary endpoints/connectors never ship inside Standalone Core artifacts.
+# Strip Everflow-only `DALTON_CAP` branches (evaluated via `release_exclusions.py`
+# and the shared `src/dalton/capability_expr.py` parser using a stack-based parser so
+# nested blocks are handled cleanly) from exported skill docs, YAML configs, and JS
+# workflows so proprietary endpoints/connectors never ship inside Standalone Core
+# artifacts.
 if [[ -d "${EXPORT_ROOT}/plugins" ]]; then
+  DALTON_RELEASE_SCRIPT_DIR="${SCRIPT_DIR}" \
   python3 - "${EXPORT_ROOT}/plugins" <<'PY'
-import re
+import importlib.util
+import os
 import sys
 from pathlib import Path
 
-plugins_root = Path(sys.argv[1])
-html_token_re = re.compile(
-    r"<!--\s*(?P<kind>/DALTON_CAP|DALTON_CAP_ELSE|DALTON_CAP:(?P<expr>.*?))\s*-->",
-    re.DOTALL,
-)
-js_token_re = re.compile(
-    r"/\*\s*(?P<kind>/DALTON_CAP|DALTON_CAP_ELSE|DALTON_CAP:(?P<expr>.*?))\s*\*/",
-    re.DOTALL,
-)
-STRIP_EXPRS = frozenset({"researchdata_bridge", "cn_hk", "batch4_connectors"})
-
-
-def strip_everflow_blocks(text: str, *, is_js: bool = False) -> str:
-    if "DALTON_CAP:" not in text:
-        return text
-    token_re = js_token_re if is_js else html_token_re
-    out: list[str] = []
-    # Each stack item: (is_stripped_target, in_else, parent_emitting)
-    stack: list[list[bool]] = []
-    cursor = 0
-    for m in token_re.finditer(text):
-        start, end = m.span()
-        emitting = all(
-            (frame[1] if frame[0] else True) and frame[2] for frame in stack
-        )
-        if emitting and start > cursor:
-            out.append(text[cursor:start])
-        kind = m.group("kind")
-        if kind == "/DALTON_CAP":
-            if not stack:
-                if emitting:
-                    out.append(m.group(0))
-            else:
-                frame = stack.pop()
-                if not frame[0] and frame[2]:
-                    out.append(m.group(0))
-        elif kind == "DALTON_CAP_ELSE":
-            if stack:
-                frame = stack[-1]
-                frame[1] = True
-                if not frame[0] and frame[2]:
-                    out.append(m.group(0))
-            elif emitting:
-                out.append(m.group(0))
-        else:
-            expr = (m.group("expr") or "").strip()
-            is_target = expr in STRIP_EXPRS
-            stack.append([is_target, False, emitting])
-            if not is_target and emitting:
-                out.append(m.group(0))
-        cursor = end
-    emitting = all((frame[1] if frame[0] else True) and frame[2] for frame in stack)
-    if emitting and cursor < len(text):
-        out.append(text[cursor:])
-    return "".join(out)
-
-
-def _has_strip_target(text: str) -> bool:
-    return any(f"DALTON_CAP:{expr}" in text for expr in STRIP_EXPRS)
-
-
-for doc_path in sorted(plugins_root.rglob("*")):
-    if not doc_path.is_file() or doc_path.suffix.lower() not in (".md", ".yaml", ".yml"):
-        continue
-    original = doc_path.read_text(encoding="utf-8", errors="replace")
-    if not _has_strip_target(original):
-        continue
-    updated = strip_everflow_blocks(original, is_js=False)
-    if updated != original:
-        doc_path.write_text(updated, encoding="utf-8")
-
-workflows_root = plugins_root.parent / "workflows"
-if workflows_root.is_dir():
-    for js_path in sorted(workflows_root.rglob("*.js")):
-        if not js_path.is_file():
-            continue
-        original = js_path.read_text(encoding="utf-8", errors="replace")
-        if not _has_strip_target(original):
-            continue
-        updated = strip_everflow_blocks(original, is_js=True)
-        if updated != original:
-            js_path.write_text(updated, encoding="utf-8")
+script_dir = Path(
+    os.environ.get("DALTON_RELEASE_SCRIPT_DIR")
+    or (Path.cwd() / "scripts" / "standalone")
+).resolve()
+exclusions_path = script_dir / "release_exclusions.py"
+spec = importlib.util.spec_from_file_location("_dalton_release_exclusions", exclusions_path)
+if spec is None or spec.loader is None:
+    raise RuntimeError(f"Failed to load {exclusions_path}")
+exclusions = importlib.util.module_from_spec(spec)
+sys.modules["_dalton_release_exclusions"] = exclusions
+spec.loader.exec_module(exclusions)
+exclusions.strip_everflow_blocks_in_export(Path(sys.argv[1]))
 PY
 fi
 

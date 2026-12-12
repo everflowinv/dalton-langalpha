@@ -3295,3 +3295,90 @@ async def test_ai_finance_transport_maps_container_host_to_loopback_on_the_mac(
             # Only the address matters here; the reply shape is covered by the test above.
             await asyncio.to_thread(transport_fn, "auth_status", {}, 15.0)
     assert seen_urls == ["http://127.0.0.1:8951/mcp/alphaengine"]
+
+
+def test_package_release_strips_everflow_capability_expressions(tmp_path: Path) -> None:
+    """Core release packaging evaluates DALTON_CAP expressions against EVERFLOW_ONLY_CAPABILITIES:
+    - Everflow-only false (`alphaengine|sales_notes`) -> keeps ELSE (`B`) and drops `A` + markers;
+    - Core-available (`company_wiki`, `fund_automations`) -> keeps body & runtime toggle;
+    - Everflow-only negated true (`!tmtb`) -> keeps `D` and strips markers;
+    - Mixed OR (`company_wiki|sales_notes`) drops Everflow terms; mixed AND (`company_wiki,sales_notes`) strips;
+    - Agent frontmatter `preferred_connectors` keeps only connectors whose plugin directory exists under exported `plugins/`.
+    """
+    import subprocess
+    from src.server.services.subagents.frontmatter import load_frontmatter
+
+    pkg_sh = (REPO_ROOT / "scripts/standalone/package_release.sh").read_text(encoding="utf-8")
+    assert "STRIP_EXPRS" not in pkg_sh
+    m = re.search(r'python3 - "\$\{EXPORT_ROOT\}/plugins" <<\'PY\'\n(.*?)\nPY', pkg_sh, re.DOTALL)
+    assert m is not None
+
+    skill_dir = tmp_path / "plugins" / "dalton" / "skills" / "dalton-cap-expr-regression"
+    skill_dir.mkdir(parents=True)
+    for shipped_plugin in ("dalton_sec", "dalton_macro", "dalton_research_all", "dalton_company_wiki"):
+        (tmp_path / "plugins" / shipped_plugin).mkdir(parents=True, exist_ok=True)
+    doc = skill_dir / "SKILL.md"
+    doc.write_text(
+        "\n".join(
+            [
+                "1:<!-- DALTON_CAP:alphaengine|sales_notes -->A<!-- DALTON_CAP_ELSE -->B<!-- /DALTON_CAP -->",
+                "2:<!-- DALTON_CAP:company_wiki -->C<!-- /DALTON_CAP -->",
+                "3:<!-- DALTON_CAP:!tmtb -->D<!-- /DALTON_CAP -->",
+                "4:<!-- DALTON_CAP:company_wiki|sales_notes -->E<!-- /DALTON_CAP -->",
+                "5:<!-- DALTON_CAP:company_wiki,sales_notes -->F<!-- /DALTON_CAP -->",
+                "6:<!-- DALTON_CAP:fund_automations -->G<!-- DALTON_CAP_ELSE -->H<!-- /DALTON_CAP -->",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    agents_dir = tmp_path / "plugins" / "dalton" / "agents"
+    agents_dir.mkdir(parents=True)
+    exported_ev = agents_dir / "dalton-evidence.md"
+    exported_ev.write_text(
+        (REPO_ROOT / "plugins/dalton/agents/dalton-evidence.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    subprocess.run(
+        [sys.executable, "-c", m.group(1), str(tmp_path / "plugins")],
+        cwd=str(REPO_ROOT),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    lines = doc.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "1:B"
+    assert lines[1] == "2:<!-- DALTON_CAP:company_wiki -->C<!-- /DALTON_CAP -->"
+    assert lines[2] == "3:D"
+    assert lines[3] == "4:<!-- DALTON_CAP:company_wiki -->E<!-- /DALTON_CAP -->"
+    assert lines[4] == "5:"
+    assert lines[5] == "6:<!-- DALTON_CAP:fund_automations -->G<!-- DALTON_CAP_ELSE -->H<!-- /DALTON_CAP -->"
+    assert ca_mod.assemble_text(lines[1], path=doc, capabilities=frozenset({CapabilityId.COMPANY_WIKI})) == "2:C"
+    assert ca_mod.assemble_text(lines[1], path=doc, capabilities=frozenset()) == "2:"
+    assert ca_mod.assemble_text(lines[5], path=doc, capabilities=frozenset({CapabilityId.FUND_AUTOMATIONS})) == "6:G"
+    assert ca_mod.assemble_text(lines[5], path=doc, capabilities=frozenset()) == "6:H"
+
+    ev_text = exported_ev.read_text(encoding="utf-8")
+    ev_meta, _ev_body = load_frontmatter(ev_text)
+    assert ev_meta["preferred_connectors"] == [
+        "dalton_sec",
+        "dalton_macro",
+        "dalton_research_all",
+        "dalton_company_wiki",
+    ]
+    for leaked in (
+        "dalton_alphaengine",
+        "dalton_guidepoint",
+        "dalton_sales_notes",
+        "dalton_tmtb",
+        "dalton_funda_ai",
+        "dalton_estimates",
+        "dalton_cnhk",
+        "dalton_market_regime",
+        "dalton_community",
+    ):
+        assert leaked not in ev_text
+
