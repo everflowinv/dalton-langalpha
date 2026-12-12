@@ -303,8 +303,9 @@ async def acquire_snapshot_render_slot(
 ) -> AsyncIterator[int]:
     """Acquire both a process-local semaphore slot and a deployment-wide Postgres advisory lock slot.
 
-    ``local_concurrency`` defaults to 1 to match ``chartkit``'s single-threaded ``RENDERER`` so
-    one worker process never holds more global advisory lock slots than it can concurrently render.
+    ``local_concurrency`` defaults to 1 so one backend worker process renders at most one chart
+    snapshot at a time on its shared ``headless_browser`` and never holds more global advisory lock
+    slots than it needs concurrently.
     Limits total concurrent Chromium renders across all backend worker processes to
     ``max_concurrency`` (default 2). Raises ``SnapshotRenderSlotTimeoutError`` when no
     slot becomes free within ``timeout_s``.

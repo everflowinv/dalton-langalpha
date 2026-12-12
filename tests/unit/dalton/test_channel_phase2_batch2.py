@@ -10,7 +10,9 @@ Covers §2.3, §4.1, §6.2, and Lead Pre-Dev Decisions #1 and #2:
 - Main-loop async OHLCV prefetch (``DailyCacheService`` / ``IntradayCacheService``) + pure
   in-memory sync closure ``backend_market_bars_tool`` on worker thread.
 - Deployment-wide concurrency control via Postgres advisory lock slots (max 2 + slot timeout).
-- ``_renderer.py`` hardening: ``--host-resolver-rules=MAP * ~NOTFOUND`` and ``context.route``.
+- Shared ``headless_browser`` chart rendering: context-level routing via ``gated_context``,
+  aborting non-``HOST`` requests, ``CHARTKIT_RENDER_DIR`` resolution, and timeout/cancel closing
+  only the current ``BrowserContext`` before releasing the render slot lock.
 - DM-only auth, strict snapshot key regex, owner active binding, outbound-blocked guard, and
   object sha256 integrity checks.
 """
@@ -1084,33 +1086,364 @@ def test_postgres_advisory_lock_caps_multi_worker_concurrency() -> None:
     asyncio.run(_run())
 
 
-def test_chartkit_renderer_hardening_host_resolver_and_context_route(
+def test_headless_chart_render_routes_only_host_and_aborts_external_requests(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    """Verify _renderer._launch blocks DNS via --host-resolver-rules and _render routes at context level."""
-    launch_calls: list[dict[str, Any]] = []
-
-    class _FakeChromium:
-        def launch(self, **kwargs: Any) -> Any:
-            launch_calls.append(kwargs)
-            return SimpleNamespace(is_connected=lambda: True)
-
-    fake_pw = SimpleNamespace(chromium=_FakeChromium(), stop=lambda: None)
-    monkeypatch.setattr(
-        ck_renderer,
-        "_playwright",
-        lambda: SimpleNamespace(Error=RuntimeError, TimeoutError=TimeoutError),
+    """_render_chart_in_headless_browser uses gated_context, serves only HOST api/assets, and aborts external URLs."""
+    from playwright.async_api import (
+        Browser,
+        BrowserContext,
+        JSHandle,
+        Locator,
+        Page,
+        Request,
+        Route,
     )
-    ck_renderer._launch(fake_pw)
-    assert len(launch_calls) == 1
-    assert "--host-resolver-rules=MAP * ~NOTFOUND" in launch_calls[0]["args"]
 
-    # Verify _render registers route on context (not page)
-    import inspect
+    from src.server.services import headless_browser as hb
 
-    src = inspect.getsource(ck_renderer._render)
-    assert 'context.route("**/*", handle)' in src
-    assert 'page.route("**/*", handle)' not in src
+    render_dir = tmp_path / "render"
+    render_dir.mkdir()
+    entry_file = render_dir / ck_renderer.ENTRY
+    entry_file.write_text("<html>chart</html>", encoding="utf-8")
+    monkeypatch.setenv("CHARTKIT_RENDER_DIR", str(render_dir))
+
+    captured_handlers: list[Any] = []
+    browser = create_autospec(Browser, instance=True)
+    context = create_autospec(BrowserContext, instance=True)
+    page = create_autospec(Page, instance=True)
+    loading_loc = create_autospec(Locator, instance=True)
+    loading_loc.count.return_value = 0
+    region_loc = create_autospec(Locator, instance=True)
+    region_loc.first = region_loc
+    region_loc.bounding_box.return_value = {"width": 1200, "height": 720}
+
+    ready_handle = create_autospec(JSHandle, instance=True)
+    ready_handle.json_value.return_value = {"ok": True}
+
+    async def _capture_route(_pattern: str, handler: Any) -> None:
+        captured_handlers.append(handler)
+
+    context.route.side_effect = _capture_route
+    context.new_page.return_value = page
+    browser.new_context.return_value = context
+
+    def _page_locator(selector: str, **_kw: Any) -> Any:
+        if selector == ".chart-loading":
+            return loading_loc
+        return region_loc
+
+    page.locator.side_effect = _page_locator
+    page.wait_for_function.return_value = ready_handle
+    page.evaluate.side_effect = ["ok", {"frame": 2, "layers": [{"id": "layer-nvda-1"}]}, {"from": 1, "to": 2}]
+
+    gate_answer_spy = create_autospec(hb.RequestGate.answer)
+    monkeypatch.setattr(hb.RequestGate, "answer", gate_answer_spy)
+
+    @asynccontextmanager
+    async def _use_browser_impl(launch_timeout_s: float | None = None):
+        _ = launch_timeout_s
+        yield browser
+
+    monkeypatch.setattr(
+        hb,
+        "use_browser",
+        create_autospec(hb.use_browser, side_effect=_use_browser_impl),
+    )
+
+    out_png = tmp_path / "out.png"
+
+    async def _write_png(*, path: str | None = None, **_kw: Any) -> bytes:
+        assert path == str(out_png)
+        Path(path).write_bytes(VALID_PNG)
+        return VALID_PNG
+
+    region_loc.screenshot.side_effect = _write_png
+
+    job = ccs._build_snapshot_job(
+        ref=_sample_layer_ref("layer-nvda-1"),
+        layer_body=_sample_layer_body("layer-nvda-1"),
+        out_path=str(out_png),
+        prefetched={
+            "symbol": "NVDA",
+            "timezone": "America/New_York",
+            "source": "cache",
+            "currency": "USD",
+            "data": [
+                {
+                    "date": "2026-11-20",
+                    "open": 120.0,
+                    "high": 125.0,
+                    "low": 119.0,
+                    "close": 124.0,
+                    "volume": 1000000.0,
+                }
+            ],
+        },
+    )
+
+    async def _run() -> Any:
+        rendered = await ccs._render_chart_in_headless_browser(job, timeout_s=5.0)
+        assert len(captured_handlers) == 1
+        handler = captured_handlers[0]
+
+        # 1. Non-HOST external request MUST be aborted and never reach RequestGate.answer
+        ext_route = create_autospec(Route, instance=True)
+        ext_req = create_autospec(Request, instance=True)
+        ext_req.url = "https://example.com/tracker.js"
+        ext_req.method = "GET"
+        await handler(ext_route, ext_req)
+        ext_route.abort.assert_awaited_once()
+        ext_route.fulfill.assert_not_awaited()
+        gate_answer_spy.assert_not_awaited()
+
+        # 2. Metadata/loopback IP request MUST also be aborted
+        meta_route = create_autospec(Route, instance=True)
+        meta_req = create_autospec(Request, instance=True)
+        meta_req.url = "http://169.254.169.254/latest/meta-data/"
+        meta_req.method = "GET"
+        await handler(meta_route, meta_req)
+        meta_route.abort.assert_awaited_once()
+        gate_answer_spy.assert_not_awaited()
+
+        # 3. HOST /api/... request returns in-memory prefetched annotation JSON via ck_renderer.api
+        api_route = create_autospec(Route, instance=True)
+        api_req = create_autospec(Request, instance=True)
+        api_req.url = f"{ck_renderer.ORIGIN}/api/v1/workspaces/{ck_renderer.WORKSPACE_ID}/chart-annotations?symbol=NVDA"
+        api_req.method = "GET"
+        await handler(api_route, api_req)
+        api_route.fulfill.assert_awaited_once()
+        api_kwargs = api_route.fulfill.await_args.kwargs
+        assert api_kwargs["status"] == 200
+        assert api_kwargs["content_type"] == "application/json"
+        payload = json.loads(api_kwargs["body"])
+        assert payload["charts"][0]["layers"][0]["layer_id"] == "layer-nvda-1"
+
+        # 4. HOST static file is fulfilled from resolved render directory
+        asset_route = create_autospec(Route, instance=True)
+        asset_req = create_autospec(Request, instance=True)
+        asset_req.url = f"{ck_renderer.ORIGIN}/{ck_renderer.ENTRY}"
+        asset_req.method = "GET"
+        await handler(asset_route, asset_req)
+        asset_route.fulfill.assert_awaited_once_with(path=str(entry_file.resolve()))
+
+        # 5. Path traversal on HOST is denied with 404
+        trav_route = create_autospec(Route, instance=True)
+        trav_req = create_autospec(Request, instance=True)
+        trav_req.url = f"{ck_renderer.ORIGIN}/../outside.txt"
+        trav_req.method = "GET"
+        await handler(trav_route, trav_req)
+        trav_route.fulfill.assert_awaited_once_with(status=404, body="")
+        return rendered
+
+    rendered = asyncio.run(_run())
+    assert rendered.size == (1200, 720)
+    assert out_png.read_bytes() == VALID_PNG
+    assert browser.new_context.await_args.kwargs["service_workers"] == "block"
+    context.close.assert_awaited_once()
+    browser.close.assert_not_awaited()
+
+
+def test_headless_chart_render_times_out_when_context_creation_or_routing_hangs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Deadline covers browser.new_context() and context.route() setup, not just post-context page work."""
+    from playwright.async_api import Browser, BrowserContext
+
+    from src.server.services import headless_browser as hb
+
+    render_dir = tmp_path / "render"
+    render_dir.mkdir()
+    (render_dir / ck_renderer.ENTRY).write_text("<html>chart</html>", encoding="utf-8")
+    monkeypatch.setenv("CHARTKIT_RENDER_DIR", str(render_dir))
+
+    job = ccs._build_snapshot_job(
+        ref=_sample_layer_ref("layer-ctx-timeout"),
+        layer_body=_sample_layer_body("layer-ctx-timeout"),
+        out_path=str(tmp_path / "out.png"),
+        prefetched={"symbol": "NVDA", "timezone": "America/New_York", "data": []},
+    )
+
+    orig_use_browser = hb.use_browser
+
+    async def _run_hang_new_context() -> None:
+        browser = create_autospec(Browser, instance=True)
+
+        async def _hang_new_context(**_kw: Any) -> Any:
+            await asyncio.sleep(5.0)
+
+        browser.new_context.side_effect = _hang_new_context
+
+        @asynccontextmanager
+        async def _use_browser_impl(launch_timeout_s: float | None = None):
+            _ = launch_timeout_s
+            yield browser
+
+        monkeypatch.setattr(
+            hb,
+            "use_browser",
+            create_autospec(orig_use_browser, side_effect=_use_browser_impl),
+        )
+
+        t0 = time.monotonic()
+        with pytest.raises(ck_renderer.SnapshotUnavailable, match="did not finish drawing"):
+            await ccs._render_chart_in_headless_browser(job, timeout_s=0.08)
+        assert time.monotonic() - t0 < 2.0
+        browser.close.assert_not_awaited()
+
+    async def _run_hang_route_install() -> None:
+        browser = create_autospec(Browser, instance=True)
+        context = create_autospec(BrowserContext, instance=True)
+
+        async def _hang_route(_pattern: str, _handler: Any) -> None:
+            await asyncio.sleep(5.0)
+
+        context.route.side_effect = _hang_route
+        browser.new_context.return_value = context
+
+        @asynccontextmanager
+        async def _use_browser_impl(launch_timeout_s: float | None = None):
+            _ = launch_timeout_s
+            yield browser
+
+        monkeypatch.setattr(
+            hb,
+            "use_browser",
+            create_autospec(orig_use_browser, side_effect=_use_browser_impl),
+        )
+
+        t0 = time.monotonic()
+        with pytest.raises(ck_renderer.SnapshotUnavailable, match="did not finish drawing"):
+            await ccs._render_chart_in_headless_browser(job, timeout_s=0.08)
+        assert time.monotonic() - t0 < 2.0
+        context.close.assert_awaited_once()
+        browser.close.assert_not_awaited()
+
+    asyncio.run(_run_hang_new_context())
+    asyncio.run(_run_hang_route_install())
+
+
+def test_headless_chart_render_api_runs_in_thread_and_serializes_concurrent_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """/api/... route calls ck_renderer.api via asyncio.to_thread and serializes concurrent requests per render."""
+    from chartkit._view import Frame
+    from playwright.async_api import (
+        Browser,
+        BrowserContext,
+        JSHandle,
+        Locator,
+        Page,
+        Request,
+        Route,
+    )
+
+    from src.server.services import headless_browser as hb
+
+    render_dir = tmp_path / "render"
+    render_dir.mkdir()
+    (render_dir / ck_renderer.ENTRY).write_text("<html>chart</html>", encoding="utf-8")
+    monkeypatch.setenv("CHARTKIT_RENDER_DIR", str(render_dir))
+
+    captured_handlers: list[Any] = []
+    browser = create_autospec(Browser, instance=True)
+    context = create_autospec(BrowserContext, instance=True)
+    page = create_autospec(Page, instance=True)
+    loading_loc = create_autospec(Locator, instance=True)
+    loading_loc.count.return_value = 0
+    region_loc = create_autospec(Locator, instance=True)
+    region_loc.first = region_loc
+    region_loc.bounding_box.return_value = {"width": 1200, "height": 720}
+    ready_handle = create_autospec(JSHandle, instance=True)
+    ready_handle.json_value.return_value = {"ok": True}
+
+    async def _capture_route(_pattern: str, handler: Any) -> None:
+        captured_handlers.append(handler)
+
+    context.route.side_effect = _capture_route
+    context.new_page.return_value = page
+    browser.new_context.return_value = context
+    page.locator.side_effect = lambda sel, **_kw: loading_loc if sel == ".chart-loading" else region_loc
+    page.wait_for_function.return_value = ready_handle
+    page.evaluate.side_effect = ["ok", {"frame": 1, "layers": []}, {"from": 1, "to": 2}]
+
+    @asynccontextmanager
+    async def _use_browser_impl(launch_timeout_s: float | None = None):
+        _ = launch_timeout_s
+        yield browser
+
+    monkeypatch.setattr(
+        hb,
+        "use_browser",
+        create_autospec(hb.use_browser, side_effect=_use_browser_impl),
+    )
+
+    state_lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    worker_threads: list[int] = []
+    events: list[str] = []
+
+    def _slow_api(job: Any, path: str, query: dict, unanswered: list[str]) -> tuple[int, dict]:
+        nonlocal in_flight, max_in_flight
+        _ = (job, unanswered)
+        tag = (query.get("tag") or ["?"])[0]
+        with state_lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            worker_threads.append(threading.get_ident())
+            events.append(f"start:{tag}")
+        try:
+            time.sleep(0.05)
+            return 200, {"tag": tag, "path": path}
+        finally:
+            with state_lock:
+                events.append(f"end:{tag}")
+                in_flight -= 1
+
+    monkeypatch.setattr(ck_renderer, "api", create_autospec(ck_renderer.api, side_effect=_slow_api))
+
+    job = ccs._build_snapshot_job(
+        ref=_sample_layer_ref("layer-api-serial"),
+        layer_body=_sample_layer_body("layer-api-serial"),
+        out_path=str(tmp_path / "out.png"),
+        prefetched={"symbol": "NVDA", "timezone": "America/New_York", "data": []},
+    )
+
+    async def _run() -> None:
+        loop_thread_id = threading.get_ident()
+        await ccs._render_chart_in_headless_browser(job, timeout_s=5.0)
+        assert len(captured_handlers) == 1
+        handler = captured_handlers[0]
+
+        r1, req1 = create_autospec(Route, instance=True), create_autospec(Request, instance=True)
+        req1.url = f"{ck_renderer.ORIGIN}/api/v1/market-data/daily?tag=1"
+        req1.method = "GET"
+        r2, req2 = create_autospec(Route, instance=True), create_autospec(Request, instance=True)
+        req2.url = f"{ck_renderer.ORIGIN}/api/v1/market-data/daily?tag=2"
+        req2.method = "GET"
+
+        await asyncio.gather(handler(r1, req1), handler(r2, req2))
+
+        assert len(worker_threads) == 2
+        assert all(tid != loop_thread_id for tid in worker_threads)
+        assert max_in_flight == 1
+        assert events in (
+            ["start:1", "end:1", "start:2", "end:2"],
+            ["start:2", "end:2", "start:1", "end:1"],
+        )
+        assert json.loads(r1.fulfill.await_args.kwargs["body"])["tag"] == "1"
+        assert json.loads(r2.fulfill.await_args.kwargs["body"])["tag"] == "2"
+
+        # Non-layer frames fail explicitly with SnapshotUnavailable (no duplicated preset rules)
+        non_layer_job = SimpleNamespace(frame=Frame(kind="preset", preset="1M"))
+        with pytest.raises(ck_renderer.SnapshotUnavailable, match="unsupported chart snapshot frame kind"):
+            await ccs._apply_chart_frame_async(page, non_layer_job, deadline=time.monotonic() + 1.0)
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------
@@ -1373,68 +1706,33 @@ def test_download_verified_chart_snapshot_security_boundaries(
         assert fname == "chart_layer-sec-1.png"
 
 
-def test_renderer_prefers_chartkit_render_dir_and_skips_cancelled_queued_jobs(
+def test_resolve_chart_render_dir_prefers_env_with_package_fallback(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """_resolve_render_dir prefers CHARTKIT_RENDER_DIR with package fallback; cancelled queued jobs are skipped."""
+    """_resolve_chart_render_dir prefers CHARTKIT_RENDER_DIR and falls back to chartkit.RENDER_DIR."""
     pkg_dir = tmp_path / "pkg_render"
     pkg_dir.mkdir()
-    (pkg_dir / ck_renderer.ENTRY).write_text("<html>pkg</html>")
+    (pkg_dir / ck_renderer.ENTRY).write_text("<html>pkg</html>", encoding="utf-8")
     env_dir = tmp_path / "opt_chart_render"
     env_dir.mkdir()
-    (env_dir / ck_renderer.ENTRY).write_text("<html>env</html>")
+    (env_dir / ck_renderer.ENTRY).write_text("<html>env</html>", encoding="utf-8")
 
     monkeypatch.setattr(ck_renderer, "RENDER_DIR", pkg_dir)
     monkeypatch.setenv("CHARTKIT_RENDER_DIR", str(env_dir))
-    assert ck_renderer._resolve_render_dir() == env_dir
+    assert ccs._resolve_chart_render_dir() == env_dir
 
     # When CHARTKIT_RENDER_DIR lacks entry file or is unset, falls back to package RENDER_DIR
+    empty_env_dir = tmp_path / "empty_dir"
+    empty_env_dir.mkdir()
+    monkeypatch.setenv("CHARTKIT_RENDER_DIR", str(empty_env_dir))
+    assert ccs._resolve_chart_render_dir() == pkg_dir
+
     monkeypatch.setenv("CHARTKIT_RENDER_DIR", str(tmp_path / "missing_dir"))
-    assert ck_renderer._resolve_render_dir() == pkg_dir
+    assert ccs._resolve_chart_render_dir() == pkg_dir
+
     monkeypatch.delenv("CHARTKIT_RENDER_DIR", raising=False)
-    assert ck_renderer._resolve_render_dir() == pkg_dir
-
-    # Verify Renderer skips cancelled queued tasks without calling _render
-    from concurrent.futures import Future
-
-    rendered_jobs: list[str] = []
-    gate = threading.Event()
-    started_first = threading.Event()
-
-    def _fake_render(_browser: Any, job: Any, *, timeout_s: float | None = None) -> Any:
-        _ = timeout_s
-        rendered_jobs.append(str(job))
-        if job == "job-1":
-            started_first.set()
-            gate.wait(timeout=2.0)
-        return ck_renderer.Rendered(
-            report=None, view=None, framed="default", size=(1200, 720), unanswered=[], page_errors=[]
-        )
-
-    monkeypatch.setattr(ck_renderer, "_launch", lambda _pw: (None, SimpleNamespace(is_connected=lambda: True)))
-    monkeypatch.setattr(ck_renderer, "_render", _fake_render)
-
-    r = ck_renderer.Renderer()
-    t = threading.Thread(target=r._loop, daemon=True)
-    t.start()
-    try:
-        f1: Future[Any] = Future()
-        c1, s1, d1 = threading.Event(), threading.Event(), threading.Event()
-        f2: Future[Any] = Future()
-        c2, s2, d2 = threading.Event(), threading.Event(), threading.Event()
-        c2.set()  # Cancel queued job-2 before worker dequeues it
-        r._jobs.put(("job-1", f1, 5.0, c1, s1, d1))
-        r._jobs.put(("job-2", f2, 5.0, c2, s2, d2))
-        assert started_first.wait(timeout=2.0)
-        gate.set()
-        assert d1.wait(timeout=2.0)
-        assert d2.wait(timeout=2.0)
-        assert rendered_jobs == ["job-1"]
-        assert not s2.is_set()
-    finally:
-        r._jobs.put(None)
-        t.join(timeout=2.0)
+    assert ccs._resolve_chart_render_dir() == pkg_dir
 
 
 def test_snapshot_republish_registration_id_and_reaped_failed_guard(
@@ -1985,111 +2283,170 @@ def test_at_me_download_requires_exact_delivery_key_attempt_and_weixin_account_g
     assert mime == "image/png"
 
 
-def test_renderer_timeout_and_coroutine_cancel_hold_lock_until_chromium_terminates(
+def test_headless_chart_render_timeout_and_cancel_close_only_context_before_releasing_lock(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Timeout and asyncio cancellation kill active Chromium and keep the render lock held until render ends."""
-    from chartkit import _renderer
+    """Timeout and task cancellation close only the current BrowserContext (not shared browser) before releasing slot lock."""
+    from playwright.async_api import Browser, BrowserContext, Page
+
+    from src.server.services import headless_browser as hb
 
     render_dir = tmp_path / "render"
     render_dir.mkdir()
-    (render_dir / "chart-render.html").write_text("<html></html>", encoding="utf-8")
+    (render_dir / ck_renderer.ENTRY).write_text("<html></html>", encoding="utf-8")
     monkeypatch.setenv("CHARTKIT_RENDER_DIR", str(render_dir))
-
-    class _DummyPlaywright:
-        class Error(Exception):
-            pass
-
-    monkeypatch.setattr(_renderer, "_playwright", lambda: _DummyPlaywright)
-
-    # Part A: Active render timeout triggers browser.kill() and waits until _render exits
-    killed_a = threading.Event()
-    exited_a = threading.Event()
-
-    class _KillableBrowser:
-        def __init__(self, kill_ev: threading.Event) -> None:
-            self._kill_ev = kill_ev
-
-        def is_connected(self) -> bool:
-            return not self._kill_ev.is_set()
-
-        def kill(self) -> None:
-            self._kill_ev.set()
-
-        def close(self) -> None:
-            self._kill_ev.set()
-
-    def _fake_launch_a(_pw: Any) -> tuple[Any, Any]:
-        return object(), _KillableBrowser(killed_a)
-
-    def _fake_render_a(_browser: Any, _job: Any, **_kw: Any) -> Any:
-        try:
-            assert killed_a.wait(timeout=3.0)
-            time.sleep(0.05)
-            raise RuntimeError("browser terminated")
-        finally:
-            exited_a.set()
-
-    monkeypatch.setattr(_renderer, "_launch", _fake_launch_a)
-    monkeypatch.setattr(_renderer, "_render", _fake_render_a)
-    r_a = _renderer.Renderer()
-    try:
-        # Short wait_timeout by shrinking effective_timeout + monkeypatching wait slice
-        t_start = time.monotonic()
-        cancel_ev = threading.Event()
-
-        def _trigger_cancel() -> None:
-            time.sleep(0.08)
-            cancel_ev.set()
-
-        threading.Thread(target=_trigger_cancel, daemon=True).start()
-        with pytest.raises(_renderer.SnapshotUnavailable):
-            r_a.run(object(), timeout_s=0.1, cancel_event=cancel_ev)  # type: ignore[arg-type]
-        # Renderer.run MUST NOT return before browser.kill() ran and _render() fully exited
-        assert killed_a.is_set()
-        assert exited_a.is_set()
-        assert time.monotonic() - t_start < 3.0
-    finally:
-        r_a.close()
-
-    # Part B: Cancelling asyncio coroutine in render_and_store_chart_snapshot keeps advisory lock
-    # held until active Chromium render exits!
     _enable_channels_env(monkeypatch)
-    render_started = threading.Event()
-    killed_b = threading.Event()
-    render_exited = threading.Event()
-    lock_released_after_render_exit: list[bool] = []
 
-    def _fake_launch_b(_pw: Any) -> tuple[Any, Any]:
-        return object(), _KillableBrowser(killed_b)
+    orig_use_browser = hb.use_browser
+    close_browser_spy = create_autospec(hb.close_browser)
+    monkeypatch.setattr(hb, "close_browser", close_browser_spy)
 
-    def _fake_render_b(_browser: Any, _job: Any, **_kw: Any) -> Any:
-        render_started.set()
-        try:
-            assert killed_b.wait(timeout=3.0)
-            time.sleep(0.06)
-            raise RuntimeError("browser killed on cancel")
-        finally:
-            render_exited.set()
-
-    r_b = _renderer.Renderer()
-    monkeypatch.setattr(_renderer, "_launch", _fake_launch_b)
-    monkeypatch.setattr(_renderer, "_render", _fake_render_b)
-    monkeypatch.setattr(_renderer, "RENDERER", r_b)
-    monkeypatch.setattr(ccs, "_build_snapshot_job", lambda **_kw: object())
+    # Part A: Render timeout inside render_and_store_chart_snapshot closes ONLY context,
+    # leaves shared browser open, and releases slot lock only after context.close() completes.
+    shared_db = _SharedPostgresStore()
+    shared_db.responses[RUN_ID] = {
+        "thread_id": THREAD_ID,
+        "owner_user_id": USER_ID,
+        "turn_index": 1,
+        "metadata": {},
+    }
 
     @asynccontextmanager
-    async def _tracking_slot_cm(**_kw: Any):
-        try:
-            yield 0
-        finally:
-            lock_released_after_render_exit.append(render_exited.is_set())
+    async def _open_shared_conn(existing: Any = None):
+        yield existing if existing is not None else shared_db.make_conn()
+
+    monkeypatch.setattr(ccs, "get_db_connection", _open_shared_conn)
 
     async def _prefetch_ok(**_kw: Any) -> dict[str, Any]:
         return {"symbol": "NVDA", "data": [], "timezone": "America/New_York"}
 
+    async def _run_timeout_scenario() -> dict[str, Any]:
+        browser = create_autospec(Browser, instance=True)
+        context = create_autospec(BrowserContext, instance=True)
+        page = create_autospec(Page, instance=True)
+        context_closed = asyncio.Event()
+        lock_released_after_context_close: list[bool] = []
+
+        async def _slow_context_close() -> None:
+            await asyncio.sleep(0.05)
+            context_closed.set()
+
+        async def _hang_wait_for_function(*_a: Any, **_kw: Any) -> Any:
+            await asyncio.sleep(5.0)
+
+        context.close.side_effect = _slow_context_close
+        context.new_page.return_value = page
+        page.wait_for_function.side_effect = _hang_wait_for_function
+        browser.new_context.return_value = context
+
+        @asynccontextmanager
+        async def _use_browser_impl(launch_timeout_s: float | None = None):
+            _ = launch_timeout_s
+            yield browser
+
+        monkeypatch.setattr(
+            hb,
+            "use_browser",
+            create_autospec(orig_use_browser, side_effect=_use_browser_impl),
+        )
+
+        @asynccontextmanager
+        async def _slot_cm_impl(
+            *,
+            timeout_s: float = css.CHANNEL_SNAPSHOT_LOCK_WAIT_TIMEOUT_S,
+            max_concurrency: int | None = None,
+            local_concurrency: int | None = 1,
+            poll_interval_s: float = 0.2,
+            conn_factory: Any = None,
+        ):
+            _ = (timeout_s, max_concurrency, local_concurrency, poll_interval_s, conn_factory)
+            try:
+                yield 0
+            finally:
+                lock_released_after_context_close.append(context_closed.is_set())
+
+        slot_cm_spec = create_autospec(
+            css.acquire_snapshot_render_slot, side_effect=_slot_cm_impl
+        )
+
+        t_start = time.monotonic()
+        res = await ccs.render_and_store_chart_snapshot(
+            thread_id=THREAD_ID,
+            run_id=RUN_ID,
+            user_id=USER_ID,
+            ref=_sample_layer_ref("layer-timeout-1"),
+            layer_body=_sample_layer_body("layer-timeout-1"),
+            render_timeout_s=0.08,
+            prefetch_fn=_prefetch_ok,
+            put_bytes_fn=lambda *_a, **_kw: True,
+            slot_ctx_fn=slot_cm_spec,
+        )
+        assert time.monotonic() - t_start < 3.0
+        assert res["status"] == "failed"
+        assert "SnapshotUnavailable" in str(res.get("error") or "")
+        assert context_closed.is_set()
+        context.close.assert_awaited_once()
+        browser.close.assert_not_awaited()
+        close_browser_spy.assert_not_awaited()
+        assert lock_released_after_context_close == [True]
+        return res
+
+    asyncio.run(_run_timeout_scenario())
+
+    # Part B: Cancelling render_and_store_chart_snapshot closes ONLY context,
+    # leaves shared browser open, and holds slot lock until context.close() completes.
     async def _run_cancel_scenario() -> None:
+        browser = create_autospec(Browser, instance=True)
+        context = create_autospec(BrowserContext, instance=True)
+        page = create_autospec(Page, instance=True)
+        render_started = asyncio.Event()
+        context_closed = asyncio.Event()
+        lock_released_after_context_close: list[bool] = []
+
+        async def _slow_context_close() -> None:
+            await asyncio.sleep(0.06)
+            context_closed.set()
+
+        async def _hang_goto(*_a: Any, **_kw: Any) -> Any:
+            render_started.set()
+            await asyncio.sleep(5.0)
+
+        context.close.side_effect = _slow_context_close
+        context.new_page.return_value = page
+        page.goto.side_effect = _hang_goto
+        browser.new_context.return_value = context
+
+        @asynccontextmanager
+        async def _use_browser_impl(launch_timeout_s: float | None = None):
+            _ = launch_timeout_s
+            yield browser
+
+        monkeypatch.setattr(
+            hb,
+            "use_browser",
+            create_autospec(orig_use_browser, side_effect=_use_browser_impl),
+        )
+
+        @asynccontextmanager
+        async def _slot_cm_impl(
+            *,
+            timeout_s: float = css.CHANNEL_SNAPSHOT_LOCK_WAIT_TIMEOUT_S,
+            max_concurrency: int | None = None,
+            local_concurrency: int | None = 1,
+            poll_interval_s: float = 0.2,
+            conn_factory: Any = None,
+        ):
+            _ = (timeout_s, max_concurrency, local_concurrency, poll_interval_s, conn_factory)
+            try:
+                yield 0
+            finally:
+                lock_released_after_context_close.append(context_closed.is_set())
+
+        slot_cm_spec = create_autospec(
+            css.acquire_snapshot_render_slot, side_effect=_slot_cm_impl
+        )
+
         task = asyncio.create_task(
             ccs.render_and_store_chart_snapshot(
                 thread_id=THREAD_ID,
@@ -2099,22 +2456,21 @@ def test_renderer_timeout_and_coroutine_cancel_hold_lock_until_chromium_terminat
                 layer_body=_sample_layer_body("layer-cancel-1"),
                 prefetch_fn=_prefetch_ok,
                 put_bytes_fn=lambda *_a, **_kw: True,
-                slot_ctx_fn=_tracking_slot_cm,
+                slot_ctx_fn=slot_cm_spec,
             )
         )
-        while not render_started.is_set():
-            await asyncio.sleep(0.01)
+        await asyncio.wait_for(render_started.wait(), timeout=2.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    try:
-        asyncio.run(_run_cancel_scenario())
-        assert killed_b.is_set()
-        assert render_exited.is_set()
-        assert lock_released_after_render_exit == [True]
-    finally:
-        r_b.close()
+        assert context_closed.is_set()
+        context.close.assert_awaited_once()
+        browser.close.assert_not_awaited()
+        close_browser_spy.assert_not_awaited()
+        assert lock_released_after_context_close == [True]
+
+    asyncio.run(_run_cancel_scenario())
 
 
 def test_resolve_verified_automation_run_id_requires_explicit_link() -> None:
