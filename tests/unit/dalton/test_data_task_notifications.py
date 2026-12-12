@@ -5779,7 +5779,6 @@ def test_feishu_credentials_endpoint_live_vault_rotation_and_env_saved_sources(
     from src.server.services.setup_settings.catalog import key_specs
 
     pm_uid = "pm-vault-rotation-test-001"
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", pm_uid)
@@ -5891,7 +5890,6 @@ async def test_feishu_credentials_endpoint_saved_rotation_and_error_code_preserv
     from src.server.services.setup_settings import environment as setup_env
     from src.server.services.setup_settings.catalog import key_specs
 
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")

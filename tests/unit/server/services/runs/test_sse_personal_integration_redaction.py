@@ -35,7 +35,6 @@ class _CaptureHandler(logging.Handler):
 
 @pytest.fixture(autouse=True)
 def _clean_runtime_state(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setattr(sse_mod, "SSE_EVENT_LOG_ENABLED", True)
     guard_mod.clear_thread_personal_private_runtime()
     yield

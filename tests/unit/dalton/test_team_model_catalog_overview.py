@@ -1804,7 +1804,6 @@ def test_stale_worker_chat_write_keeps_preference_for_new_team_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """On a worker still holding the older revision, a chat write does not scrub a pref naming the new team model."""
-    from src.dalton import settings as dalton_settings
     from src.dalton.database import team_model_catalog as tmc_db
     from src.server.database import user as user_db
     from src.server.services.llm import availability, user_models
@@ -1828,7 +1827,6 @@ def test_stale_worker_chat_write_keeps_preference_for_new_team_model(
         "get_catalog_row",
         create_autospec(tmc_db.get_catalog_row, return_value={**head, "payload": new_payload}),
     )
-    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: True)
     monkeypatch.setattr(
         user_models,
         "get_model_preference",

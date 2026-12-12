@@ -67,7 +67,6 @@ def _reset_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
         "APP_ENV",
         "DALTON_PROFILE",
-        "DALTON_ENABLED",
         "DALTON_AUTH_MODE",
         "DALTON_ALLOW_DEV_OSS_AUTH",
         "JWT_SIGNING_SECRET",

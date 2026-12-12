@@ -1667,15 +1667,9 @@ async def test_purge_storage_deletes_only_unreferenced_objects_then_their_rows_a
 async def test_public_links_close_for_every_removal_phase(
     monkeypatch: pytest.MonkeyPatch, phase: str | None, serves: bool
 ) -> None:
-    from src.dalton import settings as dalton_settings
     from src.server.services import account
     from src.server.services.policy import Policy
 
-    monkeypatch.setattr(
-        dalton_settings,
-        "is_dalton_enabled",
-        create_autospec(dalton_settings.is_dalton_enabled, return_value=True),
-    )
     monkeypatch.setattr(
         removal_state,
         "get_user_active_removal_phase",

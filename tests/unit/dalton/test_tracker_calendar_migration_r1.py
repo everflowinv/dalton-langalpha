@@ -210,7 +210,6 @@ def _install_google_creds(monkeypatch: pytest.MonkeyPatch) -> None:
             },
         )
     )
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("PUBLIC_APP_URL", "https://dalton.everflowinv.com")
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "unit-test-encryption-key-0123456789")
     monkeypatch.setenv("DALTON_AUTH_MODE", "oss")

@@ -656,7 +656,7 @@ def test_workspace_settings_capabilities_match_web_switch() -> None:
         CapabilityId.SALES_NOTES,
     }
     assert CapabilityId.RESEARCHDATA_BRIDGE not in ws_tools_mod.AUTO_INGEST_CAPABILITIES
-    assert CapabilityId.COMPANY_WIKI in effective_capabilities(dalton_enabled=True)
+    assert CapabilityId.COMPANY_WIKI in effective_capabilities()
 
 
 @pytest.mark.asyncio

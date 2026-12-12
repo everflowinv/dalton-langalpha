@@ -119,7 +119,6 @@ def _clean_env_and_snapshot(monkeypatch: pytest.MonkeyPatch) -> Any:
     reset_active_snapshot_for_test()
     monkeypatch.setattr(setup_env_mod, "set_outside_app", create_autospec(setup_env_mod.set_outside_app, return_value=False))
     monkeypatch.setattr(setup_env_mod, "_snapshot", create_autospec(setup_env_mod._snapshot, return_value={}))
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", "test-byok-key-0123456789abcdef")
     monkeypatch.setenv("PUBLIC_APP_URL", "https://dalton.example.com")
     monkeypatch.delenv("DALTON_FRONTEND_URL", raising=False)

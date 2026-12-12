@@ -66,7 +66,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 _CLEAR_ENV_VARS: tuple[str, ...] = (
     "APP_ENV",
     "DALTON_PROFILE",
-    "DALTON_ENABLED",
     "DALTON_RESEARCHDATA_URL",
     "DALTON_BRIDGE_URL",
     "CHANNEL_GATEWAY_URL",

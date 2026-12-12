@@ -705,7 +705,6 @@ class TestMcpGatewayCapabilityAndMigration:
                 profile=profile,
                 environ={},
                 yaml_capabilities={},
-                dalton_enabled=True,
                 transcription_storage_configured=False,
             )
             assert CapabilityId.MCP_GATEWAY not in caps

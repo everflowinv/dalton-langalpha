@@ -22,16 +22,10 @@ from src.dalton.monitors.models import (
     UpdateMonitorRequest,
     UpdateSharedDocumentRequest,
 )
-from src.dalton.settings import get_dalton_settings
 from src.server.preview_proxy.artifacts import ArtifactFileUnavailable
 from src.server.utils.api import CurrentUserId, handle_api_exceptions
 
 logger = logging.getLogger(__name__)
-
-
-def _require_dalton_enabled() -> None:
-    if not get_dalton_settings().enabled:
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
 
 
 def require_monitor_service_token(request: Request) -> None:
@@ -51,7 +45,6 @@ def require_monitor_service_token(request: Request) -> None:
 router = APIRouter(
     prefix="/api/v1/dalton/monitors",
     tags=["Dalton Monitors"],
-    dependencies=[Depends(_require_dalton_enabled)],
 )
 
 

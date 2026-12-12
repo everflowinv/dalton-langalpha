@@ -526,11 +526,9 @@ def test_read_path_warnings_survive_a_failing_provider(
     import asyncio
     from types import SimpleNamespace
 
-    from src.dalton import settings as dalton_settings
     from src.dalton.services.company_automations import populate_report_and_route_warnings
 
     _failing_bullbear_provider(monkeypatch)
-    monkeypatch.setattr(dalton_settings, "is_dalton_enabled", lambda: True)
     dynamic_meta = {
         "report_profile": {"profile": "msft-tracker", "report_targets": ["feishu:chat:oc_abc"]}
     }

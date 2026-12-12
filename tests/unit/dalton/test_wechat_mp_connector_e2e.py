@@ -56,7 +56,6 @@ def _reset_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
         "APP_ENV",
         "DALTON_PROFILE",
-        "DALTON_ENABLED",
         "DALTON_EXTRA_PLUGINS_DIR",
         "DALTON_RESEARCH_HOST_URL",
         "DALTON_RESEARCH_HOST_BASE_URL",

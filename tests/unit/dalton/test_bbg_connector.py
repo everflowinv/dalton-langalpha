@@ -77,7 +77,6 @@ def _clean_env(
     for var in (
         "APP_ENV",
         "DALTON_PROFILE",
-        "DALTON_ENABLED",
         "DALTON_RESEARCH_HOST_URL",
         "DALTON_RESEARCH_HOST_BASE_URL",
         "DALTON_RESEARCH_HOST_TOKEN",
@@ -108,7 +107,7 @@ def _make_host_client(
         admin_token=ADMIN_TOKEN,
         extra_modules=["host_connectors"],
         extra_python_paths=[str(RESEARCH_RUNTIME_DIR)],
-        environ=dict(environ or {"APP_ENV": "dalton", "DALTON_ENABLED": "true"}),
+        environ=dict(environ or {"APP_ENV": "dalton"}),
     )
     async def _empty_overrides() -> dict[str, bool]:
         return {}
@@ -395,7 +394,7 @@ def test_bbg_capability_disabled_returns_403(tmp_path: Path) -> None:
     # 1. Capability disabled at startup -> connector not registered -> HTTP 403
     client_off = _make_host_client(
         tmp_path,
-        environ={"APP_ENV": "dalton", "DALTON_ENABLED": "true", "DALTON_CAP_BBG": "false"},
+        environ={"APP_ENV": "dalton", "DALTON_CAP_BBG": "false"},
     )
     assert "bbg" not in client_off.app.state.runtime.registry.connectors
     resp_off = _rpc_call(client_off, "list_series")

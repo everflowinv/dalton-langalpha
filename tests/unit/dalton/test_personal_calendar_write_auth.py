@@ -70,7 +70,6 @@ _INSERT_STATE = db_mod.insert_oauth_state
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("PUBLIC_APP_URL", "https://dalton.example.com")
     for var in (

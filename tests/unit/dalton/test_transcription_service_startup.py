@@ -412,7 +412,6 @@ async def test_internal_runtime_credentials_endpoint_auth_and_key_filtering(
     app = FastAPI()
     app.include_router(transcriptions_router)
 
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("DALTON_PROFILE", "core")
     monkeypatch.setenv("APP_ENV", "core")
     monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")

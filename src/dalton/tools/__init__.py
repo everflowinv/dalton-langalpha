@@ -18,7 +18,6 @@ from src.dalton.capabilities import (
     is_capability_requirement_satisfied,
     is_langsmith_tracing_active,
 )
-from src.dalton.settings import get_dalton_settings
 from src.dalton.tools.coverage_tools import build_coverage_tools
 from src.dalton.tools.director_tools import build_director_tools
 from src.dalton.tools.watchlist_tools import build_watchlist_tools
@@ -196,7 +195,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         capability=CapabilityId.FEISHU_DOCS,
         description="飞书文档与知识空间读写",
         kwarg_mode="filesystem",
-        setting_gate="dalton_enabled",
     ),
     DaltonToolRegistration(
         id="issue_tools",
@@ -207,7 +205,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         min_tier="any",
         capability=CapabilityId.PROBLEM_REPORTS,
         description="内部运行问题工单上报工具（report_issue）",
-        setting_gate="dalton_enabled",
     ),
     DaltonToolRegistration(
         id="thread_model_tools",
@@ -244,7 +241,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
             CapabilityId.FEISHU_CALENDAR,
         ),
         description="个人日历：查看 Google 日历与飞书日历，并在本人确认后新建、修改或删除日程（按已启用能力门控）",
-        setting_gate="dalton_enabled",
     ),
     DaltonToolRegistration(
         id="watchlist_tools",
@@ -259,7 +255,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         min_tier="any",
         capability=CORE_CAPABILITY,
         description="核心：本人私有会话关注列表指标查询、自定义指标列与表头预设管理以及表格状态指令",
-        setting_gate="dalton_enabled",
         swallow_errors=False,
     ),
     # --- Chief of Staff role tools ---
@@ -419,7 +414,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
         capability=CORE_CAPABILITY,
         description="核心：财务模型历史实际值与累计拆单季服务端数字核验",
         kwarg_mode="filesystem",
-        setting_gate="dalton_enabled",
     ),
     DaltonToolRegistration(
         id="director_tools_analyst",
@@ -511,7 +505,6 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
             CapabilityId.GOOGLE_GMAIL,
         ),
         description="个人邮箱只读查询（飞书邮箱与 Gmail，按已启用能力门控）",
-        setting_gate="dalton_enabled",
     ),
 )
 
@@ -519,16 +512,13 @@ DALTON_TOOL_REGISTRY: tuple[DaltonToolRegistration, ...] = (
 def _passes_setting_gate(
     gate: str | None,
     *,
-    settings: Any,
     artifact_publishing_on: bool,
     transcription_on: bool,
 ) -> bool:
     if gate is None:
         return True
-    if gate == "dalton_enabled":
-        return bool(settings.enabled)
     if gate == "artifact_publishing":
-        return bool(settings.enabled and artifact_publishing_on)
+        return bool(artifact_publishing_on)
     if gate == "transcription":
         return bool(transcription_on)
     raise ValueError(f"Unknown Dalton tool setting_gate: {gate!r}")
@@ -619,10 +609,8 @@ def build_dalton_tools(
     from src.dalton.services.transcriptions import is_transcription_enabled
     from src.dalton.settings import is_artifact_publishing_enabled
 
-    settings = get_dalton_settings()
-
     active_role = "chief_of_staff" if role == "chief_of_staff" else "analyst"
-    active_caps = effective_capabilities(dalton_enabled=True)
+    active_caps = effective_capabilities()
 
     # DALTON-HOOK(team-memory-toggle): mount conversation_search from deployment/tier availability only (not personal toggle)
     tier_mounts_internal_tools = user_tier is None or user_tier != "external"
@@ -654,7 +642,6 @@ def build_dalton_tools(
             continue
         if not _passes_setting_gate(
             entry.setting_gate,
-            settings=settings,
             artifact_publishing_on=artifact_publishing_on,
             transcription_on=transcription_on,
         ):

@@ -360,7 +360,6 @@ def _enable_channels_env(monkeypatch: pytest.MonkeyPatch, *, profile: str = "eve
     else:
         monkeypatch.delenv("DALTON_PROFILE", raising=False)
         monkeypatch.setenv("APP_ENV", "dalton")
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
     monkeypatch.setenv("DALTON_CAP_CHANNEL_GATEWAY", "true")
     monkeypatch.setenv("DALTON_CAP_CHANNEL_FEISHU", "true")
@@ -794,7 +793,6 @@ def test_core_profile_default_keeps_snapshot_routes_and_gates_closed(
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("DALTON_PROFILE", "core")
     monkeypatch.setenv("APP_ENV", "core")
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SERVICE_TOKEN)
 
     app = FastAPI()

@@ -63,7 +63,6 @@ def _set_profile_env(
         monkeypatch.delenv("DALTON_PROFILE", raising=False)
     else:
         monkeypatch.setenv("DALTON_PROFILE", dalton_profile)
-    monkeypatch.delenv("DALTON_ENABLED", raising=False)
     monkeypatch.delenv("DALTON_TIMEZONE", raising=False)
     monkeypatch.delenv("DALTON_PM_USER_IDS", raising=False)
     monkeypatch.delenv("LANGALPHA_CONFIG_FILE", raising=False)
@@ -152,16 +151,6 @@ class TestProfileResolution:
 
         with pytest.raises(ProfileConfigError):
             log_dalton_startup_warnings()
-
-    def test_startup_warnings_skip_profile_check_when_dalton_disabled(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """grok 低 6: explicitly disabling Dalton must not fail startup on DALTON_PROFILE."""
-        _set_profile_env(monkeypatch, app_env="dalton", dalton_profile="core")
-        monkeypatch.setenv("DALTON_ENABLED", "0")
-        # Must return quietly without invoking resolve_profile()
-        log_dalton_startup_warnings()
 
 
 class TestLazyImportNoSideEffects:

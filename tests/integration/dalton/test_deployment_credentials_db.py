@@ -58,7 +58,6 @@ async def _reset_deployment_tables(test_db_uri: str) -> None:
 @pytest.fixture(autouse=True)
 def _test_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("BYOK_ENCRYPTION_KEY", _TEST_BYOK_KEY)
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     for key in (
         "DALTON_GOOGLE_OAUTH_CLIENT_ID",
         "DALTON_GOOGLE_OAUTH_CLIENT_SECRET",

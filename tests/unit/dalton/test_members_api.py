@@ -54,7 +54,6 @@ def _setup_supabase_session(
     is_admin: bool,
 ) -> None:
     monkeypatch.setattr(app_settings, "HOST_MODE", "oss")
-    monkeypatch.setenv("DALTON_ENABLED", "true")
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", SVC_TOKEN)
     settings_mod.get_dalton_config.cache_clear()

@@ -120,7 +120,6 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch, *, app_env: str = "dalton") -> N
         if key.startswith("DALTON_CAP_") or key in (
             "APP_ENV",
             "DALTON_PROFILE",
-            "DALTON_ENABLED",
             "DALTON_BATCH3_CONNECTORS_ENABLED",
             "DALTON_BATCH4_CONNECTORS_ENABLED",
             "DALTON_BRIDGE_MCP_MODE",

@@ -930,7 +930,6 @@ def test_langalpha_doc_prompt_and_skill_pruning_for_dalton(
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.delenv("DALTON_PROFILE", raising=False)
     monkeypatch.delenv("DALTON_COMPUTER_CLI_TOKENS_ENABLED", raising=False)
-    monkeypatch.delenv("DALTON_ENABLED", raising=False)
 
     from src.config.core import clear_config_cache
 

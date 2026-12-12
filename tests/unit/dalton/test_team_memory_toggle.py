@@ -82,7 +82,6 @@ def _isolated_team_memory_env(monkeypatch: pytest.MonkeyPatch) -> Any:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("DALTON_PROFILE", "")
     monkeypatch.setenv("APP_ENV", "")
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setattr(LLM, "_model_config", None)
     # Guard against another test having lazily imported conversation_tools while
     # dalton_tiers.get_user_tier was monkeypatched to an AsyncMock.

@@ -54,7 +54,6 @@ from src.dalton.tools import calendar_tools as cal_tools_mod
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     for var in (
         "LANGSMITH_TRACING",

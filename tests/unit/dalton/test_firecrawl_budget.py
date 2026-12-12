@@ -38,7 +38,7 @@ def _reset_caches():
 
 @pytest.mark.asyncio
 class TestFirecrawlNoAutoToStealthDoubleCharge:
-    async def test_dalton_enabled_auto_403_sends_single_firecrawl_request(
+    async def test_auto_403_sends_single_firecrawl_request(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-key")

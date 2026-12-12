@@ -98,7 +98,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 @pytest.fixture(autouse=True)
 def _enable_dalton_env_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """Explicitly enable Dalton in unit tests exercising Dalton purge/fence paths."""
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     monkeypatch.setenv("REDIS_CACHE_ENABLED", "false")
 
 

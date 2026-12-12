@@ -44,7 +44,6 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "APP_ENV",
         "DALTON_PROFILE",
         "DALTON_HOST_PLATFORM",
-        "DALTON_ENABLED",
         "DALTON_RESEARCH_HOST_URL",
         "DALTON_RESEARCH_HOST_BASE_URL",
         "DALTON_RESEARCH_HOST_TOKEN",

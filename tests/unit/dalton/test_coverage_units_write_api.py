@@ -148,8 +148,6 @@ def _allow_internal_member(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture()
 def client() -> TestClient:
-    # 与其余 Dalton 路由测试一致：默认 dalton.yaml enabled=true，
-    # _require_dalton_enabled 不拦测试请求。
     app = FastAPI()
     app.dependency_overrides[get_current_user_id] = lambda: USER
     app.include_router(dalton_router)

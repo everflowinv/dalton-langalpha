@@ -19,7 +19,6 @@ from fastapi import HTTPException
 
 from harness.agent.prompts import guidance_template_vars, init_loader
 from harness.core.sandbox.runtime import ExecResult, SandboxRuntime
-from src.dalton import tools as dalton_tools_pkg
 from src.dalton.monitors import db as monitor_db, service as monitor_service
 from src.dalton.monitors.models import (
     MonitorRecord,
@@ -281,27 +280,6 @@ def test_switch_off_does_not_register_dalton_monitor(
     role: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(SWITCH_ENV, "0")
-    names = {t.name for t in build_dalton_tools(role)}
-    assert "dalton_monitor" not in names
-
-
-@pytest.mark.parametrize("role", ["analyst", "chief_of_staff"])
-def test_dalton_disabled_does_not_register_dalton_monitor_even_when_publishing_flag_on(
-    role: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv(SWITCH_ENV, "1")
-    disabled_cfg = DaltonConfig(enabled=False)
-    monkeypatch.setattr(
-        dalton_tools_pkg,
-        "get_dalton_settings",
-        create_autospec(dalton_tools_pkg.get_dalton_settings, return_value=disabled_cfg),
-    )
-    monkeypatch.setattr(
-        monitor_tools,
-        "get_dalton_settings",
-        create_autospec(monitor_tools.get_dalton_settings, return_value=disabled_cfg),
-    )
-
     names = {t.name for t in build_dalton_tools(role)}
     assert "dalton_monitor" not in names
 

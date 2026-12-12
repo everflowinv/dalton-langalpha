@@ -31,7 +31,6 @@ _SECRET_ENV_VALUES: dict[str, str] = {
 _CLEAR_ENV_VARS: tuple[str, ...] = (
     "APP_ENV",
     "DALTON_PROFILE",
-    "DALTON_ENABLED",
     "DALTON_AUTH_MODE",
     "BRAND_NAME",
     "DALTON_INVITE_EMAIL_DOMAIN",

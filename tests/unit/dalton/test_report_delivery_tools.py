@@ -2360,7 +2360,6 @@ async def test_r4_1_normal_preferences_save_without_unbound_local_error(
     )
 
     # 1. Saving only other_preference.subagents_default succeeds with Dalton enabled
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     res_sub = await users_app.update_preferences(
         UserPreferencesUpdate(other_preference={"subagents_default": True}),
         user_id=_OWNER,
@@ -2428,7 +2427,6 @@ async def test_r4_2_dalton_rest_put_automation_syncs_routes_and_returns_route_wa
     from src.server.database import automation as server_auto_db
     from src.server.database import user as user_db
 
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     stored_prefs: dict[str, Any] = {
         "model_preference": {
             "dalton_notify_enabled": True,
@@ -2956,7 +2954,6 @@ async def test_r4_5_rest_create_persists_normalized_after_metadata(
     from datetime import datetime, timezone
     from src.dalton.notify import dispatch as notify_dispatch
 
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     _patch_common_set_deps(monkeypatch, tmp_path=tmp_path, tier="internal", master_enabled=True)
     now = datetime.now(timezone.utc)
 
@@ -3151,7 +3148,6 @@ async def test_r5_1_audit_snapshot_reflects_post_sync_routes_on_create_and_updat
     from src.server.database import user as user_db
     from src.server.services.automations import lifecycle as auto_lifecycle
 
-    monkeypatch.setenv("DALTON_ENABLED", "1")
     now = datetime.now(timezone.utc)
     stored_prefs: dict[str, Any] = {
         "user_id": _OWNER,
@@ -5541,7 +5537,6 @@ async def test_ad5_r3_patch_report_profile_null_clears_config_and_routes_without
     from src.dalton.notify import dispatch as dispatch_mod
     from src.server.models.automation import AutomationUpdate
 
-    monkeypatch.setenv("DALTON_ENABLED", "1")
 
     # 1. Model accepts report_profile=None on PATCH, while still rejecting malformed non-null shapes.
     parsed_null = AutomationUpdate.model_validate(

@@ -386,6 +386,7 @@ class DaltonWeixinConfig(BaseModel):
 class DaltonConfig(BaseModel):
     """Root Dalton behavioral configuration loaded from ``src/dalton/dalton.yaml``."""
 
+    # Defaults to True and production never sets it; a few callers still read `.enabled` until the next cleanup round removes them.
     enabled: bool = True
     pm_user_ids: list[str] = Field(default_factory=lambda: [LOCAL_DEV_USER_ID])
     timezone: str = "Asia/Shanghai"
@@ -580,14 +581,6 @@ def get_deployment_timezone() -> str:
 def get_dalton_mandate_settings() -> DaltonMandateSettings:
     """Return configured `DaltonMandateSettings` (§5, §12.1, §12.8)."""
     return get_dalton_config().mandate
-
-
-def is_dalton_enabled() -> bool:
-    """Whether Dalton features are enabled in this deployment."""
-    env_flag = os.getenv("DALTON_ENABLED")
-    if env_flag is not None:
-        return parse_env_bool(env_flag)
-    return get_dalton_config().enabled
 
 
 def resolve_runtime_boolean_setting(
@@ -1054,12 +1047,7 @@ def get_gemini_grounding_model() -> str:
 
 
 def get_fake_ip_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
-    """Return the configured fake-IP ranges the in-house fetch guard may let through.
-
-    Empty when Dalton is disabled, so the guard keeps upstream behaviour.
-    """
-    if not is_dalton_enabled():
-        return ()
+    """Return the configured fake-IP ranges the in-house fetch guard may let through."""
     return tuple(ipaddress.ip_network(c) for c in get_dalton_config().network.fake_ip_cidrs)
 
 
@@ -1070,8 +1058,6 @@ def get_fake_ip_real_resolvers() -> list[str]:
 
 def log_dalton_startup_warnings() -> None:
     """Log prominent startup warnings for budget gate, Everflow APP_ENV, and SEC identity."""
-    if not is_dalton_enabled():
-        return
     profile = resolve_profile()
     if not is_budget_gate_enabled():
         logger.warning(
@@ -2525,7 +2511,7 @@ def get_chat_upload_part_total_timeout_s() -> float:
 def is_chat_upload_cleanup_enabled() -> bool:
     """Whether the periodic ``dalton_chat_file_uploads`` cleanup loop should run."""
     cfg = get_dalton_config()
-    if not cfg.enabled or not cfg.chat_uploads.cleanup_enabled:
+    if not cfg.chat_uploads.cleanup_enabled:
         return False
     raw = os.getenv("DALTON_CHAT_UPLOAD_CLEANUP_ENABLED")
     if raw is None or not raw.strip():
