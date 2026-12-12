@@ -438,4 +438,99 @@ describe('ExcelViewer', () => {
       'First Visible Long Formula Label Without Ellipsis Truncation',
     );
   });
+
+  // DALTON-HOOK(excel-preview-overflow): Excel-like rightward text overflow across empty cells
+  it('extends long left-aligned text across contiguous empty cells, keeps hover title and empty-cell click/selection', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Model');
+    ws.getColumn(1).width = 8;  // round(8 * 7 + 5) = 61px
+    ws.getColumn(2).width = 10; // round(10 * 7 + 5) = 75px
+    ws.getColumn(3).width = 12; // round(12 * 7 + 5) = 89px
+    ws.getColumn(4).width = 10; // round(10 * 7 + 5) = 75px
+    ws.getCell('A1').value = 'Consolidated Revenue and Margin Breakdown';
+    ws.getCell('D1').value = 999;
+    const buf = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+
+    render(<ExcelViewer data={buf} />);
+    await screen.findByText('999');
+
+    const a1 = cell('A1');
+    expect(a1.classList.contains('is-overflow')).toBe(true);
+    // Hover tooltip still exposes full text
+    expect(a1.title).toBe('Consolidated Revenue and Margin Breakdown');
+    // Spans A1 + B1 + C1 (61 + 75 + 89 = 225px, minus 8px cell horizontal padding = 217px)
+    const span = a1.querySelector<HTMLElement>('.excel-cell-overflow');
+    expect(span).not.toBeNull();
+    expect(span!.textContent).toBe('Consolidated Revenue and Margin Breakdown');
+    expect(span!.style.maxWidth).toBe(`${61 + 75 + 89 - 8}px`);
+
+    // Covered empty cell B1 remains clickable and highlights when selected
+    fireEvent.mouseDown(cell('B1'));
+    expect(nameBox()).toBe('B1');
+    expect(cell('B1').classList.contains('is-focus')).toBe(true);
+    fireEvent.mouseDown(cell('C1'), { shiftKey: true });
+    expect(nameBox()).toBe('B1:C1');
+    expect(cell('B1').classList.contains('is-selected')).toBe(true);
+    expect(cell('C1').classList.contains('is-selected')).toBe(true);
+  });
+
+  it('truncates long text when the next visible cell has content, including after a hidden column', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Model');
+    ws.getColumn(1).width = 8;  // 61px
+    ws.getColumn(2).width = 10; // 75px
+    ws.getColumn(2).hidden = true;
+    ws.getColumn(3).width = 10; // 75px
+    ws.getColumn(4).width = 10; // 75px
+    // Row 1: B1 is hidden, C1 has content -> A1 stops immediately (no overflow)
+    ws.getCell('A1').value = 'Blocked right after hidden column';
+    ws.getCell('C1').value = 'Blocker';
+    // Row 2: B2 is hidden, C2 is empty, D2 has content -> A2 extends across C2 only (61 + 75 - 8 = 128px)
+    ws.getCell('A2').value = 'Extends past hidden into visible empty C2';
+    ws.getCell('D2').value = 42;
+    const buf = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+
+    render(<ExcelViewer data={buf} />);
+    await screen.findByText('Blocker');
+
+    expect(cell('A1').classList.contains('is-overflow')).toBe(false);
+    expect(cell('A1').querySelector('.excel-cell-overflow')).toBeNull();
+    expect(cell('A1').title).toBe('Blocked right after hidden column');
+
+    expect(cell('A2').classList.contains('is-overflow')).toBe(true);
+    const a2Span = cell('A2').querySelector<HTMLElement>('.excel-cell-overflow');
+    expect(a2Span).not.toBeNull();
+    expect(a2Span!.style.maxWidth).toBe(`${61 + 75 - 8}px`);
+  });
+
+  it('does not overflow numbers, dates, wrapped text, non-left aligned text, or merged cells', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Model');
+    ws.getColumn(1).width = 8;
+    ws.getColumn(2).width = 10;
+    ws.getColumn(3).width = 10;
+    ws.getCell('A1').value = 1234567890;
+    ws.getCell('A2').value = new Date(Date.UTC(2025, 0, 15));
+    ws.getCell('A2').numFmt = 'yyyy-mm-dd';
+    ws.getCell('A3').value = 'Right aligned long text';
+    ws.getCell('A3').alignment = { horizontal: 'right' };
+    ws.getCell('A4').value = 'Centered long text';
+    ws.getCell('A4').alignment = { horizontal: 'center' };
+    ws.getCell('A5').value = 'Wrapped long text';
+    ws.getCell('A5').alignment = { wrapText: true };
+    ws.getCell('A6').value = 'Merged banner text';
+    ws.mergeCells('A6:B6');
+    // Keep column C in the sheet so every row has an empty cell to its right
+    ws.getCell('C7').value = 'edge';
+    const buf = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+
+    render(<ExcelViewer data={buf} />);
+    await screen.findByText('Merged banner text');
+
+    for (const ref of ['A1', 'A2', 'A3', 'A4', 'A5', 'A6']) {
+      expect(cell(ref).classList.contains('is-overflow')).toBe(false);
+      expect(cell(ref).querySelector('.excel-cell-overflow')).toBeNull();
+    }
+    expect(cell('A6').colSpan).toBe(2);
+  });
 });

@@ -1,7 +1,9 @@
 import { memo, type Ref } from 'react';
 import type { TFunction } from 'i18next';
 import { columnName, type CellBox } from '@/pages/ChatAgent/utils/a1';
-import { withEquals, type GridCell, type SheetColumn } from './parse'; // DALTON-HOOK(excel-preview-widths)
+import { DEFAULT_COL_WIDTH_PX, withEquals, type GridCell, type SheetColumn } from './parse'; // DALTON-HOOK(excel-preview-widths)
+// DALTON-HOOK(excel-preview-overflow): compute Excel-like rightward text overflow across empty cells
+import { computeCellOverflow } from '@/lib/dalton/excelPreviewOverflow';
 
 export interface GridRowProps {
   /** 1-based row number, as the sheet addresses it. */
@@ -90,6 +92,9 @@ export function GridRowView({ r, cells, columns, showFormulas, selLeft, selRight
         const title = !effectiveCell.calculated
           ? t('excelViewer.noCachedValue')
           : (effectiveCell.hyperlink ?? (displayText || undefined));
+        // DALTON-HOOK(excel-preview-overflow): extend eligible text cells across contiguous empty cells to the right
+        const overflow = computeCellOverflow(cells, ci, displayText, columns, DEFAULT_COL_WIDTH_PX);
+        if (overflow) classes.push('is-overflow');
 
         return (
           <td
@@ -107,7 +112,11 @@ export function GridRowView({ r, cells, columns, showFormulas, selLeft, selRight
             rowSpan={effectiveCell.rowSpan}
             title={title}
           >
-            {displayText}
+            {overflow ? (
+              <span className="excel-cell-overflow" style={{ maxWidth: `${overflow.maxContentWidthPx}px` }}>
+                {displayText}
+              </span>
+            ) : displayText}
           </td>
         );
       })}
