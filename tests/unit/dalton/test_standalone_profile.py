@@ -244,7 +244,7 @@ class TestCoreAndEverflowOverlayParity:
         assert oauth_in_dalton == []
 
         dc = core["dalton_cfg"]
-        assert dc["enabled"] is True
+        assert "enabled" not in dc
         assert dc["timezone"] == "UTC"
         assert "enabled" not in dc["data_jobs"]
         assert "enabled" not in dc["conversations"]

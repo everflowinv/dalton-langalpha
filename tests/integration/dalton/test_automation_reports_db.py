@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import create_autospec
 from uuid import uuid4
@@ -1376,14 +1375,6 @@ def _patch_native_db(monkeypatch: pytest.MonkeyPatch) -> None:
     """Route plan, claim, and dispatch through the fixture pool. Notifications stay enabled."""
     monkeypatch.setattr(dtn, "get_db_connection", reports.get_db_connection)
     monkeypatch.setattr(notify_dispatch, "get_db_connection", reports.get_db_connection)
-    monkeypatch.setattr(
-        dtn,
-        "get_dalton_settings",
-        create_autospec(
-            dtn.get_dalton_settings,
-            return_value=SimpleNamespace(enabled=True),
-        ),
-    )
 
 
 async def _insert_data_run(

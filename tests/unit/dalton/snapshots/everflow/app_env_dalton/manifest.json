@@ -74,7 +74,6 @@
     "data_jobs": {
       "min_free_mem_mb": 1280
     },
-    "enabled": true,
     "internal_llm": {
       "allowed_models": [
         "gemini-4-hydrogen-high-oauth",

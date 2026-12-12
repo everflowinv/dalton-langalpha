@@ -23,10 +23,7 @@ from typing import Any, AsyncIterator, NoReturn
 from fastapi import HTTPException
 from psycopg.rows import dict_row
 
-from src.dalton.settings import (
-    get_dalton_config,
-    is_dalton_auth_enabled,
-)
+from src.dalton.settings import is_dalton_auth_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -143,9 +140,6 @@ async def get_team_credential_holder_id_async(
     use_lkg: bool = True,
 ) -> str | None:
     """Async lookup for the team credential holder with LKG fallback; raises 503 on cold-start DB error."""
-    cfg = get_dalton_config()
-    if not cfg.enabled:
-        return None
     if not is_dalton_auth_enabled():
         return None
     from src.dalton.auth.roles import get_credential_holder_id
@@ -213,10 +207,6 @@ async def resolve_credential_write_holder(
             )
         return holder_id
 
-    cfg = get_dalton_config()
-    if not cfg.enabled:
-        return actor_user_id
-
     uid = str(actor_user_id).strip()
     try:
         async with conn.cursor(row_factory=dict_row) as cur:
@@ -275,9 +265,6 @@ def get_team_credential_holder_id(*, use_lkg: bool = True) -> str | None:
     DB failure when ``use_lkg=True`` and an LKG exists, logs a warning and returns LKG;
     on cold-start DB failure (or ``use_lkg=False``), raises HTTP 503.
     """
-    cfg = get_dalton_config()
-    if not cfg.enabled:
-        return None
     if not is_dalton_auth_enabled():
         return None
     try:

@@ -53,7 +53,6 @@ from src.dalton.database.channel_gateway import (
 from src.dalton.llm.model_prefs import resolve_dalton_notify_targets
 from src.dalton.notify.channel_transport import UNCERTAIN_NOTIFY_ERROR_CODES
 from src.dalton.notify.dispatch import evaluate_user_notify_eligibility
-from src.dalton.settings import get_dalton_settings
 from src.server.database.home_workspace import get_home_workspace_id
 from src.server.database.pool import get_db_connection
 
@@ -520,14 +519,6 @@ async def _authorize_run_and_target_in_tx(
     resolve_routes_fn: Callable[[str | None], Awaitable[dict[str, list[str]]]] | None = None,
     is_admin_fn: Callable[[str | None], Awaitable[bool]] | None = None,
 ) -> AuthorizedDataTaskTarget:
-    if not get_dalton_settings().enabled:
-        return AuthorizedDataTaskTarget(
-            allowed=False,
-            deny_status="skipped",
-            deny_code="dalton_disabled",
-            deny_message="Dalton notifications are disabled.",
-        )
-
     try:
         norm_run_id = normalize_run_uuid(run_id)
     except DataTaskArtifactError as exc:

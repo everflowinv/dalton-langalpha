@@ -28,7 +28,6 @@ from src.dalton.monitors.models import (
 from src.dalton.monitors.permissions import is_company_tier
 from src.dalton.settings import (
     get_dalton_public_app_url,
-    get_dalton_settings,
     is_artifact_publishing_enabled,
 )
 from src.dalton.tools.knowledge_tools import _extract_run_identity
@@ -54,7 +53,6 @@ MonitorActionLiteral = Literal["publish", "update", "republish", "list"]
 PUBLIC_LINK_FORBIDDEN_MESSAGE = "公开链接只能由管理员在面板设置里打开"
 PUBLIC_REPUBLISH_FORBIDDEN_MESSAGE = "公开面板的更新只能由管理员在面板设置里操作"
 PUBLISHING_DISABLED_MESSAGE = "发布功能未开启（DALTON_ARTIFACT_PUBLISHING_ENABLED 未启用）。"
-DALTON_DISABLED_MESSAGE = "Dalton 模式未启用，监控面板不可用。"
 EXTERNAL_SCOPE_FORBIDDEN_MESSAGE = "权限不足：外部成员只能发布或设置“仅自己（own）”可见的监控面板。"
 SCOPE_CONFIRMATION_REQUIRED_MESSAGE = (
     "将监控面板设为「指定成员（members）」或「全公司（company）」可见（或变更指定成员名单）"
@@ -648,9 +646,6 @@ def build_dalton_monitor_tool(*, allow_home_workspace: bool = False) -> BaseTool
         if act not in _VALID_ACTIONS:
             return _err(f"不支持的 action `{action}`，可选值：publish、update、republish、list。")
 
-        if not get_dalton_settings().enabled:
-            return _err(DALTON_DISABLED_MESSAGE)
-
         if not is_artifact_publishing_enabled():
             return _err(PUBLISHING_DISABLED_MESSAGE)
 
@@ -1013,7 +1008,6 @@ def create_monitor_tools(*, allow_home_workspace: bool = False) -> list[BaseTool
 
 
 __all__ = [
-    "DALTON_DISABLED_MESSAGE",
     "EXTERNAL_SCOPE_FORBIDDEN_MESSAGE",
     "MonitorActionLiteral",
     "PUBLIC_LINK_FORBIDDEN_MESSAGE",

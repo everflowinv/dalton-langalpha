@@ -1289,10 +1289,6 @@ async def test_scheduler_forwards_host_argv_only_for_non_bbg_jobs(
 async def test_authorize_failure_notify_and_skip_discord_group_binding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class _Settings:
-        enabled = True
-
-    monkeypatch.setattr(dtn_db, "get_dalton_settings", lambda: _Settings())
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-batch3")
     from tests.unit.dalton.conftest import wire_db_roster_doubles
@@ -1874,10 +1870,6 @@ async def test_discord_channel_target_must_be_guild_text(
     assert dtn_db.discord_channel_is_guild_text({"type": True, "guild_id": "700000001"}) is False
     assert dtn_db.discord_channel_is_guild_text(None) is False
 
-    class _Settings:
-        enabled = True
-
-    monkeypatch.setattr(dtn_db, "get_dalton_settings", lambda: _Settings())
     monkeypatch.setenv("DALTON_AUTH_MODE", "supabase")
     monkeypatch.setenv("DALTON_PM_USER_IDS", "pm-batch3")
     from tests.unit.dalton.conftest import wire_db_roster_doubles

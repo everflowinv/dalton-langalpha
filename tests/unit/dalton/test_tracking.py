@@ -1059,7 +1059,7 @@ async def test_phase1_row7_tracking_owner_resolution_ticker_priority_and_auth_ga
     monkeypatch.setattr(
         dalton_settings,
         "get_dalton_settings",
-        lambda: dalton_settings.DaltonConfig(enabled=True, pm_user_ids=["pm-user"]),
+        lambda: dalton_settings.DaltonConfig(pm_user_ids=["pm-user"]),
     )
     monkeypatch.setattr(ws_db, "get_workspace", create_autospec(ws_db.get_workspace, return_value=ws_row))
     monkeypatch.setattr(cu_db, "get_active_unit_by_workspace", create_autospec(cu_db.get_active_unit_by_workspace, return_value=unit_row))

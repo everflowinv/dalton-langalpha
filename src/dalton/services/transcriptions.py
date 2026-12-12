@@ -39,7 +39,6 @@ from src.dalton.database.transcriptions import (
 )
 from src.dalton.profile import DeploymentProfile, resolve_profile
 from src.dalton.settings import (
-    get_dalton_settings,
     get_dalton_transcription_service_url,
     get_dalton_transcription_ticket_hmac_key,
     get_dalton_transcription_token,
@@ -2935,11 +2934,9 @@ def is_transcription_reconciliation_enabled() -> bool:
     """Return True when transcription is enabled and background reconciliation is not switched off.
 
     `DALTON_TRANSCRIPTION_RECONCILE_ENABLED` keeps its own default-on kill
-    switch; the transcription master switch (and Dalton mode) gate it from above.
+    switch; the transcription master switch gates it from above.
     """
     if not is_transcription_enabled():
-        return False
-    if not get_dalton_settings().enabled:
         return False
     return is_transcription_reconcile_env_enabled()
 

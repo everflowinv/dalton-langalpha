@@ -3583,7 +3583,6 @@ async def test_external_caller_follows_normal_chat_platform_fallback_when_sharin
     base_cfg = orig_load_cfg()
     off_cfg = base_cfg.model_copy(
         update={
-            "enabled": True,
             "models": base_cfg.models.model_copy(
                 update={
                     "assist_model": "gemini-4-hydrogen-low-oauth",
@@ -3794,7 +3793,6 @@ async def test_glm_coding_plan_works_with_deployment_key_when_sharing_off_and_on
     base_cfg = orig_load_cfg()
     off_coding_cfg = base_cfg.model_copy(
         update={
-            "enabled": True,
             "models": base_cfg.models.model_copy(
                 update={"assist_model": "glm-5.3-flash-plan", "assist_fallback_model": []}
             ),

@@ -30,7 +30,6 @@ from src.dalton.app.chat_uploads import router as chat_uploads_router
 from src.dalton.database import chat_uploads as db_chat_uploads
 from src.dalton.migrations.versions import d033_chat_file_uploads
 from src.dalton.services import chat_uploads as svc
-from src.dalton.settings import DaltonConfig, get_dalton_config
 from src.server.database.home_workspace import get_home_workspace_id
 from src.server.handlers.chat.attachments import attach_request_files
 from src.server.handlers.chat.request_prep import serialize_context_metadata
@@ -867,10 +866,6 @@ def upload_env(monkeypatch: pytest.MonkeyPatch):
     workspaces: dict[str, dict[str, Any]] = {}
     ledger = InMemoryChatUploadLedger(workspaces=workspaces)
     store = InMemoryMultipartStore()
-
-    enabled_settings = DaltonConfig(enabled=True)
-    mock_get_settings = create_autospec(get_dalton_config, return_value=enabled_settings)
-    monkeypatch.setattr(svc, "get_dalton_settings", mock_get_settings)
 
     # Wire DB functions via create_autospec to guarantee signature fidelity
     for fn_name in (
@@ -5337,7 +5332,6 @@ async def test_crud_delete_requires_remote_grant_revocation_and_retries_cleanly_
         "        p = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)\n"
         "        o, e = await p.communicate()\n"
         "        return type('Res', (), {'stdout': o.decode(), 'stderr': e.decode(), 'exit_code': p.returncode or 0})()\n"
-        "svc.get_dalton_settings = lambda: type('S', (), {'enabled': True})()\n"
         "chat_upload_storage.is_chat_upload_storage_configured = lambda: True\n"
         "chat_upload_storage.iter_stored_object_chunks = lambda k, chunk_size=4194304: iter([payload])\n"
         "async def _list_ret(w, *, conn=None):\n"

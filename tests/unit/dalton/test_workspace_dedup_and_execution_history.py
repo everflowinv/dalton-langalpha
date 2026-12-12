@@ -34,7 +34,6 @@ import psycopg
 import pytest
 
 from src.dalton import access_tiers as access_tiers_mod
-from src.dalton import settings as dalton_settings_mod
 from src.dalton import sharing as sharing_mod
 from src.dalton.coverage import dedup as dedup_mod
 from src.dalton.coverage import locked_recheck as locked_recheck_mod
@@ -70,7 +69,6 @@ _REAL_IS_LOCAL_AUTH = dedup_mod.dalton_settings_mod.is_dalton_local_auth_enabled
 _REAL_BUILD_DET_MATCH = dedup_mod.build_deterministic_duplicate_match
 _REAL_IS_WS_COV_REG_ACTIVE = units_mod.is_workspace_coverage_registration_active
 _REAL_IS_INTERNAL_OR_ADMIN = access_tiers_mod.is_internal_or_admin
-_REAL_GET_DALTON_SETTINGS = dalton_settings_mod.get_dalton_settings
 _REAL_IS_COLLEAGUE_DISPATCH = sharing_mod.is_colleague_dispatch_enabled
 _REAL_GET_WS_SHARING = sharing_mod.get_workspace_sharing
 COMP_A = "11111111-1111-4111-8111-111111111111"
@@ -828,10 +826,6 @@ async def test_e2_web_concurrent_alias_same_ticker_commits_identity_in_same_tx_w
         access_tiers_mod,
         "is_internal_or_admin",
         create_autospec(_REAL_IS_INTERNAL_OR_ADMIN, return_value=True),
-    )
-    monkeypatch.setattr(
-        "src.dalton.settings.get_dalton_settings",
-        create_autospec(_REAL_GET_DALTON_SETTINGS, return_value=SimpleNamespace(enabled=True)),
     )
     monkeypatch.setattr(
         "src.dalton.settings.is_coverage_units_enabled",

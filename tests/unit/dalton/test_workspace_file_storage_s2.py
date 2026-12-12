@@ -1675,8 +1675,8 @@ class TestExclusionGlobs:
         # DaltonConfig must accept both YAML files without raising validation errors
         cfg_e = DaltonConfig.model_validate(raw_everflow)
         cfg_c = DaltonConfig.model_validate(raw_core)
-        assert cfg_e.enabled is True
-        assert cfg_c.enabled is True
+        assert isinstance(cfg_e, DaltonConfig)
+        assert isinstance(cfg_c, DaltonConfig)
 
 
 # ---------------------------------------------------------------------------

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import inspect
-from types import SimpleNamespace
 from typing import Any, Mapping
 from unittest.mock import create_autospec
 from uuid import uuid4
@@ -298,14 +297,6 @@ async def test_report_scope_does_not_fall_through_to_data_runs(
     cursor = _Cursor()
     authorize_report = reports.authorize_saved_report_target
     execution_id = str(uuid4())
-    monkeypatch.setattr(
-        dtn,
-        "get_dalton_settings",
-        create_autospec(
-            dtn.get_dalton_settings,
-            return_value=SimpleNamespace(enabled=True),
-        ),
-    )
 
     async def _report_deny(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {

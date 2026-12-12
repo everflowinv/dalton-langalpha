@@ -1316,7 +1316,7 @@ def test_reference_source_dalton_settings_walks_model_fields(monkeypatch, tmp_pa
     # A valid dalton.yaml with no llm block: the raw read must tolerate that
     # (its models come only from the tree), and never touch the machine's file.
     dalton_yaml = tmp_path / "dalton.yaml"
-    dalton_yaml.write_text("enabled: true\n", encoding="utf-8")
+    dalton_yaml.write_text("timezone: Asia/Shanghai\n", encoding="utf-8")
     monkeypatch.setattr(settings_mod, "DALTON_YAML_PATH", dalton_yaml)
 
     refs = mr.dalton_settings_refs()

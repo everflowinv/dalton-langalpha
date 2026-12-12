@@ -33,7 +33,6 @@ import pytest
 import pytest_asyncio
 
 from src.dalton import access_tiers as access_tiers_mod
-from src.dalton import settings as dalton_settings_mod
 from src.dalton import sharing as sharing_mod
 from src.dalton.coverage import dedup as dedup_mod
 from src.dalton.coverage import locked_recheck as locked_recheck_mod
@@ -65,7 +64,6 @@ _REAL_IS_COLLEAGUE_DISPATCH = sharing_mod.is_colleague_dispatch_enabled
 _REAL_SHARING_AUTH_ENABLED = sharing_mod._sharing_auth_enabled
 _REAL_MULTIUSER_AUTH_ENABLED = sharing_mod._multiuser_auth_enabled
 _REAL_IS_COMPANY_USER = sharing_mod.is_company_system_user
-_REAL_GET_DALTON_SETTINGS = dalton_settings_mod.get_dalton_settings
 
 
 async def _seed_internal_roles(
@@ -558,10 +556,6 @@ async def test_e2_web_concurrent_alias_same_ticker_real_postgres_commits_unit_in
         create_autospec(_REAL_IS_COV_ENABLED, return_value=True),
     )
     monkeypatch.setattr(
-        "src.dalton.settings.get_dalton_settings",
-        create_autospec(_REAL_GET_DALTON_SETTINGS, return_value=SimpleNamespace(enabled=True)),
-    )
-    monkeypatch.setattr(
         dedup_mod,
         "is_dalton_supabase_auth_enabled",
         create_autospec(_REAL_IS_SUPA_AUTH, return_value=True),
@@ -746,10 +740,6 @@ async def test_e2_web_cross_user_concurrent_alias_same_ticker_real_postgres_crea
     monkeypatch.setattr(
         "src.dalton.settings.is_coverage_units_enabled",
         create_autospec(_REAL_IS_COV_ENABLED, return_value=True),
-    )
-    monkeypatch.setattr(
-        "src.dalton.settings.get_dalton_settings",
-        create_autospec(_REAL_GET_DALTON_SETTINGS, return_value=SimpleNamespace(enabled=True)),
     )
     monkeypatch.setattr(
         dedup_mod,
@@ -1014,10 +1004,6 @@ async def test_e2_web_and_cos_mixed_concurrent_alias_same_ticker_real_postgres_c
     monkeypatch.setattr(
         "src.dalton.settings.is_coverage_units_enabled",
         create_autospec(_REAL_IS_COV_ENABLED, return_value=True),
-    )
-    monkeypatch.setattr(
-        "src.dalton.settings.get_dalton_settings",
-        create_autospec(_REAL_GET_DALTON_SETTINGS, return_value=SimpleNamespace(enabled=True)),
     )
     monkeypatch.setattr(
         dedup_mod,

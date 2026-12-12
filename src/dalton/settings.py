@@ -386,8 +386,6 @@ class DaltonWeixinConfig(BaseModel):
 class DaltonConfig(BaseModel):
     """Root Dalton behavioral configuration loaded from ``src/dalton/dalton.yaml``."""
 
-    # Defaults to True and production never sets it; a few callers still read `.enabled` until the next cleanup round removes them.
-    enabled: bool = True
     pm_user_ids: list[str] = Field(default_factory=lambda: [LOCAL_DEV_USER_ID])
     timezone: str = "Asia/Shanghai"
     colleague_dispatch: DaltonColleagueDispatchConfig = Field(

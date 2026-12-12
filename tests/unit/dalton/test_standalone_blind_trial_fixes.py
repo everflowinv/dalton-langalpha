@@ -701,11 +701,6 @@ class TestOverlayProvidersAndMonitorLinks:
     ) -> None:
         from src.dalton.tools import monitor_tools
 
-        monkeypatch.setattr(
-            monitor_tools,
-            "get_dalton_settings",
-            lambda: type("S", (), {"enabled": True})(),
-        )
         monkeypatch.setattr(monitor_tools, "is_artifact_publishing_enabled", lambda: True)
         monkeypatch.setattr(
             monitor_tools,

@@ -41,7 +41,6 @@ from src.dalton.settings import (
     get_chat_upload_part_idle_timeout_s,
     get_chat_upload_part_total_timeout_s,
     get_dalton_chat_upload_signing_secret,
-    get_dalton_settings,
     get_internal_service_token,
     is_chat_upload_cleanup_enabled,
 )
@@ -523,8 +522,6 @@ async def prepare_sandbox_object_download(
 
 
 def _ensure_feature_ready() -> None:
-    if not get_dalton_settings().enabled:
-        raise HTTPException(status_code=404, detail="Dalton mode disabled")
     if not storage.is_chat_upload_storage_configured():
         raise HTTPException(
             status_code=503,
@@ -3999,8 +3996,6 @@ async def has_retained_workspace_chat_uploads(
     conn: Any = None,
 ) -> bool:
     """True when ``workspace_id`` has active accepted chat uploads owed on cold restore."""
-    if not get_dalton_settings().enabled:
-        return False
     if not storage.is_chat_upload_storage_configured():
         return False
     try:
@@ -4045,7 +4040,6 @@ async def rematerialize_workspace_chat_uploads(
     if (
         sandbox is None
         or not workspace_id
-        or not get_dalton_settings().enabled
         or not storage.is_chat_upload_storage_configured()
     ):
         return {"restored": 0, "errors": 0}
@@ -4195,8 +4189,6 @@ async def list_retained_workspace_file_tree_entries(
     workspace_id: str,
 ) -> list[dict[str, Any]]:
     """Return offline file-tree metadata entries for retained chat uploads."""
-    if not get_dalton_settings().enabled:
-        return []
     try:
         normalized_ws = _validate_uuid(workspace_id, field_name="workspace_id")
     except HTTPException:
@@ -4291,7 +4283,7 @@ async def begin_delete_workspace_chat_uploads(
 ) -> list[str]:
     """Fence retained chat uploads matching ``candidate_client_paths`` before sandbox ``rm``."""
     paths = candidate_client_paths or target_client_paths
-    if not paths or not get_dalton_settings().enabled:
+    if not paths:
         return []
     canonical_ws = await resolve_and_verify_file_delete_workspace(
         caller_user_id, workspace_id
@@ -4325,7 +4317,7 @@ async def abort_delete_workspace_chat_uploads(
 ) -> int:
     """Clear the delete fence for uploads whose sandbox ``rm`` failed."""
     paths = failed_client_paths or aborted_client_paths
-    if not paths or not get_dalton_settings().enabled:
+    if not paths:
         return 0
     canonical_ws = await resolve_and_verify_file_delete_workspace(
         caller_user_id, workspace_id
@@ -4349,7 +4341,7 @@ async def retire_deleted_workspace_chat_uploads(
     layout: WorkspaceLayout | None = None,
 ) -> int:
     """Retire and clean retained chat uploads whose ``work/uploads/...`` file was deleted."""
-    if not deleted_client_paths or not get_dalton_settings().enabled:
+    if not deleted_client_paths:
         return 0
 
     canonical_ws = await resolve_and_verify_file_delete_workspace(
@@ -4398,8 +4390,6 @@ async def cleanup_deleted_workspace_chat_uploads(
     caller_user_id: str | None = None,
 ) -> int:
     """Retire and clean all chat uploads for a tombstoned (``status='deleted'``) workspace."""
-    if not get_dalton_settings().enabled:
-        return 0
     normalized_ws = _validate_uuid(workspace_id, field_name="workspace_id")
     ws_owner_id, ws_status, _ = await _load_workspace_permission_state(normalized_ws)
     if caller_user_id is not None and str(caller_user_id) != str(ws_owner_id or ""):
@@ -4432,8 +4422,6 @@ async def sweep_expired_chat_uploads_once(
     now: datetime | None = None,
 ) -> int:
     """Clean up one bounded batch of expired/aborted/failed ``chat-uploads/`` objects."""
-    if not get_dalton_settings().enabled:
-        return 0
     if not storage.is_chat_upload_storage_configured():
         return 0
 
