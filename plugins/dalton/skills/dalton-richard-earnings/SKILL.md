@@ -18,9 +18,8 @@ release: everflow_only
 
 安装路径是 `.agents/skills/dalton-richard-earnings/`。命令用 `scripts/richard_earnings.py`。每条命令都带 `--workspace-dir <workspace>` 和 `--json`。`<workspace>` 是本轮工作区根目录。
 
-<!-- DALTON_CAP:batch4_connectors -->日历写入走 `dalton_office.gcal`。列事件、建事件、改期和删除都由脚本完成。模型不直接调用 `dalton_office.gcal`，也不在宿主机上运行 `gws`。
-<!-- DALTON_CAP_ELSE -->日历写入走 `research(route="gcal")`。列事件、建事件、改期和删除都由脚本完成。模型不直接调用 `research(route="gcal")`，也不在宿主机上运行 `gws`。
-<!-- /DALTON_CAP -->
+日历写入走 `dalton_office.gcal`。列事件、建事件、改期和删除都由脚本完成。模型不直接调用 `dalton_office.gcal`，也不在宿主机上运行 `gws`。
+
 名单来自任务所有者经核实的个人观察名单，预检阶段写入本轮隔离输入文件 `state/watchlist_input/<运行标识>.yaml`（路径见唤醒说明 `<watchlist_input>` 的 `coverage_file`，读取名单的脚本命令统一传 `--coverage-file <路径>`）。脚本仅读取该隔离输入文件；A 组对应核心关注（Core），B/C/D 组对应其余关注公司，含美股、港股和 A 股。本技能的名单、台账和日历与 `dalton-earnings-calendar` 独立维护，仅操作本技能自身文件。收到 `<watchlist_owner_notice>` 或 `self-test` 返回 `owner_status` 时，按第 1 节与第 7 节的跳过分支处理。
 
 ## 状态路径
@@ -116,10 +115,9 @@ WebSearch(
 
 填写 `quarter_label` 时对照两处备注：`list` 返回的 `note`（财年结账月和披露频率），以及 `watchlist.json` 里该公司 `pending` 条目的 `note`（待查的下一期标签）。`Q` 是日历季度，`FQ` 是财季（Fiscal Quarter），`FY` 是财年（Fiscal Year）。港股的中期、全年业绩按公告原文写。
 
-<!-- DALTON_CAP:batch4_connectors -->官方文件核实不计入上面的 2 次 `WebSearch`。美股调用 `dalton_sec.list_filings(...)`，港股和 A 股调用 `dalton_cnhk.filings(...)`。只在 `dalton_cnhk` 的 `ticker` 参数里去掉 `.HK` / `.SH`：港股补足 5 位数字（`0700.HK` 传 `"00700"`），A 股写 6 位数字（`601100.SH` 传 `"601100"`）。`start` 用今天减 180 天，`end` 用今天。写入 `inbox/<ticker>.json` 和调用 `record` 时，`ticker` 用 `list` 名单里的原始代码，例如 `0700.HK`、`601100.SH`。
-<!-- DALTON_CAP_ELSE -->官方文件核实不计入上面的 2 次 `WebSearch`。美股调用 `finance(route="sec", ...)`，港股和 A 股调用 `finance(route="cn-hk", ...)`。只在 `cn-hk` 的 `ticker` 参数里去掉 `.HK` / `.SH`：港股补足 5 位数字（`0700.HK` 传 `"00700"`），A 股写 6 位数字（`601100.SH` 传 `"601100"`）。`start` 用今天减 180 天，`end` 用今天。写入 `inbox/<ticker>.json` 和调用 `record` 时，`ticker` 用 `list` 名单里的原始代码，例如 `0700.HK`、`601100.SH`。
-<!-- /DALTON_CAP -->
-<!-- DALTON_CAP:batch4_connectors -->```python
+官方文件核实不计入上面的 2 次 `WebSearch`。美股调用 `dalton_sec.list_filings(...)`，港股和 A 股调用 `dalton_cnhk.filings(...)`。只在 `dalton_cnhk` 的 `ticker` 参数里去掉 `.HK` / `.SH`：港股补足 5 位数字（`0700.HK` 传 `"00700"`），A 股写 6 位数字（`601100.SH` 传 `"601100"`）。`start` 用今天减 180 天，`end` 用今天。写入 `inbox/<ticker>.json` 和调用 `record` 时，`ticker` 用 `list` 名单里的原始代码，例如 `0700.HK`、`601100.SH`。
+
+```python
 dalton_sec.list_filings(ticker="AFRM", forms="8-K")
 dalton_cnhk.filings(
     ticker="00700",
@@ -127,17 +125,7 @@ dalton_cnhk.filings(
     end="2026-11-14",
 )
 ```
-<!-- DALTON_CAP_ELSE -->```python
-finance(route="sec", operation="list-filings", ticker="AFRM", form="8-K")
-finance(
-    route="cn-hk",
-    operation="filings",
-    ticker="00700",
-    start="2026-05-18",
-    end="2026-11-14",
-)
-```
-<!-- /DALTON_CAP -->
+
 每家查完立刻 `record`。先把这一家的 JSON 对象写到工作区里的相对路径，再调用：
 
 ```bash
