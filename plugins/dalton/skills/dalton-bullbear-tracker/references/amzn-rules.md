@@ -12,13 +12,10 @@ AlphaEngine 新文档先看摘要。只挑带新数字的，最多 2 篇读全�
 
 ### 第 4 条（SEC 新公告）
 
-<!-- DALTON_CAP:batch4_connectors -->- 8-K 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="AMZN", limit=2)`。
+- 8-K 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="AMZN", limit=2)`。
 - 财报 8-K 用 `dalton_sec.get_filing_attachments(ticker="AMZN", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
 - 10-Q 用 `dalton_sec.search_filing_text(ticker="AMZN", form="10-Q", ...)` 查关键词：`Anthropic`、`OpenAI`、`remaining performance obligations`（剩余履约义务）、`Other income`、`finance leases`（融资租赁）、`severance`（遣散费）。
-<!-- DALTON_CAP_ELSE -->- 8-K 先看条目号（item），`finance(route="sec", operation="eight-k", ticker="AMZN", limit=2)`。
-- 财报 8-K 用 `finance(route="sec", operation="attachments", ticker="AMZN", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
-- 10-Q 用 `finance(route="sec", operation="search-text", ticker="AMZN", form="10-Q", ...)` 查关键词：`Anthropic`、`OpenAI`、`remaining performance obligations`（剩余履约义务）、`Other income`、`finance leases`（融资租赁）、`severance`（遣散费）。
-<!-- /DALTON_CAP -->- 融资文件 S-3ASR、424B2、424B5、FWP，以及 8-K Item 8.01 发债，同样读附件，记下金额、币种、期限和利率。单笔 100 亿美元以上，或新品种（可转债、售后回租、表外特殊目的实体（SPV）），算重要。
+- 融资文件 S-3ASR、424B2、424B5、FWP，以及 8-K Item 8.01 发债，同样读附件，记下金额、币种、期限和利率。单笔 100 亿美元以上，或新品种（可转债、售后回租、表外特殊目的实体（SPV）），算重要。
 
 ### 第 7 条（专家访谈）
 

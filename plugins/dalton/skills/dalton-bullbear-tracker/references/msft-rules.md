@@ -12,13 +12,10 @@ AlphaEngine 新文档先看摘要。只挑带新数字的，最多两篇读全�
 
 ### 第 4 条（SEC 新公告）
 
-<!-- DALTON_CAP:batch4_connectors -->- 8-K 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="MSFT", limit=2)`。
+- 8-K 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="MSFT", limit=2)`。
 - 财报 8-K 用 `dalton_sec.get_filing_attachments(ticker="MSFT", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
 - 10-Q 用 `dalton_sec.search_filing_text(...)` 查关键词：`Anthropic`、`remaining performance obligation`（剩余履约义务）、`finance leases`（融资租赁）、`severance`（遣散费）。
-<!-- DALTON_CAP_ELSE -->- 8-K 先看条目号（item），`finance(route="sec", operation="eight-k", ticker="MSFT", limit=2)`。
-- 财报 8-K 用 `finance(route="sec", operation="attachments", ticker="MSFT", form="8-K")` 列出最新一份的附件，再读 99.1 新闻稿。
-- 10-Q 用 `finance(route="sec", operation="search-text", ...)` 查关键词：`Anthropic`、`remaining performance obligation`（剩余履约义务）、`finance leases`（融资租赁）、`severance`（遣散费）。
-<!-- /DALTON_CAP -->- 融资文件 S-3ASR、424B2、424B5、FWP 同样读附件，记下金额、品种和利率。微软在本轮周期还没发过债，首次发债算重要。
+- 融资文件 S-3ASR、424B2、424B5、FWP 同样读附件，记下金额、品种和利率。微软在本轮周期还没发过债，首次发债算重要。
 
 ### 第 7 条（专家访谈）
 

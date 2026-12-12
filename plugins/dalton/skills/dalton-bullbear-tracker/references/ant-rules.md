@@ -13,9 +13,8 @@ AlphaEngine 新文档先看摘要。只挑带新数字的，最多 2 篇读全�
 ### 第 4 条（SEC 新公告）
 
 - 重点核查 `424B4`、`8-K`、`S-1`、`S-1/A`、`10-Q`、Form `4`（内部人持股变动表）。
-<!-- DALTON_CAP:batch4_connectors -->- 8-K 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="ANT", limit=2)`；有财报或重大公告时用 `dalton_sec.get_filing_attachments(ticker="ANT", form="8-K")` 列出附件并读 99.1 新闻稿。
-<!-- DALTON_CAP_ELSE -->- 8-K 先看条目号（item），`finance(route="sec", operation="eight-k", ticker="ANT", limit=2)`；有财报或重大公告时用 `finance(route="sec", operation="attachments", ticker="ANT", form="8-K")` 列出附件并读 99.1 新闻稿。
-<!-- /DALTON_CAP -->- 招股与上市文件（`424B4`、`S-1`、`S-1/A`）重点读发行定价、募资额、股份数量、锁定期与解禁时间表、客户集中度与算力承诺。
+- 8-K 先看条目号（item），`dalton_sec.list_eight_k_events(ticker="ANT", limit=2)`；有财报或重大公告时用 `dalton_sec.get_filing_attachments(ticker="ANT", form="8-K")` 列出附件并读 99.1 新闻稿。
+- 招股与上市文件（`424B4`、`S-1`、`S-1/A`）重点读发行定价、募资额、股份数量、锁定期与解禁时间表、客户集中度与算力承诺。
 - `10-Q` 重点核查收入增速、算力成本与云厂商合作承诺、现金消耗与流动性、管理层口径变化。
 - Form `4` 重点核查高管、联合创始人及主要机构股东的持股变动与减持节奏。
 
