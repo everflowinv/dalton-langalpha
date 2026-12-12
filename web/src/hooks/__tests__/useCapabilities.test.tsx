@@ -269,7 +269,7 @@ describe('useCapabilities build-time initial state and server authority', () => 
       mod.hasRequiredCapability(new Set(['sales_notes']), ['company_wiki', 'sales_notes']),
     ).toBe(true);
     expect(
-      mod.hasRequiredCapability(new Set(['researchdata_bridge']), ['company_wiki', 'sales_notes']),
+      mod.hasRequiredCapability(new Set(['alphaengine']), ['company_wiki', 'sales_notes']),
     ).toBe(false);
   });
 

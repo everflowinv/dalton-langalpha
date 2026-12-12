@@ -258,8 +258,7 @@ class PromptLoader:
         # DALTON-HOOK(standalone-core): gate research connectors on connector capabilities (no legacy bridge flag)
         context.setdefault(
             "research_connectors_enabled",
-            (CapabilityId.RESEARCHDATA_BRIDGE in active_caps)
-            or has_any_research_connector_capability(active_caps),
+            has_any_research_connector_capability(active_caps),
         )
         context.setdefault(
             "sellside_research_enabled",

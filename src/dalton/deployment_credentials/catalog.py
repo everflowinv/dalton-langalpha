@@ -2251,7 +2251,7 @@ def _has_channel_gateway_topology(
 
 def _is_whisper_worker_active(
     env_view: Mapping[str, str],
-    caps: frozenset[CapabilityId],
+    active_profile: DeploymentProfile,
 ) -> bool:
     """Return True when the active transcription worker resolves to Whisper.
 
@@ -2264,7 +2264,7 @@ def _is_whisper_worker_active(
     )
 
     builtin_seed_available = (
-        CapabilityId.RESEARCHDATA_BRIDGE in caps and _has_builtin_seed_asr_script()
+        active_profile is DeploymentProfile.EVERFLOW and _has_builtin_seed_asr_script()
     )
     return (
         select_worker_adapter(
@@ -2288,8 +2288,7 @@ def is_whisper_worker_eligible(
     """
     env = os.environ if env_view is None else env_view
     active_profile = _resolve_profile_from_env(env_view, profile=profile)
-    caps = effective_capabilities(profile=active_profile, environ=env)
-    return _is_whisper_worker_active(env, caps)
+    return _is_whisper_worker_active(env, active_profile)
 
 
 _EMBEDDING_SHARED_LLM_ENV_KEYS: Mapping[str, frozenset[str]] = MappingProxyType(
@@ -2412,7 +2411,7 @@ def _is_field_owner_enabled_with_context(
         if not any(cap in caps for cap in owner.capabilities):
             return False
         if owner.predicate == "whisper_worker":
-            return _is_whisper_worker_active(env, caps)
+            return _is_whisper_worker_active(env, active_profile)
         return True
 
     if isinstance(owner, PluginOwner):

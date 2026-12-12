@@ -289,7 +289,6 @@ def _clean_deployment_env(monkeypatch: pytest.MonkeyPatch):
         "DALTON_CAP_FEISHU_CALENDAR",
         "DALTON_CAP_FEISHU_MAIL",
         "DALTON_CAP_GOOGLE_GMAIL",
-        "DALTON_CAP_RESEARCHDATA_BRIDGE",
         "CHANNEL_GATEWAY_URL",
         "DALTON_AUTH_MODE",
         "DALTON_ASR_WORKER_MODE",
@@ -4900,7 +4899,7 @@ class TestBatch4Step4cDeploymentCredentials:
         all_b4_keys = static_b4_keys | {s.name for s in dc_catalog.iter_all_catalog_llm_field_specs()}
 
         # Everflow exposes 13 active LLM + 2 switches + 8 embedding (CONVERSATION_ARCHIVE on) = 23 fields;
-        # hides 4 Whisper keys (TRANSCRIPTION off + RESEARCHDATA_BRIDGE on) and 9 zero-model LLM keys.
+        # hides 4 Whisper keys (TRANSCRIPTION off + Everflow builtin seed_asr) and 9 zero-model LLM keys.
         monkeypatch.setenv("DALTON_PROFILE", "everflow")
         g_ef = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert g_ef.status_code == 200
@@ -7682,7 +7681,7 @@ class TestStep4cPrimeOwnerGating:
 
         client = _make_client()
 
-        # 1. Everflow default (researchdata_bridge on, auto, no Whisper hints) -> seed_asr -> False.
+        # 1. Everflow default (auto, builtin seed_asr available, no Whisper hints) -> seed_asr -> False.
         r_default = client.get(ENDPOINT, headers={"Authorization": "Bearer local-jwt"})
         assert r_default.status_code == 200
         body_default = r_default.json()
@@ -7693,7 +7692,7 @@ class TestStep4cPrimeOwnerGating:
         assert sub_states["DALTON_CAP_CHANNEL_FEISHU"] is False
         assert sub_states["DALTON_CAP_CHANNEL_WEIXIN"] is False
 
-        # 2. Item 5: Everflow with researchdata_bridge on, auto mode, Whisper endpoint configured,
+        # 2. Item 5: Everflow with auto mode, Whisper endpoint configured,
         #    and no Seed ASR hints -> worker_registry selects whisper -> whisper_worker_eligible=True.
         monkeypatch.setenv("DALTON_WHISPER_API_BASE_URL", "https://whisper.example.com/v1")
         monkeypatch.setattr(

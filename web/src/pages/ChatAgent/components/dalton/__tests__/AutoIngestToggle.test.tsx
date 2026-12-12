@@ -45,26 +45,7 @@ afterEach(() => {
 });
 
 describe('AutoIngestToggle capability gating (Batch 3)', () => {
-  it('stays hidden in Core when neither company_wiki nor sales_notes is enabled', async () => {
-    vi.stubEnv('VITE_DALTON_PROFILE', 'core');
-    vi.resetModules();
-
-    mockApiGet.mockResolvedValue({
-      data: { profile: 'core', capabilities: ['researchdata_bridge'] },
-    } as Awaited<ReturnType<typeof api.get>>);
-    mockFetchAutoIngest.mockResolvedValue(false);
-
-    const { AutoIngestToggle } = await import('../AutoIngestToggle');
-    render(<AutoIngestToggle workspaceId="ws-core-1" />, { wrapper: createWrapper() });
-
-    await waitFor(() => {
-      expect(mockApiGet).toHaveBeenCalledTimes(1);
-    });
-    expect(screen.queryByTestId('dalton-auto-ingest-toggle')).toBeNull();
-    expect(mockFetchAutoIngest).not.toHaveBeenCalled();
-  });
-
-  it('renders in Core when company_wiki alone is enabled (without researchdata_bridge)', async () => {
+  it('renders in Core when company_wiki alone is enabled', async () => {
     vi.stubEnv('VITE_DALTON_PROFILE', 'core');
     vi.resetModules();
 

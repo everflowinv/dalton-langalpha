@@ -381,7 +381,8 @@ def test_group_a_frontend_capability_enum_1_to_1_sync() -> None:
     ids_match = re.search(r"export const CAPABILITY_IDS\s*=\s*\[(.*?)\]\s*as const;", text, re.S)
     assert ids_match is not None, "CAPABILITY_IDS not found in useCapabilities.ts"
     fe_ids = set(re.findall(r"'([a-z0-9_]+)'", ids_match.group(1)))
-    be_ids = {cap.value for cap in CapabilityId}
+    # 4A-2 step 1 dropped researchdata_bridge from the frontend; the backend enum goes in step 4.
+    be_ids = {cap.value for cap in CapabilityId} - {"researchdata_bridge"}
     assert fe_ids == be_ids, f"Frontend/Backend CapabilityId mismatch: diff={fe_ids ^ be_ids}"
 
 

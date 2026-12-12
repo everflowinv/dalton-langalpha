@@ -66,7 +66,8 @@ catalog_routes:
     rules: "先search再read"
     description: "FUNDA AI拆解与高频图，查AI算力与科技跟踪。"
   sec:
-    capability: researchdata_bridge
+    capability: null
+    core_section2: false
     category: finance
     title: 美股SEC
     rules: "10-K/10-Q/8-K/20-F/6-K"
@@ -84,13 +85,15 @@ catalog_routes:
     rules: "operation=ask|filings|quote"
     description: "`filings` 覆盖 A 股和港股的法定公告（巨潮转载），港股约有 5% 的缺口，主要是仅英文版公告和股东大会投票结果，这类需要原文时，用 `WebSearch` 查 `site:hkexnews.hk`；港 A 股财务、估值、资金面（`ask`，公司和日期写进问题）；`quote` 仅作 `get_quote` 的备用报价。"
   fred:
-    capability: researchdata_bridge
+    capability: null
+    core_section2: false
     category: macro
     title: FRED宏观
     rules: "series+start+end必填"
     description: "美国通胀/就业/GDP/利率序列，查宏观与折现率。"
   treasury:
-    capability: researchdata_bridge
+    capability: null
+    core_section2: false
     category: macro
     title: TGA与联邦债务
     rules: "operation=treasury, dataset=tga|debt"
