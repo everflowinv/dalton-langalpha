@@ -31,9 +31,12 @@ BRIDGE_DIR = REPO_ROOT / "scripts" / "dalton"
 if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
-import asr_jobs  # noqa: E402
 import researchdata_bridge as rb  # noqa: E402
 import seed_asr_client as sac  # noqa: E402
+import seed_asr_worker  # noqa: E402
+from src.dalton.transcription_service import jobs as ts_jobs  # noqa: E402
+from src.dalton.transcription_service import worker_base as ts_worker_base  # noqa: E402
+from src.dalton.transcription_service import worker_registry as ts_registry  # noqa: E402
 
 DiskUsage = namedtuple("usage", ["total", "used", "free"])
 
@@ -114,9 +117,9 @@ def _generate_synthetic_audio(
     return raw_bytes, hashlib.sha256(raw_bytes).hexdigest()
 
 
-def _make_fake_source_store(audio_bytes: bytes) -> asr_jobs.SourceObjectStore:
+def _make_fake_source_store(audio_bytes: bytes) -> ts_worker_base.SourceObjectStore:
     """Create a `create_autospec(SourceObjectStore)` that streams `audio_bytes` in fixed-size chunks."""
-    store = create_autospec(asr_jobs.SourceObjectStore, instance=True)
+    store = create_autospec(ts_worker_base.SourceObjectStore, instance=True)
 
     def _download_to_path(
         source_object_key: str,
@@ -124,11 +127,11 @@ def _make_fake_source_store(audio_bytes: bytes) -> asr_jobs.SourceObjectStore:
         *,
         expected_size_bytes: int,
         expected_sha256: str,
-        chunk_size: int = asr_jobs.DEFAULT_STREAM_CHUNK_BYTES,
+        chunk_size: int = ts_worker_base.DEFAULT_STREAM_CHUNK_BYTES,
         deadline_monotonic: float | None = None,
     ) -> tuple[int, str]:
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-            raise asr_jobs.AsrWorkerError(
+            raise ts_worker_base.AsrWorkerError(
                 "asr_job_deadline_exceeded",
                 "Overall job deadline exceeded during source audio download",
             )
@@ -163,13 +166,13 @@ async def test_30_minute_boundary_1799_1800_1801_and_last_short_segment(
     tmp_path: Path,
 ) -> None:
     """1799s and 1800s are NOT split (1 segment); 1801s IS split into 4 x 600s segments with a 1s final short segment."""
-    assert asr_jobs.should_split_audio(1799.0) is False
-    assert asr_jobs.should_split_audio(1800.0) is False
-    assert asr_jobs.should_split_audio(1801.0) is True
+    assert ts_worker_base.should_split_audio(1799.0) is False
+    assert ts_worker_base.should_split_audio(1800.0) is False
+    assert ts_worker_base.should_split_audio(1801.0) is True
 
-    assert asr_jobs.compute_segment_ranges(1799.0) == [(0.0, 1799.0)]
-    assert asr_jobs.compute_segment_ranges(1800.0) == [(0.0, 1800.0)]
-    assert asr_jobs.compute_segment_ranges(1801.0) == [
+    assert ts_worker_base.compute_segment_ranges(1799.0) == [(0.0, 1799.0)]
+    assert ts_worker_base.compute_segment_ranges(1800.0) == [(0.0, 1800.0)]
+    assert ts_worker_base.compute_segment_ranges(1801.0) == [
         (0.0, 600.0),
         (600.0, 1200.0),
         (1200.0, 1800.0),
@@ -236,7 +239,7 @@ async def test_30_minute_boundary_1799_1800_1801_and_last_short_segment(
 
         asr_client.transcribe_segment.side_effect = _fake_transcribe_segment
 
-        mock_probe = create_autospec(asr_jobs.probe_audio_duration, return_value=dur_s)
+        mock_probe = create_autospec(ts_worker_base.probe_audio_duration, return_value=dur_s)
 
         async def _fake_split(
             source_path: Path,
@@ -248,17 +251,17 @@ async def test_30_minute_boundary_1799_1800_1801_and_last_short_segment(
             timeout_s: float = 600.0,
             transcode_semaphore: Any = None,
             base_env: Any = None,
-        ) -> list[asr_jobs.PreparedSegmentFile]:
+        ) -> list[ts_worker_base.PreparedSegmentFile]:
             chunks_dir.mkdir(parents=True, exist_ok=True)
-            ranges = asr_jobs.compute_segment_ranges(
+            ranges = ts_worker_base.compute_segment_ranges(
                 total_duration_s, segment_time_seconds=segment_time_s
             )
-            out: list[asr_jobs.PreparedSegmentFile] = []
+            out: list[ts_worker_base.PreparedSegmentFile] = []
             for idx, (st, en) in enumerate(ranges):
                 cpath = chunks_dir / f"chunk_{idx:02d}.mp3"
                 cpath.write_bytes(audio_bytes)
                 out.append(
-                    asr_jobs.PreparedSegmentFile(
+                    ts_worker_base.PreparedSegmentFile(
                         index=idx,
                         path=cpath,
                         start_s=st,
@@ -276,10 +279,10 @@ async def test_30_minute_boundary_1799_1800_1801_and_last_short_segment(
             return out
 
         mock_split = create_autospec(
-            asr_jobs.split_audio_to_mp3_segments, side_effect=_fake_split
+            ts_worker_base.split_audio_to_mp3_segments, side_effect=_fake_split
         )
 
-        worker = asr_jobs.RealAsrWorker(
+        worker = seed_asr_worker.RealAsrWorker(
             jobs_dir,
             source_store=source_store,
             tos_client=tos_client,
@@ -344,11 +347,11 @@ async def test_real_ffprobe_and_ffmpeg_segmentation_on_synthetic_audio(
     synth_path = tmp_path / "synth_sine.mp3"
     _raw, _sha = _generate_synthetic_audio(synth_path, duration_s=2.5)
 
-    probed_dur = await asr_jobs.probe_audio_duration(synth_path)
+    probed_dur = await ts_worker_base.probe_audio_duration(synth_path)
     assert 2.3 <= probed_dur <= 2.7
 
     chunks_dir = tmp_path / "chunks"
-    segments = await asr_jobs.split_audio_to_mp3_segments(
+    segments = await ts_worker_base.split_audio_to_mp3_segments(
         synth_path,
         chunks_dir,
         total_duration_s=probed_dur,
@@ -378,7 +381,7 @@ async def test_real_ffprobe_and_ffmpeg_segmentation_on_synthetic_audio(
         duration_s=1.2,
         source_filter="anullsrc=r=8000:cl=mono:d=1.2",
     )
-    silent_dur = await asr_jobs.probe_audio_duration(silent_path)
+    silent_dur = await ts_worker_base.probe_audio_duration(silent_path)
     assert 1.0 <= silent_dur <= 1.5
 
 
@@ -500,7 +503,7 @@ async def test_missing_status_code_and_malformed_structure_fail_and_silent_audio
     assert silent_outcome.is_silent is True
     assert silent_outcome.response["result"] == {"text": "", "utterances": []}
 
-    merged_text, merged_utts = asr_jobs.merge_segment_transcriptions(
+    merged_text, merged_utts = seed_asr_worker.merge_segment_transcriptions(
         [{"index": 0, "start_s": 0.0, "end_s": 10.0}],
         [silent_outcome.response],
     )
@@ -653,16 +656,16 @@ async def test_lost_submit_and_unreachable_query_stays_indeterminate_until_retry
     )
 
     jobs_dir = tmp_path / "asr_jobs"
-    worker = asr_jobs.RealAsrWorker(
+    worker = seed_asr_worker.RealAsrWorker(
         jobs_dir,
         source_store=source_store,
         tos_client=tos_client,
         asr_client=asr_client,
         probe_duration_fn=create_autospec(
-            asr_jobs.probe_audio_duration, return_value=120.0
+            ts_worker_base.probe_audio_duration, return_value=120.0
         ),
     )
-    mgr = asr_jobs.AsrJobManager(jobs_dir, worker=worker)
+    mgr = ts_jobs.AsrJobManager(jobs_dir, worker=worker)
 
     code, sub_resp = await mgr.submit_job(
         {
@@ -793,14 +796,14 @@ async def test_partial_segment_failure_retries_only_failed_segment_and_deduplica
         total_duration_s: float,
         segment_time_s: int = 600,
         **kwargs: Any,
-    ) -> list[asr_jobs.PreparedSegmentFile]:
+    ) -> list[ts_worker_base.PreparedSegmentFile]:
         chunks_dir.mkdir(parents=True, exist_ok=True)
-        out: list[asr_jobs.PreparedSegmentFile] = []
+        out: list[ts_worker_base.PreparedSegmentFile] = []
         for idx, (st, en) in enumerate(((0.0, 600.0), (600.0, 1200.0))):
             cpath = chunks_dir / f"chunk_{idx:02d}.mp3"
             cpath.write_bytes(audio_bytes)
             out.append(
-                asr_jobs.PreparedSegmentFile(
+                ts_worker_base.PreparedSegmentFile(
                     index=idx,
                     path=cpath,
                     start_s=st,
@@ -818,20 +821,20 @@ async def test_partial_segment_failure_retries_only_failed_segment_and_deduplica
         return out
 
     jobs_dir = tmp_path / "jobs_partial"
-    worker = asr_jobs.RealAsrWorker(
+    worker = seed_asr_worker.RealAsrWorker(
         jobs_dir,
-        config=asr_jobs.RealAsrWorkerConfig(split_threshold_seconds=600.0),
+        config=seed_asr_worker.RealAsrWorkerConfig(split_threshold_seconds=600.0),
         source_store=source_store,
         tos_client=tos_client,
         asr_client=asr_client,
         probe_duration_fn=create_autospec(
-            asr_jobs.probe_audio_duration, return_value=1200.0
+            ts_worker_base.probe_audio_duration, return_value=1200.0
         ),
         split_audio_fn=create_autospec(
-            asr_jobs.split_audio_to_mp3_segments, side_effect=_two_seg_split
+            ts_worker_base.split_audio_to_mp3_segments, side_effect=_two_seg_split
         ),
     )
-    mgr = asr_jobs.AsrJobManager(jobs_dir, worker=worker)
+    mgr = ts_jobs.AsrJobManager(jobs_dir, worker=worker)
 
     await mgr.submit_job(
         {
@@ -940,7 +943,7 @@ async def test_bridge_restart_resumes_inflight_segment_via_query_without_resubmi
         json.dumps(persisted_state, indent=2), encoding="utf-8"
     )
 
-    source_store = create_autospec(asr_jobs.SourceObjectStore, instance=True)
+    source_store = create_autospec(ts_worker_base.SourceObjectStore, instance=True)
     tos_client = create_autospec(sac.VolcTosClient, instance=True)
     tos_client.delete_object.return_value = True
 
@@ -976,13 +979,13 @@ async def test_bridge_restart_resumes_inflight_segment_via_query_without_resubmi
         http_client=http_client,
         poll_interval_s=0.0,
     )
-    worker = asr_jobs.RealAsrWorker(
+    worker = seed_asr_worker.RealAsrWorker(
         jobs_dir,
         source_store=source_store,
         tos_client=tos_client,
         asr_client=asr_client,
     )
-    mgr = asr_jobs.AsrJobManager(jobs_dir, worker=worker)
+    mgr = ts_jobs.AsrJobManager(jobs_dir, worker=worker)
 
     # Polling `get_job` after restart triggers `_ensure_worker_running`
     for _ in range(50):
@@ -1010,7 +1013,7 @@ async def test_bridge_restart_resumes_inflight_segment_via_query_without_resubmi
         "transcribing",
         "assembling",
         "indeterminate",
-    }.issubset(asr_jobs.RECOVERABLE_JOB_STATUSES)
+    }.issubset(ts_jobs.RECOVERABLE_JOB_STATUSES)
 
     # Also verify a job persisted in `indeterminate` on disk before restart is recovered via query-first
     indet_job_id = "job_restart_indet_02"
@@ -1032,7 +1035,7 @@ async def test_bridge_restart_resumes_inflight_segment_via_query_without_resubmi
         json.dumps(indet_state, indent=2), encoding="utf-8"
     )
     called_urls.clear()
-    mgr2 = asr_jobs.AsrJobManager(jobs_dir, worker=worker)
+    mgr2 = ts_jobs.AsrJobManager(jobs_dir, worker=worker)
     for _ in range(50):
         _, st_indet = await mgr2.get_job(indet_job_id)
         if st_indet["job"]["status"] == "succeeded":
@@ -1091,7 +1094,7 @@ def test_merge_global_timestamp_offset_and_speaker_segment_scope() -> None:
         },
     ]
 
-    merged_text, utterances = asr_jobs.merge_segment_transcriptions(
+    merged_text, utterances = seed_asr_worker.merge_segment_transcriptions(
         segments_meta, raw_responses
     )
     assert "[S1-Speaker 1]\n大家好，我是主持人。" in merged_text
@@ -1170,13 +1173,13 @@ async def test_terminal_cleanup_on_success_failure_and_cancel_and_cleanup_error_
     asr_client_ok.transcribe_segment.side_effect = _ok_transcribe
 
     jobs_dir = tmp_path / "jobs_cleanup"
-    worker_ok = asr_jobs.RealAsrWorker(
+    worker_ok = seed_asr_worker.RealAsrWorker(
         jobs_dir,
         source_store=source_store,
         tos_client=tos_client_ok,
         asr_client=asr_client_ok,
         probe_duration_fn=create_autospec(
-            asr_jobs.probe_audio_duration, return_value=60.0
+            ts_worker_base.probe_audio_duration, return_value=60.0
         ),
     )
     res_ok = await worker_ok.run_job(
@@ -1227,13 +1230,13 @@ async def test_terminal_cleanup_on_success_failure_and_cancel_and_cleanup_error_
         )
 
     asr_client_fail.transcribe_segment.side_effect = _fail_transcribe
-    worker_fail = asr_jobs.RealAsrWorker(
+    worker_fail = seed_asr_worker.RealAsrWorker(
         jobs_dir,
         source_store=source_store,
         tos_client=tos_client_fail,
         asr_client=asr_client_fail,
         probe_duration_fn=create_autospec(
-            asr_jobs.probe_audio_duration, return_value=60.0
+            ts_worker_base.probe_audio_duration, return_value=60.0
         ),
     )
     res_fail = await worker_fail.run_job(
@@ -1269,16 +1272,16 @@ async def test_terminal_cleanup_on_success_failure_and_cancel_and_cleanup_error_
         raise AssertionError("Should have been cancelled")
 
     asr_client_cancel.transcribe_segment.side_effect = _slow_transcribe
-    worker_cancel = asr_jobs.RealAsrWorker(
+    worker_cancel = seed_asr_worker.RealAsrWorker(
         jobs_dir,
         source_store=source_store,
         tos_client=tos_client_cancel,
         asr_client=asr_client_cancel,
         probe_duration_fn=create_autospec(
-            asr_jobs.probe_audio_duration, return_value=60.0
+            ts_worker_base.probe_audio_duration, return_value=60.0
         ),
     )
-    mgr_cancel = asr_jobs.AsrJobManager(jobs_dir, worker=worker_cancel)
+    mgr_cancel = ts_jobs.AsrJobManager(jobs_dir, worker=worker_cancel)
     await mgr_cancel.submit_job(
         {
             "job_id": "job_clean_cancel",
@@ -1438,8 +1441,8 @@ def test_tos_multipart_threshold_and_disk_admission_check(tmp_path: Path) -> Non
     )
 
     # Disk admission check: requires 2 * source_size_bytes + headroom_bytes
-    with pytest.raises(asr_jobs.AsrWorkerError) as exc_disk:
-        asr_jobs.check_disk_admission(
+    with pytest.raises(ts_worker_base.AsrWorkerError) as exc_disk:
+        ts_worker_base.check_disk_admission(
             tmp_path / "work",
             source_size_bytes=500 * 1024 * 1024,  # 500 MiB -> needs > 1 GiB
             headroom_bytes=64 * 1024 * 1024,
@@ -1689,16 +1692,16 @@ async def test_fix1_item2_query_exhaustion_marks_indeterminate_not_failed_and_pr
     )
 
     jobs_dir = tmp_path / "jobs_q_exhaust"
-    worker = asr_jobs.RealAsrWorker(
+    worker = seed_asr_worker.RealAsrWorker(
         jobs_dir,
         source_store=source_store,
         tos_client=tos_client,
         asr_client=asr_client,
         probe_duration_fn=create_autospec(
-            asr_jobs.probe_audio_duration, return_value=60.0
+            ts_worker_base.probe_audio_duration, return_value=60.0
         ),
     )
-    mgr = asr_jobs.AsrJobManager(jobs_dir, worker=worker)
+    mgr = ts_jobs.AsrJobManager(jobs_dir, worker=worker)
 
     await mgr.submit_job(
         {
@@ -1780,7 +1783,7 @@ async def test_fix1_item3_persist_request_id_failure_aborts_before_submit(
     asr_client = sac.SeedAsrClient(_test_credentials(), http_client=http_client)
 
     jobs_dir = tmp_path / "jobs_persist_fail"
-    real_write = asr_jobs._fallback_atomic_write_json_locked
+    real_write = ts_jobs.atomic_write_json_locked
     fail_on_req_id = True
 
     def _flaky_write(path: Path, data: Any, *, label: str = "state") -> bool:
@@ -1793,17 +1796,17 @@ async def test_fix1_item3_persist_request_id_failure_aborts_before_submit(
             return False
         return real_write(path, data, label=label)
 
-    worker = asr_jobs.RealAsrWorker(
+    worker = seed_asr_worker.RealAsrWorker(
         jobs_dir,
         source_store=source_store,
         tos_client=tos_client,
         asr_client=asr_client,
         probe_duration_fn=create_autospec(
-            asr_jobs.probe_audio_duration, return_value=30.0
+            ts_worker_base.probe_audio_duration, return_value=30.0
         ),
         atomic_write_fn=_flaky_write,
     )
-    mgr = asr_jobs.AsrJobManager(
+    mgr = ts_jobs.AsrJobManager(
         jobs_dir, worker=worker, atomic_write_fn=_flaky_write
     )
 
@@ -1931,11 +1934,11 @@ async def test_fix1_item5_job_deadline_constrains_download_probe_split_and_uploa
     audio_bytes, audio_sha = _generate_synthetic_audio(sample_audio, duration_s=1.0)
 
     # 1. Download chunk loop checks `deadline_monotonic`
-    real_store = asr_jobs.SourceObjectStore(
+    real_store = ts_worker_base.SourceObjectStore(
         s3_client=create_autospec(sac.S3ClientProtocol, instance=True),
         bucket="b",
     )
-    with pytest.raises(asr_jobs.AsrWorkerError) as exc_dl_exp:
+    with pytest.raises(ts_worker_base.AsrWorkerError) as exc_dl_exp:
         real_store.download_to_path(
             "transcriptions/ws-1/j1/a.mp3",
             tmp_path / "out.mp3",
@@ -1951,7 +1954,7 @@ async def test_fix1_item5_job_deadline_constrains_download_probe_split_and_uploa
     async def _slow_probe(audio_path: Path, *, timeout_s: float = 60.0, **kw: Any) -> float:
         observed_probe_timeouts.append(timeout_s)
         await asyncio.sleep(0.08)
-        raise asr_jobs.AsrWorkerError("ffprobe_timeout", "ffprobe timed out")
+        raise ts_worker_base.AsrWorkerError("ffprobe_timeout", "ffprobe timed out")
 
     store_fast = _make_fake_source_store(audio_bytes)
     tos_client = create_autospec(sac.VolcTosClient, instance=True)
@@ -1959,9 +1962,9 @@ async def test_fix1_item5_job_deadline_constrains_download_probe_split_and_uploa
     asr_client = create_autospec(sac.SeedAsrClient, instance=True)
 
     jobs_dir = tmp_path / "jobs_deadline_pre"
-    worker = asr_jobs.RealAsrWorker(
+    worker = seed_asr_worker.RealAsrWorker(
         jobs_dir,
-        config=asr_jobs.RealAsrWorkerConfig(
+        config=seed_asr_worker.RealAsrWorkerConfig(
             job_deadline_s=0.05,
             ffprobe_timeout_s=60.0,
         ),
@@ -1970,7 +1973,7 @@ async def test_fix1_item5_job_deadline_constrains_download_probe_split_and_uploa
         asr_client=asr_client,
         probe_duration_fn=_slow_probe,
     )
-    mgr = asr_jobs.AsrJobManager(jobs_dir, worker=worker)
+    mgr = ts_jobs.AsrJobManager(jobs_dir, worker=worker)
     await mgr.submit_job(
         {
             "job_id": "job_dl_pre_01",
@@ -2031,16 +2034,16 @@ async def test_fix1_item6_and_item7_pre_persisted_tos_key_cancel_mid_upload_and_
     tos_client.delete_object.side_effect = _delete_obj
 
     asr_client = create_autospec(sac.SeedAsrClient, instance=True)
-    worker = asr_jobs.RealAsrWorker(
+    worker = seed_asr_worker.RealAsrWorker(
         jobs_dir,
         source_store=source_store,
         tos_client=tos_client,
         asr_client=asr_client,
         probe_duration_fn=create_autospec(
-            asr_jobs.probe_audio_duration, return_value=45.0
+            ts_worker_base.probe_audio_duration, return_value=45.0
         ),
     )
-    mgr = asr_jobs.AsrJobManager(jobs_dir, worker=worker)
+    mgr = ts_jobs.AsrJobManager(jobs_dir, worker=worker)
 
     await mgr.submit_job(
         {
@@ -2068,14 +2071,14 @@ async def test_fix1_item6_and_item7_pre_persisted_tos_key_cancel_mid_upload_and_
     async def _raise_fnf(*args: Any, **kwargs: Any) -> float:
         raise FileNotFoundError("ffprobe binary not found on host")
 
-    worker_fnf = asr_jobs.RealAsrWorker(
+    worker_fnf = seed_asr_worker.RealAsrWorker(
         jobs_dir,
         source_store=source_store,
         tos_client=tos_client,
         asr_client=asr_client,
         probe_duration_fn=_raise_fnf,
     )
-    mgr_fnf = asr_jobs.AsrJobManager(jobs_dir, worker=worker_fnf)
+    mgr_fnf = ts_jobs.AsrJobManager(jobs_dir, worker=worker_fnf)
     await mgr_fnf.submit_job(
         {
             "job_id": "job_fnf_02",
@@ -2141,16 +2144,16 @@ async def test_fix1_item8_and_item9_duration_persisted_across_restart_and_backen
     )
 
     jobs_dir = tmp_path / "jobs_dur_restart"
-    worker1 = asr_jobs.RealAsrWorker(
+    worker1 = seed_asr_worker.RealAsrWorker(
         jobs_dir,
         source_store=source_store,
         tos_client=tos_client,
         asr_client=asr_client,
         probe_duration_fn=create_autospec(
-            asr_jobs.probe_audio_duration, return_value=432.5
+            ts_worker_base.probe_audio_duration, return_value=432.5
         ),
     )
-    mgr1 = asr_jobs.AsrJobManager(jobs_dir, worker=worker1)
+    mgr1 = ts_jobs.AsrJobManager(jobs_dir, worker=worker1)
     await mgr1.submit_job(
         {
             "job_id": "job_dur_01",
@@ -2183,7 +2186,7 @@ async def test_fix1_item8_and_item9_duration_persisted_across_restart_and_backen
 
     # Resume on a new manager without re-probing; duration_seconds must remain 432.5 (never 0.0)
     allow_finish.set()
-    mgr2 = asr_jobs.AsrJobManager(jobs_dir, worker=worker1)
+    mgr2 = ts_jobs.AsrJobManager(jobs_dir, worker=worker1)
     for _ in range(50):
         _, st_after = await mgr2.get_job("job_dur_01")
         if st_after["job"]["status"] == "succeeded":
@@ -2366,13 +2369,13 @@ async def test_fix2_items_1_to_4_query_errors_retain_id_and_indeterminate_while_
             initial_backoff_s=0.0,
             max_retries=1,
         )
-        worker = asr_jobs.RealAsrWorker(
+        worker = seed_asr_worker.RealAsrWorker(
             jobs_dir,
             source_store=source_store,
             tos_client=tos_client,
             asr_client=asr_client,
             probe_duration_fn=create_autospec(
-                asr_jobs.probe_audio_duration, return_value=30.0
+                ts_worker_base.probe_audio_duration, return_value=30.0
             ),
         )
         job_id = f"job_acc_{label}"
@@ -2432,13 +2435,13 @@ async def test_fix2_items_1_to_4_query_errors_retain_id_and_indeterminate_while_
             initial_backoff_s=0.0,
             max_retries=1,
         )
-        worker_unc = asr_jobs.RealAsrWorker(
+        worker_unc = seed_asr_worker.RealAsrWorker(
             jobs_dir,
             source_store=source_store,
             tos_client=tos_client_unc,
             asr_client=asr_client_unc,
             probe_duration_fn=create_autospec(
-                asr_jobs.probe_audio_duration, return_value=30.0
+                ts_worker_base.probe_audio_duration, return_value=30.0
             ),
         )
         job_id_unc = f"job_unc_{label}"
@@ -2480,7 +2483,7 @@ async def test_fix2_items_1_to_4_query_errors_retain_id_and_indeterminate_while_
         )
 
     http_client_tnf.post.side_effect = _post_tnf
-    worker_tnf = asr_jobs.RealAsrWorker(
+    worker_tnf = seed_asr_worker.RealAsrWorker(
         jobs_dir,
         source_store=source_store,
         tos_client=tos_client_tnf,
@@ -2488,7 +2491,7 @@ async def test_fix2_items_1_to_4_query_errors_retain_id_and_indeterminate_while_
             _test_credentials(), http_client=http_client_tnf, poll_interval_s=0.0
         ),
         probe_duration_fn=create_autospec(
-            asr_jobs.probe_audio_duration, return_value=30.0
+            ts_worker_base.probe_audio_duration, return_value=30.0
         ),
     )
     out_tnf = await worker_tnf.run_job(
@@ -2521,7 +2524,7 @@ async def test_fix2_items_1_to_4_query_errors_retain_id_and_indeterminate_while_
             api_status_code="45000001",
             api_message="Invalid submit parameter",
         )
-        worker_sub = asr_jobs.RealAsrWorker(
+        worker_sub = seed_asr_worker.RealAsrWorker(
             jobs_dir,
             source_store=source_store,
             tos_client=tos_client_sub,
@@ -2529,7 +2532,7 @@ async def test_fix2_items_1_to_4_query_errors_retain_id_and_indeterminate_while_
                 _test_credentials(), http_client=http_client_sub, poll_interval_s=0.0
             ),
             probe_duration_fn=create_autospec(
-                asr_jobs.probe_audio_duration, return_value=30.0
+                ts_worker_base.probe_audio_duration, return_value=30.0
             ),
         )
         out_sub = await worker_sub.run_job(
@@ -2557,7 +2560,7 @@ async def test_fix2_item5_historical_state_without_submit_accepted_treated_as_ac
 ) -> None:
     """Item 5: Historical segments carrying `provider_request_id` without a `submit_accepted` field (including historical `failed`) are treated as accepted and never clear their ID on non-`task_not_found` errors."""
     jobs_dir = tmp_path / "jobs_fix2_hist"
-    source_store = create_autospec(asr_jobs.SourceObjectStore, instance=True)
+    source_store = create_autospec(ts_worker_base.SourceObjectStore, instance=True)
     tos_client = create_autospec(sac.VolcTosClient, instance=True)
     tos_client.delete_object.return_value = True
 
@@ -2571,7 +2574,7 @@ async def test_fix2_item5_historical_state_without_submit_accepted_treated_as_ac
     asr_client = sac.SeedAsrClient(
         _test_credentials(), http_client=http_client, poll_interval_s=0.0
     )
-    worker = asr_jobs.RealAsrWorker(
+    worker = seed_asr_worker.RealAsrWorker(
         jobs_dir,
         source_store=source_store,
         tos_client=tos_client,
@@ -2630,7 +2633,7 @@ async def test_fix2_item6_and_item7_blocking_download_and_upload_wait_bounded_by
     #    Case 1a: Pre-submit -> times out via `asyncio.wait_for` and lands in retryable `failed` on time.
     release_dl = threading.Event()
     try:
-        blocking_store = create_autospec(asr_jobs.SourceObjectStore, instance=True)
+        blocking_store = create_autospec(ts_worker_base.SourceObjectStore, instance=True)
 
         def _hung_download(
             object_key: str,
@@ -2647,9 +2650,9 @@ async def test_fix2_item6_and_item7_blocking_download_and_upload_wait_bounded_by
         tos_client.delete_object.return_value = True
         asr_client = create_autospec(sac.SeedAsrClient, instance=True)
 
-        worker_dl_pre = asr_jobs.RealAsrWorker(
+        worker_dl_pre = seed_asr_worker.RealAsrWorker(
             jobs_dir,
-            config=asr_jobs.RealAsrWorkerConfig(job_deadline_s=0.1),
+            config=seed_asr_worker.RealAsrWorkerConfig(job_deadline_s=0.1),
             source_store=blocking_store,
             tos_client=tos_client,
             asr_client=asr_client,
@@ -2730,14 +2733,14 @@ async def test_fix2_item6_and_item7_blocking_download_and_upload_wait_bounded_by
             deleted_after_timeout.append(k) or True
         )
 
-        worker_up_to = asr_jobs.RealAsrWorker(
+        worker_up_to = seed_asr_worker.RealAsrWorker(
             jobs_dir,
-            config=asr_jobs.RealAsrWorkerConfig(job_deadline_s=0.1),
+            config=seed_asr_worker.RealAsrWorkerConfig(job_deadline_s=0.1),
             source_store=fast_store,
             tos_client=tos_slow,
             asr_client=create_autospec(sac.SeedAsrClient, instance=True),
             probe_duration_fn=create_autospec(
-                asr_jobs.probe_audio_duration, return_value=30.0
+                ts_worker_base.probe_audio_duration, return_value=30.0
             ),
         )
         t2 = time.monotonic()
@@ -2790,16 +2793,16 @@ async def test_fix2_item6_and_item7_blocking_download_and_upload_wait_bounded_by
             interrupted_deletes.append(k) or True
         )
 
-        worker_intr = asr_jobs.RealAsrWorker(
+        worker_intr = seed_asr_worker.RealAsrWorker(
             jobs_dir,
             source_store=_make_fake_source_store(audio_bytes),
             tos_client=tos_interrupted,
             asr_client=create_autospec(sac.SeedAsrClient, instance=True),
             probe_duration_fn=create_autospec(
-                asr_jobs.probe_audio_duration, return_value=30.0
+                ts_worker_base.probe_audio_duration, return_value=30.0
             ),
         )
-        mgr_intr = asr_jobs.AsrJobManager(jobs_dir, worker=worker_intr)
+        mgr_intr = ts_jobs.AsrJobManager(jobs_dir, worker=worker_intr)
         await mgr_intr.submit_job(
             {
                 "job_id": "job_intr_up_01",
@@ -2927,7 +2930,7 @@ async def test_each_run_downloads_to_its_own_file_and_drops_earlier_runs_copies(
     """A download thread outlives its `wait_for` timeout; the retry of the same job must not share its path."""
     dest_paths: list[Path] = []
     sources_at_download: list[list[Path]] = []
-    store = create_autospec(asr_jobs.SourceObjectStore, instance=True)
+    store = create_autospec(ts_worker_base.SourceObjectStore, instance=True)
 
     def _record_and_fail(object_key: str, dest_path: Path, **kwargs: Any) -> tuple[int, str]:
         dest_paths.append(dest_path)
@@ -2935,10 +2938,10 @@ async def test_each_run_downloads_to_its_own_file_and_drops_earlier_runs_copies(
         # A file left behind, as by a download thread that outlived its timeout
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         dest_path.write_bytes(b"x" * 1024)
-        raise asr_jobs.AsrWorkerError("source_download_failed", "simulated")
+        raise ts_worker_base.AsrWorkerError("source_download_failed", "simulated")
 
     store.download_to_path.side_effect = _record_and_fail
-    worker = asr_jobs.RealAsrWorker(
+    worker = seed_asr_worker.RealAsrWorker(
         tmp_path / "jobs_unique_dl",
         source_store=store,
         tos_client=create_autospec(sac.VolcTosClient, instance=True),
@@ -2965,3 +2968,129 @@ async def test_each_run_downloads_to_its_own_file_and_drops_earlier_runs_copies(
     assert all(p.suffix == ".mp3" for p in dest_paths)
     # Each download starts with no earlier run's copy left beside it
     assert sources_at_download == [[], [], []]
+
+
+def test_worker_registry_loads_standalone_seed_asr_worker(tmp_path: Path) -> None:
+    """`worker_registry` detects and lazily instantiates `scripts/dalton/seed_asr_worker.RealAsrWorker`."""
+    assert ts_registry._has_builtin_seed_asr_script() is True
+    worker = ts_registry.resolve_worker(
+        tmp_path / "jobs",
+        mode="seed_asr",
+        environ={
+            "SEED_ASR_APP_ID": "test-app",
+            "SEED_ASR_ACCESS_KEY": "test-ak",
+            "VOLC_TOS_AK": "test-tos-ak",
+            "VOLC_TOS_SK": "test-tos-sk",
+            "VOLC_TOS_BUCKET": "test-bucket",
+        },
+    )
+    assert isinstance(worker, seed_asr_worker.RealAsrWorker)
+    assert getattr(worker, "worker_name", None) == "seed_asr"
+
+
+def test_seed_asr_merge_segment_transcriptions_matches_legacy_asr_jobs_output() -> None:
+    """Seed-ASR merge output matches `asr_jobs.merge_segment_transcriptions` field-for-field.
+
+    When `scripts/dalton/asr_jobs.py` is deleted in a later step, replace the legacy
+    comparison with the fixed expected text and utterance dicts asserted below.
+    """
+    import asr_jobs as legacy_asr_jobs
+
+    segments_meta = [
+        {"index": 0, "start_s": 0.0, "end_s": 600.0},
+        {"index": 1, "start_s": 600.0, "end_s": 1200.0},
+        {"index": 2, "start_s": 1200.0, "end_s": 1500.25},
+        {"index": 3, "start_s": 1500.25, "end_s": 1800.0},
+    ]
+    raw_responses: list[dict[str, Any]] = [
+        {
+            "result": {
+                "text": "第一段完整文本",
+                "utterances": [
+                    {
+                        "text": "欢迎参加业绩会。",
+                        "start_time": 1200,
+                        "end_time": 4500,
+                        "additions": {"speaker": "1"},
+                    },
+                    {
+                        "text": "下面由 CFO 介绍财务数据。",
+                        "start_time": 4600,
+                        "end_time": 8000,
+                        "additions": {"speaker": "1"},
+                    },
+                    {
+                        "text": "本季度毛利率环比提升。",
+                        "start_time": 8500,
+                        "end_time": 12300,
+                        "additions": json.dumps({"speaker": "2"}),
+                    },
+                ],
+            }
+        },
+        {
+            "silent": True,
+            "result": {"text": "", "utterances": []},
+        },
+        {
+            "result": {
+                "text": "第三段无 utterances 回退纯文本。",
+                "utterances": [],
+            }
+        },
+        {
+            "result": {
+                "text": "问答环节开始。",
+                "utterances": [
+                    {
+                        "text": "请问全年指引如何？",
+                        "start_time": 500,
+                        "end_time": 2500,
+                        "speaker": "1",
+                    }
+                ],
+            }
+        },
+    ]
+
+    actual_text, actual_utterances = seed_asr_worker.merge_segment_transcriptions(
+        segments_meta, raw_responses
+    )
+    legacy_text, legacy_utterances = legacy_asr_jobs.merge_segment_transcriptions(
+        segments_meta, raw_responses
+    )
+
+    assert actual_text == legacy_text
+    assert actual_utterances == legacy_utterances
+
+    # Pin key Seed-ASR formatting invariants (blank line between speaker blocks, fallback fields)
+    assert (
+        actual_text
+        == "[S1-Speaker 1]\n欢迎参加业绩会。\n下面由 CFO 介绍财务数据。\n\n"
+        "[S1-Speaker 2]\n本季度毛利率环比提升。\n\n"
+        "[S3-Speaker 1]\n第三段无 utterances 回退纯文本。\n\n"
+        "[S4-Speaker 1]\n请问全年指引如何？"
+    )
+    fallback_utt = actual_utterances[3]
+    assert fallback_utt == {
+        "segment_index": 2,
+        "segment_label": "S3",
+        "speaker": "S3-Speaker 1",
+        "raw_speaker": "1",
+        "raw_start_ms": 0,
+        "raw_end_ms": 300250,
+        "start_ms": 1200000,
+        "end_ms": 1500250,
+        "text": "第三段无 utterances 回退纯文本。",
+    }
+
+
+def test_shared_redaction_masks_fallback_storage_credentials():
+    """Source downloads accept STORAGE_* fallback credentials; their values never reach job errors."""
+    from src.dalton.transcription_service.worker_base import redact_asr_secrets
+
+    env = {"STORAGE_ACCESS_KEY_ID": "AKIDFALLBACK123", "STORAGE_SECRET_ACCESS_KEY": "fallback-secret-value"}
+    text = "download failed for AKIDFALLBACK123 with fallback-secret-value"
+    redacted = redact_asr_secrets(text, environ=env)
+    assert "AKIDFALLBACK123" not in redacted
+    assert "fallback-secret-value" not in redacted

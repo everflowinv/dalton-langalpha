@@ -80,6 +80,7 @@ def core_source_skill_name_terms(
 _DENY_PATHS: tuple[str, ...] = (
     "plugins/dalton_data",
     "scripts/dalton/researchdata_bridge.py",
+    "scripts/dalton/seed_asr_worker.py",
     "scripts/dalton/research_runtime",
     "scripts/dalton/ops",
     "scripts/dalton/launchd",

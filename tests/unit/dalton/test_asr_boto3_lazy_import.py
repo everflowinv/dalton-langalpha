@@ -3,7 +3,7 @@
 launchd runs ``researchdata_bridge.py`` with the system Homebrew Python
 (``/opt/homebrew/bin/python3``), whose third-party set is stdlib + httpx only.
 The A1 merge once made the bridge import ``boto3`` at module top level through
-``asr_jobs`` / ``seed_asr_client``, crashing startup with ``ModuleNotFoundError``
+``seed_asr_worker`` / ``seed_asr_client``, crashing startup with ``ModuleNotFoundError``
 and taking production down. These tests pin the contract that ``boto3`` /
 ``botocore`` are imported lazily — only where an S3/TOS client is actually
 created — by replaying the import in a subprocess with boto3 blocked out of
@@ -67,8 +67,14 @@ def test_client_creation_without_boto3_raises_clear_config_error() -> None:
     """With boto3 blocked, creating the TOS / source-object clients raises the explicit non-retryable error, not ModuleNotFoundError."""
     proc = _run_without_boto3(
         """\
-import asr_jobs
+import seed_asr_worker
 import seed_asr_client
+from src.dalton.transcription_service import worker_base
+
+# Importing seed_asr_worker and worker_base must not touch boto3 at module top level.
+assert sys.modules.get("boto3") is None
+assert sys.modules.get("botocore") is None
+assert seed_asr_worker.SourceObjectStore is worker_base.SourceObjectStore
 
 creds = seed_asr_client.SeedAsrCredentials(
     app_id="app", access_key="ak", tos_ak="tak", tos_sk="tsk", tos_bucket="bucket",
@@ -82,7 +88,7 @@ except seed_asr_client.SeedAsrError as exc:
 else:
     raise AssertionError("VolcTosClient._get_s3_client did not raise")
 
-store = asr_jobs.SourceObjectStore(
+store = worker_base.SourceObjectStore(
     environ={
         "DALTON_ASR_STORAGE_ENDPOINT_URL": "http://127.0.0.1:9000",
         "DALTON_ASR_STORAGE_BUCKET_NAME": "bucket",
@@ -92,7 +98,7 @@ store = asr_jobs.SourceObjectStore(
 )
 try:
     store._get_s3_client()
-except asr_jobs.AsrWorkerError as exc:
+except worker_base.AsrWorkerError as exc:
     assert exc.category == "asr_boto3_missing", exc.category
     assert "boto3" in exc.message and "boto3" in str(exc)
 else:
@@ -104,8 +110,11 @@ else:
 
 def test_lazy_boto3_import_builds_clients_when_installed() -> None:
     """With real boto3 present (the .venv), the lazy imports still build working cached clients."""
-    import asr_jobs
     import seed_asr_client as sac
+    import seed_asr_worker
+    from src.dalton.transcription_service import worker_base
+
+    assert seed_asr_worker.SourceObjectStore is worker_base.SourceObjectStore
 
     creds = sac.SeedAsrCredentials(
         app_id="app",
@@ -119,7 +128,7 @@ def test_lazy_boto3_import_builds_clients_when_installed() -> None:
     assert built is not None
     assert tos_client._get_s3_client() is built
 
-    store = asr_jobs.SourceObjectStore(
+    store = worker_base.SourceObjectStore(
         environ={
             "DALTON_ASR_STORAGE_ENDPOINT_URL": "http://127.0.0.1:9000",
             "DALTON_ASR_STORAGE_BUCKET_NAME": "bucket",
