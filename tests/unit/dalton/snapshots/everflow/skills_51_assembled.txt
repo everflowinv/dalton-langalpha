@@ -15458,11 +15458,11 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 ## 2. 数据源优先级与核验纪律
 
 1. **上市公司（美股 / 港股 / A 股 / 日欧股）**：
-   - **美股**：优先调用 `dalton_sec`（`list_filings`、`get_company_facts`）与 `researchdata.finance(route="sec")` 读取最新 10-K / 20-F 与最近 4 个季度 10-Q / 6-K / 8-K。
-   - **港股与 A 股（`route="cn-hk"`）**：
-     1. 先按单一意图分别调用 `researchdata.finance(route="cn-hk", operation="ask", query=..., limit=50)`（港股传 5 位零填充纯数字如 `"00700"` 或中文简称，A 股传 6 位纯数字如 `"600519"` 或中文简称）提取利润表（`query=f"{code_or_name} 港股利润表"` / `f"{code_or_name} 利润表"`）、资产负债表（`query=f"{code_or_name} 港股资产负债表"` / `f"{code_or_name} 资产负债表"`）、现金流量表（`query=f"{code_or_name} 港股现金流"` / `f"{code_or_name} 现金流"`）、主营业务构成（`query=f"{code_or_name} 主营构成"`）、十大股东（`query=f"{code_or_name} 十大股东"`）、分红（`query=f"{code_or_name} 分红"`）、回购（`query=f"{code_or_name} 回购"`）与 AH 溢价（`query="AH溢价"`）初值。
-     2. **平台财务表属二手数据、仅作初值线索**：第 2–5 节的核心财务数字必须调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=..., end=TODAY, limit=20)`（`end` 不得晚于当天 `TODAY`）查阅巨潮资讯（cninfo）近 3 年年报与近 4 期定期报告/业绩公告 PDF（`pdf_link`）原文核实；查不到，或者需要仅英文版的公告时，再用 `WebSearch` 查 `site:hkexnews.hk`。
-   - **行情、估值与复权/币种核对**：行情、市值、EV、估值倍数、一致预期优先调用 `researchdata`（`finance` 的 `route="estimates"` / `route="cn-hk"`）或 `market_data`；港股与 A 股必须核对前/后复权口径、分红派息、拆股合股以及交易币种（如 `HKD`）与报表币种（如 `CNY`）的汇率折算。
+   - **美股**：优先调用 `dalton_sec`（`list_filings`、`get_company_facts`、`search_filing_text`、`read_filing_item`）读取最新 10-K / 20-F 与最近 4 个季度 10-Q / 6-K / 8-K。
+   - **港股与 A 股（`dalton_cnhk`）**：
+     1. 先按单一意图分别调用 `dalton_cnhk.ask(query=..., limit=50)`（港股传 5 位零填充纯数字如 `"00700"` 或中文简称，A 股传 6 位纯数字如 `"600519"` 或中文简称）提取利润表（`query=f"{code_or_name} 港股利润表"` / `f"{code_or_name} 利润表"`）、资产负债表（`query=f"{code_or_name} 港股资产负债表"` / `f"{code_or_name} 资产负债表"`）、现金流量表（`query=f"{code_or_name} 港股现金流"` / `f"{code_or_name} 现金流"`）、主营业务构成（`query=f"{code_or_name} 主营构成"`）、十大股东（`query=f"{code_or_name} 十大股东"`）、分红（`query=f"{code_or_name} 分红"`）、回购（`query=f"{code_or_name} 回购"`）与 AH 溢价（`query="AH溢价"`）初值。
+     2. **平台财务表属二手数据、仅作初值线索**：第 2–5 节的核心财务数字必须调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=..., end=TODAY, limit=20)`（`end` 不得晚于当天 `TODAY`）查阅巨潮资讯（cninfo）近 3 年年报与近 4 期定期报告/业绩公告 PDF（`pdf_link`）原文核实；查不到，或者需要仅英文版的公告时，再用 `WebSearch` 查 `site:hkexnews.hk`。
+   - **行情、估值与复权/币种核对**：行情、市值、EV、估值倍数、一致预期优先调用 `dalton_estimates.consensus` / `dalton_cnhk` 或 `market_data`；港股与 A 股必须核对前/后复权口径、分红派息、拆股合股以及交易币种（如 `HKD`）与报表币种（如 `CNY`）的汇率折算。
 2. **未上市 / 拟上市公司**：
    - 优先读取招股书（S-1 / F-1 / 港交所聆讯后资料集）、官方新闻稿与权威第三方数据源。
 3. **单位与币种锁死**：
@@ -18211,7 +18211,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 每周六 09:00（北京时间，即美东周五收盘后）或按需对 `Home/dalton/coverage.yaml` 覆盖名单逐家核查下一次财报的**公司官方**披露日期，维护 `pending / confirmed / reported` 三态台账（`Home/dalton/earnings-calendar.json`）。
 
-- **只认公司官方来源**：仅公司 IR 新闻稿、IR Events 页面、美股 SEC 8-K/6-K 或港股/A 股交易所法定排期公告（通过 `researchdata.finance(route="cn-hk", operation="filings", ...)` 或披露易 HKEXnews 原文核实的董事会会议召期通告、定期报告预约披露时间表）明确披露未来发布日期时，才标为 `confirmed`（`date_status: confirmed`）并创建财报链自动任务。
+- **只认公司官方来源**：仅公司 IR 新闻稿、IR Events 页面、美股 SEC 8-K/6-K 或港股/A 股交易所法定排期公告（通过 `dalton_cnhk.filings(...)` 或披露易 HKEXnews 原文核实的董事会会议召期通告、定期报告预约披露时间表）明确披露未来发布日期时，才标为 `confirmed`（`date_status: confirmed`）并创建财报链自动任务。
 - **聚合日历一律标“待确认”**：FMP、yfinance、Nasdaq、Zacks、Earnings Whispers、WSJ、MarketWatch、`get_earnings_calendar` 等给出的日期只记为 `pending`（附 `tentative_date`、`tentative_sources`），`date_status: estimated`，界面与总结显示“待确认”，**在官方公布前绝不建 `tm3/t0/tp1` 自动任务**（若 `tentative_date` 在 10 天内，只建一条 T-5 的 `once` 日期复查任务，仅复查日期不做研究）。详见 [`references/classification.md`](references/classification.md)。
 - **个人自动化任务与受覆盖单元管理的自动化任务分入口管理**：个人自动化任务通过 `.agents/user/automations/` 下的文件管理。受覆盖单元管理的自动化任务禁止直接通过文件新建、修改、删除或改名。财报任务的新建、改期和剩余窗口补建统一调用 `dalton_schedule_automation(action="upsert", name=..., trigger_type="once", next_run_at=..., instruction=..., description=..., timezone_name=..., workspace_id=..., ticker=...)`。标准四项自动跟踪（含 `move-up` / `move-down` 价格触发）在自动维护时统一调用 `dalton_coverage_tracking(action="enable", source="coverage_finish", ticker=..., workspace_id=...)` 开启与补建：自动维护时 `source` 必须传 `"coverage_finish"`，保留 `paused_by_user` 标记，不恢复用户主动暂停的跟踪和财报任务；仅当用户明确要求恢复跟踪时 `source` 才传 `"user"`。
 - **无工作区不建链**：只为 `workspace.status=active` 的公司创建自动任务链；没有工作区的 Core 公司列入总结“缺工作区”，严禁在 Home 工作区跑出无知识层支撑的前瞻。
@@ -18300,7 +18300,7 @@ python3 .agents/skills/dalton-earnings-calendar/scripts/calendar_state.py --json
 1. **检索词与时间窗**：先算 `SEARCH_START_DATE = 今天 - 180 天`。每家公司执行两条检索：
    - `"{公司}" "to report" "{季度}" results`（限 180 天内）
    - `"{公司}" earnings date announcement`（限 180 天内）
-2. **官方源确认**：美股阅读公司 IR 页面（`coverage.yaml` 中的 `earnings.ir_url`）或 SEC 8-K/6-K 原文确认；港股与 A 股调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=SEARCH_START_DATE, end=TODAY, limit=20)`（港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`）检索巨潮资讯披露的董事会会议召期通告（Date of Board Meeting）或定期报告预约披露公告原文（港股若 `cn-hk filings` 未覆盖则用 `WebSearch` 查披露易 `site:hkexnews.hk` 原文链接确认）。判定标准严格执行 [`references/classification.md`](references/classification.md)。
+2. **官方源确认**：美股阅读公司 IR 页面（`coverage.yaml` 中的 `earnings.ir_url`）或 SEC 8-K/6-K 原文确认；港股与 A 股调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=SEARCH_START_DATE, end=TODAY, limit=20)`（港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`）检索巨潮资讯披露的董事会会议召期通告（Date of Board Meeting）或定期报告预约披露公告原文（港股若 `dalton_cnhk.filings` 未覆盖则用 `WebSearch` 查披露易 `site:hkexnews.hk` 原文链接确认）。判定标准严格执行 [`references/classification.md`](references/classification.md)。
 3. **逐家追加 JSONL**：每查完一家，立即用 `json.dumps` 追加一行到 `dalton/research/earnings-scan-<YYYY-MM-DD>.jsonl`（本 skill 在 Home 工作区运行，路径相对 Home 根；禁止手写字符串拼接）。字段固定为：
    `ticker, name, status, earnings_date, timing, quarter_label, confidence, source_url, evidence, notes`
    - 工具报错或超时写 `"status": "scan_failed"`，**严禁写成 `"not_announced"`**。
@@ -18509,7 +18509,7 @@ python3 .agents/skills/dalton-earnings-calendar/scripts/calendar_state.py --json
 2. **公司 IR Events 页（`source_type: "ir_events"`）**：公司官方 IR Calendar / Upcoming Events 页面明确列出的下一次季报/年报发布日及电话会时间。
 3. **监管机构与交易所公告（`source_type: "sec_filing"` / `"cnhk_filing"`）**：
    - **美股**：SEC EDGAR 上的 8-K 或 6-K 明确披露未来业绩发布日期。
-   - **港股与 A 股（`route="cn-hk"`）**：调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=SEARCH_START_DATE, end=TODAY, limit=20)`（港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`，不带 `.HK`/`.SS`/`.SZ` 后缀）检索巨潮资讯（cninfo）披露的**董事会会议召期通告（Date of Board Meeting）**、**定期报告预约披露时间表/变更公告**及 `pdf_link` 原文；若港交所披露易（HKEXnews）的董事会会议通告未被 `cn-hk` 的 `filings` 覆盖，必须使用 `WebSearch` 检索披露易（`site:hkexnews.hk`）并核对官方原文链接。也可辅以 `researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 公告", limit=20)` 定位线索，但必须核实官方公告原文后方可标为 `confirmed`。
+   - **港股与 A 股（`dalton_cnhk`）**：调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=SEARCH_START_DATE, end=TODAY, limit=20)`（港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`，不带 `.HK`/`.SS`/`.SZ` 后缀）检索巨潮资讯（cninfo）披露的**董事会会议召期通告（Date of Board Meeting）**、**定期报告预约披露时间表/变更公告**及 `pdf_link` 原文；若港交所披露易（HKEXnews）的董事会会议通告未被 `dalton_cnhk.filings` 覆盖，必须使用 `WebSearch` 检索披露易（`site:hkexnews.hk`）并核对官方原文链接。也可辅以 `dalton_cnhk.ask(query=f"{code_or_name} 公告", limit=20)` 定位线索，但必须核实官方公告原文后方可标为 `confirmed`。
 
 ### 2. 第三方聚合与估算来源（只能标 `pending` + `date_status: "estimated"`）
 
@@ -18692,7 +18692,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
        --benchmarks QQQ,SPY --sector-etf XLC --markdown
      ```
    - **卖方与独立研究窗口**：检索发布时刻至发布后 3 个交易日内的 AlphaEngine 卖方报告、FUNDA AI（`dalton_funda_ai`）与 TMTB（`dalton_tmtb`）点评，以及 `[T0, T0+24h)` 的销售台笔记（`dalton_sales_notes`）。
-   - **证据层级与四类信息标注**：美股遵守 `10-Q/10-K > 8-K EX-99.1 > 新闻稿 > 演示稿 > 电话会` 优先级；港股与 A 股通过 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=..., end=..., limit=20)` 调取法定定期报告与业绩公告（港股未覆盖时用 `WebSearch` 查披露易 `site:hkexnews.hk` 原文链接），`operation="ask"` 平台财务表仅作二手初值，核心数字一律回公告核实，并核对复权、分红、拆股与交易/报表币种；只在电话会口头提及、未写入公告的指引在正文用自然中文说明（如“管理层在电话会上口头表示，未写入公告”）；所有内容严格区分 **事实 / 管理层指引 / 市场预期 / 研究判断**（完整细则见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §1.1、§4、§12）。
+   - **证据层级与四类信息标注**：美股遵守 `10-Q/10-K > 8-K EX-99.1 > 新闻稿 > 演示稿 > 电话会` 优先级；港股与 A 股通过 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=..., end=..., limit=20)` 调取法定定期报告与业绩公告（港股未覆盖时用 `WebSearch` 查披露易 `site:hkexnews.hk` 原文链接），`dalton_cnhk.ask` 平台财务表仅作二手初值，核心数字一律回公告核实，并核对复权、分红、拆股与交易/报表币种；只在电话会口头提及、未写入公告的指引在正文用自然中文说明（如“管理层在电话会上口头表示，未写入公告”）；所有内容严格区分 **事实 / 管理层指引 / 市场预期 / 研究判断**（完整细则见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §1.1、§4、§12）。
 
 2. **支线 B —— Excel 模型更新（`model_path` 非空时运行）**：
    - 调用共享建模流水线（`dalton-model` 规范与 `rollforward.md`、`sanity-check.md`）：先运行 `model_fingerprint.py` 提取起点模型指纹并输出财报披露行项与模型行项的映射表到 `research/<D>-deep-<quarter>/mapping.md`。
@@ -18946,7 +18946,7 @@ Workflow 结束后（或独立模式完成后），由当前主智能体读取 `
 
 ### 1. 一手证据优先级阶梯（Evidence Ladder）
 报告中所有实际财务与经营数字必须按以下优先级从高到低采信，在句末或表格单元格内标注 `[引用N]`，并在文末 `## 引用` 给出可定位的出处（文件、页码/表名/章节或电话会说话人）：
-1. 已提交的当季 **`10-Q` / `10-K`**（外国私人发行人 **`6-K` / `20-F`**；港股与 A 股为通过 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=..., end=..., limit=20)` 获取的 **HKEX 披露易业绩公告/中报/年报与巨潮资讯法定定期报告**，港股若 `cn-hk filings` 未覆盖则用 `WebSearch` 查 `site:hkexnews.hk` 原文链接；`researchdata.finance(route="cn-hk", operation="ask", ...)` 平台财务表仅作二手初值线索，核心财务数字必须回法定公告原文核实）；
+1. 已提交的当季 **`10-Q` / `10-K`**（外国私人发行人 **`6-K` / `20-F`**；港股与 A 股为通过 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=..., end=..., limit=20)` 获取的 **HKEX 披露易业绩公告/中报/年报与巨潮资讯法定定期报告**，港股若 `dalton_cnhk.filings` 未覆盖则用 `WebSearch` 查 `site:hkexnews.hk` 原文链接；`dalton_cnhk.ask(...)` 平台财务表仅作二手初值线索，核心财务数字必须回法定公告原文核实）；
 2. 披露当季业绩的 **`8-K EX-99.1`** 及其财务附表（Financial Supplement）；
 3. 公司官方 **财报新闻稿（Earnings Release）**；
 4. 公司官方 **业绩演示 PPT（Investor Presentation）与预备发言稿（Prepared Remarks）**；
@@ -19233,22 +19233,22 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 - **先读事前冻结条目（`frozen_pre_event=true`）**：读取工作区 `data/debate.json`（`debate.md`）各分歧 `debates[].expectations[]` 中本次财报事件（`event_id`）对应的 `frozen_pre_event == true` 冻结条目，以及 `research/` 下最新的 `preview-<季度>/predictions.json`，锁定财报前已冻结的买方 bogey / 我方预期门槛与卖方一致预期。**严禁拿财报发布后（`published_at >= t0` 或 `acquired_at >= t0`）的卖方点评或 sales 邮件去倒推或改写事前预期门槛**；若财报前未冻结某项买方 bogey，写明“无事前冻结买方门槛”，只比较实际 vs Street。
 - **看本方模型**：运行 `python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir . --latest-disclosed <最新已披露季度>`（即本次财季）。返回的 `has_model`（是否有可读的登记模型）为 `true`、`lagging`（模型实际值是否落后于最新已披露季度）为 `true` 时，照常引用现有版本的本方数字，写明「<最新已披露季度> 实际值待更新」；业绩后更新由 Step 11 确认的次日深度链完成。
 - 准备三组对比期间：**当季（Current Quarter）、上一季（Prior Quarter）、去年同期（Year-Ago Quarter）**。
-- 若美股正式 `10-Q` / `10-K` 尚未提交，使用财报 `8-K EX-99.1`（外国私人发行人用 `6-K` 业绩附件）；港股与 A 股使用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=..., end=..., limit=20)` 调取的巨潮资讯（cninfo）定期报告/业绩公告或港交所披露易（HKEXnews）官方业绩公告，并在 `## 来源` 中明确注明。
+- 若美股正式 `10-Q` / `10-K` 尚未提交，使用财报 `8-K EX-99.1`（外国私人发行人用 `6-K` 业绩附件）；港股与 A 股使用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=..., end=..., limit=20)` 调取的巨潮资讯（cninfo）定期报告/业绩公告或港交所披露易（HKEXnews）官方业绩公告，并在 `## 来源` 中明确注明。
 
 ### Step 2：一手披露先行（含上一季同比与上次指引）
-- **美股（含 ADR）**：通过 `dalton_sec.list_filings` / `researchdata.finance(route="sec")` 及公司 IR 页面获取当季财报新闻稿（Earnings Release）、财务补充表（Financial Supplement）和演示稿（Investor Presentation）。
-- **港股与 A 股（`route="cn-hk"`）**：
-  1. 在 PTC 中调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=SEARCH_START, end=min(SEARCH_END, TODAY), limit=20)`（`end` 不得晚于当天 `TODAY`；港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`，不带 `.HK`/`.SS`/`.SZ` 后缀），获取当季及上一季的定期报告、业绩公告、业绩快报/预告原文与 `pdf_link`；若港股披露易（HKEXnews）公告未被 `cn-hk` 的 `filings` 覆盖，必须使用 `WebSearch` 检索披露易（`site:hkexnews.hk`）及公司 IR 页面并核对公告原文链接。
-  2. 可按单一意图分别调用 `researchdata.finance(route="cn-hk", operation="ask", query=f"{code_or_name} 利润表", limit=20)`（港股查 `f"{code_or_name} 港股利润表"`）或 `query=f"{code_or_name} 业绩快报"` 提取平台财务摘要作为初值线索，但**所有核心财务数字与分部/KPI 数据必须回法定公告原文核实**，并严格核对报表币种（`CNY`/`HKD`/`USD`）与会计准则口径（IFRS / CAS / Non-IFRS；完整细则见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12）。
+- **美股（含 ADR）**：通过 `dalton_sec`（`list_filings`、`get_filing_attachments`、`read_filing_item`）及公司 IR 页面获取当季财报新闻稿（Earnings Release）、财务补充表（Financial Supplement）和演示稿（Investor Presentation）。
+- **港股与 A 股（`dalton_cnhk`）**：
+  1. 在 PTC 中调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=SEARCH_START, end=min(SEARCH_END, TODAY), limit=20)`（`end` 不得晚于当天 `TODAY`；港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`，不带 `.HK`/`.SS`/`.SZ` 后缀），获取当季及上一季的定期报告、业绩公告、业绩快报/预告原文与 `pdf_link`；若港股披露易（HKEXnews）公告未被 `dalton_cnhk.filings` 覆盖，必须使用 `WebSearch` 检索披露易（`site:hkexnews.hk`）及公司 IR 页面并核对公告原文链接。
+  2. 可按单一意图分别调用 `dalton_cnhk.ask(query=f"{code_or_name} 利润表", limit=20)`（港股查 `f"{code_or_name} 港股利润表"`）或 `query=f"{code_or_name} 业绩快报"` 提取平台财务摘要作为初值线索，但**所有核心财务数字与分部/KPI 数据必须回法定公告原文核实**，并严格核对报表币种（`CNY`/`HKD`/`USD`）与会计准则口径（IFRS / CAS / Non-IFRS；完整细则见 `.agents/skills/dalton-conventions/references/evidence-and-sources.md` §12）。
 - **强制调取上一季财报新闻稿、公告或电话会**：提取**上一季报告的同比增速（prior-quarter YoY）**与**上一季发布的本季/全年官方指引**。**严禁拿本季环比（QoQ）冒充“上一季同比增速”**，也严禁凭卖方转述代替上次官方指引。
 
 ### Step 3：电话会全文与 Q&A 提炼
-- 调用 `researchdata.research(route="transcript", ticker=T, limit=2)` 定位本次财报电话会（定位时必须核对每条候选的日期 `date`/`publish_time`、`kind`（区分官方业绩电话会 `company_call` 与券商回访 `broker_callback`）以及返回的 `coverage`：单次最多扫 10 页×50 条；若 `coverage.complete=false`，表示有界扫描未穷尽——零命中只能视为“本次有界检索未命中”而非无匹配，即使有候选也不能保证已拿到期间最新一场，需把 `coverage.continuation_params` 交给 `researchdata.research(route="alphaengine", operation="search_library", ...)` 续查或缩小 `start`/`end` 窗口，切勿把 `continuation_params` 传回 `transcript`），确认目标 `doc_id` 后用 `researchdata.research(route="alphaengine", operation="get_document", params={"doc_id": ..., "content_field": "auto", "offset": 0, "max_chars": 30000})` 按 `offset` / `next_offset` 分页读完全文（`doc_id` 必须保留完整字符串含 `_inst_` 后缀；`content_field` 仅接受 `"auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer"` 各字段独立分页——若所选字段为空且返回 `warning` 与 `available_content_fields`，按映射改读有字符数的合法字段如 `original_text`、`digest` 或 `question_answer`，同一分页序列必须固定同一 `content_field` 按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空，并核对 `content_sha256`）。
+- 调用 `dalton_alphaengine.transcript(ticker=T, limit=2)` 定位本次财报电话会（定位时必须核对每条候选的日期 `date`/`publish_time`、`kind`（区分官方业绩电话会 `company_call` 与券商回访 `broker_callback`）以及返回的 `coverage`：单次最多扫 10 页×50 条；若 `coverage.complete=false`，表示有界扫描未穷尽——零命中只能视为“本次有界检索未命中”而非无匹配，即使有候选也不能保证已拿到期间最新一场，需把 `coverage.continuation_params` 交给 `dalton_alphaengine.search_library(...)` 续查或缩小 `start`/`end` 窗口，切勿把 `continuation_params` 传回 `transcript`），确认目标 `doc_id` 后用 `dalton_alphaengine.get_document(params={"doc_id": ..., "content_field": "auto", "offset": 0, "max_chars": 30000})` 按 `offset` / `next_offset` 分页读完全文（`doc_id` 必须保留完整字符串含 `_inst_` 后缀；`content_field` 仅接受 `"auto"|"original_text"|"content"|"digest"|"digest_cn"|"main_point"|"question_answer"` 各字段独立分页——若所选字段为空且返回 `warning` 与 `available_content_fields`，按映射改读有字符数的合法字段如 `original_text`、`digest` 或 `question_answer`，同一分页序列必须固定同一 `content_field` 按 `next_offset` 续读直到 `complete=true` 或 `next_offset` 为空，并核对 `content_sha256`）。
 - **`Q&A takeaways` 只从电话会 Q&A 部分提取**（提炼 5–10 个最有决策价值的管理层回答，每个话题 1–2 句，不把开场白塞进 Q&A）。
 - **逐级降级规则**：若触发时刻电话会全文尚未入库，依次退到公司 IR（投资者关系）Webcast（网络直播）回放、8-K 预备发言稿（Prepared Remarks）；缺口披露位置写作前先读 `.agents/skills/dalton-conventions/references/writing.md` §2 第 5 条并按其执行。
 
 ### Step 4：卖方初评与独立研究点评（事后材料只进“反应分解”）
-- 调用 `researchdata.research(route="alphaengine", operation="search_library", ...)` 按公司名和 ticker 检索财报后报告（类别：`sell_side`、`sell_side_comment`、`sell_side_report`、`domestic_report`、`foreign_report`）。
+- 调用 `dalton_alphaengine.search_library(...)` 按公司名和 ticker 检索财报后报告（类别：`sell_side`、`sell_side_comment`、`sell_side_report`、`domestic_report`、`foreign_report`）。
 - **时间窗严格限定为 `[官方发布时刻 T0, 触发时刻]`**，**严格排除财报前瞻（preview）**；记录每份采用报告的机构名、标题、发布日期与 `doc_id`。
 - **事后材料隔离铁律**：所有 `published_at >= t0` 或 `acquired_at >= t0` 的事后材料（卖方初评、sales 盘后反馈、独立研究点评）**只能进入“反应分解”（卖方初评与市场反应分解），严禁用来重构或冒充财报前的买方 bogey / 事前预期门槛**。
 - 同时间窗检索 `FUNDA AI`（`dalton_funda_ai.search`）与 `TMTB`（`dalton_tmtb.search`）：若有信息增量，在**卖方初评（反应分解）**下单独列为“**独立研究点评（仅有增量时）**”，标明来源身份，**绝不计入卖方一致预期或券商预测修正区间/中位数**。
@@ -19450,7 +19450,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
    - 读取工作区 `thesis.md`、`debate.md`、`drivers.md`、`management.md`；
    - 取公司上一季财报给出的最新官方指引作为比较基线；
    - 看本方模型：实时前瞻运行 `python3 .agents/skills/dalton-model/scripts/model_status.py --workspace-dir . --latest-disclosed <最新已披露季度>`（财报前即上一季），按 `.agents/skills/dalton-model/SKILL.md`「运行开头看模型是否落后」安排，再用当前版本作本方基线；历史回测前瞻跳过这个脚本，直接读 `data/models.json` 里 `as-of` 截止时间之前登记的最后一个版本作本方基线。本方数字与一致预期分开写来源。
-   - 调用 `researchdata.finance(route="estimates", ticker=T)` 获取一致预期快照，并按 P0-D.6 规范落盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`；同步通过流通股与空头数据工具拉取财报前流通股与空头持仓数据，写明目标财季、数据公开时点与检索时点并冻结写入 `research/<D>-preview-<季度>/positioning.json`（供财报后深度点评归因持仓拥挤度；历史回测仅采信 `as-of` 前已公开的版本，拿不到合格历史快照时如实记为缺口，不写入事后数据）。
+   - 调用 `dalton_estimates.consensus(ticker=T)` 获取一致预期快照，并按 P0-D.6 规范落盘到 `data/consensus/<YYYY-MM-DD_HHMM>.json`；同步通过流通股与空头数据工具拉取财报前流通股与空头持仓数据，写明目标财季、数据公开时点与检索时点并冻结写入 `research/<D>-preview-<季度>/positioning.json`（供财报后深度点评归因持仓拥挤度；历史回测仅采信 `as-of` 前已公开的版本，拿不到合格历史快照时如实记为缺口，不写入事后数据）。
 
 ### Step 2：优先级 1 —— Buyside Bogey 与高频数字 Color（投入最大检索精力）
 
@@ -19592,22 +19592,18 @@ python3 .agents/skills/dalton-earnings-preview/scripts/predictions.py validate \
 
 ## 二、内部研究库入口与一致预期接口
 
-在 PTC 沙箱中调用 `researchdata`（AlphaEngine 与一致预期）前，本线程先调一次 `researchdata.catalog()`；已启用的独立研究库直接调用各自连接器（`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`）。
+在 PTC 沙箱中调用 `dalton_alphaengine`（卖方研报与纪要）及 `dalton_estimates`（一致预期）前，查看 `<mcp-servers>` 与 `.agents/tools/docs/<server>/` 确认工具参数；已启用的独立研究库直接调用各自连接器（`dalton_sales_notes`、`dalton_tmtb`、`dalton_funda_ai`）。
 
 ```python
 # AlphaEngine（卖方研报、专家纪要、行业前瞻）
-researchdata.research(
-    route="alphaengine",
-    operation="search_library",
+dalton_alphaengine.search_library(
     query="<公司名或代码>",
     start="<起日 YYYY-MM-DD>",
     end="<止日 YYYY-MM-DD>",
     limit=20,
     params={"sort": "relevance"},
 )
-researchdata.research(
-    route="alphaengine",
-    operation="get_document",
+dalton_alphaengine.get_document(
     params={"doc_id": "<搜索返回的 doc_id>"},
 )
 
@@ -19646,13 +19642,13 @@ dalton_funda_ai.read(
 )
 
 # 一致预期与历史财报反应快照（必须落盘到 data/consensus/）
-researchdata.finance(route="estimates", ticker="<TICKER>")
+dalton_estimates.consensus(ticker="<TICKER>")
 ```
 
 ### 各入口使用要点
 
 - **公司名与 Ticker 双查**：已启用的研究入口均须用“公司名（含常用中英文别名）”与“Ticker”分别检索，避免漏召回。
-- **AlphaEngine**：有关键词检索时保持 `sort="relevance"`（无关键词浏览时默认 `sort="newest"`），时间范围放在 `start/end`；需要按来源过滤（`source_names`/`source_ids`）时先调 `researchdata.research(route="alphaengine", operation="list_filters", params={"filter_type": "sources", "query": ...})` 核实合法机构名，按行业过滤（文档搜索用 `industry_names`，录制任务才用 `industry_ids`）时先调 `operation="list_filters", params={"filter_type": "industries"}`，按二级分类过滤（`type_ids`）时调 `operation="list_filters", params={"filter_type": "document_types", "document_code": ...}`（注意无参 `list_filters()` 仅返回友好 `categories`，切勿将其当作来源或行业词典）。注意 `Sector Specialist Commentary`、`TECH SKETCH`、`Special Situations Daily` 等销售台评论可能归在研报分类下，必须读正文核对作者属于 sales/trading 还是 research analyst。
+- **AlphaEngine**：有关键词检索时保持 `sort="relevance"`（无关键词浏览时默认 `sort="newest"`），时间范围放在 `start/end`；需要按来源过滤（`source_names`/`source_ids`）时先调 `dalton_alphaengine.list_filters(filter_type="sources", params={"query": ...})` 核实合法机构名，按行业过滤（文档搜索用 `industry_names`，录制任务才用 `industry_ids`）时先调 `dalton_alphaengine.list_filters(filter_type="industries")`，按二级分类过滤（`type_ids`）时调 `dalton_alphaengine.list_filters(filter_type="document_types", params={"document_code": ...})`（注意无参 `list_filters()` 仅返回友好 `categories`，切勿将其当作来源或行业词典）。注意 `Sector Specialist Commentary`、`TECH SKETCH`、`Special Situations Daily` 等销售台评论可能归在研报分类下，必须读正文核对作者属于 sales/trading 还是 research analyst。
 - **Sales Notes**：默认查原始邮件（排除 TMTB）；`layer="digest"` 仅作定位索引，引用前必须用 `dalton_sales_notes.read` 回读原始邮件 `mail:<ID>` 核实上下文与说话人身份。
 - **TMTB**：本地库代表已入库覆盖；若需补充最新几天的 TMTB，可在 AlphaEngine 中指定 `source_names: ["TMT Breakout"]` 补查，相同文档与本地缓存去重，不重复计票。非 TMT 行业公司若无覆盖如实标注即可，不强凑材料。
 - **FUNDA AI**：属于独立研究来源，观点署名 `FUNDA AI`，**不自动计为卖方一致预期、直接买方证言或公司一手披露**；若与其他卖方或独立研究引用同一份上游数据/研报，只算 **1 条来源链**。原邮件若仅含节选或通知，不得声称已读网页全文。
@@ -19724,8 +19720,8 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 覆盖公司披露新监管公告时，分析师读取公告原文、核对数字与措辞变化、判断对 thesis 与 debate 的影响并给出事件五词结论：
 - **自动唤醒（美股 SEC 与 A 股、港股巨潮公告）**：由 `dalton-<t>-watch.json` 配合后端 PK.16 注入 `<dalton_wake>`——美股由 `sec` 探针发现（含 `kind="filing"`、信号 `id`、表单类型与 `accession` 号）；A 股和港股公告都由 cnhk 探针经巨潮发现（payload 带上 `title`、`date`、`pdf_link`、`source="cninfo"`）。
-- **手动或研究任务调用**：`/dalton-filing-review {TICKER} {FORM} {ACCESSION}`（美股若未传 accession，先调 `dalton_sec.list_filings` 取最新一份该表单；港股与 A 股调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=SEARCH_START, end=min(SEARCH_END, TODAY), limit=20)` 取最新法定公告，`end` 不得晚于当天 `TODAY`；查不到，或者需要仅英文版的公告时，再用 `WebSearch` 查 `site:hkexnews.hk`）。
-- **来源阶梯**：严格遵循 `定期报告（10-Q/10-K/20-F/年报/中报/季报） > 临时重大事项公告（8-K/6-K/业绩公告） > 新闻稿` 的一手权威优先级；`researchdata.finance(route="cn-hk", operation="ask", ...)` 平台数据仅作二手初值线索，核心财务数字一律以法定公告原文为准。
+- **手动或研究任务调用**：`/dalton-filing-review {TICKER} {FORM} {ACCESSION}`（美股若未传 accession，先调 `dalton_sec.list_filings` 取最新一份该表单；港股与 A 股调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=SEARCH_START, end=min(SEARCH_END, TODAY), limit=20)` 取最新法定公告，`end` 不得晚于当天 `TODAY`；查不到，或者需要仅英文版的公告时，再用 `WebSearch` 查 `site:hkexnews.hk`）。
+- **来源阶梯**：严格遵循 `定期报告（10-Q/10-K/20-F/年报/中报/季报） > 临时重大事项公告（8-K/6-K/业绩公告） > 新闻稿` 的一手权威优先级；`dalton_cnhk.ask(...)` 平台数据仅作二手初值线索，核心财务数字一律以法定公告原文为准。
 - **Watch 表单配置初始化**：若读取 `agenda.md`（`data/agenda.json`）发现 `watch.filings.forms` 尚未设置，按 `.agents/skills/dalton-filing-review/references/watch-forms.md` 的推荐配置调用 `knowledge_update(doc="agenda", ...)` 写入。
 
 ---
@@ -19742,7 +19738,7 @@ Fund methodology: .agents/skills/dalton-conventions/SKILL.md — read before the
 
 ### 第 2 步：按 `form-guide.md` 逐项审阅公告要点
 
-先读取 `.agents/skills/dalton-filing-review/references/form-guide.md`。美股用 `researchdata.finance(route="sec", ...)`（`read-item` / `search-text` / `attachments`）或 `get_sec_filing` 读取正文，用 `dalton_sec.get_company_facts` 拉取结构化 XBRL 事实；港股与 A 股调用 `researchdata.finance(route="cn-hk", operation="filings", ticker=CODE_5_OR_6, start=SEARCH_START, end=min(SEARCH_END, TODAY), limit=20)`（`end` 不得晚于当天 `TODAY`；港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`）获取巨潮资讯法定公告 `pdf_link` 原文（查不到，或者需要仅英文版的公告时，再用 `WebSearch` 查 `site:hkexnews.hk`），并可按单一意图辅以 `researchdata.finance(route="cn-hk", operation="ask", query=..., limit=20)` 提取三表、分红、回购或股东变动初值线索（核心财务数必须回公告原文核实，核对复权、分红、拆股与交易/报表币种）：
+先读取 `.agents/skills/dalton-filing-review/references/form-guide.md`。美股用 `dalton_sec`（`read_filing_item` / `search_filing_text` / `get_filing_attachments` / `list_filings`）或 `get_sec_filing` 读取正文，用 `dalton_sec.get_company_facts` 拉取结构化 XBRL 事实；港股与 A 股调用 `dalton_cnhk.filings(ticker=CODE_5_OR_6, start=SEARCH_START, end=min(SEARCH_END, TODAY), limit=20)`（`end` 不得晚于当天 `TODAY`；港股传 5 位零填充纯数字如 `"00700"`，A 股传 6 位纯数字如 `"600519"`）获取巨潮资讯法定公告 `pdf_link` 原文（查不到，或者需要仅英文版的公告时，再用 `WebSearch` 查 `site:hkexnews.hk`），并可按单一意图辅以 `dalton_cnhk.ask(query=..., limit=20)` 提取三表、分红、回购或股东变动初值线索（核心财务数必须回公告原文核实，核对复权、分红、拆股与交易/报表币种）：
 
 1. **10-Q / 10-K（及外国发行人 20-F）**：
    - **MD&A 措辞变化**：与上一期对比增长驱动、利润率解释、流动性与资本开支（Capex）指引措辞的变化；
@@ -30966,7 +30962,7 @@ release: everflow_only
 
 安装路径是 `.agents/skills/dalton-richard-earnings/`。命令用 `scripts/richard_earnings.py`。每条命令都带 `--workspace-dir <workspace>` 和 `--json`。`<workspace>` 是本轮工作区根目录。
 
-日历写入走 `research(route="gcal")`。列事件、建事件、改期和删除都由脚本完成。模型不直接调用 `research(route="gcal")`，也不在宿主机上运行 `gws`。
+日历写入走 `dalton_office.gcal`。列事件、建事件、改期和删除都由脚本完成。模型不直接调用 `dalton_office.gcal`，也不在宿主机上运行 `gws`。
 
 名单来自任务所有者经核实的个人观察名单，预检阶段写入本轮隔离输入文件 `state/watchlist_input/<运行标识>.yaml`（路径见唤醒说明 `<watchlist_input>` 的 `coverage_file`，读取名单的脚本命令统一传 `--coverage-file <路径>`）。脚本仅读取该隔离输入文件；A 组对应核心关注（Core），B/C/D 组对应其余关注公司，含美股、港股和 A 股。本技能的名单、台账和日历与 `dalton-earnings-calendar` 独立维护，仅操作本技能自身文件。收到 `<watchlist_owner_notice>` 或 `self-test` 返回 `owner_status` 时，按第 1 节与第 7 节的跳过分支处理。
 
@@ -31063,13 +31059,11 @@ WebSearch(
 
 填写 `quarter_label` 时对照两处备注：`list` 返回的 `note`（财年结账月和披露频率），以及 `watchlist.json` 里该公司 `pending` 条目的 `note`（待查的下一期标签）。`Q` 是日历季度，`FQ` 是财季（Fiscal Quarter），`FY` 是财年（Fiscal Year）。港股的中期、全年业绩按公告原文写。
 
-官方文件核实不计入上面的 2 次 `WebSearch`。美股调用 `finance(route="sec", ...)`，港股和 A 股调用 `finance(route="cn-hk", ...)`。只在 `cn-hk` 的 `ticker` 参数里去掉 `.HK` / `.SH`：港股补足 5 位数字（`0700.HK` 传 `"00700"`），A 股写 6 位数字（`601100.SH` 传 `"601100"`）。`start` 用今天减 180 天，`end` 用今天。写入 `inbox/<ticker>.json` 和调用 `record` 时，`ticker` 用 `list` 名单里的原始代码，例如 `0700.HK`、`601100.SH`。
+官方文件核实不计入上面的 2 次 `WebSearch`。美股调用 `dalton_sec.list_filings(...)`，港股和 A 股调用 `dalton_cnhk.filings(...)`。只在 `dalton_cnhk` 的 `ticker` 参数里去掉 `.HK` / `.SH`：港股补足 5 位数字（`0700.HK` 传 `"00700"`），A 股写 6 位数字（`601100.SH` 传 `"601100"`）。`start` 用今天减 180 天，`end` 用今天。写入 `inbox/<ticker>.json` 和调用 `record` 时，`ticker` 用 `list` 名单里的原始代码，例如 `0700.HK`、`601100.SH`。
 
 ```python
-finance(route="sec", operation="list-filings", ticker="AFRM", form="8-K")
-finance(
-    route="cn-hk",
-    operation="filings",
+dalton_sec.list_filings(ticker="AFRM", forms="8-K")
+dalton_cnhk.filings(
     ticker="00700",
     start="2026-05-18",
     end="2026-11-14",
