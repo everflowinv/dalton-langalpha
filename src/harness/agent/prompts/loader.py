@@ -238,7 +238,6 @@ class PromptLoader:
             CapabilityId,
             effective_capabilities,
             has_any_research_connector_capability,
-            is_batch4_connectors_enabled,
             is_ops_jobs_enabled,
         )
         from src.dalton.report_skills import is_industry_weekly_radar_enabled
@@ -263,12 +262,12 @@ class PromptLoader:
             or has_any_research_connector_capability(active_caps),
         )
         context.setdefault(
-            "market_regime_enabled",
-            CapabilityId.DATA_JOBS in active_caps,
+            "sellside_research_enabled",
+            CapabilityId.ALPHAENGINE in active_caps,
         )
         context.setdefault(
-            "batch4_connectors_enabled",
-            is_batch4_connectors_enabled(),
+            "market_regime_enabled",
+            CapabilityId.DATA_JOBS in active_caps,
         )
         context.setdefault(
             "ops_jobs_enabled",

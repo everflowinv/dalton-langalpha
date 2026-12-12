@@ -184,12 +184,11 @@ BINARY_SUFFIXES: frozenset[str] = frozenset(
 
 # Capabilities whose connectors/runtime never ship in Standalone Core (excluded via
 # `_DENY_PATHS` above: `plugins/dalton_data`, `scripts/dalton/researchdata_bridge.py`,
-# `scripts/dalton/research_runtime/extra_plugins/*`), plus the Everflow-only Batch 4
-# cutover flag. Every other capability stays toggleable at runtime in Core.
+# `scripts/dalton/research_runtime/extra_plugins/*`). Every other capability stays
+# toggleable at runtime in Core.
 EVERFLOW_ONLY_CAPABILITIES: frozenset[str] = frozenset(
     {
         "researchdata_bridge",
-        "batch4_connectors",
         "cn_hk",
         "alphaengine",
         "guidepoint",

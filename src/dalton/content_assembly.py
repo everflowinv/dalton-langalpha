@@ -99,7 +99,7 @@ _RUNTIME_SWITCH_EVALUATORS: dict[str, Any] = {
     "wechat_mp": lambda: is_research_source_enabled("wechat-mp"),
 }
 
-_ASSEMBLY_RUNTIME_FLAGS: frozenset[str] = frozenset({"research_all", "batch4_connectors"})
+_ASSEMBLY_RUNTIME_FLAGS: frozenset[str] = frozenset({"research_all"})
 
 _VALID_CAPABILITY_VALUES: str = ", ".join(
     sorted(
@@ -147,11 +147,6 @@ def evaluate_capability_expr(
     def _resolve_cap(cap_name: str) -> bool:
         if cap_name in _RUNTIME_SWITCH_EVALUATORS:
             return bool(_RUNTIME_SWITCH_EVALUATORS[cap_name]())
-        if cap_name == "batch4_connectors":
-            return _is_batch4_connectors_active(
-                active_caps,
-                runtime_flags=runtime_flags,
-            )
         if cap_name == "research_all":
             if runtime_flags is not None and "research_all" in runtime_flags:
                 return bool(runtime_flags["research_all"])
@@ -915,57 +910,6 @@ _BATCH4_COMMERCIAL_SERVER_CAPS: dict[str, CapabilityId] = {
     "dalton_community": CapabilityId.COMMUNITY_SOURCES,
 }
 
-_BATCH4_EVERFLOW_CAP_IDS: frozenset[CapabilityId] = frozenset(
-    {
-        CapabilityId.ALPHAENGINE,
-        CapabilityId.CN_HK,
-        CapabilityId.ESTIMATES,
-        CapabilityId.COMMUNITY_SOURCES,
-        CapabilityId.FUND_AUTOMATIONS,
-        CapabilityId.RESEARCHDATA_BRIDGE,
-    }
-)
-
-
-def _is_batch4_connectors_active(
-    active_caps: frozenset[CapabilityId],
-    *,
-    discovered_servers: Mapping[str, Any] | Iterable[str] | None = None,
-    runtime_flags: Mapping[str, bool] | None = None,
-) -> bool:
-    """Return True when Everflow Batch 4 cutover branch should be assembled.
-
-    ``batch4_connectors`` selects the **cutover branch** (Batch 4 vs retired legacy
-    bridge), while per-connector availability is narrowed individually by
-    ``filter_capabilities_by_discovered_servers()`` (``alphaengine``, ``cn_hk``,
-    ``estimates``, ``community_sources``). That way:
-    - Partial B4 discovery (e.g. only ``dalton_alphaengine`` mounted) keeps B4 mode
-      and renders gap notices for unmounted connectors instead of teaching unmounted
-      Batch 4 calls.
-    - Zero commercial connectors discovered under B4 never falls back to emitting
-      retired legacy bridge calls.
-
-    Precedence:
-    1. Explicit ``runtime_flags["batch4_connectors"]`` override (when supplied).
-    2. Deployment profile & unified cutover state (``resolve_connector_cutover_state()``)
-       plus active Everflow capabilities:
-       - ``core_split_public`` / ``b3b_steady`` / rollback / ``cutover_mode_conflict`` -> ``False``.
-       - Core capability sets (no Everflow Batch 4 capability enabled) -> ``False``.
-    """
-    del discovered_servers
-    if runtime_flags is not None and "batch4_connectors" in runtime_flags:
-        return bool(runtime_flags["batch4_connectors"])
-    try:
-        state = resolve_connector_cutover_state()
-    except ValueError:
-        return False
-    if state not in (
-        ConnectorCutoverState.B4_FORWARDING,
-        ConnectorCutoverState.B4_DISCORD_ONLY,
-    ):
-        return False
-    return any(cap in active_caps for cap in _BATCH4_EVERFLOW_CAP_IDS)
-
 
 def _discovered_server_usable(
     discovered_servers: Mapping[str, Any] | Iterable[str],
@@ -1075,13 +1019,8 @@ def assemble_text(
         has_research_all = has_any_research_cap and _discovered_server_usable(
             discovered_servers, "dalton_research_all"
         )
-        has_batch4 = _is_batch4_connectors_active(
-            base_caps,
-            discovered_servers=discovered_servers,
-        )
         runtime_flags: dict[str, bool] | None = {
             "research_all": has_research_all,
-            "batch4_connectors": has_batch4,
         }
     else:
         effective_caps = base_caps

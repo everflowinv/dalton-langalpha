@@ -20,9 +20,9 @@ Routing:
 {# DALTON-HOOK(data-map) #}
 {# DALTON-HOOK(market-regime) #}
 {# DALTON-HOOK(team-memory-toggle) #}
-{# DALTON-HOOK(standalone-core): gate research service and market-regime guidance on connector capabilities and cutover state #}
+{# DALTON-HOOK(standalone-core): gate research service and market-regime guidance on connector capabilities #}
 {% if research_connectors_enabled | default(false) %}
-{% if batch4_connectors_enabled | default(false) %}
+{% if sellside_research_enabled | default(false) %}
 - 研究服务（{% if tool_summary and not thread_id %}`MCP Tools (via Python)`{% else %}`<mcp-servers>`{% endif %}，经一次简短 `ExecuteCode`）提供卖方、专家、管理层原话和内部笔记，是解释“发生了什么、为什么”时的主要证据，与网页搜索互补。
 {% else %}
 - 研究服务（{% if tool_summary and not thread_id %}`MCP Tools (via Python)`{% else %}`<mcp-servers>`{% endif %}，经一次简短 `ExecuteCode`）提供已启用的研究资料与内部知识库，是解释“发生了什么、为什么”时的主要证据，与网页搜索互补。

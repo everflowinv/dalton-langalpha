@@ -202,24 +202,32 @@ def test_tool_guide_prompt_renders_across_b3b_b4_and_core(
     p_b3b = loader.get_system_prompt(role="analyst")
     assert "dalton_market_regime.snapshot()" in p_b3b
     assert 'macro(route="market-regime", operation="snapshot")' not in p_b3b
+    assert "提供卖方、专家、管理层原话和内部笔记" in p_b3b
+    assert "提供已启用的研究资料与内部知识库" not in p_b3b
 
     _set_state_env(monkeypatch, "b4_forwarding")
     p_b4 = loader.get_system_prompt(role="analyst")
     assert "dalton_market_regime.snapshot()" in p_b4
+    assert "提供卖方、专家、管理层原话和内部笔记" in p_b4
 
     _set_state_env(monkeypatch, "b4_discord_only")
     p_disc = loader.get_system_prompt(role="analyst")
     assert "dalton_market_regime.snapshot()" in p_disc
+    assert "提供卖方、专家、管理层原话和内部笔记" in p_disc
 
     _set_state_env(monkeypatch, "rollback_to_b3b")
     p_rb = loader.get_system_prompt(role="analyst")
     assert "dalton_market_regime.snapshot()" in p_rb
     assert 'macro(route="market-regime", operation="snapshot")' not in p_rb
+    assert "提供卖方、专家、管理层原话和内部笔记" in p_rb
+    assert "提供已启用的研究资料与内部知识库" not in p_rb
 
     _set_state_env(monkeypatch, "core_split_public")
     p_core = loader.get_system_prompt(role="analyst")
     assert "dalton_market_regime" not in p_core
     assert "researchdata" not in p_core
+    assert "提供已启用的研究资料与内部知识库" in p_core
+    assert "提供卖方、专家、管理层原话和内部笔记" not in p_core
 
 
 @pytest.mark.asyncio

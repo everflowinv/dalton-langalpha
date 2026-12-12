@@ -1007,15 +1007,13 @@ def test_content_assembly_wechat_mp_runtime_switch_enabled_and_disabled(
     monkeypatch.setenv("DALTON_PLUGIN_WECHAT_MP_ENABLED", "true")
 
     assert assemble_markdown_text(sample, capabilities=everflow_caps) == "head+wxmptail"
-    for b4 in (True, False):
-        rendered_ev = assemble_markdown_text(
-            evidence_path.read_text(encoding="utf-8"),
-            path=evidence_path,
-            capabilities=everflow_caps,
-            runtime_flags={"batch4_connectors": b4},
-        )
-        assert "`dalton_wechat_mp`" in rendered_ev
-        assert "`wxmp:<id>`" in rendered_ev
+    rendered_ev = assemble_markdown_text(
+        evidence_path.read_text(encoding="utf-8"),
+        path=evidence_path,
+        capabilities=everflow_caps,
+    )
+    assert "`dalton_wechat_mp`" in rendered_ev
+    assert "`wxmp:<id>`" in rendered_ev
     rendered_skill = assemble_markdown_text(
         richard_skill_path.read_text(encoding="utf-8"),
         path=richard_skill_path,
@@ -1033,15 +1031,13 @@ def test_content_assembly_wechat_mp_runtime_switch_enabled_and_disabled(
     # 2. Explicitly disabled in Everflow
     monkeypatch.setenv("DALTON_PLUGIN_WECHAT_MP_ENABLED", "false")
     assert assemble_markdown_text(sample, capabilities=everflow_caps) == "head-offtail"
-    for b4 in (True, False):
-        rendered_ev_off = assemble_markdown_text(
-            evidence_path.read_text(encoding="utf-8"),
-            path=evidence_path,
-            capabilities=everflow_caps,
-            runtime_flags={"batch4_connectors": b4},
-        )
-        assert "dalton_wechat_mp" not in rendered_ev_off
-        assert "wxmp:<id>" not in rendered_ev_off
+    rendered_ev_off = assemble_markdown_text(
+        evidence_path.read_text(encoding="utf-8"),
+        path=evidence_path,
+        capabilities=everflow_caps,
+    )
+    assert "dalton_wechat_mp" not in rendered_ev_off
+    assert "wxmp:<id>" not in rendered_ev_off
     rendered_skill_off = assemble_markdown_text(
         richard_skill_path.read_text(encoding="utf-8"),
         path=richard_skill_path,
