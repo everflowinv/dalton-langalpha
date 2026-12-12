@@ -257,7 +257,8 @@ class TestContentAssembly:
         assert ef_views[0]["instructions"] == baseline_ev_body
         assert baseline_ev_body in ef_compiled["system_prompt"]
         assert "DALTON_CAP" not in ef_compiled["system_prompt"]
-        assert "researchdata" in ef_defn.preferred_connectors
+        assert "researchdata" not in ef_defn.preferred_connectors
+        assert "dalton_sec" in ef_defn.preferred_connectors
 
         # Core via real plugin loader -> plugin_definition(bundled=True) -> SubagentCompiler & settings view
         _set_profile(monkeypatch, "core")
