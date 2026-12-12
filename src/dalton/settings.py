@@ -1141,38 +1141,6 @@ def get_dalton_researchdata_url() -> str:
     return url.replace("{HOST_IP}", HOST_IP) if url else ""
 
 
-def _extract_bridge_origin_from_url(
-    raw_url: str,
-    *,
-    host_override: str | None = None,
-) -> str | None:
-    """Parse ``scheme://host[:port]`` origin from a researchdata URL supporting ``.../mcp`` and ``/mcp/...``."""
-    from urllib.parse import urlparse, urlunparse
-
-    cleaned = str(raw_url or "").strip()
-    if not cleaned:
-        return None
-    parsed = urlparse(cleaned)
-    if not parsed.scheme or not parsed.hostname:
-        return None
-    path = parsed.path or ""
-    if not (
-        path == "/mcp"
-        or path.startswith("/mcp/")
-        or path.endswith("/mcp")
-        or "/mcp/" in path
-    ):
-        return None
-    target_host = host_override or parsed.hostname
-    if parsed.port:
-        netloc = f"{target_host}:{parsed.port}"
-    elif host_override:
-        netloc = f"{target_host}:8960"
-    else:
-        netloc = target_host
-    return urlunparse((parsed.scheme, netloc, "", "", "", "")).rstrip("/")
-
-
 def get_dalton_bridge_admin_token() -> str:
     """Return ``DALTON_BRIDGE_ADMIN_TOKEN`` from environment (empty string if unset)."""
     return os.getenv("DALTON_BRIDGE_ADMIN_TOKEN", "").strip()
@@ -1914,10 +1882,9 @@ def resolve_connector_env_defaults(
 
     - ``DeploymentProfile.CORE``: standalone Compose service DNS names on ``core_internal`` / ``sandbox-net``,
       and empty ``DALTON_DISCORD_HISTORY_MCP_URL`` (opt-in via explicit ``.env`` URL).
-    - ``DeploymentProfile.EVERFLOW``: keeps legacy bridge defaults until explicit cutover sets
-      ``DALTON_TRANSCRIPTION_SERVICE_URL`` / ``DALTON_RESEARCH_HOST_URL`` in ``.env`` (never hardcodes
-      ``:8951`` in Everflow), and defaults ``DALTON_DISCORD_HISTORY_MCP_URL`` to ``""`` (opt-in via
-      explicit ``.env`` URL once channel gateway ``/mcp/discord-history`` is deployed and verified).
+    - ``DeploymentProfile.EVERFLOW``: requires explicit ``DALTON_TRANSCRIPTION_SERVICE_URL`` and
+      ``DALTON_RESEARCH_HOST_URL`` in ``.env`` (no legacy bridge fallback), and defaults
+      ``DALTON_DISCORD_HISTORY_MCP_URL`` to ``""`` (opt-in via explicit ``.env`` URL).
     """
     active = resolve_profile() if profile is None else profile
     if active is DeploymentProfile.CORE:
@@ -1928,7 +1895,6 @@ def resolve_connector_env_defaults(
             "DALTON_DISCORD_HISTORY_MCP_URL": "",
         }
     return {
-        "DALTON_TRANSCRIPTION_SERVICE_URL": "http://host.docker.internal:8960",
         "DALTON_DISCORD_HISTORY_MCP_URL": "",
     }
 
@@ -2105,46 +2071,14 @@ def get_dalton_transcription_service_url(host: str | None = None) -> str:
         )
 
     if profile is DeploymentProfile.EVERFLOW:
-        # Before cutover, follow the exact legacy bridge URL resolution rules
-        # (`DALTON_BRIDGE_URL` -> `DALTON_RESEARCHDATA_URL` origin -> `DALTON_BRIDGE_PORT`)
-        # so deployments using a custom bridge port keep working without hardcoding `:8960`.
-        fallback_host = host or HOST_IP or "host.docker.internal"
-        explicit_bridge = os.getenv("DALTON_BRIDGE_URL", "").strip()
-        if explicit_bridge and not (
-            explicit_bridge.startswith("${") and explicit_bridge.endswith("}")
-        ):
-            bridge_default_host = (
-                host or (HOST_IP if in_docker else "127.0.0.1") or "127.0.0.1"
-            )
-            return _normalize_endpoint_url(
-                explicit_bridge,
-                default_host=bridge_default_host,
-                rewrite_loopback_in_docker=True,
-            )
-        raw_rd_url = os.getenv("DALTON_RESEARCHDATA_URL", "").strip()
-        if raw_rd_url and not (raw_rd_url.startswith("${") and raw_rd_url.endswith("}")):
-            expanded_rd = raw_rd_url.replace("{HOST_IP}", fallback_host)
-            origin = _extract_bridge_origin_from_url(expanded_rd, host_override=host)
-            if origin:
-                return _normalize_endpoint_url(
-                    origin,
-                    default_host=fallback_host,
-                    rewrite_loopback_in_docker=True,
-                )
+        return ""
 
-    defaults = resolve_connector_env_defaults(profile)
-    default_url = defaults["DALTON_TRANSCRIPTION_SERVICE_URL"]
-    if profile is DeploymentProfile.EVERFLOW:
-        default_port = "8960"
-        port = os.getenv("DALTON_BRIDGE_PORT", default_port).strip() or default_port
-    else:
-        default_port = "8965"
-        port = os.getenv("DALTON_TRANSCRIPTION_PORT", default_port).strip() or default_port
+    default_url = resolve_connector_env_defaults(profile)["DALTON_TRANSCRIPTION_SERVICE_URL"]
+    default_port = "8965"
+    port = os.getenv("DALTON_TRANSCRIPTION_PORT", default_port).strip() or default_port
     if host is not None:
         host_part = f"[{host}]" if ":" in host and not host.startswith("[") else host
         return f"http://{host_part}:{port}"
-    if profile is DeploymentProfile.EVERFLOW and not in_docker and HOST_IP:
-        return f"http://{HOST_IP}:{port}"
     if port != default_port:
         parsed_def = urlparse(default_url)
         if parsed_def.scheme and parsed_def.hostname:
@@ -2763,7 +2697,6 @@ def get_asr_storage_env() -> dict[str, str]:
     return {
         "endpoint_url": _env_stripped("DALTON_ASR_STORAGE_ENDPOINT_URL"),
         "s3_public_endpoint": _env_stripped("DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT"),
-        "signing_endpoint_url": _env_stripped("DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL"),
         "bucket_name": _env_stripped("DALTON_ASR_STORAGE_BUCKET_NAME"),
         "access_key_id": _env_stripped("DALTON_ASR_STORAGE_ACCESS_KEY_ID"),
         "secret_access_key": _env_stripped("DALTON_ASR_STORAGE_SECRET_ACCESS_KEY"),

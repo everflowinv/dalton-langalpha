@@ -13,7 +13,7 @@
 | 角色 | 访问地址 | 配置 |
 |---|---|---|
 | 后端容器（上传 / 组装 / 校验） | `http://host.docker.internal:9000` | `DALTON_ASR_STORAGE_ENDPOINT_URL=http://host.docker.internal:9000` |
-| 沙箱（分片 PUT 的目标；`dalton_asr.py`） | `http://host.docker.internal:9000` | `DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL=http://host.docker.internal:9000` —— 预签名分片 URL 按此地址签名；未设置时回退 `DALTON_ASR_STORAGE_ENDPOINT_URL` |
+| 沙箱（分片 PUT 的目标；`dalton_asr.py`） | `http://host.docker.internal:9000` | `DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT=http://host.docker.internal:9000` —— 预签名分片 URL 按此地址签名；未设置时使用 `DALTON_ASR_STORAGE_ENDPOINT_URL` |
 | 桥（宿主机上流式下载音频；`asr_jobs.py`） | `http://127.0.0.1:9000` | `DALTON_ASR_STORAGE_ENDPOINT_URL=http://127.0.0.1:9000`（在桥自己的环境文件里单独设置，不与后端共用） |
 
 其余变量：`DALTON_ASR_STORAGE_BUCKET_NAME`、`DALTON_ASR_STORAGE_ACCESS_KEY_ID`、`DALTON_ASR_STORAGE_SECRET_ACCESS_KEY` 必填（这四项——含端点——齐备，`is_transcription_storage_configured()` 才为真，能力开关 `DALTON_CAP_TRANSCRIPTION` 开启还要求它）；`DALTON_ASR_STORAGE_REGION` 默认 `us-east-1`；`DALTON_ASR_STORAGE_ADDRESSING_STYLE` 默认 `path`（MinIO 必须用 path 寻址）；`DALTON_ASR_STORAGE_KEY_PREFIX` 为可选的对象键前缀。
@@ -28,7 +28,7 @@
 - **聊天输入框大文件附件复用同一独立存储（前缀隔离，不开启全局 `STORAGE_*`）**：
   - 聊天输入框对小于等于 30 MiB（整条消息内联总计 60 MiB）的图片/PDF 等小文件保持既有内联行为；超出内联预算、单文件不超过 200 MiB（整条消息上限 600 MiB，最多 10 个附件，`src/dalton/services/chat_uploads.py`）的大文件走 `/api/v1/dalton/chat-uploads*` 鉴权分片中继（默认每片 8 MiB，浏览器最多 2 片并发，后端信号量限流至 MinIO 并对分片请求体施加分块空闲超时与整片总时长截止保护），**无需将私有 MinIO（`127.0.0.1:9000`）暴露到公网或开放浏览器直传 CORS**，全局 `STORAGE_*` 仍保持关闭。每用户未采纳上传（含上传中、合并中及未发送的 `ready` 状态）统一受 20 个文件（`MAX_ACTIVE_USER_UPLOADS = 2 * MAX_MESSAGE_ATTACHMENTS`）/ 1000 MiB 配额保护。
   - 对象键固定落在 `<DALTON_ASR_STORAGE_KEY_PREFIX>chat-uploads/<workspace_id>/<upload_id>/<safe_name>`（`src/dalton/chat_upload_storage.py`），与录音转写的 `transcriptions/` 前缀严格隔离；任何非 `chat-uploads/` 键在聊天附件存储封装中一律被拒绝。
-  - 发送或插话（steer）时先对整批内联与 `chat_upload` 附件做全量校验并登记有界临时请求租约（`pending_claims`），仅在轮次准入（`start_run`）或插话持久化（`admit_steer`）事务提交时才将 `used_at` 置位、`expires_at` 置为 `NULL`（被拒绝或冲突的请求自动释放临时租约且保持可取消、可过期）；轮次与插话落盘阶段在 `path_write_lock` 内核验所属工作区文件夹（含 Chief of Staff 的 `Home`），由沙箱经 `DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL` 短期预签名 GET URL 直接拉取（`pull_direct`，校验字节数与 SHA-256；不可直连时按 4 MiB 流式分块回退）落盘至对应工作区的 `work/uploads/`，仅向模型上下文注入 `<system-reminder>` 路径提示，用户可见历史保持原始文本与附件卡片。
+  - 发送或插话（steer）时先对整批内联与 `chat_upload` 附件做全量校验并登记有界临时请求租约（`pending_claims`），仅在轮次准入（`start_run`）或插话持久化（`admit_steer`）事务提交时才将 `used_at` 置位、`expires_at` 置为 `NULL`（被拒绝或冲突的请求自动释放临时租约且保持可取消、可过期）；轮次与插话落盘阶段在 `path_write_lock` 内核验所属工作区文件夹（含 Chief of Staff 的 `Home`），由沙箱经 `DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT` 短期预签名 GET URL 直接拉取（`pull_direct`，校验字节数与 SHA-256；不可直连时按 4 MiB 流式分块回退）落盘至对应工作区的 `work/uploads/`，仅向模型上下文注入 `<system-reminder>` 路径提示，用户可见历史保持原始文本与附件卡片。
   - 跨 worker 状态保存在 Postgres `dalton_chat_file_uploads` 表（迁移 `d033_chat_file_uploads.py`），每次合并完成与清理批次均绑定独立 `claim_token` 做 CAS 校验（数据库检查约束保证仅 `aborted` / `failed` 终态允许记录 `cleaned_at`），租约超时回收后迟到的旧 worker 会被 CAS 拦截、保持已生效对象完整。由于全局 `STORAGE_PROVIDER` 为 `none` 时工作区数据库文件备份仅收纳 `<= 100 MiB` 的文件（`INLINE_MAX_BYTES`），已被对话持久采纳的附件源对象（`used_at IS NOT NULL`）归属该工作区的持久内容保留（共享工作区协作者权限变更后，工作区所有者冷恢复仍可重放，仅保有写权限的成员可继续上传或发送）：沙箱停止回收后冷重建（`persistence/restore.py`）及后续轮次引用现有附件路径时自动从 `chat-uploads/` 重新拉取落盘，用户无需重新上传。仅显式删除文件（`DELETE /api/v1/workspaces/{id}/files`）、删除工作区（`WorkspaceManager.delete_workspace`），或取消、失败、超时未采纳的上传（上传中 6 小时、已完成未发送 24 小时）会回收 `chat-uploads/` 前缀下的分片与对象（后台清理循环按 `FOR UPDATE SKIP LOCKED` 兜底），`transcriptions/` 下的 ASR 数据保持隔离。
 
 ---
@@ -44,7 +44,7 @@
 | 网络视角 | 使用的环境变量 | 调用阶段与职责 | 必须配置的值 |
 |---|---|---|---|
 | **后端容器**（`backend`） | `STORAGE_ENDPOINT_URL` | `create_multipart_upload`、`complete_multipart_upload`、`abort_multipart_upload`、`head_object`、`delete_object`，以及生成供沙箱拉取的预签名 GET URL（`sign_get_url`） | `http://minio:9000`（Compose 容器内网直连） |
-| **沙箱容器**（录音转写 A1 分片上传，`dalton_asr.py`） | `DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL`（转写独立存储） | 后端 `sign_transcription_upload_part` 用转写独立存储的签名客户端（`src/dalton/transcription_storage.py`）签发预签名 PUT URL，分片字节长度签入 URL；沙箱内的 `dalton_asr.py` 直接向该地址 `PUT` 音频分片，**不需要也不应接入 Compose 网络**（未配置该地址时回退签 `DALTON_ASR_STORAGE_ENDPOINT_URL`） | 生产：`http://host.docker.internal:9000`（见第 0 节） |
+| **沙箱容器**（录音转写 A1 分片上传，`dalton_asr.py`） | `DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT`（转写独立存储） | 后端 `sign_transcription_upload_part` 用转写独立存储的签名客户端（`src/dalton/transcription_storage.py`）签发预签名 PUT URL，分片字节长度签入 URL；沙箱内的 `dalton_asr.py` 直接向该地址 `PUT` 音频分片，保持与 Compose 网络隔离（未设置该地址时按 `DALTON_ASR_STORAGE_ENDPOINT_URL` 签名） | 生产：`http://host.docker.internal:9000`（见第 0 节） |
 | **沙箱容器**（工作区直传拉取，`workspace_upload_pull.py`；仅 `STORAGE_BLOB_TRANSFER=direct` 时，生产保持关闭） | `STORAGE_ENDPOINT_URL`（使用后端签发的 `get_url`） | `sandbox.pull_direct(url=get_url, ...)`，在沙箱内流式 `GET` 临时对象到 `.wsfiles-upload-<upload_id>` 并原子重命名到目标路径；此路径需要沙箱加入同一 Compose 网络（在 `agent_config.yaml` / `agent_config.dalton.yaml` 中配置 `sandbox.docker.network_mode`） | `http://minio:9000`（Compose 容器内网直连） |
 | **浏览器前端** | `STORAGE_BROWSER_ENDPOINT_URL` | 后端用 `_get_browser_client()` 为每个分片签发预签名 PUT URL（`sign_upload_part(..., for_browser=True)`）；浏览器直接 `PUT` 分片并读取响应头 `ETag` | 生产：`https://storage.<domain>`（经 Caddy HTTPS 反代到 `127.0.0.1:9000`）；仅本机同机调试可用 `http://127.0.0.1:9000` |
 
@@ -65,7 +65,7 @@
    若前端通过 `https://` 访问，`STORAGE_BROWSER_ENDPOINT_URL` 必须同样为 `https://`，否则浏览器会拦截向 `http://` 发起的分片 `PUT`。
 3. **Docker 沙箱网络配置（`sandbox.docker.network_mode`）**：
    - 仅工作区直传拉取（`workspace_upload_pull.py`）在 `STORAGE_BLOB_TRANSFER=direct` 时需要沙箱加入 Compose 网络：因为后端 `sign_get_url` 使用 `STORAGE_ENDPOINT_URL=http://minio:9000` 签名，Docker 沙箱容器必须与 `backend`、`minio` 处于同一 Compose 网络，才能解析 `minio` 并通过签名校验；该项在生产保持关闭。
-   - 录音转写（A1）的沙箱分片上传使用独立的 `DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL`（见第 0 节生产方案），沙箱不需要也不应为此接入 Compose 网络。
+   - 录音转写（A1）的沙箱分片上传使用独立的 `DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT`（见第 0 节生产方案），沙箱保持默认桥接网络即可。
    - 实际配置字段位于 `agent_config.yaml` / `agent_config.dalton.yaml` 的 `sandbox.docker.network_mode`（见 `src/harness/config/core.py:1003`、`src/harness/core/sandbox/providers/docker.py:1045`；Dalton 默认值为 `"bridge"`，见 `agent_config.yaml:127`；**注意不是 `config.dalton.yaml` 的 `sandbox.docker.network`**）。
    - **仅非生产方案使用**：工作区直传拉取（`STORAGE_BLOB_TRANSFER=direct` + 沙箱接入 Compose 网络）是非生产方案，生产保持关闭（`STORAGE_BLOB_TRANSFER` 不设置或保持默认，`network_mode` 维持默认 `"bridge"`，沙箱不接入 Compose 网络）；只有启用该方案时，才在 `agent_config.dalton.yaml`（或 `agent_config.yaml`）中将其设为 Compose 网络名（可通过 `docker network ls` 查看，通常为 `<project>_default`，如 `repo_default`）：
      ```yaml
@@ -73,7 +73,7 @@
        docker:
          network_mode: "repo_default" # 替换为实际的 docker compose 网络名（仅上述非生产方案使用；生产保持默认 "bridge"）
      ```
-4. **沙箱访问存储地址走普通出网**：`dalton_asr.py` 向 `DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL`（生产 `http://host.docker.internal:9000`）发出的分片 `PUT` 不经出口代理，走沙箱的普通出网；部署时确认沙箱能解析 `host.docker.internal` 并连通宿主机的 `127.0.0.1:9000`。
+4. **沙箱访问存储地址走普通出网**：`dalton_asr.py` 向 `DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT`（生产 `http://host.docker.internal:9000`）发出的分片 `PUT` 走沙箱普通出网；部署时确认沙箱能解析 `host.docker.internal` 并连通宿主机的 `127.0.0.1:9000`。
 
 ---
 
@@ -91,7 +91,7 @@
 | `STORAGE_ADDRESSING_STYLE` | `virtual`（`s3_client.py`） | **`path`**（必填） | MinIO 必须显式设为 `path`，否则默认 `virtual` 会拼接 `<bucket>.minio:9000` 导致 DNS 失败 |
 | `STORAGE_ENDPOINT_URL` | 无（必填） | `http://minio:9000` | 后端容器在 Compose 网络内访问 MinIO 的地址；沙箱仅在非生产的工作区直传拉取方案（`STORAGE_BLOB_TRANSFER=direct`，生产保持关闭）下使用它，A1 转写与浏览器直传都不经过该地址 |
 | `STORAGE_BROWSER_ENDPOINT_URL` | 回退到 `STORAGE_ENDPOINT_URL` | `https://storage.example.com` | 浏览器直传 `PUT` 分片的公网 HTTPS 反代地址 |
-| `STORAGE_BLOB_TRANSFER` | **`auto`**（`__init__.py`） | **生产：不设置（保持默认 `auto`）** | 工作区直传拉取的路径开关：`direct` 要求 Docker 沙箱接入 Compose 网络（见第 1 节），是**非生产方案**，生产不设置或保持默认——`auto` 仅对远程沙箱（Daytona/E2B）启用 `direct`，对 Docker 沙箱回退为 `relay`。生产不开 `direct` 时，文件面板 / 工作区上传全部走后端内存中继（`POST /{workspace_id}/files/upload`），单文件上限即中继上限：`RELAY_MAX_BYTES` = 256 MiB（`src/server/database/blob_keys.py`；生效值为 `min(RELAY_MAX_BYTES, scan_cap)`），超过直接返回 `413`（见第 6 节）。**只有 A1 转写的沙箱分片上传**不依赖本变量也不依赖全局存储——它使用独立的 `DALTON_ASR_STORAGE_*` 存储（第 0 节），由沙箱直接 `PUT` 到 `DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL`（不检查传输模式与 `browser_uploads_enabled`）；但录音需先放进工作区，单个录音文件因此也受中继上限约束（常见 2 小时 mp3 约 115 MB，在 256 MiB 上限内；超大的无损 WAV 需先转码或压缩） |
+| `STORAGE_BLOB_TRANSFER` | **`auto`**（`__init__.py`） | **生产：不设置（保持默认 `auto`）** | 工作区直传拉取的路径开关：`direct` 要求 Docker 沙箱接入 Compose 网络（见第 1 节），是**非生产方案**，生产不设置或保持默认——`auto` 仅对远程沙箱（Daytona/E2B）启用 `direct`，对 Docker 沙箱回退为 `relay`。生产不开 `direct` 时，文件面板 / 工作区上传全部走后端内存中继（`POST /{workspace_id}/files/upload`），单文件上限即中继上限：`RELAY_MAX_BYTES` = 256 MiB（`src/server/database/blob_keys.py`；生效值为 `min(RELAY_MAX_BYTES, scan_cap)`），超过直接返回 `413`（见第 6 节）。**只有 A1 转写的沙箱分片上传**不依赖本变量也不依赖全局存储——它使用独立的 `DALTON_ASR_STORAGE_*` 存储（第 0 节），由沙箱直接 `PUT` 到 `DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT`（不检查传输模式与 `browser_uploads_enabled`）；但录音需先放进工作区，单个录音文件因此也受中继上限约束（常见 2 小时 mp3 约 115 MB，在 256 MiB 上限内；超大的无损 WAV 需先转码或压缩） |
 | `STORAGE_BROWSER_UPLOADS` | **`false`**（`__init__.py:85-87`） | **生产：不设置（默认 `false`）**；仅与非生产的 `direct` 方案一起设为 `true` | 浏览器分片直传开关，须同时配合 `direct` 传输模式生效：`direct_available()`（`uploads.py:108-118`）要求传输模式已解析为 `direct`（即 `scan_cap_bytes` 返回 `None`，`transfer.py:224-238`）且沙箱非 SSH；`relay` 模式下上传统一走后端中继单请求路径。生产（`auto` → Docker 回退 `relay`）保持未设置；A1 转写的沙箱分片上传独立使用第 0 节配置 |
 | `STORAGE_KEY_PREFIX` | 空字符串 `""` | `dalton/`（或保持空） | 对象键全局前缀；**一旦上线切勿修改**（见第 4 节） |
 | `DALTON_CORS_ALLOWED_ORIGINS` | 无（必填） | `https://dalton.example.com` | 逗号分隔的允许浏览器源（禁止 `*`）；在 `docker-compose.dalton.yml` 中注入为 `MINIO_API_CORS_ALLOW_ORIGIN` |

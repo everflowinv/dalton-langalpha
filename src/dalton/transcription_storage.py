@@ -29,18 +29,14 @@ def _endpoint_url() -> str:
 def signing_endpoint_url() -> str:
     """The endpoint part-upload URLs are signed for.
 
-    Checks ``DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT`` first (e.g.
-    ``http://minio-s3:9000`` for standalone core built-in MinIO or an external
-    S3 endpoint reachable by sandboxes), then the legacy alias
-    ``DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL`` (e.g.
-    ``http://host.docker.internal:9000`` in Everflow production), and falls back
-    to ``DALTON_ASR_STORAGE_ENDPOINT_URL`` when neither is set.
+    Uses ``DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT`` when set (e.g.
+    ``http://minio-s3:9000`` for standalone core built-in MinIO or
+    ``http://host.docker.internal:9000`` in Everflow production), falling back
+    to ``DALTON_ASR_STORAGE_ENDPOINT_URL``.
     """
-    env = get_asr_storage_env()
-    for field in ("s3_public_endpoint", "signing_endpoint_url"):
-        explicit = env[field].rstrip("/")
-        if explicit:
-            return explicit
+    explicit = get_asr_storage_env()["s3_public_endpoint"].rstrip("/")
+    if explicit:
+        return explicit
     return _endpoint_url()
 
 

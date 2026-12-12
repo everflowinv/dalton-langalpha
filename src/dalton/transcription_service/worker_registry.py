@@ -343,7 +343,7 @@ def select_worker_adapter(
     factory_spec = str(env.get("DALTON_ASR_WORKER_FACTORY") or "").strip()
     if eff_mode == "whisper":
         return "whisper"
-    if eff_mode in ("seed_asr", "real"):
+    if eff_mode == "seed_asr":
         return "seed_asr"
     if eff_mode == "custom":
         return "custom"
@@ -382,7 +382,7 @@ def validate_worker_startup_config(
     custom_worker: AsrWorkerProtocol | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> WorkerStartupValidation:
-    """Validate required adapter config and ``ffmpeg``/``ffprobe`` before lock/recovery.
+    """Validate required adapter config and ``ffmpeg``/``ffprobe`` before startup recovery.
 
     Returns only missing configuration key names (never secret values).
     """
@@ -417,7 +417,7 @@ def validate_worker_startup_config(
             missing_config=deduped,
         )
 
-    if eff_mode in ("seed_asr", "real"):
+    if eff_mode == "seed_asr":
         missing = _missing_seed_asr_keys(env, factory_spec=factory_spec) + _missing_binaries(
             env, use_env_path=use_env_path
         )
@@ -465,7 +465,7 @@ def validate_worker_startup_config(
             missing_config=("DALTON_ASR_WORKER_MODE",),
         )
 
-    # Auto mode: determine the intended adapter before taking `.owner.lock` or recovering jobs.
+    # Auto mode: determine the intended adapter before recovering jobs.
     selected_auto = select_worker_adapter(mode="auto", environ=env)
     if selected_auto == "custom":
         missing = []
@@ -591,7 +591,7 @@ def resolve_worker(
             atomic_write_fn=write_fn,
         )
 
-    if eff_mode in ("seed_asr", "real"):
+    if eff_mode == "seed_asr":
         if "seed_asr" in _WORKER_FACTORIES:
             return _WORKER_FACTORIES["seed_asr"](
                 jobs_dir=jobs_dir, atomic_write_fn=write_fn, environ=env

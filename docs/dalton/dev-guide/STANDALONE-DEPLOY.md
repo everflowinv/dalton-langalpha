@@ -344,8 +344,7 @@ DALTON_TRANSCRIPTION_TICKET_SECRET=<随机32字节十六进制>
 
 # 转写专用对象存储（私有桶，使用内置 MinIO，凭据与 MINIO_ROOT_USER / MINIO_ROOT_PASSWORD 一致）
 DALTON_ASR_STORAGE_ENDPOINT_URL=http://minio:9000
-# 对外签名地址（供 sandbox-net 中的沙箱直传分片，使用内置 MinIO 代理 http://minio-s3:9000；
-# 兼容旧别名 DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL）
+# 对外签名地址（供 sandbox-net 中的沙箱直传分片，使用内置 MinIO 代理 http://minio-s3:9000）
 DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT=http://minio-s3:9000
 DALTON_ASR_STORAGE_BUCKET_NAME=transcriptions
 DALTON_ASR_STORAGE_ACCESS_KEY_ID=<对象存储 Access Key>
@@ -391,7 +390,7 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
 #### 第 3 步：核验服务健康与能力状态
 
 ```bash
-# 确认转写服务已持有排他锁且 ffmpeg / ffprobe 就绪
+# 确认转写服务就绪且 ffmpeg / ffprobe 可用
 docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core.yml --env-file .env --profile transcription exec -T transcription \
   curl -sf http://127.0.0.1:8965/healthz
 
@@ -402,7 +401,7 @@ docker compose -p "${PROJECT_NAME}" -f docker-compose.yml -f docker-compose.core
   curl -sf -H "Authorization: Bearer ${ACCESS_TOKEN}" http://127.0.0.1:8000/api/v1/dalton/capabilities
 ```
 
-`healthz` 返回 `owner_lock_held: true`、`ffmpeg_available: true`、`ffprobe_available: true`，且能力列表中出现 `transcription` 即表示就绪。
+`healthz` 返回 `ok: true`、`status: "ok"`、`ffmpeg_available: true`、`ffprobe_available: true`，且能力列表中出现 `transcription` 即表示就绪。
 
 ### 5.5 网页管理部署级集成凭据与团队全局配置
 

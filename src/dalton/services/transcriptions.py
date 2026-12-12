@@ -37,13 +37,11 @@ from src.dalton.database.transcriptions import (
     TERMINAL_TRANSCRIPTION_STATUSES,
     TranscriptionJobStatus,
 )
-from src.dalton.profile import DeploymentProfile, resolve_profile
 from src.dalton.settings import (
     get_dalton_settings,
     get_dalton_transcription_service_url,
     get_dalton_transcription_ticket_hmac_key,
     get_dalton_transcription_token,
-    has_explicit_transcription_service_url,
     is_transcription_reconcile_env_enabled,
 )
 from src.dalton.transcription_storage import (
@@ -406,12 +404,16 @@ def _require_transcription_service_url() -> str:
     from src.dalton.capabilities import CapabilityId, has_capability
 
     if not has_capability(CapabilityId.TRANSCRIPTION):
-        raise RuntimeError("transcription capability is disabled")
-    if resolve_profile() is DeploymentProfile.EVERFLOW and not has_explicit_transcription_service_url():
-        raise RuntimeError("DALTON_TRANSCRIPTION_SERVICE_URL is not configured")
+        raise HTTPException(
+            status_code=503,
+            detail="Transcription capability is disabled",
+        )
     service_url = get_dalton_transcription_service_url().rstrip("/")
     if not service_url:
-        raise RuntimeError("transcription service URL is not configured")
+        raise HTTPException(
+            status_code=503,
+            detail="DALTON_TRANSCRIPTION_SERVICE_URL is not configured",
+        )
     return service_url
 
 
@@ -1417,7 +1419,7 @@ async def sign_transcription_upload_part(
 
     # The PUT is issued from the sandbox (`dalton_asr.py`), which never joins
     # the backend Compose network, so the URL is signed for
-    # `DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL` — the address the sandbox
+    # `DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT` — the address the sandbox
     # reaches the transcription store's MinIO at (`host.docker.internal`),
     # not the backend container's own endpoint.
     signed_url = await asyncio.to_thread(

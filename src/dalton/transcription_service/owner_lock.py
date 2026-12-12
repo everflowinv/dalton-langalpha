@@ -1,19 +1,8 @@
-"""Exclusive advisory file lock (``.owner.lock``) for ASR job directory ownership.
+"""Exclusive advisory file lock (``.owner.lock``) for legacy bridge ASR ownership.
 
-Both the legacy ``scripts/dalton/researchdata_bridge.py`` and the standalone
-``src/dalton/transcription_service`` acquire ``<DALTON_ASR_JOBS_DIR>/.owner.lock``
-BEFORE constructing ``AsrJobManager``, running ``recover_incomplete_jobs()``, or
-accepting transcription requests. This eliminates dual-recovery and concurrent
-write races during cutover and rollback.
-
-Design invariants:
-- Pure Python standard library only (safe under system Homebrew Python).
-- Uses ``fcntl.flock`` (per open-file-description advisory lock), which enforces
-  mutual exclusion both across OS processes and across independent handles inside
-  the same process (e.g., unit tests).
-- Never opens with ``O_TRUNC`` before holding the lock and never unlinks the
-  lock file on release, preventing inode-swap races and preserving holder PID
-  diagnostics for contending callers.
+Retained solely for ``scripts/dalton/researchdata_bridge.py`` until legacy bridge
+removal (3A); ``src/dalton/transcription_service`` no longer acquires or exposes
+this lock.
 """
 
 from __future__ import annotations
@@ -117,14 +106,8 @@ class OwnerLockBusyError(RuntimeError):
 
 
 def resolve_owner_lock_timeout_s(default: float = DEFAULT_OWNER_LOCK_TIMEOUT_S) -> float:
-    """Parse ``DALTON_ASR_LOCK_TIMEOUT_S`` from environment (clamped to >= 0.0)."""
-    raw = os.environ.get("DALTON_ASR_LOCK_TIMEOUT_S", "").strip()
-    if not raw:
-        return max(0.0, float(default))
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return max(0.0, float(default))
+    """Return the default owner-lock timeout in seconds (clamped to >= 0.0)."""
+    return max(0.0, float(default))
 
 
 class AsrOwnerLock:

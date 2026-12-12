@@ -1,30 +1,26 @@
 """Unit tests for Research Data Bridge Split Batch 2 (`dalton-transcription`).
 
-Covers docs/dalton/features/researchdata-connectors.md §6.3 and Batch 2 review requirements:
-1. Exclusive `<DALTON_ASR_JOBS_DIR>/.owner.lock` mutual exclusion, timeout, and
-   holder PID diagnostic format — acquired BEFORE `AsrJobManager` construction
-   and `recover_incomplete_jobs()` in both legacy bridge and standalone service.
-2. Disable flags (`DALTON_BRIDGE_ASR_DISABLED=true`, `DALTON_TRANSCRIPTION_DISABLED=true`)
-   skip lock acquisition and manager construction and immediately return HTTP 503.
-3. Drain controls (`POST/GET /transcriptions/drain`, `begin_drain` / `SIGUSR1`
+Covers standalone `dalton-transcription` service behavior and invariants:
+1. Legacy bridge disable flag (`DALTON_BRIDGE_ASR_DISABLED=true`) skips lock
+   acquisition and manager construction and immediately returns HTTP 503.
+2. Drain controls (`POST/GET /transcriptions/drain`, `begin_drain` / `SIGUSR1`
    handler) block new submit/retry with HTTP 503 while allowing in-flight status,
    result, raw download, and cancel until `active_jobs == 0`.
-4. Strict authentication isolation (`DALTON_TRANSCRIPTION_TOKEN` fail-closed,
+3. Strict authentication isolation (`DALTON_TRANSCRIPTION_TOKEN` fail-closed,
    rejecting bridge tokens) and secret scrubbing in `managed_secret_token_values()`.
-5. Backend client migration (`src/dalton/services/transcriptions.py` ->
+4. Backend client (`src/dalton/services/transcriptions.py` ->
    `DALTON_TRANSCRIPTION_SERVICE_URL` + `DALTON_TRANSCRIPTION_TOKEN`) and
    capability decoupling (`CapabilityId.TRANSCRIPTION` independent of
    `RESEARCHDATA_BRIDGE`, preserving storage gate).
-6. End-to-end cutover & rollback simulation over a shared temp jobs directory:
+5. End-to-end cutover simulation over a shared temp jobs directory:
    historical query, result, `/result/raw` stream, interrupted job recovery,
    retry, cancel, and deduplicated `asr_usage.jsonl` metering.
-7. OpenAI-compatible Whisper worker, private Seed-ASR worker registry/factory
+6. OpenAI-compatible Whisper worker, private Seed-ASR worker registry/factory
    extension hook, and `SourceObjectStore.resolve_full_key` parity.
-8. Deployment invariants: `Dockerfile.dalton` (`ffmpeg`), `docker-compose.core.yml`
+7. Deployment invariants: `Dockerfile.dalton` (`ffmpeg`), `docker-compose.core.yml`
    (`transcription` profile, `tini` entrypoint bypassing `/docker_entrypoint.sh`,
    `core_internal` + `sandbox-net`, no secret interpolation), Everflow launchd
-   template paths, `minio_init.py` optional ASR bucket init, and stdlib-only
-   `owner_lock` import without FastAPI/boto3.
+   template paths, and `minio_init.py` optional ASR bucket init.
 """
 
 from __future__ import annotations
@@ -33,10 +29,8 @@ import asyncio
 import hashlib
 import importlib.util
 import json
-import os
 import plistlib
 import re
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -171,104 +165,7 @@ def _sample_submit_payload(
 
 
 # ---------------------------------------------------------------------------
-# 1. Exclusive `.owner.lock` mutual exclusion, PID diagnostics & lock-before-construct
-# ---------------------------------------------------------------------------
-
-
-def test_owner_lock_mutual_exclusion_and_pid_diagnostic_format(tmp_path: Path) -> None:
-    jobs_dir = tmp_path / "asr_jobs"
-    lock1 = ts_lock.AsrOwnerLock(jobs_dir, service_name="researchdata-bridge")
-    meta = lock1.acquire(timeout_s=0.1)
-    assert lock1.is_held is True
-    assert meta.pid == os.getpid()
-    assert meta.service == "researchdata-bridge"
-    assert (jobs_dir / ts_lock.OWNER_LOCK_FILENAME).is_file()
-
-    # Contending owner fails fast after timeout with canonical PID diagnostics
-    lock2 = ts_lock.AsrOwnerLock(jobs_dir, service_name="dalton-transcription", poll_interval_s=0.01)
-    with pytest.raises(ts_lock.OwnerLockBusyError) as exc_info:
-        lock2.acquire(timeout_s=0.05)
-
-    err = exc_info.value
-    msg = str(err)
-    assert f"holder_pid={os.getpid()}" in msg
-    assert "holder_service=researchdata-bridge" in msg
-    assert "holder_started_at=" in msg
-    assert "timeout_s=0.05" in msg
-    assert str(jobs_dir / ".owner.lock") in msg
-    assert lock2.is_held is False
-
-    # Releasing lock1 allows lock2 to acquire immediately
-    lock1.release()
-    assert lock1.is_held is False
-    meta2 = lock2.acquire(timeout_s=0.1)
-    assert lock2.is_held is True
-    assert meta2.service == "dalton-transcription"
-    lock2.release()
-
-
-@pytest.mark.asyncio
-async def test_owner_lock_blocks_before_asr_job_manager_construct_and_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """When `.owner.lock` is held, neither new service nor legacy bridge constructs AsrJobManager or calls recover_incomplete_jobs()."""
-    jobs_dir = tmp_path / "asr_jobs"
-
-    # Case A: Legacy bridge holds `.owner.lock` -> standalone service fails BEFORE constructing AsrJobManager
-    bridge = _make_bridge(tmp_path, jobs_dir=jobs_dir, lock_timeout_s=0.05)
-    _ = bridge._asr_job_manager()  # acquires .owner.lock
-    assert bridge._asr_owner_lock is not None and bridge._asr_owner_lock.is_held
-
-    mgr_spy = create_autospec(ts_jobs.AsrJobManager)
-    cfg = ts_app.TranscriptionServiceConfig(
-        jobs_dir=jobs_dir,
-        token="ts-secret-token",
-        worker_mode="fake",
-        lock_timeout_s=0.05,
-    )
-    with monkeypatch.context() as mp:
-        mp.setattr(ts_app, "AsrJobManager", mgr_spy)
-        runtime = ts_app.TranscriptionRuntime(cfg, worker=ts_jobs.FakeAsrWorker())
-        with pytest.raises(ts_lock.OwnerLockBusyError) as exc_a:
-            runtime.startup()
-        assert f"holder_pid={os.getpid()}" in str(exc_a.value)
-        assert "holder_service=researchdata-bridge" in str(exc_a.value)
-        mgr_spy.assert_not_called()
-        assert runtime.manager is None
-    await bridge.close()
-
-    # Case B: Standalone service holds `.owner.lock` -> legacy bridge fails BEFORE constructing AsrJobManager
-    runtime2 = ts_app.TranscriptionRuntime(cfg, worker=ts_jobs.FakeAsrWorker())
-    runtime2.startup()
-    assert runtime2.owner_lock is not None and runtime2.owner_lock.is_held
-
-    legacy_mgr_spy = create_autospec(legacy_asr_jobs.AsrJobManager)
-    with monkeypatch.context() as mp:
-        mp.setattr(legacy_asr_jobs, "AsrJobManager", legacy_mgr_spy)
-        bridge2 = _make_bridge(tmp_path, jobs_dir=jobs_dir, lock_timeout_s=0.05)
-        with pytest.raises(ts_lock.OwnerLockBusyError) as exc_b:
-            bridge2._asr_job_manager()
-        assert "holder_service=dalton-transcription" in str(exc_b.value)
-        legacy_mgr_spy.assert_not_called()
-
-        # Bridge HTTP endpoint surfaces 503 with lock busy diagnostic instead of constructing manager
-        code_503, resp_503 = await _send_bridge_http(
-            bridge2,
-            "GET",
-            "/transcriptions/job_any",
-            {"Authorization": f"Bearer {bridge2.cfg.admin_token}"},
-        )
-        assert code_503 == 503
-        assert resp_503["error_code"] == "asr_owner_lock_busy"
-        assert "holder_service=dalton-transcription" in resp_503["error"]
-        legacy_mgr_spy.assert_not_called()
-
-    await bridge2.close()
-    await runtime2.shutdown()
-
-
-# ---------------------------------------------------------------------------
-# 2. Disable flags skip lock & manager construction and return 503
+# 1. Legacy bridge disable flag skips lock & manager and returns 503
 # ---------------------------------------------------------------------------
 
 
@@ -311,48 +208,6 @@ async def test_bridge_asr_disabled_skips_lock_and_manager_and_returns_503(
     await bridge.close()
 
 
-@pytest.mark.asyncio
-async def test_standalone_service_disabled_skips_lock_and_manager_and_returns_503(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    jobs_dir = tmp_path / "asr_jobs"
-    mgr_spy = create_autospec(ts_jobs.AsrJobManager)
-    monkeypatch.setattr(ts_app, "AsrJobManager", mgr_spy)
-
-    cfg = ts_app.TranscriptionServiceConfig(
-        jobs_dir=jobs_dir,
-        token="ts-disabled-token",
-        disabled=True,
-    )
-    app = ts_app.create_app(config=cfg)
-    app.state.runtime.startup()
-    try:
-        mgr_spy.assert_not_called()
-        assert not (jobs_dir / ".owner.lock").exists()
-
-        transport = httpx.ASGITransport(app=app)
-        headers = {"Authorization": "Bearer ts-disabled-token"}
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            hz = await client.get("/healthz")
-            assert hz.status_code == 200
-            assert hz.json()["status"] == "disabled"
-            assert hz.json()["owner_lock_held"] is False
-
-            for method, route, body in (
-                ("POST", "/transcriptions", _sample_submit_payload("job_sd_1")),
-                ("GET", "/transcriptions/job_sd_1", None),
-                ("GET", "/transcriptions/job_sd_1/result", None),
-                ("GET", "/transcriptions/job_sd_1/result/raw", None),
-                ("POST", "/transcriptions/job_sd_1/retry", {}),
-                ("POST", "/transcriptions/job_sd_1/cancel", {}),
-            ):
-                resp = await client.request(method, route, headers=headers, json=body)
-                assert resp.status_code == 503, f"{method} {route} -> {resp.status_code}"
-                assert resp.json()["error_code"] == "service_disabled"
-    finally:
-        await app.state.runtime.shutdown()
-
-
 # ---------------------------------------------------------------------------
 # 3. Drain controls on standalone service and legacy bridge
 # ---------------------------------------------------------------------------
@@ -390,7 +245,6 @@ async def test_standalone_service_drain_blocks_new_intake_and_allows_inflight_co
     cfg = ts_app.TranscriptionServiceConfig(
         jobs_dir=jobs_dir,
         token="ts-drain-token",
-        lock_timeout_s=0.1,
     )
     app = ts_app.create_app(config=cfg, worker=_ControlledWorker())
     app.state.runtime.startup()
@@ -518,7 +372,6 @@ async def test_standalone_service_drain_during_body_read_rejects_submit_and_retr
     cfg = ts_app.TranscriptionServiceConfig(
         jobs_dir=jobs_dir,
         token=token,
-        lock_timeout_s=0.1,
     )
     # Seed a failed job so we can test retry race too
     app = ts_app.create_app(
@@ -778,7 +631,7 @@ async def test_standalone_service_auth_fail_closed_and_rejects_bridge_tokens(
     monkeypatch.delenv("DALTON_TRANSCRIPTION_TOKEN", raising=False)
 
     # Fail closed when DALTON_TRANSCRIPTION_TOKEN is unset
-    cfg_empty = ts_app.TranscriptionServiceConfig(jobs_dir=jobs_dir, token="", lock_timeout_s=0.1)
+    cfg_empty = ts_app.TranscriptionServiceConfig(jobs_dir=jobs_dir, token="")
     app_empty = ts_app.create_app(config=cfg_empty, worker=ts_jobs.FakeAsrWorker())
     app_empty.state.runtime.startup()
     try:
@@ -795,7 +648,7 @@ async def test_standalone_service_auth_fail_closed_and_rejects_bridge_tokens(
 
     # Configured independent token rejects missing/wrong/bridge tokens and accepts Bearer & X-Dalton-Transcription-Token
     cfg = ts_app.TranscriptionServiceConfig(
-        jobs_dir=jobs_dir, token="independent-ts-token-32bytes", lock_timeout_s=0.1
+        jobs_dir=jobs_dir, token="independent-ts-token-32bytes"
     )
     app = ts_app.create_app(config=cfg, worker=ts_jobs.FakeAsrWorker())
     app.state.runtime.startup()
@@ -871,7 +724,6 @@ def test_backend_settings_resolve_connector_env_defaults_and_secret_redaction(
         "DALTON_DISCORD_HISTORY_MCP_URL": "",
     }
     assert dalton_settings.resolve_connector_env_defaults(DeploymentProfile.EVERFLOW) == {
-        "DALTON_TRANSCRIPTION_SERVICE_URL": "http://host.docker.internal:8960",
         "DALTON_DISCORD_HISTORY_MCP_URL": "",
     }
 
@@ -1004,15 +856,21 @@ async def test_backend_transcription_client_profile_and_explicit_url_matrix(
         create_autospec(real_async_client, side_effect=_patched_client),
     )
 
-    # 1) EVERFLOW + URL unset -> fails closed (never falls back to legacy :8960 bridge)
+    # 1) EVERFLOW + URL unset -> fails closed with 503 naming DALTON_TRANSCRIPTION_SERVICE_URL
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.delenv("DALTON_TRANSCRIPTION_SERVICE_URL", raising=False)
     monkeypatch.delenv("DALTON_TRANSCRIPTION_TOKEN", raising=False)
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "legacy-bridge-admin-tok")
     captured.clear()
-    with pytest.raises(RuntimeError, match="DALTON_TRANSCRIPTION_SERVICE_URL"):
+    with pytest.raises(HTTPException) as exc_ef_unset_url:
         await svc_transcriptions.call_bridge_get_transcription("j1")
+    assert exc_ef_unset_url.value.status_code == 503
+    assert "DALTON_TRANSCRIPTION_SERVICE_URL" in str(exc_ef_unset_url.value.detail)
+    with pytest.raises(HTTPException) as exc_ef_unset_submit:
+        await svc_transcriptions.call_bridge_submit_transcription({"job_id": "j1"})
+    assert exc_ef_unset_submit.value.status_code == 503
+    assert "DALTON_TRANSCRIPTION_SERVICE_URL" in str(exc_ef_unset_submit.value.detail)
     assert captured == []
 
     # 2) EVERFLOW + explicit URL set -> uses standalone service URL + DALTON_TRANSCRIPTION_TOKEN (no bridge fallback)
@@ -1095,7 +953,6 @@ async def test_backend_client_calls_standalone_service_with_independent_token(
     cfg = ts_app.TranscriptionServiceConfig(
         jobs_dir=jobs_dir,
         token=ts_token,
-        lock_timeout_s=0.1,
     )
     app = ts_app.create_app(
         config=cfg,
@@ -1282,7 +1139,6 @@ async def test_cutover_bridge_to_standalone_preserves_history_inflight_download_
         jobs_dir=jobs_dir,
         usage_ledger_path=usage_file,
         token="cutover-ts-token",
-        lock_timeout_s=0.2,
     )
     app = ts_app.create_app(config=cfg, worker=_CutoverWorker())
     resumed = app.state.runtime.startup()
@@ -1522,6 +1378,18 @@ def test_worker_registry_extension_hook_and_factory_spec(
         )
         assert w_seed is sentinel_worker
         assert factory_called == [jobs_dir]
+
+        # Legacy "real" alias is retired and no longer routes to seed_asr
+        assert ts_registry.select_worker_adapter(mode="real") == "unknown"
+        val_real = ts_registry.validate_worker_startup_config(mode="real", environ={})
+        assert val_real.ok is False
+        assert val_real.adapter == "unknown"
+        assert val_real.missing_config == ("DALTON_ASR_WORKER_MODE",)
+        w_real = ts_registry.resolve_worker(
+            jobs_dir, environ={"DALTON_ASR_WORKER_MODE": "real"}
+        )
+        assert w_real is not sentinel_worker
+        assert isinstance(w_real, ts_registry.UnconfiguredAsrWorker)
     finally:
         ts_registry.unregister_worker_factory("seed_asr")
 
@@ -1695,23 +1563,6 @@ def test_deployment_configs_ffmpeg_entrypoint_networks_launchd_and_minio_init(
     assert "chat-uploads" in buckets_checked
     assert "transcriptions" in buckets_checked
 
-    # 6) owner_lock imports cleanly without FastAPI / uvicorn / boto3 (system Homebrew Python contract)
-    probe_code = (
-        "import sys\n"
-        "for blocked in ('fastapi', 'uvicorn', 'boto3', 'botocore'):\n"
-        "    sys.modules[blocked] = None\n"
-        "from src.dalton.transcription_service.owner_lock import AsrOwnerLock, OwnerLockBusyError\n"
-        "assert AsrOwnerLock is not None and OwnerLockBusyError is not None\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", probe_code],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        timeout=30,
-    )
-    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-
 
 # ---------------------------------------------------------------------------
 # 9. r4: pre-startup config validation and legacy bridge URL parity
@@ -1779,15 +1630,12 @@ async def test_standalone_service_misconfigured_skips_lock_and_recovery_and_repo
             jobs_dir=jobs_dir_1,
             token="ts-misconfig-tok",
             worker_mode="auto",
-            lock_timeout_s=0.1,
         )
         app1 = ts_app.create_app(config=cfg1, environ=env_missing_bucket)
         resumed1 = app1.state.runtime.startup()
         try:
             assert resumed1 == []
             mgr_spy.assert_not_called()
-            assert app1.state.runtime.owner_lock is None
-            assert not (jobs_dir_1 / ".owner.lock").exists()
             # Incomplete job on disk MUST remain untouched (never marked failed)
             assert json.loads(state_1.read_text(encoding="utf-8"))["status"] == "transcribing"
 
@@ -1800,7 +1648,7 @@ async def test_standalone_service_misconfigured_skips_lock_and_recovery_and_repo
                 assert body["status"] == "misconfigured"
                 assert body["ok"] is False
                 assert body["misconfigured"] is True
-                assert body["owner_lock_held"] is False
+                assert "owner_lock_held" not in body
                 assert "VOLC_TOS_BUCKET" in body["missing_config"]
                 # Never leak configured secret values in /healthz
                 for secret_val in (
@@ -1842,14 +1690,12 @@ async def test_standalone_service_misconfigured_skips_lock_and_recovery_and_repo
             jobs_dir=jobs_dir_2,
             token="ts-misconfig-tok",
             worker_mode="seed_asr",
-            lock_timeout_s=0.1,
         )
         app2 = ts_app.create_app(config=cfg2, environ=_valid_seed_asr_env())
         resumed2 = app2.state.runtime.startup()
         try:
             assert resumed2 == []
             mgr_spy_2.assert_not_called()
-            assert not (jobs_dir_2 / ".owner.lock").exists()
             assert json.loads(state_2.read_text(encoding="utf-8"))["status"] == "transcribing"
 
             async with httpx.AsyncClient(
@@ -1859,7 +1705,7 @@ async def test_standalone_service_misconfigured_skips_lock_and_recovery_and_repo
                 assert hz2.status_code == 200
                 assert hz2.json()["status"] == "misconfigured"
                 assert hz2.json()["missing_config"] == ["ffmpeg"]
-                assert hz2.json()["owner_lock_held"] is False
+                assert "owner_lock_held" not in hz2.json()
         finally:
             await app2.state.runtime.shutdown()
 
@@ -1882,10 +1728,10 @@ async def test_standalone_service_misconfigured_skips_lock_and_recovery_and_repo
 
 
 @pytest.mark.asyncio
-async def test_everflow_pre_cutover_transcription_url_respects_installer_custom_port_and_bridge_url(
+async def test_everflow_transcription_url_does_not_fall_back_to_legacy_bridge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Pre-cutover Everflow follows DALTON_BRIDGE_URL / DALTON_RESEARCHDATA_URL (e.g. installer custom port) instead of hardcoding :8960."""
+    """Everflow fails closed when DALTON_TRANSCRIPTION_SERVICE_URL is unset, ignoring legacy bridge env vars."""
     bridge_env_path = tmp_path / "researchdata-bridge.env"
     repo_env_path = tmp_path / ".env"
 
@@ -1918,7 +1764,8 @@ async def test_everflow_pre_cutover_transcription_url_respects_installer_custom_
         create_autospec(tstore.is_transcription_storage_configured, return_value=True),
     )
 
-    assert dalton_settings.get_dalton_transcription_service_url() == "http://host.docker.internal:9123"
+    # No fallback to DALTON_RESEARCHDATA_URL or :8960
+    assert dalton_settings.get_dalton_transcription_service_url() == ""
 
     captured_urls: list[str] = []
 
@@ -1937,14 +1784,17 @@ async def test_everflow_pre_cutover_transcription_url_respects_installer_custom_
         "AsyncClient",
         create_autospec(real_async_client, side_effect=_patched_client),
     )
-    # Without explicit DALTON_TRANSCRIPTION_SERVICE_URL, backend transcription client fails closed (no :8960 fallback)
-    with pytest.raises(RuntimeError, match="DALTON_TRANSCRIPTION_SERVICE_URL"):
+    # Without explicit DALTON_TRANSCRIPTION_SERVICE_URL, backend transcription client fails closed with 503
+    with pytest.raises(HTTPException) as exc_missing_url:
         await svc_transcriptions.call_bridge_get_transcription("j-port")
+    assert exc_missing_url.value.status_code == 503
+    assert "DALTON_TRANSCRIPTION_SERVICE_URL" in str(exc_missing_url.value.detail)
     assert captured_urls == []
 
-    # Explicit DALTON_BRIDGE_URL takes precedence over DALTON_RESEARCHDATA_URL in settings.py (until 1C)
+    # Legacy DALTON_BRIDGE_URL and DALTON_BRIDGE_PORT are also ignored
     monkeypatch.setenv("DALTON_BRIDGE_URL", "http://host.docker.internal:9222/")
-    assert dalton_settings.get_dalton_transcription_service_url() == "http://host.docker.internal:9222"
+    monkeypatch.setenv("DALTON_BRIDGE_PORT", "9333")
+    assert dalton_settings.get_dalton_transcription_service_url() == ""
 
 
 
@@ -2026,15 +1876,12 @@ async def test_endpoint_url_validation_rejects_malformed_urls_and_blocks_lock(
                 jobs_dir=jobs_dir,
                 token="ts-bad-url-tok",
                 worker_mode="auto",
-                lock_timeout_s=0.1,
             )
             app = ts_app.create_app(config=cfg, environ=bad_env)
             resumed = app.state.runtime.startup()
             try:
                 assert resumed == []
                 mgr_spy.assert_not_called()
-                assert app.state.runtime.owner_lock is None
-                assert not (jobs_dir / ".owner.lock").exists()
                 assert json.loads(state_path.read_text(encoding="utf-8"))["status"] == "transcribing"
 
                 async with httpx.AsyncClient(
@@ -2045,7 +1892,7 @@ async def test_endpoint_url_validation_rejects_malformed_urls_and_blocks_lock(
                     body = hz.json()
                     assert body["status"] == "misconfigured"
                     assert body["ok"] is False
-                    assert body["owner_lock_held"] is False
+                    assert "owner_lock_held" not in body
                     assert env_key in body["missing_config"]
             finally:
                 await app.state.runtime.shutdown()

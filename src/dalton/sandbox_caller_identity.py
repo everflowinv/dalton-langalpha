@@ -12,8 +12,9 @@ env is built.
 Because sandbox code can mutate its own environment and request headers, the
 backend signs ``{user, workspace, thread, run_origin, exp}`` into an opaque
 HMAC-SHA256 token (``DALTON_CALLER_TOKEN``) using a subkey derived via HKDF
-from ``DALTON_BRIDGE_ADMIN_TOKEN`` (which never enters the sandbox). The bridge
-only trusts workspace/user/run_origin from a verified, unexpired token.
+from ``DALTON_RESEARCH_ADMIN_TOKEN`` (falling back to ``DALTON_BRIDGE_ADMIN_TOKEN``,
+neither of which enters the sandbox). The research host only trusts
+workspace/user/run_origin from a verified, unexpired token.
 """
 
 from __future__ import annotations
@@ -103,7 +104,7 @@ def _derive_caller_hmac_key(admin_token: str | None = None) -> bytes | None:
             get_dalton_research_admin_token,
         )
 
-        secret = get_dalton_bridge_admin_token() or get_dalton_research_admin_token()
+        secret = get_dalton_research_admin_token() or get_dalton_bridge_admin_token()
     else:
         secret = str(admin_token).strip()
     if not secret:

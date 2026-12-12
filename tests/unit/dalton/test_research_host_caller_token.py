@@ -116,3 +116,17 @@ async def test_malformed_framing_is_anonymous() -> None:
     payload_b64, sig_b64 = tok.split(".")
     for bad in (f"{tok}.extra", f"{payload_b64}.{sig_b64}=", "", "no-dot", "非ASCII.c2ln"):
         assert (await _verify(bad, admin_secrets=(SECRET,))).verified is False
+
+
+def test_default_signing_and_verification_prefer_research_admin_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.dalton.sandbox_caller_identity import verify_caller_token
+
+    monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", "research-primary-secret")
+    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "legacy-bridge-secret")
+    tok = sign_caller_token(_claims(), exp=time.time() + 600)
+    assert tok is not None
+    assert verify_caller_token(tok, admin_token="research-primary-secret") is not None
+    assert verify_caller_token(tok, admin_token="legacy-bridge-secret") is None
+    assert verify_caller_token(tok) is not None

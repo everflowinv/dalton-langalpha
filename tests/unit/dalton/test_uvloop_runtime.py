@@ -150,7 +150,7 @@ async def test_dalton_service_lifespans_call_keep_descriptors_from_children(
     tr_cfg = TranscriptionServiceConfig(
         jobs_dir=tmp_path / "jobs",
         token="tok",
-        disabled=True,
+        worker_mode="fake",
     )
     tr_app = create_tr_app(config=tr_cfg)
     async with tr_app.router.lifespan_context(tr_app):

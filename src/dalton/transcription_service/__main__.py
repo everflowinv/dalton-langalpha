@@ -1,8 +1,7 @@
 """``python -m src.dalton.transcription_service``: run the standalone transcription service.
 
-Single uvicorn worker on purpose: ``AsrOwnerLock`` (``<DALTON_ASR_JOBS_DIR>/.owner.lock``)
-and the in-process asyncio task table / transcode semaphore assume one process owns
-the jobs directory at a time.
+Single uvicorn worker on purpose: the in-process asyncio task table and
+transcode semaphore assume one process owns the jobs directory at a time.
 
 Optional host env file (used by macOS launchd): set ``DALTON_TRANSCRIPTION_ENV_FILE``
 (e.g. ``~/.config/dalton/transcription.env``); explicit process env vars always take
@@ -58,11 +57,10 @@ def main() -> None:
             "refused (401). Set DALTON_TRANSCRIPTION_TOKEN in the service environment."
         )
     logger.info(
-        "Starting dalton-transcription on http://%s:%d (jobs_dir=%s, disabled=%s, worker_mode=%s)",
+        "Starting dalton-transcription on http://%s:%d (jobs_dir=%s, worker_mode=%s)",
         cfg.host,
         cfg.port,
         cfg.jobs_dir,
-        cfg.disabled,
         cfg.worker_mode,
     )
     configure_uv_threadpool_size()

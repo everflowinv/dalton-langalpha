@@ -36,7 +36,7 @@ def _clean_transcription_switch_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "DALTON_CAP_TRANSCRIPTION",
         "DALTON_TRANSCRIPTION_RECONCILE_ENABLED",
         "DALTON_ASR_STORAGE_ENDPOINT_URL",
-        "DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL",
+        "DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT",
         "DALTON_ASR_STORAGE_BUCKET_NAME",
         "DALTON_ASR_STORAGE_ACCESS_KEY_ID",
         "DALTON_ASR_STORAGE_SECRET_ACCESS_KEY",
@@ -134,7 +134,7 @@ def test_switch_on_with_transcription_storage_unconfigured_disables(
     monkeypatch.setenv("DALTON_CAP_TRANSCRIPTION", "true")
     for var in (
         "DALTON_ASR_STORAGE_ENDPOINT_URL",
-        "DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL",
+        "DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT",
         "DALTON_ASR_STORAGE_BUCKET_NAME",
         "DALTON_ASR_STORAGE_ACCESS_KEY_ID",
         "DALTON_ASR_STORAGE_SECRET_ACCESS_KEY",

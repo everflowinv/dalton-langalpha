@@ -66,6 +66,7 @@ def _clear_storage_env(monkeypatch: pytest.MonkeyPatch) -> None:
             "KEY_PREFIX",
         ):
             monkeypatch.delenv(f"{prefix}{suffix}", raising=False)
+    monkeypatch.delenv("DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT", raising=False)
     storage._reset_clients_for_test()
     asr_storage._reset_clients_for_test()
 
@@ -153,7 +154,7 @@ class TestChatUploadStorageDecoupling:
 
         monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://127.0.0.1:9000")
         monkeypatch.setenv(
-            "DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL", "http://host.docker.internal:9000"
+            "DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT", "http://host.docker.internal:9000"
         )
         monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "dalton-asr")
         monkeypatch.setenv("DALTON_ASR_STORAGE_ACCESS_KEY_ID", "asr-key")
@@ -172,7 +173,7 @@ class TestChatUploadStorageDecoupling:
         _clear_storage_env(monkeypatch)
         monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://asr-minio:9000")
         monkeypatch.setenv(
-            "DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL", "http://host.docker.internal:9000"
+            "DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT", "http://host.docker.internal:9000"
         )
         monkeypatch.setenv("DALTON_ASR_STORAGE_BUCKET_NAME", "asr-bucket")
         monkeypatch.setenv("DALTON_ASR_STORAGE_ACCESS_KEY_ID", "asr-key")

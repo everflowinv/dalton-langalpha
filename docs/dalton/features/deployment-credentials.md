@@ -176,7 +176,6 @@
 | `DALTON_ASR_STORAGE_ADDRESSING_STYLE` | `.env.core.example`, `src/dalton/transcription_storage.py` | 语音转写存储寻址模式（`path` / `virtual`） | `src/dalton/transcription_storage.py`, `transcription_service` | 启动 / 客户端构造时 | 重建 `backend` 与 `transcription` 容器 | 选填 |
 | `DALTON_ASR_STORAGE_KEY_PREFIX` | `src/dalton/transcription_service/worker_base.py` | 语音转写对象键前缀 | `src/dalton/transcription_service/worker_base.py` | 启动一次 | 重建 `transcription` 容器 | 选填 |
 | `DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT` | `.env.core.example`, `src/dalton/transcription_storage.py` | 语音转写音频供沙箱直传或外部 ASR（自动语音识别）服务访问的签名端点覆盖 | `src/dalton/transcription_storage.py`, `src/dalton/services/transcriptions.py` | 每次签发上传或拉取链接时读取 | 重建 `backend` 容器 | 选填 |
-| `DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL` | `.env.core.example`, `src/dalton/transcription_storage.py` | `DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT` 的历史兼容别名 | `src/dalton/transcription_storage.py` | 每次签发链接时读取 | 重建 `backend` 容器 | 否（保留 `.env` 兼容） |
 | `STORAGE_MAX_UPLOAD_SIZE` | `src/utils/storage/s3_client.py` | 通用 S3 客户端单次默认最大上传字节数（默认 10 MiB） | `src/utils/storage/s3_client.py` | 启动导入一次 | 重建 `backend` 容器 | 选填 |
 | `STORAGE_CONNECT_TIMEOUT_S` | `src/utils/storage/s3_client.py` | 通用 S3 客户端连接超时秒数（默认 `5`） | `src/utils/storage/s3_client.py` | 启动导入一次 | 重建 `backend` 容器 | 选填 |
 | `STORAGE_READ_TIMEOUT_S` | `src/utils/storage/s3_client.py` | 通用 S3 客户端完整读取超时秒数（默认 `30`） | `src/utils/storage/s3_client.py` | 启动导入一次 | 重建 `backend` 容器 | 选填 |
@@ -270,11 +269,9 @@
 | `DALTON_CHANNEL_GATEWAY_ENV_FILE` | `channel-gateway/src/config.ts` | 宿主机模式下渠道网关启动加载的本地环境文件路径 | `integrations/dalton-channel-gateway` | 网关进程启动一次 | 重启宿主机网关守护进程 | 否（仅宿主机守护进程模式使用） |
 | `DALTON_FEISHU_CREDENTIAL_SOURCE` | `channel-gateway/src/config.ts`, `vault-credentials.ts` | 渠道网关启动获取渠道凭据与运行期开关的来源模式（`config.ts` 扩展为 `vault` / `env` / `deployment`；未设置时默认保持 `env` 以兼容存量单测与显式环境配置，宿主机 `com.dalton.channel-gateway.plist.template` 设为 `deployment` 启动拉取） | `integrations/dalton-channel-gateway` | 网关进程启动一次 | 重建 `channel-gateway` 容器或重启宿主机网关守护进程 | 否（渠道网关当前仅属 Everflow 形态，宿主机模板默认 `deployment`） |
 | `LOCAL_INSTALL_GROUPS` | `setup_settings/catalog.py`, `local_runtime.py` | 上游本机沙箱（`local`）可选工具组逗号列表（由 `environment._plain_names()` 原生管理，Dalton 面板隐藏） | `src/server/services/setup_settings/`, `local_runtime.py` | 启动加载与 `setup_settings` 同步 | 上游逻辑原样保留 | 否（Dalton 默认使用 `docker` 沙箱） |
-| `DALTON_ASR_JOBS_DIR` | `src/dalton/transcription_service/app.py` | 语音转写服务本地任务状态与 `.owner.lock` 锁文件目录 | `src/dalton/transcription_service/` | 转写进程启动一次 | 重建 `transcription` 容器 | 选填（编排内置默认路径） |
+| `DALTON_ASR_JOBS_DIR` | `src/dalton/transcription_service/app.py` | 语音转写服务本地任务状态目录 | `src/dalton/transcription_service/` | 转写进程启动一次 | 重建 `transcription` 容器 | 选填（编排内置默认路径） |
 | `DALTON_ASR_USAGE_FILE` | `src/dalton/transcription_service/app.py`, `jobs.py` | 语音转写服务本地用量流水 JSONL（行分隔 JSON）文件路径覆盖 | `src/dalton/transcription_service/` | 转写进程启动 / 记录用量时 | 重建 `transcription` 容器 | 选填 |
-| `DALTON_ASR_LOCK_TIMEOUT_S` | `src/dalton/transcription_service/app.py`, `owner_lock.py` | 语音转写服务启动获取单实例 `.owner.lock` 的超时秒数 | `src/dalton/transcription_service/` | 转写进程启动一次 | 重建 `transcription` 容器 | 选填 |
 | `DALTON_ASR_WORKER_FACTORY` | `src/dalton/transcription_service/worker_registry.py` | `DALTON_ASR_WORKER_MODE=custom` 时动态加载的工作器工厂函数路径（`module:callable`） | `src/dalton/transcription_service/worker_registry.py` | 转写进程启动一次 | 重建 `transcription` 容器 | 否 |
-| `DALTON_TRANSCRIPTION_DISABLED` | `src/dalton/transcription_service/app.py` | 显式以禁用空转模式启动语音转写进程（跳过锁获取与任务恢复） | `src/dalton/transcription_service/app.py` | 转写进程启动一次 | 重建 `transcription` 容器 | 否 |
 | `DALTON_CHANNEL_SNAPSHOT_MAX_CONCURRENCY` | `src/dalton/channel_snapshot_storage.py` | 消息渠道图表层快照上传并发信号量上限 | `src/dalton/channel_snapshot_storage.py` | 首次初始化并发器时读取 | 重建 `backend` 容器 | 选填 |
 | `DALTON_HEALTH_ON_STARTUP` | `src/server/app/setup.py` | 后端工作进程启动时是否异步执行数据源健康巡检预热（默认开启） | `src/server/app/setup.py` | 启动一次 | 重建 `backend` 容器 | 选填 |
 | `DALTON_WORKSPACE_FILE_GC_DISABLED` | `src/server/services/workspace_file_gc.py` | 工作区文件垃圾回收后台任务紧急熔断开关（设为 `1` 时暂停启动） | `src/server/services/workspace_file_gc.py` | 启动一次 | 重建 `backend` 容器 | 选填（仅升级回滚维护使用） |

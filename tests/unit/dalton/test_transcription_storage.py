@@ -69,7 +69,7 @@ def _configure_store(
     monkeypatch: pytest.MonkeyPatch,
     *,
     key_prefix: str | None = None,
-    signing_endpoint: str | None = None,
+    s3_public_endpoint: str | None = None,
 ) -> None:
     _clear_store_env(monkeypatch)
     monkeypatch.setenv("DALTON_ASR_STORAGE_ENDPOINT_URL", "http://minio:9000")
@@ -78,8 +78,8 @@ def _configure_store(
     monkeypatch.setenv("DALTON_ASR_STORAGE_SECRET_ACCESS_KEY", "sk")
     if key_prefix is not None:
         monkeypatch.setenv("DALTON_ASR_STORAGE_KEY_PREFIX", key_prefix)
-    if signing_endpoint is not None:
-        monkeypatch.setenv("DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL", signing_endpoint)
+    if s3_public_endpoint is not None:
+        monkeypatch.setenv("DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT", s3_public_endpoint)
 
 
 def _autospec_s3_client() -> Any:
@@ -123,12 +123,12 @@ def test_signing_endpoint_and_prefix_do_not_make_an_unconfigured_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_store_env(monkeypatch)
-    monkeypatch.setenv("DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL", "http://h:9000")
+    monkeypatch.setenv("DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT", "http://h:9000")
     monkeypatch.setenv("DALTON_ASR_STORAGE_KEY_PREFIX", "asr-audio")
     assert tstore.is_transcription_storage_configured() is False
 
 
-def test_signing_endpoint_falls_back_to_plain_endpoint(
+def test_signing_endpoint_ignores_legacy_alias_and_falls_back_to_plain_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _configure_store(monkeypatch)
@@ -136,10 +136,11 @@ def test_signing_endpoint_falls_back_to_plain_endpoint(
     monkeypatch.setenv(
         "DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL", "http://host.docker.internal:9000/"
     )
-    assert tstore.signing_endpoint_url() == "http://host.docker.internal:9000"
+    # Legacy alias is retired: signing_endpoint_url falls back to DALTON_ASR_STORAGE_ENDPOINT_URL.
+    assert tstore.signing_endpoint_url() == "http://minio:9000"
 
 
-def test_public_endpoint_takes_precedence_and_drives_presigned_upload_urls(
+def test_public_endpoint_drives_presigned_upload_urls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_store_env(monkeypatch)
@@ -147,9 +148,11 @@ def test_public_endpoint_takes_precedence_and_drives_presigned_upload_urls(
     assert tstore.is_transcription_storage_configured() is False
 
     _configure_store(
-        monkeypatch, signing_endpoint="http://host.docker.internal:9000"
+        monkeypatch, s3_public_endpoint="http://minio-s3:9000/"
     )
-    monkeypatch.setenv("DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT", "http://minio-s3:9000/")
+    monkeypatch.setenv(
+        "DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL", "http://host.docker.internal:9000"
+    )
     assert tstore.signing_endpoint_url() == "http://minio-s3:9000"
 
     built: dict[str, int] = {}
@@ -285,7 +288,7 @@ def test_sign_upload_part_signs_for_signing_endpoint_not_plain_endpoint(
     `host.docker.internal`, not at the backend container's `minio` service.
     """
     _configure_store(
-        monkeypatch, signing_endpoint="http://host.docker.internal:9000"
+        monkeypatch, s3_public_endpoint="http://host.docker.internal:9000"
     )
     built: dict[str, Any] = {}
 

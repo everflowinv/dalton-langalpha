@@ -598,7 +598,6 @@ async def test_startup_pull_success_and_env_precedence(
         jobs_dir=jobs_dir,
         token="tx-startup-secret-tok",
         worker_mode="whisper",
-        lock_timeout_s=0.1,
     )
     app = ts_app.create_app(config=cfg, environ=env, startup_http_client=fake_client)
     with caplog.at_level(logging.INFO, logger="dalton-transcription"):
@@ -662,7 +661,6 @@ async def test_startup_pull_failure_falls_back_to_process_env_and_logs_warning(
         jobs_dir=jobs_dir,
         token="tx-secret-fallback-tok",
         worker_mode="whisper",
-        lock_timeout_s=0.1,
     )
     app = ts_app.create_app(config=cfg, environ=env, startup_http_client=fake_client)
     with caplog.at_level(logging.WARNING, logger="dalton-transcription"):
@@ -826,7 +824,6 @@ async def test_missing_only_whisper_key_allows_existing_disk_job_get_and_blocks_
         jobs_dir=jobs_dir,
         token="tx-readonly-tok",
         worker_mode="whisper",
-        lock_timeout_s=0.1,
     )
     app = ts_app.create_app(config=cfg, environ=env, startup_http_client=fake_client)
     resumed = app.state.runtime.startup()
@@ -834,8 +831,6 @@ async def test_missing_only_whisper_key_allows_existing_disk_job_get_and_blocks_
         assert resumed == []
         assert app.state.runtime.misconfigured is True
         assert app.state.runtime.missing_config == ("DALTON_WHISPER_API_KEY",)
-        assert app.state.runtime.owner_lock is not None
-        assert app.state.runtime.owner_lock.is_held is True
         assert app.state.runtime.manager is not None
         assert isinstance(app.state.runtime.manager.worker, ts_registry.UnconfiguredAsrWorker)
         # In-flight disk job stays untouched (not marked failed on degraded boot)
@@ -850,7 +845,7 @@ async def test_missing_only_whisper_key_allows_existing_disk_job_get_and_blocks_
             hz_body = hz.json()
             assert hz_body["status"] == "misconfigured"
             assert hz_body["ok"] is False
-            assert hz_body["owner_lock_held"] is True
+            assert "owner_lock_held" not in hz_body
             assert hz_body["worker_name"] == "unconfigured"
             assert hz_body["missing_config"] == ["DALTON_WHISPER_API_KEY"]
 
@@ -915,7 +910,6 @@ async def test_readonly_mode_get_inflight_job_leaves_disk_state_and_segments_int
         jobs_dir=jobs_dir,
         token="tx-readonly-inflight",
         worker_mode="whisper",
-        lock_timeout_s=0.1,
     )
     app = ts_app.create_app(config=cfg, environ=env, startup_http_client=fake_client)
     resumed = app.state.runtime.startup()
@@ -976,7 +970,6 @@ async def test_readonly_mode_get_inflight_job_leaves_disk_state_and_segments_int
             jobs_dir=jobs_dir,
             token="tx-readonly-inflight",
             worker_mode="whisper",
-            lock_timeout_s=0.1,
         ),
         environ=env_restored,
     )
@@ -1073,7 +1066,6 @@ async def test_core_compose_default_worker_enters_readonly_mode_after_clearing_w
             **_storage_env(),
             "DALTON_ASR_JOBS_DIR": str(jobs_dir),
             "DALTON_TRANSCRIPTION_TOKEN": "tx-core-default-tok",
-            "DALTON_ASR_LOCK_TIMEOUT_S": "0.1",
         }
     )
     # Whisper keys cleared in both container env and backend startup pull

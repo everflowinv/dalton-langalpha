@@ -1,16 +1,10 @@
 """HTTP service and lifecycle runtime for ``dalton-transcription`` (default ``:8965``).
 
-Lifecycle & ownership contract (§6.3):
-1. When ``disabled=True`` (``DALTON_TRANSCRIPTION_DISABLED=true``):
-   - Skips acquiring ``<DALTON_ASR_JOBS_DIR>/.owner.lock``.
-   - Skips constructing ``AsrJobManager`` and calling ``recover_incomplete_jobs()``.
-   - Every ``/transcriptions*`` route returns ``503 Service Unavailable``.
-2. When enabled:
-   - Acquires ``<DALTON_ASR_JOBS_DIR>/.owner.lock`` FIRST (fail-fast with PID
-     diagnostics on timeout).
-   - ONLY after holding ``.owner.lock`` constructs ``AsrJobManager``, runs
-     ``recover_incomplete_jobs()``, and accepts requests.
-3. Drain control:
+Lifecycle contract:
+1. Startup:
+   - Validates required adapter configuration and binaries (``ffmpeg``/``ffprobe``).
+   - Constructs ``AsrJobManager``, runs ``recover_incomplete_jobs()``, and accepts requests.
+2. Drain control:
    - ``POST /transcriptions/drain`` (authenticated) or POSIX ``SIGUSR1`` puts the
      service into draining mode.
    - While draining, new submissions (``POST /transcriptions``) and retries
@@ -19,7 +13,7 @@ Lifecycle & ownership contract (§6.3):
      remain available for in-flight jobs.
    - ``GET /healthz`` and ``GET /transcriptions/drain`` report ``draining``,
      ``active_jobs``, ``active_job_ids``, and ``ready_for_handoff``.
-4. Authentication:
+3. Authentication:
    - Strictly validates ``DALTON_TRANSCRIPTION_TOKEN`` (via
      ``Authorization: Bearer <token>`` or ``X-Dalton-Transcription-Token``).
    - Fail-closed: empty/unset token rejects all ``/transcriptions*`` requests
@@ -44,15 +38,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
-from src.dalton.profile import parse_env_bool
-
 from .jobs import AsrJobManager
-from .owner_lock import (
-    DEFAULT_OWNER_LOCK_TIMEOUT_S,
-    AsrOwnerLock,
-    OwnerLockBusyError,
-    resolve_owner_lock_timeout_s,
-)
 from .worker_base import AsrWorkerProtocol, is_binary_available
 from .worker_registry import (
     UnconfiguredAsrWorker,
@@ -234,8 +220,6 @@ class TranscriptionServiceConfig:
     host: str = DEFAULT_TRANSCRIPTION_HOST
     port: int = DEFAULT_TRANSCRIPTION_PORT
     worker_mode: str = "auto"
-    disabled: bool = False
-    lock_timeout_s: float = DEFAULT_OWNER_LOCK_TIMEOUT_S
     shutdown_grace_s: float = DEFAULT_SHUTDOWN_GRACE_S
 
     @classmethod
@@ -261,16 +245,6 @@ class TranscriptionServiceConfig:
         worker_mode = (
             str(env.get("DALTON_ASR_WORKER_MODE") or "auto").strip().lower() or "auto"
         )
-        disabled = parse_env_bool(env.get("DALTON_TRANSCRIPTION_DISABLED"))
-
-        raw_lock_to = str(env.get("DALTON_ASR_LOCK_TIMEOUT_S") or "").strip()
-        if raw_lock_to:
-            try:
-                lock_timeout_s = max(0.0, float(raw_lock_to))
-            except ValueError:
-                lock_timeout_s = DEFAULT_OWNER_LOCK_TIMEOUT_S
-        else:
-            lock_timeout_s = resolve_owner_lock_timeout_s()
 
         raw_grace = str(env.get("DALTON_TRANSCRIPTION_SHUTDOWN_GRACE_S") or "").strip()
         try:
@@ -285,8 +259,6 @@ class TranscriptionServiceConfig:
             host=host,
             port=port,
             worker_mode=worker_mode,
-            disabled=disabled,
-            lock_timeout_s=lock_timeout_s,
             shutdown_grace_s=shutdown_grace_s,
         )
 
@@ -302,7 +274,7 @@ def _extract_transcription_token(request: Request) -> str:
 
 
 class TranscriptionRuntime:
-    """Owns the exclusive ``.owner.lock``, ``AsrJobManager``, and drain state."""
+    """Owns the ``AsrJobManager`` and drain state."""
 
     def __init__(
         self,
@@ -316,7 +288,6 @@ class TranscriptionRuntime:
         self._custom_worker = worker
         self._environ = dict(environ) if environ is not None else None
         self._startup_http_client = startup_http_client
-        self._owner_lock: AsrOwnerLock | None = None
         self._manager: AsrJobManager | None = None
         self._draining: bool = False
         self._misconfigured: bool = False
@@ -324,10 +295,6 @@ class TranscriptionRuntime:
         self._expected_adapter: str = ""
         self._started: bool = False
         self._installed_usr1: bool = False
-
-    @property
-    def disabled(self) -> bool:
-        return bool(self.config.disabled)
 
     @property
     def misconfigured(self) -> bool:
@@ -340,10 +307,6 @@ class TranscriptionRuntime:
     @property
     def draining(self) -> bool:
         return bool(self._draining)
-
-    @property
-    def owner_lock(self) -> AsrOwnerLock | None:
-        return self._owner_lock
 
     @property
     def manager(self) -> AsrJobManager | None:
@@ -371,34 +334,17 @@ class TranscriptionRuntime:
 
     def drain_status(self) -> dict[str, Any]:
         active = self.active_job_ids()
-        lock_held = bool(self._owner_lock and self._owner_lock.is_held)
-        lock_pid = (
-            self._owner_lock.metadata.pid
-            if self._owner_lock and self._owner_lock.metadata
-            else None
-        )
         return {
             "ok": True,
-            "disabled": self.disabled,
             "draining": self._draining,
-            "owner_lock_held": lock_held,
-            "owner_lock_pid": lock_pid,
             "active_jobs": len(active),
             "active_job_ids": active,
-            "ready_for_handoff": bool((self._draining or self.disabled) and len(active) == 0),
+            "ready_for_handoff": bool(self._draining and len(active) == 0),
         }
 
     def health_payload(self) -> dict[str, Any]:
         active = self.active_job_ids()
-        lock_held = bool(self._owner_lock and self._owner_lock.is_held)
-        lock_pid = (
-            self._owner_lock.metadata.pid
-            if self._owner_lock and self._owner_lock.metadata
-            else None
-        )
-        if self.disabled:
-            status = "disabled"
-        elif self._misconfigured:
+        if self._misconfigured:
             status = "misconfigured"
         elif self._draining:
             status = "draining"
@@ -413,14 +359,11 @@ class TranscriptionRuntime:
             "ok": not self._misconfigured,
             "service": "dalton-transcription",
             "status": status,
-            "disabled": self.disabled,
             "misconfigured": self._misconfigured,
             "missing_config": list(self._missing_config),
             "draining": self._draining,
-            "owner_lock_held": lock_held,
-            "owner_lock_pid": lock_pid,
             "active_jobs": len(active),
-            "ready_for_handoff": bool((self._draining or self.disabled) and len(active) == 0),
+            "ready_for_handoff": bool(self._draining and len(active) == 0),
             "worker_mode": self.config.worker_mode,
             "worker_name": worker_name,
             "ffmpeg_available": is_binary_available("ffmpeg"),
@@ -428,21 +371,13 @@ class TranscriptionRuntime:
         }
 
     def startup(self) -> list[str]:
-        """Validate worker config, acquire ``.owner.lock``, then construct ``AsrJobManager`` and recover jobs.
+        """Validate worker config, construct ``AsrJobManager``, and recover incomplete jobs.
 
-        When ``config.disabled`` is True or required adapter configuration / binaries are
-        missing, skips lock acquisition, manager construction, and job recovery.
-        Raises :class:`OwnerLockBusyError` before constructing ``AsrJobManager`` if the
-        lock is held by another owner.
+        When required adapter configuration or binaries are missing, skips manager
+        construction and job recovery (except missing only Whisper API key, which
+        starts in read-only mode so existing disk jobs remain queryable).
         """
         if self._started:
-            return []
-        if self.config.disabled:
-            logger.info(
-                "dalton-transcription started in disabled mode (DALTON_TRANSCRIPTION_DISABLED=true); "
-                "skipping .owner.lock and AsrJobManager startup recovery"
-            )
-            self._started = True
             return []
 
         if self._custom_worker is None and self.config.worker_mode != "fake":
@@ -476,7 +411,7 @@ class TranscriptionRuntime:
             self._started = True
             logger.error(
                 "dalton-transcription startup blocked (status=misconfigured, adapter=%s): "
-                "missing required configuration: %s; skipping .owner.lock and job recovery",
+                "missing required configuration: %s; skipping job recovery",
                 validation.adapter,
                 ", ".join(self._missing_config),
             )
@@ -486,28 +421,16 @@ class TranscriptionRuntime:
             self._misconfigured = True
             self._missing_config = list(validation.missing_config)
             self._expected_adapter = validation.adapter
-            lock = AsrOwnerLock(
-                self.config.jobs_dir,
-                service_name="dalton-transcription",
+            worker = UnconfiguredAsrWorker(
+                "Whisper API key is not configured (DALTON_WHISPER_API_KEY)."
             )
-            lock.acquire(timeout_s=self.config.lock_timeout_s)
-            try:
-                worker = UnconfiguredAsrWorker(
-                    "Whisper API key is not configured (DALTON_WHISPER_API_KEY)."
-                )
-                mgr = AsrJobManager(
-                    self.config.jobs_dir,
-                    worker=worker,
-                    usage_ledger_path=self.config.usage_ledger_path,
-                    owner_lock=lock,
-                    auto_recover=False,
-                    read_only=True,
-                )
-            except BaseException:
-                lock.release()
-                raise
-
-            self._owner_lock = lock
+            mgr = AsrJobManager(
+                self.config.jobs_dir,
+                worker=worker,
+                usage_ledger_path=self.config.usage_ledger_path,
+                auto_recover=False,
+                read_only=True,
+            )
             self._manager = mgr
             self._started = True
             self._install_drain_signal_handler()
@@ -524,38 +447,26 @@ class TranscriptionRuntime:
         self._missing_config = []
         self._expected_adapter = validation.adapter
 
-        lock = AsrOwnerLock(
+        worker = resolve_worker(
             self.config.jobs_dir,
-            service_name="dalton-transcription",
+            mode=self.config.worker_mode,
+            custom_worker=self._custom_worker,
+            environ=self._environ,
         )
-        lock.acquire(timeout_s=self.config.lock_timeout_s)
-        try:
-            worker = resolve_worker(
-                self.config.jobs_dir,
-                mode=self.config.worker_mode,
-                custom_worker=self._custom_worker,
-                environ=self._environ,
-            )
-            mgr = AsrJobManager(
-                self.config.jobs_dir,
-                worker=worker,
-                usage_ledger_path=self.config.usage_ledger_path,
-                owner_lock=lock,
-                auto_recover=False,
-            )
-            resumed = mgr.recover_incomplete_jobs()
-        except BaseException:
-            lock.release()
-            raise
+        mgr = AsrJobManager(
+            self.config.jobs_dir,
+            worker=worker,
+            usage_ledger_path=self.config.usage_ledger_path,
+            auto_recover=False,
+        )
+        resumed = mgr.recover_incomplete_jobs()
 
-        self._owner_lock = lock
         self._manager = mgr
         self._started = True
         self._install_drain_signal_handler()
         logger.info(
-            "dalton-transcription acquired %s (pid=%s, recovered=%d, worker=%s)",
-            lock.lock_path,
-            lock.metadata.pid if lock.metadata else os.getpid(),
+            "dalton-transcription started (pid=%s, recovered=%d, worker=%s)",
+            os.getpid(),
             len(resumed),
             getattr(worker, "worker_name", type(worker).__name__),
         )
@@ -572,7 +483,7 @@ class TranscriptionRuntime:
             self._installed_usr1 = False
 
     async def shutdown(self) -> None:
-        """Enter drain mode, wait/cancel active tasks cleanly, and release ``.owner.lock``."""
+        """Enter drain mode and wait/cancel active tasks cleanly."""
         self._draining = True
         if self._installed_usr1 and hasattr(signal, "SIGUSR1"):
             try:
@@ -585,9 +496,6 @@ class TranscriptionRuntime:
                 await self._manager.shutdown(grace_s=self.config.shutdown_grace_s)
             except Exception as exc:
                 logger.warning("dalton-transcription shutdown warning: %s", type(exc).__name__)
-        if self._owner_lock is not None:
-            self._owner_lock.release()
-            self._owner_lock = None
         self._manager = None
         self._misconfigured = False
         self._missing_config = []
@@ -653,15 +561,6 @@ def create_app(
             )
 
     def _require_manager(*, intake: bool = False) -> AsrJobManager:
-        if rt.disabled:
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "ok": False,
-                    "error_code": "service_disabled",
-                    "error": "Transcription service is disabled (DALTON_TRANSCRIPTION_DISABLED=true)",
-                },
-            )
         if rt.misconfigured and (intake or rt.manager is None):
             missing = list(rt.missing_config)
             raise HTTPException(
@@ -846,7 +745,6 @@ __all__ = [
     "DEFAULT_STARTUP_CREDENTIALS_TIMEOUT_S",
     "DEFAULT_TRANSCRIPTION_HOST",
     "DEFAULT_TRANSCRIPTION_PORT",
-    "OwnerLockBusyError",
     "STARTUP_RUNTIME_CREDENTIAL_KEYS",
     "TranscriptionRuntime",
     "TranscriptionServiceConfig",

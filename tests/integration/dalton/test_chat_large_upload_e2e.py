@@ -457,10 +457,10 @@ async def chat_upload_infra(monkeypatch, chat_upload_db_pool):
             "DALTON_ASR_STORAGE_ENDPOINT_URL / BUCKET_NAME / ACCESS_KEY_ID / SECRET_ACCESS_KEY must be set"
         )
 
-    explicit_signing = (os.environ.get("DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL") or "").strip()
+    explicit_signing = (os.environ.get("DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT") or "").strip()
     if not explicit_signing and endpoint:
         monkeypatch.setenv(
-            "DALTON_ASR_STORAGE_SIGNING_ENDPOINT_URL",
+            "DALTON_TRANSCRIPTION_S3_PUBLIC_ENDPOINT",
             _derive_container_signing_endpoint(endpoint),
         )
 

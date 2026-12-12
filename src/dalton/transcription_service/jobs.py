@@ -29,7 +29,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .owner_lock import AsrOwnerLock
 from .worker_base import AsrWorkerProtocol, redact_asr_secrets
 
 logger = logging.getLogger("dalton-transcription")
@@ -452,15 +451,9 @@ class AsrJobManager:
         worker: AsrWorkerProtocol,
         atomic_write_fn: Callable[..., bool] | None = None,
         usage_ledger_path: Path | None = None,
-        owner_lock: AsrOwnerLock | None = None,
         auto_recover: bool = True,
         read_only: bool = False,
     ) -> None:
-        if owner_lock is not None and not owner_lock.is_held:
-            raise RuntimeError(
-                "AsrOwnerLock must be acquired before constructing AsrJobManager"
-            )
-        self.owner_lock = owner_lock
         self.read_only: bool = bool(read_only)
         self.jobs_dir = Path(jobs_dir).expanduser()
         env_usage = os.environ.get("DALTON_ASR_USAGE_FILE", "").strip()
