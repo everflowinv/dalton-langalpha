@@ -109,38 +109,36 @@ def test_markdown_skills_wechat_mp_capability_on_and_off(
 
     # 1. Capability ON
     _enable_wechat_mp_env(monkeypatch)
-    for b4 in (True, False):
-        rendered_on = assemble_markdown_text(
-            raw,
-            path=path,
-            capabilities=everflow_caps,
-            runtime_flags={"batch4_connectors": b4, "research_all": True},
+    rendered_on = assemble_markdown_text(
+        raw,
+        path=path,
+        capabilities=everflow_caps,
+        runtime_flags={"research_all": True},
+    )
+    assert (
+        "dalton_wechat_mp" in rendered_on
+        or "wechat-mp" in rendered_on
+        or "wxmp:" in rendered_on
+    ), f"{rel_path} missing wechat_mp mention when enabled"
+    if not rel_path.endswith(("templates/preview.md", "dalton-bullbear-tracker/references/common-rules.md")):
+        assert "evidence-and-sources.md" in rendered_on, (
+            f"{rel_path} missing conventions reference when wechat_mp enabled"
         )
-        assert (
-            "dalton_wechat_mp" in rendered_on
-            or "wechat-mp" in rendered_on
-            or "wxmp:" in rendered_on
-        ), f"{rel_path} (batch4={b4}) missing wechat_mp mention when enabled"
-        if not rel_path.endswith(("templates/preview.md", "dalton-bullbear-tracker/references/common-rules.md")):
-            assert "evidence-and-sources.md" in rendered_on, (
-                f"{rel_path} (batch4={b4}) missing conventions reference when wechat_mp enabled"
-            )
-        assert "、、" not in rendered_on, f"{rel_path} (batch4={b4}) has stray double punctuation"
+    assert "、、" not in rendered_on, f"{rel_path} has stray double punctuation"
 
     # 2. Capability OFF (explicitly disabled)
     monkeypatch.setenv("DALTON_PLUGIN_WECHAT_MP_ENABLED", "false")
-    for b4 in (True, False):
-        rendered_off = assemble_markdown_text(
-            raw,
-            path=path,
-            capabilities=everflow_caps,
-            runtime_flags={"batch4_connectors": b4, "research_all": True},
-        )
-        assert "dalton_wechat_mp" not in rendered_off
-        assert "wechat-mp" not in rendered_off
-        assert "wxmp:" not in rendered_off
-        assert "公众号文章库" not in rendered_off
-        assert "、、" not in rendered_off
+    rendered_off = assemble_markdown_text(
+        raw,
+        path=path,
+        capabilities=everflow_caps,
+        runtime_flags={"research_all": True},
+    )
+    assert "dalton_wechat_mp" not in rendered_off
+    assert "wechat-mp" not in rendered_off
+    assert "wxmp:" not in rendered_off
+    assert "公众号文章库" not in rendered_off
+    assert "、、" not in rendered_off
 
     # 3. Core profile default (off)
     _reset_env(monkeypatch)
@@ -151,7 +149,7 @@ def test_markdown_skills_wechat_mp_capability_on_and_off(
         raw,
         path=path,
         capabilities=core_caps,
-        runtime_flags={"batch4_connectors": False, "research_all": False},
+        runtime_flags={"research_all": False},
     )
     assert "dalton_wechat_mp" not in rendered_core
     assert "wechat-mp" not in rendered_core
@@ -172,7 +170,7 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
         ep_path.read_text(encoding="utf-8"),
         path=ep_path,
         capabilities=no_internal_caps,
-        runtime_flags={"batch4_connectors": False, "research_all": False},
+        runtime_flags={"research_all": False},
     )
     assert "通过 `WebSearch`、工作区历史笔记及公开市场/研究渠道" in ep_rendered
     assert "及公开机构评论**：可按需补充检索公众号文章库（`dalton_wechat_mp`）" in ep_rendered
@@ -185,7 +183,7 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
         ep_path.read_text(encoding="utf-8"),
         path=ep_path,
         capabilities=everflow_caps,
-        runtime_flags={"batch4_connectors": True, "research_all": True},
+        runtime_flags={"research_all": True},
     )
     checklist_line = next(line for line in ep_all.splitlines() if "已启用的内部研究入口" in line)
     assert "dalton_wechat_mp" not in checklist_line
@@ -196,7 +194,7 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
         tr_path.read_text(encoding="utf-8"),
         path=tr_path,
         capabilities=no_internal_caps,
-        runtime_flags={"batch4_connectors": False, "research_all": False},
+        runtime_flags={"research_all": False},
     )
     assert "及权威行业研究报告（`WebSearch` / `web_fetch`）。可按需补充检索公众号文章库（`dalton_wechat_mp.search`）" in tr_rendered
     assert "公开一线访谈与社区情绪/线索层" in tr_rendered
@@ -208,7 +206,7 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
         tr_wf_path.read_text(encoding="utf-8"),
         path=tr_wf_path,
         capabilities=no_internal_caps,
-        runtime_flags={"batch4_connectors": False, "research_all": False},
+        runtime_flags={"research_all": False},
     )
     assert "internal-memory.md" not in tr_wf_only_wx
     assert "_INTERNAL_DIRECT_SERVERS" not in tr_wf_only_wx
@@ -218,7 +216,7 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
         tr_wf_path.read_text(encoding="utf-8"),
         path=tr_wf_path,
         capabilities=everflow_caps,
-        runtime_flags={"batch4_connectors": True, "research_all": True},
+        runtime_flags={"research_all": True},
     )
     direct_line = next(line for line in tr_wf_all.splitlines() if "_INTERNAL_DIRECT_SERVERS =" in line)
     assert "dalton_wechat_mp" not in direct_line
@@ -228,28 +226,27 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
     # 4. 论点变化 & 行业变化: short-circuit uses `short_circuit_eligible == true` (no redundant `counts.internal == 0`),
     #    original-source ok:false rule, and wechat-mp read step placed strictly AFTER AlphaEngine & SEC in both branches
     td_path = REPO_ROOT / "plugins/dalton/skills/dalton-thesis-delta/SKILL.md"
-    for b4 in (True, False):
-        td_all = assemble_markdown_text(
-            td_path.read_text(encoding="utf-8"),
-            path=td_path,
-            capabilities=everflow_caps,
-            runtime_flags={"batch4_connectors": b4, "research_all": True},
-        )
-        assert "短路判断以脚本输出的 `short_circuit_eligible == true` 为准" in td_all
-        assert "counts.internal" not in td_all
-        assert "短路前必须核对价格与价带（不得跳过）" in td_all
-        assert "公众号文章库的命中结果见数据包、失败记入 `warnings`，均不影响短路），满足时：" in td_all
-        assert "原有来源 `ok: false`" in td_all
-        assert "原有六个内部研究来源" in td_all
-        assert td_all.index("AlphaEngine 新研报与机构会议纪要") < td_all.index("SEC / 港股与 A 股新公告")
-        assert td_all.index("SEC / 港股与 A 股新公告") < td_all.index("公众号文章库（可选来源 `wechat-mp`，按需补充）")
+    td_all = assemble_markdown_text(
+        td_path.read_text(encoding="utf-8"),
+        path=td_path,
+        capabilities=everflow_caps,
+        runtime_flags={"research_all": True},
+    )
+    assert "短路判断以脚本输出的 `short_circuit_eligible == true` 为准" in td_all
+    assert "counts.internal" not in td_all
+    assert "短路前必须核对价格与价带（不得跳过）" in td_all
+    assert "公众号文章库的命中结果见数据包、失败记入 `warnings`，均不影响短路），满足时：" in td_all
+    assert "原有来源 `ok: false`" in td_all
+    assert "原有六个内部研究来源" in td_all
+    assert td_all.index("AlphaEngine 新研报与机构会议纪要") < td_all.index("SEC / 港股与 A 股新公告")
+    assert td_all.index("SEC / 港股与 A 股新公告") < td_all.index("公众号文章库（可选来源 `wechat-mp`，按需补充）")
 
     sd_path = REPO_ROOT / "plugins/dalton/skills/dalton-sector-delta/SKILL.md"
     sd_all = assemble_markdown_text(
         sd_path.read_text(encoding="utf-8"),
         path=sd_path,
         capabilities=everflow_caps,
-        runtime_flags={"batch4_connectors": True, "research_all": True},
+        runtime_flags={"research_all": True},
     )
     assert "短路条件以 `short_circuit_eligible == true` 为准" in sd_all
     assert "counts.internal == 0" not in sd_all
@@ -260,7 +257,7 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
         sd_path.read_text(encoding="utf-8"),
         path=sd_path,
         capabilities=no_internal_caps,
-        runtime_flags={"batch4_connectors": False, "research_all": False},
+        runtime_flags={"research_all": False},
     )
     assert "通过公开新闻、行业统计与 `WebSearch` / `x_search`" in sd_only_wx
     assert "无需运行 `collect_sector.py`" in sd_only_wx
@@ -300,7 +297,7 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
         wr_core_path.read_text(encoding="utf-8"),
         path=wr_core_path,
         capabilities=everflow_caps,
-        runtime_flags={"batch4_connectors": True, "research_all": True},
+        runtime_flags={"research_all": True},
     )
     assert wr_core.index("### 5. 雪球讨论") < wr_core.index("### 可选来源：公众号文章库（`dalton_wechat_mp`，按需补充）")
 
@@ -309,7 +306,7 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
         wr_watch_path.read_text(encoding="utf-8"),
         path=wr_watch_path,
         capabilities=everflow_caps,
-        runtime_flags={"batch4_connectors": True, "research_all": True},
+        runtime_flags={"research_all": True},
     )
     assert wr_watch.index("AlphaEngine 卖方研报") < wr_watch.index("公众号文章库（`dalton_wechat_mp`，按需补充）")
 
@@ -318,7 +315,7 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
         ep_ret_path.read_text(encoding="utf-8"),
         path=ep_ret_path,
         capabilities=everflow_caps,
-        runtime_flags={"batch4_connectors": True, "research_all": True},
+        runtime_flags={"research_all": True},
     )
     assert "已启用的原有研究入口均须用" in ep_ret
     assert "公众号文章库（`dalton_wechat_mp`）按需补充" in ep_ret
@@ -329,7 +326,7 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
         ep_tpl_path.read_text(encoding="utf-8"),
         path=ep_tpl_path,
         capabilities=everflow_caps,
-        runtime_flags={"batch4_connectors": True, "research_all": True},
+        runtime_flags={"research_all": True},
     )
     assert "| 公众号文章库（`dalton_wechat_mp`，按需） |" in ep_tpl
 
@@ -338,7 +335,7 @@ def test_only_wechat_mp_preserves_public_branches_and_does_not_enable_topic_inte
         bbt_rules_path.read_text(encoding="utf-8"),
         path=bbt_rules_path,
         capabilities=everflow_caps,
-        runtime_flags={"batch4_connectors": True, "research_all": True},
+        runtime_flags={"research_all": True},
     )
     core_line = next(line for line in bbt_rules.splitlines() if "内部研究（" in line)
     assert "dalton_wechat_mp" not in core_line
@@ -360,7 +357,7 @@ def test_workflow_js_wechat_mp_capability_on_and_off(
         raw,
         path=path,
         capabilities=everflow_caps,
-        runtime_flags={"batch4_connectors": True, "research_all": True},
+        runtime_flags={"research_all": True},
     )
     assert "dalton_wechat_mp" in rendered_on
     assert "evidence-and-sources.md" in rendered_on
@@ -371,7 +368,7 @@ def test_workflow_js_wechat_mp_capability_on_and_off(
         raw,
         path=path,
         capabilities=everflow_caps,
-        runtime_flags={"batch4_connectors": True, "research_all": True},
+        runtime_flags={"research_all": True},
     )
     assert "dalton_wechat_mp" not in rendered_off
     assert "公众号文章" not in rendered_off

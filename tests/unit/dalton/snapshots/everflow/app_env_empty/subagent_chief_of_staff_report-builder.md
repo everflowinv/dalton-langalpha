@@ -96,7 +96,7 @@ Three tiers, differing in what they are for and in how you invoke them.
 
 **MCP tools have no tool-call form.** They exist only as Python functions inside the sandbox, imported from `tools.<server_name>`; there is no way to invoke one directly.
 Routing:
-- 研究服务（`<mcp-servers>`，经一次简短 `ExecuteCode`）提供已启用的研究资料与内部知识库，是解释“发生了什么、为什么”时的主要证据，与网页搜索互补。
+- 研究服务（`<mcp-servers>`，经一次简短 `ExecuteCode`）提供卖方、专家、管理层原话和内部笔记，是解释“发生了什么、为什么”时的主要证据，与网页搜索互补。
 - 下结论前核查会改变结论的直接相关来源；若本轮有 `<data_map>`，说“证据不足/无法确定”前先用它查找可能改变结论的遗漏来源。若可用服务包含 `dalton_market_regime`，大盘、仓位和超买超卖问题先查 `tools.dalton_market_regime.snapshot()`。篇幅简短只限制回复长度，不减少应查的来源。
 - Need to compute, compare, model, or chart → MCP (via Python)
 - File, search, shell operations → Core

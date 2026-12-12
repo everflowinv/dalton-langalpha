@@ -23,10 +23,8 @@ Detects all legacy call shapes:
 
 Exemptions are strictly narrowed to specific compatibility branches rather than whole
 directories or whole skill/probe files:
-  - **Zero** skill Markdown/YAML docs, agent declarations, or JS workflows are exempted;
-    legacy references in those files are permitted ONLY inside explicit
-    `DALTON_CAP:batch4_connectors` `DALTON_CAP_ELSE` fallback branches (and MUST be
-    completely absent when assembled in Batch 4 states).
+  - **Zero** skill Markdown/YAML docs, agent declarations, or JS workflows are exempted
+    (all `DALTON_CAP:batch4_connectors` fallback branches have been retired).
   - Weekly plan scripts and `check_bridge.sh` are NOT whole-file exempted; legacy
     references are permitted ONLY inside explicitly marked `# b3b_steady-compat` branches.
   - Blanket `scripts/dalton/*/` directory prefixes are eliminated; only exact named
@@ -43,8 +41,6 @@ import pytest
 
 from src.dalton.capabilities import effective_capabilities
 from src.dalton.content_assembly import (
-    _HTML_TOKEN_RE,
-    _JS_TOKEN_RE,
     assemble_js_text,
     assemble_markdown_text,
 )
@@ -255,47 +251,6 @@ def _iter_scan_files() -> list[Path]:
                 seen.add(p)
                 files.append(p)
     return files
-
-
-def _strip_batch4_else_branches(text: str, *, is_js: bool) -> str:
-    """Remove ONLY the `DALTON_CAP_ELSE` fallback branches of `DALTON_CAP:batch4_connectors` blocks,
-    preserving line count so violation line numbers stay accurate.
-
-    Any legacy reference outside a `batch4_connectors` fallback branch remains visible and fails.
-    """
-    token_re = _JS_TOKEN_RE if is_js else _HTML_TOKEN_RE
-    if "DALTON_CAP" not in text:
-        return text
-    out: list[str] = []
-    # stack frames: [is_batch4_block, in_else]
-    stack: list[list[bool]] = []
-    cursor = 0
-    for m in token_re.finditer(text):
-        start, end = m.span()
-        in_b4_else = any(frame[0] and frame[1] for frame in stack)
-        chunk = text[cursor:start]
-        if in_b4_else:
-            out.append("\n" * chunk.count("\n"))
-        else:
-            out.append(chunk)
-        kind = m.group("kind")
-        if kind == "/DALTON_CAP":
-            if stack:
-                stack.pop()
-        elif kind == "DALTON_CAP_ELSE":
-            if stack:
-                stack[-1][1] = True
-        else:
-            expr = (m.group("expr") or "").strip()
-            stack.append([expr == "batch4_connectors", False])
-        out.append("\n" * m.group(0).count("\n"))
-        cursor = end
-    tail = text[cursor:]
-    if any(frame[0] and frame[1] for frame in stack):
-        out.append("\n" * tail.count("\n"))
-    else:
-        out.append(tail)
-    return "".join(out)
 
 
 def _collect_b3b_compat_lines(text: str) -> frozenset[int]:
@@ -564,9 +519,7 @@ def test_no_legacy_researchdata_calls_repo_wide() -> None:
         # always AST-parse the FULL unmodified source and exempt nodes by position.
         effective_text = text
         compat_lines: frozenset[int] = frozenset()
-        if rel.endswith((".md", ".mdx", ".yaml", ".yml", ".js")):
-            effective_text = _strip_batch4_else_branches(text, is_js=rel.endswith(".js"))
-        elif rel in _BRANCH_COMPAT_FILES:
+        if rel in _BRANCH_COMPAT_FILES:
             compat_lines = _collect_b3b_compat_lines(text)
             effective_text = _strip_b3b_compat_branches(text)
         violations.extend(
@@ -586,7 +539,7 @@ def test_no_legacy_researchdata_calls_repo_wide() -> None:
 
 
 def test_assembled_batch4_skills_agents_and_workflows_have_zero_legacy_calls() -> None:
-    """When assembled in Batch 4 (`batch4_connectors=True`), EVERY skill doc/YAML, agent prompt,
+    """When assembled for Everflow, EVERY skill doc/YAML, agent prompt,
     and JS workflow MUST contain zero legacy `researchdata` calls."""
     everflow_caps = effective_capabilities(profile=DeploymentProfile.EVERFLOW)
     violations: list[str] = []
@@ -602,14 +555,12 @@ def test_assembled_batch4_skills_agents_and_workflows_have_zero_legacy_calls() -
                     raw,
                     path=path,
                     capabilities=everflow_caps,
-                    runtime_flags={"batch4_connectors": True},
                 )
             else:
                 assembled = assemble_markdown_text(
                     raw,
                     path=path,
                     capabilities=everflow_caps,
-                    runtime_flags={"batch4_connectors": True},
                 )
             checked += 1
             violations.extend(scan_text_for_legacy_calls(assembled, rel_posix=f"[b4]{rel}"))
@@ -706,12 +657,15 @@ def test_branch_compat_weekly_scripts_parse_full_ast_and_catch_aliases_and_synta
 
 
 def test_tool_guide_template_uses_batch4_connector_when_enabled() -> None:
-    """`tool_guide.md.j2` must point to `dalton_market_regime` when `batch4_connectors_enabled` is True."""
+    """`tool_guide.md.j2` gates sellside vs generic research-service wording on `sellside_research_enabled` (no `batch4_connectors_enabled` toggle)."""
     tpl = (
         REPO_ROOT
         / "src/harness/agent/prompts/templates/components/tool_guide.md.j2"
     ).read_text(encoding="utf-8")
-    assert "batch4_connectors_enabled" in tpl
+    assert "batch4_connectors_enabled" not in tpl
+    assert "sellside_research_enabled" in tpl
+    assert "提供卖方、专家、管理层原话和内部笔记" in tpl
+    assert "提供已启用的研究资料与内部知识库" in tpl
     assert "dalton_market_regime" in tpl
     assert "research_connectors_enabled" in tpl
     assert "market_regime_enabled" in tpl
