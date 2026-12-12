@@ -993,25 +993,38 @@ async def test_federated_all_per_source_capabilities_partial_timeout_and_alphaen
             },
         )
 
-    orig_async_client = httpx.AsyncClient
-
-    def _ae_client_factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        kwargs["transport"] = httpx.MockTransport(_ae_handler)
-        return orig_async_client(*args, **kwargs)
-
     runtime_dir = str(REPO_ROOT / "scripts" / "dalton" / "research_runtime")
     if runtime_dir not in sys.path:
         sys.path.insert(0, runtime_dir)
-    from host_connectors.bridge_alphaengine_proxy import (
-        LegacyBridgeAlphaEngineProxy,
-        register_alphaengine_bridge_proxy,
-    )
+    from host_connectors.bridge_alphaengine_proxy import ALPHAENGINE_ALLOWED_PARAMS
 
-    ae_proxy = LegacyBridgeAlphaEngineProxy(
-        bridge_mcp_url="http://127.0.0.1:8960/mcp",
-        client_factory=create_autospec(httpx.AsyncClient, side_effect=_ae_client_factory),
+    async def _ae_direct_leg(
+        query: str,
+        start: str | None,
+        end: str | None,
+        limit: int,
+        params: dict[str, Any],
+        caller_key: str,
+    ) -> dict[str, Any]:
+        del query, start, end, limit, params, caller_key
+        return {
+            "ok": True,
+            "status": "ok",
+            "results": [{"id": "ae-99", "title": "Hyperscaler report"}],
+            "count": 1,
+            "_sources": [],
+        }
+
+    registry.register_federated_source(
+        "alphaengine",
+        CapabilityId.ALPHAENGINE,
+        search_fn=_ae_direct_leg,
+        allowed_params=ALPHAENGINE_ALLOWED_PARAMS,
+        top_level_block=True,
+        fuse_local=False,
+        provenance_identity="internal_note",
+        external_readable=True,
     )
-    register_alphaengine_bridge_proxy(registry, bridge_mcp_url="", proxy=ae_proxy)
     registry.register_federated_alias("sales_mail", ("sales-notes", "tmtb"))
 
     fed = FederatedResearchConnector(
@@ -1172,7 +1185,7 @@ async def test_ingest_tools_pre_cutover_vs_post_cutover_routing_and_or_capabilit
     monkeypatch.setenv("DALTON_CAP_SALES_NOTES", "true")
     assert "ingest_research" in {t.name for t in build_dalton_tools("analyst", None, user_tier="internal")}
 
-    # Pre-cutover Everflow -> legacy bridge /wiki/ingest & /sales-notes/ingest
+    # Unconfigured DALTON_RESEARCH_HOST_URL fails closed (never falls back to legacy :8960 bridge)
     _clean_profile_env(monkeypatch, profile="everflow")
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "bridge-admin-1")
     monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", "host-admin-2")
@@ -1191,17 +1204,19 @@ async def test_ingest_tools_pre_cutover_vs_post_cutover_routing_and_or_capabilit
 
     monkeypatch.setattr(httpx, "AsyncClient", _mock_client)
 
-    code_pre_wiki, res_pre_wiki = await wiki_tools_mod.call_bridge_wiki_ingest({"request_id": "r-pre-1"})
-    assert code_pre_wiki == 200 and res_pre_wiki["ok"] is True
-    assert seen_calls[-1][0].endswith("/wiki/ingest")
-    assert seen_calls[-1][1] == "Bearer bridge-admin-1"
+    code_unconf_wiki, res_unconf_wiki = await wiki_tools_mod.call_bridge_wiki_ingest({"request_id": "r-pre-1"})
+    assert code_unconf_wiki == 503 and res_unconf_wiki["ok"] is False
+    assert res_unconf_wiki["status"] == "config_error"
+    assert "research-host" in res_unconf_wiki["error"]
+    assert seen_calls == []
 
-    code_pre_sn, res_pre_sn = await ingest_tools_mod.call_bridge_sales_notes_ingest({"request_id": "r-pre-2"})
-    assert code_pre_sn == 200 and res_pre_sn["ok"] is True
-    assert seen_calls[-1][0].endswith("/sales-notes/ingest")
-    assert seen_calls[-1][1] == "Bearer bridge-admin-1"
+    code_unconf_sn, res_unconf_sn = await ingest_tools_mod.call_bridge_sales_notes_ingest({"request_id": "r-pre-2"})
+    assert code_unconf_sn == 503 and res_unconf_sn["ok"] is False
+    assert res_unconf_sn["status"] == "config_error"
+    assert "research-host" in res_unconf_sn["error"]
+    assert seen_calls == []
 
-    # Post-cutover Everflow (DALTON_RESEARCH_HOST_URL set) -> research-host /ingest/* + DALTON_RESEARCH_ADMIN_TOKEN
+    # Configured Everflow (DALTON_RESEARCH_HOST_URL set) -> research-host /ingest/* + DALTON_RESEARCH_ADMIN_TOKEN
     monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://host.docker.internal:8951")
     code_post_wiki, res_post_wiki = await wiki_tools_mod.call_bridge_wiki_ingest({"request_id": "r-post-1"})
     assert code_post_wiki == 200 and res_post_wiki["ok"] is True
@@ -1878,18 +1893,18 @@ def test_callers_mixed_mcp_config_gp_search_new_shape_and_data_map_routing(
     extracted = gp_cli._extract_transcripts(new_host_result)
     assert len(extracted) == 1 and extracted[0]["transcript_id"] == "gp-1"
 
-    # data_map/health.py & builder.py route per source when Batch 3 is enabled vs pre-cutover
+    # data_map/health.py & builder.py always route to dedicated connectors (never legacy bridge)
     _clean_profile_env(monkeypatch, profile="everflow")
-    assert dm_health.resolve_route_probe_target("company-wiki") == "bridge"
-    assert dm_health.resolve_route_probe_target("fred") == "bridge"
+    assert dm_health.resolve_route_probe_target("company-wiki") == "research_host"
+    assert dm_health.resolve_route_probe_target("fred") == "dalton_macro"
     monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://host.docker.internal:8951")
     assert dm_health.resolve_route_probe_target("company-wiki") == "research_host"
     assert dm_health.resolve_route_probe_target("fred") == "dalton_macro"
     assert dm_health.resolve_route_probe_target("sec") == "dalton_sec"
-    assert dm_health.resolve_route_probe_target("alphaengine") == "bridge"
+    assert dm_health.resolve_route_probe_target("alphaengine") == "research_host"
     md_post = dm_builder.render_static_data_map_markdown(team_memory_enabled=False)
     assert "`dalton_company_wiki`" in md_post
-    assert "`researchdata`" in md_post
+    assert "`researchdata`" not in md_post
 
 
 # ---------------------------------------------------------------------------
@@ -2533,15 +2548,10 @@ async def test_core_data_map_probing_and_transport_aware_cache_fingerprint(
         probed.append((route_id, tool_name))
         return {"ok": True, "results": [{"date": "2026-08-18"}]}
 
-    bridge_never = create_autospec(
-        dm_health.default_bridge_rpc_call,
-        side_effect=AssertionError("Bridge must not be called in Core"),
-    )
     market_ok = create_autospec(dm_health.default_market_quote_probe, return_value={"latest_date": "2026-08-18"})
     sec_ok = create_autospec(dm_health.default_sec_filings_probe, return_value={"latest_date": "2026-08-18"})
 
     summary = await dm_health.run_all_health_checks(
-        bridge_caller=bridge_never,
         market_quote_prober=market_ok,
         sec_filings_prober=sec_ok,
         research_host_caller=_rh_caller,
@@ -2833,9 +2843,9 @@ async def test_r6_core_isolation_error_copy_sec_yfinance_and_default_core_health
         for forbidden in ("mail:", "digest:", "tmtb:", "funda:"):
             assert forbidden not in err_text
 
-    # 3. Legacy bridge HTTP 500 error copy preserved verbatim on wiki_tools & ingest_tools
+    # 3. Research host HTTP 500 error copy on wiki_tools & ingest_tools
     _clean_profile_env(monkeypatch, profile="everflow")
-    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "bridge-adm")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://host.docker.internal:8951")
     monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", "host-adm")
     orig_client = httpx.AsyncClient
 
@@ -2845,9 +2855,9 @@ async def test_r6_core_isolation_error_copy_sec_yfinance_and_default_core_health
 
     monkeypatch.setattr(httpx, "AsyncClient", _err500_client)
     st_w, data_w = await wiki_tools_mod.call_bridge_wiki_ingest({"target": "NVDA"})
-    assert st_w == 500 and data_w["error"] == "Bridge returned HTTP 500"
+    assert st_w == 500 and data_w["error"] == "Ingest service returned HTTP 500"
     st_s, data_s = await ingest_tools_mod.call_bridge_sales_notes_ingest({"title": "Note"})
-    assert st_s == 500 and data_s["error"] == "Bridge returned HTTP 500"
+    assert st_s == 500 and data_s["error"] == "Ingest service returned HTTP 500"
 
     # 4. SEC multi-word search-concepts & exact yfinance fallback structure
     sec_mod = _load_dalton_sec_module()
@@ -2903,7 +2913,6 @@ async def test_r6_core_isolation_error_copy_sec_yfinance_and_default_core_health
 
     monkeypatch.setattr(httpx, "AsyncClient", _rh_mock_client)
     summary = await dm_health.run_all_health_checks(
-        bridge_caller=create_autospec(dm_health.default_bridge_rpc_call, side_effect=AssertionError("no bridge in core")),
         market_quote_prober=create_autospec(dm_health.default_market_quote_probe, return_value={"latest_date": "2026-08-20"}),
         sec_filings_prober=create_autospec(dm_health.default_sec_filings_probe, return_value={"latest_date": "2026-08-20"}),
         persist=False,

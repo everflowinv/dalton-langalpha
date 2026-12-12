@@ -1458,10 +1458,10 @@ async def test_p0i_i5_autonomy_low_risk_fixes(
     )
     mock_board.assert_awaited_once_with(user_id="pm-user-42")
 
-    # 2. cnhk.py logs warning once per hour when bridge is unconfigured
-    monkeypatch.delenv("DALTON_BRIDGE_MCP_URL", raising=False)
-    monkeypatch.delenv("DALTON_RESEARCHDATA_URL", raising=False)
-    monkeypatch.delenv("DALTON_BRIDGE_TOKEN", raising=False)
+    # 2. cnhk.py logs warning once per hour when research host is unconfigured
+    monkeypatch.delenv("DALTON_RESEARCH_HOST_URL", raising=False)
+    monkeypatch.delenv("DALTON_RESEARCH_HOST_BASE_URL", raising=False)
+    monkeypatch.delenv("DALTON_RESEARCH_TOKEN", raising=False)
     monkeypatch.setattr(cnhk_mod, "_LAST_UNCONFIGURED_WARN_AT", 0.0)
     with caplog.at_level("WARNING"):
         res1 = cnhk_mod._fetch_bridge_route_sync(
@@ -1472,7 +1472,7 @@ async def test_p0i_i5_autonomy_low_risk_fixes(
         )
     assert res1["ok"] is False and res2["ok"] is False
     unconf_warns = [
-        r for r in caplog.records if "neither DALTON_BRIDGE_MCP_URL nor DALTON_BRIDGE_TOKEN" in r.message
+        r for r in caplog.records if "DALTON_RESEARCH_HOST_URL is not configured" in r.message
     ]
     assert len(unconf_warns) == 1
 
@@ -1609,7 +1609,8 @@ async def test_probe_cnhk_filings_full_contract(
     """Test cnhk probe: triage routing, tightened P1 phrases & negation, untrusted wake sanitization, backoff on degraded, and recursive window halving."""
     from src.dalton.autonomy.probes import ProbeSignal, cnhk as cnhk_mod
 
-    monkeypatch.setenv("DALTON_BRIDGE_MCP_URL", "http://127.0.0.1:8960/mcp/test-token")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_TOKEN", "test-token")
 
     # 1. Ticker normalization (A-share and 5-digit zero-padded HK)
     assert normalize_cn_ticker("600519") == "600519.SS"
@@ -2008,6 +2009,7 @@ async def test_probe_cnhk_filings_full_contract(
         deadline_at: Optional[float] = None,
         deadline_s: Optional[float] = None,
         wall_clock: Any = None,
+        bearer_token: str = "",
     ) -> dict[str, Any]:
         queried_windows.append((start, end))
         if (start, end) == ("2026-10-19", "2026-10-22"):
@@ -2089,6 +2091,7 @@ async def test_probe_cnhk_filings_full_contract(
         deadline_at: Optional[float] = None,
         deadline_s: Optional[float] = None,
         wall_clock: Any = None,
+        bearer_token: str = "",
     ) -> dict[str, Any]:
         if (start, end) == ("2026-10-19", "2026-10-22"):
             return {
@@ -2134,6 +2137,7 @@ async def test_probe_cnhk_filings_full_contract(
         deadline_at: Optional[float] = None,
         deadline_s: Optional[float] = None,
         wall_clock: Any = None,
+        bearer_token: str = "",
     ) -> dict[str, Any]:
         nonlocal fake_now_s
         budget_queried_windows.append((start, end))
@@ -2199,6 +2203,7 @@ async def test_probe_cnhk_filings_full_contract(
         deadline_at: Optional[float] = None,
         deadline_s: Optional[float] = None,
         wall_clock: Any = None,
+        bearer_token: str = "",
     ) -> dict[str, Any]:
         nonlocal fake_now_s
         fake_now_s += 26.0  # Exceeds 25s budget on the initial parent query
@@ -7959,7 +7964,8 @@ async def test_cnhk_absolute_deadline_survives_bridge_queue_and_slow_page(
         return fake_now[0]
 
     monkeypatch.setattr(dg_mod.time, "time", create_autospec(dg_mod.time.time, side_effect=_wall_clock))
-    monkeypatch.setenv("DALTON_BRIDGE_MCP_URL", "http://127.0.0.1:8960/mcp/test-tok")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_TOKEN", "test-tok")
     from src.dalton import capabilities as cap_mod
     monkeypatch.setattr(
         cap_mod,
@@ -7981,11 +7987,14 @@ async def test_cnhk_absolute_deadline_survives_bridge_queue_and_slow_page(
         rpc_body = json.loads(req.data.decode("utf-8"))
         tool_name = rpc_body["params"]["name"]
         arguments = rpc_body["params"]["arguments"]
+        assert tool_name == "filings"
+        bridge_tool = "finance"
+        bridge_arguments = {"route": "cn-hk", "operation": "filings", **arguments}
 
         # 1. Bridge validates args and clamps cn-hk timeout to min(orig_timeout, remaining + 5)
-        _, _, val_err = bridge_mod._normalize_and_validate_call_args(tool_name, dict(arguments))
+        _, _, val_err = bridge_mod._normalize_and_validate_call_args(bridge_tool, dict(bridge_arguments))
         assert val_err is None
-        bridge_to = bridge_svc.compute_timeout(tool_name, dict(arguments), now_ts=fake_now[0])
+        bridge_to = bridge_svc.compute_timeout(bridge_tool, dict(bridge_arguments), now_ts=fake_now[0])
         bridge_timeouts_seen.append(bridge_to)
         assert bridge_to == 13  # min(240, ceil(8.0 + 5.0))
 
@@ -7993,7 +8002,7 @@ async def test_cnhk_absolute_deadline_survives_bridge_queue_and_slow_page(
         fake_now[0] += 3.0
 
         # Post-queue bridge cap drops with elapsed queue time (remaining=5.0 -> cap=10)
-        rem_after_q = bridge_svc._extract_cnhk_deadline_remaining_s(arguments, now_ts=fake_now[0])
+        rem_after_q = bridge_svc._extract_cnhk_deadline_remaining_s(bridge_arguments, now_ts=fake_now[0])
         assert rem_after_q == pytest.approx(5.0)
         gw_timeout = min(bridge_to, int(rem_after_q + 5.0))
         assert gw_timeout == 10
@@ -8001,7 +8010,7 @@ async def test_cnhk_absolute_deadline_survives_bridge_queue_and_slow_page(
         # 3. data_gateway builds command forwarding --deadline-at
         params_dict = arguments.get("params") or {}
         ns = argparse.Namespace(
-            operation=arguments["operation"],
+            operation="filings",
             ticker=arguments["ticker"],
             query=None,
             series=None,

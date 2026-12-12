@@ -532,18 +532,15 @@ def test_bbg_utc_staleness_boundary_and_empty_window_dates(tmp_path: Path) -> No
 async def test_bbg_health_check_b3b_steady_and_status_recording(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def _fake_bridge(tool_name: str, args: dict[str, Any], *, timeout_s: float = 15.0) -> dict[str, Any]:
-        del args, timeout_s
-        if tool_name == "catalog":
-            # Legacy bridge catalog never lists `bbg`
-            return {"routes": [{"id": "fred", "category": "macro"}]}
-        return {"ok": True, "data": [{"date": "2026-12-01", "value": 4.2}]}
+    import httpx
+    from unittest.mock import create_autospec
 
     async def _noop_probe(**_kwargs: Any) -> dict[str, Any]:
         return {"latest_date": "2026-12-01"}
 
-    # 1. Without DALTON_RESEARCH_HOST_URL, `bbg` is NOT probed and NOT added to catalog_routes
+    # 1a. When BBG capability is disabled, `bbg` is NOT probed and NOT added to catalog_routes
     _clean_env(monkeypatch, app_env="dalton")
+    monkeypatch.setenv("DALTON_CAP_BBG", "false")
     rh_calls: list[tuple[str, str]] = []
 
     async def _rh_spy(conn_id: str, op_name: str, args: dict[str, Any], *, timeout_s: float = 15.0) -> dict[str, Any]:
@@ -554,7 +551,6 @@ async def test_bbg_health_check_b3b_steady_and_status_recording(
     results_off, cat_off, _ = await data_map_health._execute_probes(
         clamped_timeout=5.0,
         clamped_concurrency=4,
-        call_bridge=_fake_bridge,
         probe_web=_noop_probe,
         probe_x=_noop_probe,
         probe_market=_noop_probe,
@@ -563,10 +559,36 @@ async def test_bbg_health_check_b3b_steady_and_status_recording(
         research_host_caller=_rh_spy,
     )
     assert all(r["source_id"] != "bbg" for r in results_off)
-    assert cat_off is not None and all(r["id"] != "bbg" for r in cat_off)
-    assert rh_calls == []
+    assert cat_off is None
+    assert all(conn_id != "bbg" for conn_id, _ in rh_calls)
 
-    # 2. Under b3b_steady (DALTON_RESEARCH_HOST_URL set), `bbg` IS supplemented & probed
+    # 1b. Default probe entry when DALTON_RESEARCH_HOST_URL is unset fails closed with zero HTTP calls
+    with monkeypatch.context() as mp:
+        _clean_env(mp, app_env="dalton")
+        mp.setenv("DALTON_BRIDGE_URL", "http://127.0.0.1:8960")
+        mp.setenv("DALTON_RESEARCHDATA_URL", "http://127.0.0.1:8960/mcp")
+        http_spy = create_autospec(
+            httpx.AsyncClient,
+            side_effect=AssertionError("Must not issue any outbound HTTP call when DALTON_RESEARCH_HOST_URL is unset"),
+        )
+        mp.setattr(httpx, "AsyncClient", http_spy)
+        results_unconf, _cat_unconf, _ = await data_map_health._execute_probes(
+            clamped_timeout=5.0,
+            clamped_concurrency=4,
+            probe_web=_noop_probe,
+            probe_x=_noop_probe,
+            probe_market=_noop_probe,
+            probe_sec_filings=None,
+            probe_conv=_noop_probe,
+        )
+        assert all(r["source_id"] != "bbg" for r in results_unconf)
+        wiki_unconf = next(r for r in results_unconf if r["source_id"] == "company-wiki")
+        assert wiki_unconf["status"] == "unavailable"
+        assert "DALTON_RESEARCH_HOST_URL" in (wiki_unconf["error_type"] or "")
+        assert http_spy.call_count == 0
+    _clean_env(monkeypatch, app_env="dalton")
+
+    # 2. With DALTON_RESEARCH_HOST_URL set, `bbg` IS probed via research-host
     monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://host.docker.internal:8951")
 
     for bad_status, warn_text in (
@@ -582,7 +604,9 @@ async def test_bbg_health_check_b3b_steady_and_status_recording(
             _st: str = bad_status,
             _w: str = warn_text,
         ) -> dict[str, Any]:
-            del conn_id, op_name, args, timeout_s
+            del op_name, args, timeout_s
+            if conn_id != "bbg":
+                return {"ok": True, "results": [{"date": "2026-12-01"}]}
             return {
                 "ok": True,
                 "status": _st,
@@ -595,7 +619,6 @@ async def test_bbg_health_check_b3b_steady_and_status_recording(
         res_bad, cat_bad, _ = await data_map_health._execute_probes(
             clamped_timeout=5.0,
             clamped_concurrency=4,
-            call_bridge=_fake_bridge,
             probe_web=_noop_probe,
             probe_x=_noop_probe,
             probe_market=_noop_probe,
@@ -603,13 +626,14 @@ async def test_bbg_health_check_b3b_steady_and_status_recording(
             probe_conv=_noop_probe,
             research_host_caller=_rh_bad,
         )
-        assert cat_bad is not None and any(r["id"] == "bbg" for r in cat_bad)
+        assert cat_bad is None
         bbg_row = next(r for r in res_bad if r["source_id"] == "bbg")
         assert bbg_row["status"] == "unavailable"
         assert warn_text[:10] in (bbg_row["error_type"] or "")
 
     # 3. Stale but readable BBG -> status="available", latest_date preserved, stale warning kept in detail
     stale_warning = "彭博数据已超过 4 天未更新（文件更新：2026-11-24T12:00:00Z，最新观测：2026-11-24，落后 8 天）"
+    bbg_stale_seen: list[str] = []
 
     async def _rh_stale(
         conn_id: str,
@@ -619,7 +643,10 @@ async def test_bbg_health_check_b3b_steady_and_status_recording(
         timeout_s: float = 15.0,
     ) -> dict[str, Any]:
         del args, timeout_s
-        assert (conn_id, op_name) == ("bbg", "list_series")
+        if conn_id != "bbg":
+            return {"ok": True, "results": [{"date": "2026-12-01"}]}
+        assert op_name == "list_series"
+        bbg_stale_seen.append(op_name)
         return {
             "ok": True,
             "status": "ok",
@@ -632,7 +659,6 @@ async def test_bbg_health_check_b3b_steady_and_status_recording(
     res_stale, cat_stale, _ = await data_map_health._execute_probes(
         clamped_timeout=5.0,
         clamped_concurrency=4,
-        call_bridge=_fake_bridge,
         probe_web=_noop_probe,
         probe_x=_noop_probe,
         probe_market=_noop_probe,
@@ -640,7 +666,8 @@ async def test_bbg_health_check_b3b_steady_and_status_recording(
         probe_conv=_noop_probe,
         research_host_caller=_rh_stale,
     )
-    assert cat_stale is not None and any(r["id"] == "bbg" for r in cat_stale)
+    assert bbg_stale_seen == ["list_series"]
+    assert cat_stale is None
     bbg_stale_row = next(r for r in res_stale if r["source_id"] == "bbg")
     assert bbg_stale_row["status"] == "available"
     assert bbg_stale_row["latest_date"] == "2026-11-24"
@@ -716,12 +743,6 @@ async def test_bbg_all_na_series_marked_no_data_and_unavailable_in_health(
     _clean_env(monkeypatch, app_env="dalton")
     monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://host.docker.internal:8951")
 
-    async def _fake_bridge(tool_name: str, args: dict[str, Any], *, timeout_s: float = 15.0) -> dict[str, Any]:
-        del args, timeout_s
-        if tool_name == "catalog":
-            return {"routes": [{"id": "fred", "category": "macro"}]}
-        return {"ok": True, "data": [{"date": "2026-12-01", "value": 4.2}]}
-
     async def _noop_probe(**_kwargs: Any) -> dict[str, Any]:
         return {"latest_date": "2026-12-01"}
 
@@ -733,7 +754,9 @@ async def test_bbg_all_na_series_marked_no_data_and_unavailable_in_health(
         timeout_s: float = 15.0,
     ) -> dict[str, Any]:
         del timeout_s
-        assert (conn_id, op_name) == ("bbg", "list_series")
+        if conn_id != "bbg":
+            return {"ok": True, "results": [{"date": "2026-12-01"}]}
+        assert op_name == "list_series"
         return await bbg_conn.call_tool(
             op_name,
             args,
@@ -743,7 +766,6 @@ async def test_bbg_all_na_series_marked_no_data_and_unavailable_in_health(
     res_na, _cat_na, _ = await data_map_health._execute_probes(
         clamped_timeout=5.0,
         clamped_concurrency=4,
-        call_bridge=_fake_bridge,
         probe_web=_noop_probe,
         probe_x=_noop_probe,
         probe_market=_noop_probe,

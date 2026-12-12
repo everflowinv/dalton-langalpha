@@ -121,8 +121,8 @@ def internal_caller(monkeypatch: pytest.MonkeyPatch) -> None:
         "verify_workspace_access",
         create_autospec(ingest_tools.verify_workspace_access, return_value={"workspace_id": WS_ID}),
     )
-    monkeypatch.setenv("DALTON_BRIDGE_URL", "http://127.0.0.1:8960")
-    monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "test-admin-token")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+    monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", "test-admin-token")
 
 
 # ---------------------------------------------------------------------------

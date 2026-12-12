@@ -2734,14 +2734,11 @@ def _parse_research_host_facts_response(raw: Any, ticker: str) -> list[dict[str,
 
 
 async def _fetch_default_research_host_facts(ticker: str) -> tuple[list[dict[str, Any]], str | None]:
-    """Fetch disclosures with cutover-state-aware routing.
+    """Fetch disclosures via `dalton-research-host` (`/mcp/cnhk`) or public `dalton_sec`.
 
-    - In pre-cutover / rollback ``b3b_steady``: keeps the baseline ``e47e1f770`` bridge path
-      for both CN/HK filings and non-CN/HK SEC financials (removed after Batch 4 cutover completes).
-    - In Batch 4 (``b4_forwarding`` / ``b4_discord_only``):
-      - ``CN_HK`` tickers call ``dalton-research-host`` ``/mcp/cnhk`` native ``filings`` tool.
-      - Non-CN/HK tickers use ``_fetch_default_sec_facts()`` (public ``dalton_sec`` EDGAR connector).
-    - In ``cutover_mode_conflict``: fails closed.
+    - ``CN_HK`` tickers call ``dalton-research-host`` ``/mcp/cnhk`` native ``filings`` tool.
+    - Non-CN/HK tickers use ``_fetch_default_sec_facts()`` (public ``dalton_sec`` EDGAR connector).
+    - Fails closed on ``cutover_mode_conflict`` or unconfigured ``DALTON_RESEARCH_HOST_URL``.
     """
     if not (
         has_capability(CapabilityId.RESEARCHDATA_BRIDGE) or has_capability(CapabilityId.CN_HK)
@@ -2764,126 +2761,53 @@ async def _fetch_default_research_host_facts(ticker: str) -> tuple[list[dict[str
         )
 
     use_cn_hk = has_capability(CapabilityId.CN_HK) and _is_cn_hk_ticker(ticker)
-    use_b4_connector = cutover_state in (
-        ConnectorCutoverState.B4_FORWARDING,
-        ConnectorCutoverState.B4_DISCORD_ONLY,
-    )
-
-    if use_b4_connector:
-        if not use_cn_hk:
-            return await _fetch_default_sec_facts(ticker)
-        try:
-            from src.dalton.settings import (
-                get_dalton_research_host_base_url,
-                get_dalton_research_host_token,
-            )
-
-            base_url = get_dalton_research_host_base_url().strip()
-            token = get_dalton_research_host_token().strip()
-            endpoint = f"{base_url.rstrip('/')}/mcp/cnhk" if base_url else ""
-        except Exception as exc:
-            logger.warning(
-                "[model_audit] Failed to resolve research-host connector endpoint",
-                exc_info=True,
-            )
-            return [], f"研究宿主连接器地址解析失败({type(exc).__name__}: {exc})"
-        if not endpoint:
-            return [], "研究宿主连接器未配置"
-
-        from src.dalton.autonomy.probes.cnhk import build_cnhk_filings_request
-
-        def _call_cnhk_connector_sync() -> list[dict[str, Any]]:
-            import urllib.request
-
-            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            start_iso = f"{datetime.now(timezone.utc).year - 2}-01-01"
-            tool_name, tool_args = build_cnhk_filings_request(
-                ticker,
-                start_iso,
-                now_iso,
-                limit=10,
-                use_connector=True,
-            )
-            payload = {
-                "jsonrpc": "2.0",
-                "id": f"model-audit-facts-{ticker}",
-                "method": "tools/call",
-                "params": {
-                    "name": tool_name,
-                    "arguments": tool_args,
-                },
-            }
-            headers = {"Content-Type": "application/json", "Accept": "application/json"}
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
-            req = urllib.request.Request(
-                endpoint,
-                data=json.dumps(payload).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                raw = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return _parse_research_host_facts_response(raw, ticker)
-
-        try:
-            facts = await asyncio.to_thread(_call_cnhk_connector_sync)
-            if not facts:
-                return [], "研究宿主连接器未返回可比财务事实"
-            return facts, None
-        except Exception as exc:
-            return [], f"研究宿主连接器不可用({type(exc).__name__})"
-
-    # b3b_steady (切换前 / 回滚落点)：保留主分支 e47e1f770 原有桥路由路径，第 4 批切换完成后删除
+    if not use_cn_hk:
+        return await _fetch_default_sec_facts(ticker)
     try:
-        from src.dalton.data_map import resolve_researchdata_endpoint_and_token
+        from src.dalton.settings import (
+            get_dalton_research_host_base_url,
+            get_dalton_research_host_token,
+        )
 
-        url, token, _handoff = resolve_researchdata_endpoint_and_token()
+        base_url = get_dalton_research_host_base_url().strip()
+        token = get_dalton_research_host_token().strip()
+        endpoint = f"{base_url.rstrip('/')}/mcp/cnhk" if base_url else ""
     except Exception as exc:
         logger.warning(
-            "[model_audit] Failed to resolve researchdata endpoint",
+            "[model_audit] Failed to resolve research-host connector endpoint",
             exc_info=True,
         )
         return [], f"研究宿主连接器地址解析失败({type(exc).__name__}: {exc})"
-    if not url:
+    if not endpoint:
         return [], "研究宿主连接器未配置"
 
-    def _call_bridge_sync() -> list[dict[str, Any]]:
+    from src.dalton.autonomy.probes.cnhk import build_cnhk_filings_request
+
+    def _call_cnhk_connector_sync() -> list[dict[str, Any]]:
         import urllib.request
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         start_iso = f"{datetime.now(timezone.utc).year - 2}-01-01"
-        if use_cn_hk:
-            arguments: dict[str, Any] = {  # b3b_steady-compat
-                "route": "cn-hk",
-                "operation": "filings",
-                "ticker": ticker,
-                "start": start_iso,
-                "end": now_iso,
-                "limit": 10,
-            }
-        else:
-            arguments = {  # b3b_steady-compat
-                "route": "sec",
-                "operation": "financials",
-                "ticker": ticker,
-            }
-
+        tool_name, tool_args = build_cnhk_filings_request(
+            ticker,
+            start_iso,
+            now_iso,
+            limit=10,
+        )
         payload = {
             "jsonrpc": "2.0",
             "id": f"model-audit-facts-{ticker}",
             "method": "tools/call",
             "params": {
-                "name": "finance",
-                "arguments": arguments,
+                "name": tool_name,
+                "arguments": tool_args,
             },
         }
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-            headers["X-Dalton-Bridge-Token"] = token
         req = urllib.request.Request(
-            url,
+            endpoint,
             data=json.dumps(payload).encode("utf-8"),
             headers=headers,
             method="POST",
@@ -2893,7 +2817,7 @@ async def _fetch_default_research_host_facts(ticker: str) -> tuple[list[dict[str
         return _parse_research_host_facts_response(raw, ticker)
 
     try:
-        facts = await asyncio.to_thread(_call_bridge_sync)
+        facts = await asyncio.to_thread(_call_cnhk_connector_sync)
         if not facts:
             return [], "研究宿主连接器未返回可比财务事实"
         return facts, None

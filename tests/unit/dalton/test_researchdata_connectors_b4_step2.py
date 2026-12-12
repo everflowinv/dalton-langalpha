@@ -179,31 +179,23 @@ def test_sources_yaml_builder_and_health_probe_routing_across_states(
     for comm_id in ("xueqiu", "employee", "last30days", "x-timeline"):
         assert catalog_routes[comm_id]["capability"] == "community_sources"
 
-    # b3b_steady: Batch 4 routes probe via bridge & data map renders legacy researchdata heading
-    _set_state_env(monkeypatch, "b3b_steady")
-    assert dm_health.resolve_route_probe_target("alphaengine") == "bridge"
-    assert dm_health.resolve_route_probe_target("tmeet") == "bridge"
-    assert dm_health.resolve_route_probe_target("cn-hk") == "bridge"
-    md_b3b = dm_builder.render_static_data_map_markdown(team_memory_enabled=False)
-    assert "`tmeet`" in md_b3b
-    assert "researchdata" in md_b3b
-
-    # b4_forwarding / b4_discord_only: Batch 4 routes probe via research_host & map to dalton_*
-    for b4_state in ("b4_forwarding", "b4_discord_only"):
-        _set_state_env(monkeypatch, b4_state)
+    # All routes now probe dedicated targets (`research_host` / `dalton_macro` / `dalton_sec`), never legacy `bridge`
+    for state_name in ("b3b_steady", "b4_forwarding", "b4_discord_only"):
+        _set_state_env(monkeypatch, state_name)
         for route_id in ("alphaengine", "transcript", "tmeet", "gcal", "estimates", "cn-hk", "market-regime", "xueqiu", "employee", "last30days", "x-timeline"):
             assert dm_health.resolve_route_probe_target(route_id) == "research_host", (
-                f"{b4_state}: {route_id} must probe research_host"
+                f"{state_name}: {route_id} must probe research_host"
             )
         spec_ae = dm_health.resolve_research_host_probe_call("alphaengine", {"operation": "auth_status"})
         assert spec_ae is not None and spec_ae[0] == "alphaengine"
         spec_cnhk = dm_health.resolve_research_host_probe_call("cn-hk", {"operation": "filings"})
         assert spec_cnhk is not None and spec_cnhk[0] == "cnhk"
-        md_b4 = dm_builder.render_static_data_map_markdown(team_memory_enabled=False)
-        assert "`tmeet`" in md_b4
-        assert "dalton_alphaengine" in md_b4
-        assert "dalton_cnhk" in md_b4
-        assert "dalton_market_regime" in md_b4
+        md_rendered = dm_builder.render_static_data_map_markdown(team_memory_enabled=False)
+        assert "`tmeet`" in md_rendered
+        assert "dalton_alphaengine" in md_rendered
+        assert "dalton_cnhk" in md_rendered
+        assert "dalton_market_regime" in md_rendered
+        assert "researchdata" not in md_rendered
 
 
 def test_tool_guide_prompt_renders_across_b3b_b4_and_core(
@@ -246,7 +238,7 @@ async def test_cnhk_probe_transport_three_states_and_conflict(
     assert url.endswith("/mcp/cnhk")
     assert tok == "test-host-token-redacted"
     tool_b4, args_b4 = cnhk_probe.build_cnhk_filings_request(
-        ticker="00700", start="2026-10-01", end="2026-10-20", use_connector=True
+        ticker="00700", start="2026-10-01", end="2026-10-20"
     )
     assert tool_b4 == "filings"
     assert "route" not in args_b4
@@ -258,10 +250,10 @@ async def test_cnhk_probe_transport_three_states_and_conflict(
 
     _set_state_env(monkeypatch, "b3b_steady")
     monkeypatch.setenv("DALTON_BRIDGE_MCP_URL", "http://127.0.0.1:8960/mcp/test-tok")
-    mode_b3b, url_b3b, tok_b3b = cnhk_probe._resolve_cnhk_probe_transport()
-    assert mode_b3b == "bridge"
-    assert "/mcp" in url_b3b and "/mcp/cnhk" not in url_b3b
-    assert tok_b3b == ""
+    monkeypatch.delenv("DALTON_RESEARCH_HOST_URL", raising=False)
+    monkeypatch.delenv("DALTON_RESEARCH_HOST_BASE_URL", raising=False)
+    mode_unconf, url_unconf, tok_unconf = cnhk_probe._resolve_cnhk_probe_transport()
+    assert (mode_unconf, url_unconf, tok_unconf) == ("disabled", "", "")
 
     _set_state_env(monkeypatch, "cutover_mode_conflict")
     monkeypatch.delenv("DALTON_BRIDGE_URL", raising=False)
@@ -2904,7 +2896,7 @@ async def test_r2_item10_gws_migration_probe_and_office_get_event_cutover_states
     for state_name, exp_base, exp_tok, exp_host_hdr in (
         ("b4_forwarding", "http://127.0.0.1:8951", "host-admin-secret", True),
         ("b4_discord_only", "http://127.0.0.1:8951", "host-admin-secret", True),
-        ("rollback_to_b3b", "http://127.0.0.1:8960", "legacy-admin-secret", False),
+        ("rollback_to_b3b", "http://127.0.0.1:8951", "host-admin-secret", True),
     ):
         _set_state_env(monkeypatch, state_name)
         monkeypatch.setenv("DALTON_BRIDGE_URL", "http://127.0.0.1:8960")

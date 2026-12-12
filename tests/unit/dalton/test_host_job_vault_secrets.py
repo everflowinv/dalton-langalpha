@@ -206,6 +206,7 @@ async def test_scheduler_host_run_resolves_vault_sends_secrets_and_scrubs_db_log
 async def test_post_bridge_host_run_forwards_secrets_and_strip_helper_removes_secrets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("DALTON_HOST_RUNNER_URL", "http://127.0.0.1:8952")
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "admin-tok-test")
     captured: list[dict[str, Any]] = []
 

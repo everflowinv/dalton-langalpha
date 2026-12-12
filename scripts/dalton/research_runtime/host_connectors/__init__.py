@@ -28,7 +28,6 @@ from .alphaengine import AlphaEngineConnector, DEFAULT_ALPHAENGINE_UPSTREAM_URL
 from .bbg import BbgConnector
 from .bridge_alphaengine_proxy import (
     ALPHAENGINE_ALLOWED_PARAMS,
-    LegacyBridgeAlphaEngineProxy,
     read_alphaengine_usage_today,
 )
 from .cnhk import CnHkConnector
@@ -82,8 +81,6 @@ EXTRA_HOST_ENV_KEYS: frozenset[str] = frozenset(
     {
         "DALTON_BRIDGE_ADMIN_TOKEN",
         "DALTON_BRIDGE_ENV_FILE",
-        "DALTON_LEGACY_BRIDGE_MCP_URL",
-        "DALTON_BRIDGE_TOKEN",
         "FIRECRAWL_API_KEY",
         "DALTON_BRIDGE_USAGE_FILE",
         "DALTON_BRIDGE_CACHE_DIR",
@@ -274,13 +271,9 @@ def register(
             external_readable=True,
         )
 
-    # 2. AlphaEngine (Batch 4 ownership-aware `/mcp/alphaengine` + adaptive `/mcp/federated` leg)
-    # In `b3b_steady`, keep ONLY the standby health probe + original legacy federated proxy;
-    # mount `/mcp/alphaengine` and lock handoff routes ONLY when Batch 4 cutover is active.
+    # 2. AlphaEngine (ownership-aware `/mcp/alphaengine` + `/mcp/federated` leg)
     if CapabilityId.ALPHAENGINE in caps:
         usage_file = _resolve_bridge_usage_file(cfg_env, config)
-        legacy_bridge_mcp_url = str(cfg_env.get("DALTON_LEGACY_BRIDGE_MCP_URL") or "").strip()
-        legacy_bridge_token = str(cfg_env.get("DALTON_BRIDGE_TOKEN") or "").strip()
         ae_upstream_url = str(
             cfg_env.get("DALTON_ALPHAENGINE_MCP_URL") or DEFAULT_ALPHAENGINE_UPSTREAM_URL
         ).strip()
@@ -298,14 +291,6 @@ def register(
         )
         b4_ae_enabled = is_research_host_connector_enabled_by_cutover(
             "alphaengine", profile=cfg_profile, environ=cfg_env
-        )
-        legacy_proxy = (
-            LegacyBridgeAlphaEngineProxy(
-                bridge_mcp_url=legacy_bridge_mcp_url,
-                bridge_token=legacy_bridge_token,
-            )
-            if legacy_bridge_mcp_url
-            else None
         )
         if b4_ae_enabled:
             ae_conn.initialize_from_ownership(timeout_s=2.0)
@@ -338,18 +323,16 @@ def register(
                         active_caps=frozenset({CapabilityId.ALPHAENGINE}),
                         caller_key=caller_key,
                     )
-                if legacy_proxy is not None:
-                    return await legacy_proxy.search(query, start, end, limit, params, caller_key)
                 return {
                     "ok": False,
                     "status": "standby",
                     "error_code": "lock_not_acquired",
-                    "reason": "AlphaEngine connector is in standby and no legacy bridge proxy URL is configured",
+                    "reason": "AlphaEngine connector is in standby (lock not acquired)",
                     "results": [],
                     "count": 0,
                 }
 
-            if ae_conn.lock_held or legacy_proxy is not None:
+            if ae_conn.lock_held:
                 registry.register_federated_source(
                     "alphaengine",
                     CapabilityId.ALPHAENGINE,
@@ -361,20 +344,8 @@ def register(
                     external_readable=True,
                 )
         else:
-            # b3b_steady: keep AlphaEngine strictly in standby (never acquire lock or open SQLite),
-            # expose standby probe + JSON-only usage + legacy bridge federated proxy only.
+            # Keep AlphaEngine strictly in standby (never acquire lock or open SQLite).
             registry.register_health_probe("alphaengine", ae_conn.health)
-            if legacy_proxy is not None:
-                registry.register_federated_source(
-                    "alphaengine",
-                    CapabilityId.ALPHAENGINE,
-                    search_fn=legacy_proxy.search,
-                    allowed_params=ALPHAENGINE_ALLOWED_PARAMS,
-                    top_level_block=True,
-                    fuse_local=False,
-                    provenance_identity="internal_note",
-                    external_readable=True,
-                )
 
         effective_usage_file = usage_file or ae_conn.usage_file
         registry.register_health_field(

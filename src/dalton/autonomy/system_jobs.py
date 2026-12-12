@@ -13,7 +13,6 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from croniter import croniter
-import httpx
 from fastapi import HTTPException
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -55,15 +54,12 @@ from src.dalton.llm.model_prefs import (
 )
 from src.llms.preferences import TuningError
 from src.dalton.settings import (
-    get_dalton_bridge_admin_token,
-    get_dalton_bridge_base_url,
     get_dalton_backend_var_dir,
     get_dalton_config,
     get_deployment_timezone,
     get_ops_status_file_override,
     get_ops_status_max_age_seconds,
     is_coverage_units_enabled,
-    is_ops_jobs_via_bridge_enabled,
 )
 from src.server.database import automation as auto_db
 from src.server.database import automation_executions as exec_db
@@ -225,35 +221,6 @@ def _summarize_last_execution(
     if st in ("running", "pending", "waiting"):
         return ts_str, "运行中"
     return ts_str, st or None
-
-
-async def _call_host_bridge(
-    method: str,
-    path: str,
-    *,
-    timeout_s: float = 8.0,
-) -> tuple[int, dict[str, Any] | None]:
-    """Call the host-side researchdata bridge with token authentication."""
-    from src.dalton.capabilities import CapabilityId, has_capability
-
-    if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
-        return 503, {"ok": False, "error": "capability_disabled"}
-    base_url = get_dalton_bridge_base_url().rstrip("/")
-    if not base_url:
-        return 503, {"ok": False, "error": "bridge_unconfigured"}
-    token = get_dalton_bridge_admin_token()
-    url = f"{base_url}{path}"
-    headers: dict[str, str] = {}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-        headers["X-Dalton-Bridge-Token"] = token
-    async with httpx.AsyncClient(timeout=timeout_s) as client:
-        resp = await client.request(method.upper(), url, headers=headers)
-        try:
-            payload = resp.json()
-        except Exception:
-            payload = None
-        return resp.status_code, (payload if isinstance(payload, dict) else None)
 
 
 OPS_STATUS_SCHEMA_VERSION = 1
@@ -556,35 +523,18 @@ async def _fetch_ops_jobs() -> list[dict[str, Any]]:
     Gated on ``is_ops_jobs_enabled()`` (Everflow defaults on, Core defaults off):
     - When disabled, always returns ``[]``.
     - When enabled:
-      * When ``DALTON_OPS_JOBS_VIA_BRIDGE=true`` (emergency rollback), queries
-        the host bridge ``GET /jobs/ops`` (returning ``[]`` if bridge capability is off).
-      * Otherwise (default), reads ``var/dalton/ops_jobs_status.json`` exported by
+      * Reads ``var/dalton/ops_jobs_status.json`` exported by
         ``com.dalton.ops-status-exporter``, rejecting stale or malformed files
-        as ``status="unknown"`` without calling the bridge.
+        as ``status="unknown"``.
       * Appends ``ops-monitor-publish`` directly from the backend's existing
         PostgreSQL connection (no extra DSN config required).
     """
-    from src.dalton.capabilities import CapabilityId, has_capability, is_ops_jobs_enabled
+    from src.dalton.capabilities import is_ops_jobs_enabled
 
     if not is_ops_jobs_enabled():
         return []
 
     by_key = _default_ops_jobs_map()
-    if is_ops_jobs_via_bridge_enabled():
-        if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
-            return []
-        jobs: list[dict[str, Any]]
-        try:
-            status_code, data = await _call_host_bridge("GET", "/jobs/ops", timeout_s=5.0)
-            if status_code == 200 and isinstance(data, dict):
-                jobs = _merge_ops_jobs_payload(by_key, data.get("jobs"))
-            else:
-                jobs = list(by_key.values())
-        except Exception as exc:
-            logger.debug("[DALTON_SYSTEM_JOBS] Host bridge ops jobs unreachable: %s", exc)
-            jobs = list(by_key.values())
-        return _append_or_replace_ops_job(jobs, await _fetch_monitor_publish_ops_job())
-
     raw_jobs, err_reason = _load_ops_jobs_from_status_file()
     if raw_jobs is not None:
         jobs = _merge_ops_jobs_payload(by_key, raw_jobs)

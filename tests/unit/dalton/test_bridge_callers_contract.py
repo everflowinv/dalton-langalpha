@@ -40,7 +40,6 @@ def _load_collect_module():
 COVERED_BRIDGE_CALLER_FILES: set[str] = {
     "src/dalton/autonomy/probes/cnhk.py",
     "src/dalton/data_map/health.py",
-    "scripts/dalton/research_runtime/host_connectors/bridge_alphaengine_proxy.py",
     "scripts/dalton/ops/prod/preflight.py",
     "src/dalton/tools/model_audit_tools.py",
 }
@@ -208,14 +207,15 @@ def test_all_tools_call_sites_covered_or_explicitly_documented() -> None:
 
 
 def test_cnhk_probe_request_matches_bridge_route_contract() -> None:
-    """Verify probes/cnhk.py request construction conforms to ROUTE_CONTRACT_SPECS['cn-hk']."""
+    """Verify probes/cnhk.py emits native `filings` args compatible with CN/HK schema."""
     tool_name, arguments = build_cnhk_filings_request(
         ticker="00700",
         start="2026-10-01",
         end="2026-10-24",
         limit=50,
     )
-    assert_valid_bridge_call(tool_name, arguments)
+    assert tool_name == "filings"
+    assert_valid_bridge_call("finance", {"route": "cn-hk", "operation": "filings", **arguments})
 
     tool_name_pag, arguments_pag = build_cnhk_filings_request(
         ticker="00700",
@@ -225,8 +225,9 @@ def test_cnhk_probe_request_matches_bridge_route_contract() -> None:
         start_page=2,
         max_pages=3,
     )
+    assert tool_name_pag == "filings"
     assert arguments_pag["params"] == {"start_page": 2, "max_pages": 3}
-    assert_valid_bridge_call(tool_name_pag, arguments_pag)
+    assert_valid_bridge_call("finance", {"route": "cn-hk", "operation": "filings", **arguments_pag})
 
     tool_name_da, arguments_da = build_cnhk_filings_request(
         ticker="00700",
@@ -235,8 +236,9 @@ def test_cnhk_probe_request_matches_bridge_route_contract() -> None:
         limit=50,
         deadline_at=1_795_000_008.0,
     )
+    assert tool_name_da == "filings"
     assert arguments_da["params"] == {"deadline_at": 1_795_000_008.0}
-    assert_valid_bridge_call(tool_name_da, arguments_da)
+    assert_valid_bridge_call("finance", {"route": "cn-hk", "operation": "filings", **arguments_da})
 
     tool_name_dl, arguments_dl = build_cnhk_filings_request(
         ticker="00700",
@@ -245,8 +247,9 @@ def test_cnhk_probe_request_matches_bridge_route_contract() -> None:
         limit=50,
         deadline_s=8.0,
     )
+    assert tool_name_dl == "filings"
     assert arguments_dl["params"] == {"deadline_s": 8.0}
-    assert_valid_bridge_call(tool_name_dl, arguments_dl)
+    assert_valid_bridge_call("finance", {"route": "cn-hk", "operation": "filings", **arguments_dl})
 
     _, _, err_quote_params = _normalize_and_validate_call_args(
         "finance",
@@ -689,60 +692,6 @@ def test_connector_transport_legacy_fallback_matches_bridge_route_contract(
     assert captured[2][1]["dataset"] == "tga"
 
 
-@pytest.mark.asyncio
-async def test_federated_alphaengine_proxy_matches_bridge_route_contract() -> None:
-    """Verify LegacyBridgeAlphaEngineProxy sends a contract-compliant research/alphaengine tools/call."""
-    import httpx
-    from pathlib import Path
-    import sys
-
-    runtime_dir = str(Path(__file__).resolve().parents[3] / "scripts" / "dalton" / "research_runtime")
-    if runtime_dir not in sys.path:
-        sys.path.insert(0, runtime_dir)
-    from host_connectors.bridge_alphaengine_proxy import LegacyBridgeAlphaEngineProxy
-
-    seen_bodies: list[dict[str, Any]] = []
-    seen_headers: list[dict[str, str]] = []
-
-    def _handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
-        seen_bodies.append(body)
-        seen_headers.append(dict(request.headers))
-        params = body["params"]
-        assert_valid_bridge_call(params["name"], params["arguments"])
-        return httpx.Response(
-            200,
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {
-                    "structuredContent": {
-                        "ok": True,
-                        "status": "ok",
-                        "results": [{"document_id": "ae:1", "title": "NVDA"}],
-                    }
-                },
-            },
-        )
-
-    transport = httpx.MockTransport(_handler)
-
-    def _make_client(**kwargs: Any) -> httpx.AsyncClient:
-        kwargs.pop("trust_env", None)
-        return httpx.AsyncClient(transport=transport, **kwargs)
-
-    proxy = LegacyBridgeAlphaEngineProxy(
-        bridge_mcp_url="http://127.0.0.1:8960/mcp",
-        bridge_token="bridge-secret-tok",
-        client_factory=_make_client,
-    )
-    res = await proxy.search("NVDA", "2026-01-01", "2026-06-01", 5, {"sort": "relevance"}, "user:alice")
-    assert res["ok"] is True
-    assert len(seen_bodies) == 1
-    assert seen_headers[0]["authorization"] == "Bearer bridge-secret-tok"
-    assert seen_headers[0]["x-dalton-caller-key"] == "user:alice"
-
-
 def test_preflight_probe_services_legacy_requests_match_bridge_route_contract() -> None:
     import sys
 
@@ -764,12 +713,11 @@ def test_preflight_probe_services_legacy_requests_match_bridge_route_contract() 
 async def test_model_audit_research_host_requests_match_bridge_route_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify model_audit_tools._fetch_default_research_host_facts uses Batch 4 connectors in B4
-    (`/mcp/cnhk` + `dalton_sec`) AND falls back cleanly to legacy bridge CN/HK in pre-cutover `b3b_steady`."""
+    """Verify model_audit_tools._fetch_default_research_host_facts uses dedicated connectors
+    (`/mcp/cnhk` + `dalton_sec`) and fails closed when research-host is unconfigured (no legacy :8960 fallback)."""
     import io
     import urllib.request
 
-    from src.dalton import data_map
     from src.dalton import settings as dalton_settings
     from src.dalton.tools import model_audit_tools
 
@@ -814,27 +762,18 @@ async def test_model_audit_research_host_requests_match_bridge_route_contract(
         "_fetch_default_sec_facts",
         create_autospec(model_audit_tools._fetch_default_sec_facts, side_effect=_fake_sec),
     )
-    monkeypatch.setattr(
-        dalton_settings,
-        "get_dalton_research_host_base_url",
-        create_autospec(dalton_settings.get_dalton_research_host_base_url, return_value="http://127.0.0.1:8951"),
+    rh_url_mock = create_autospec(
+        dalton_settings.get_dalton_research_host_base_url, return_value="http://127.0.0.1:8951"
     )
+    monkeypatch.setattr(dalton_settings, "get_dalton_research_host_base_url", rh_url_mock)
     monkeypatch.setattr(
         dalton_settings,
         "get_dalton_research_host_token",
         create_autospec(dalton_settings.get_dalton_research_host_token, return_value="rh-tok-test"),
     )
-    monkeypatch.setattr(
-        data_map,
-        "resolve_researchdata_endpoint_and_token",
-        create_autospec(
-            data_map.resolve_researchdata_endpoint_and_token,
-            return_value=("http://127.0.0.1:8960/mcp", "br-tok-test", set()),
-        ),
-    )
     monkeypatch.setattr(urllib.request, "urlopen", create_autospec(urllib.request.urlopen, side_effect=_fake_urlopen))
 
-    # 1) Batch 4 active (`b4_forwarding`) -> CN/HK calls `:8951/mcp/cnhk` native `filings`; US calls `dalton_sec`
+    # 1) CN/HK calls `:8951/mcp/cnhk` native `filings`; US calls `dalton_sec`
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_BATCH3_CONNECTORS_ENABLED", "true")
@@ -856,51 +795,10 @@ async def test_model_audit_research_host_requests_match_bridge_route_contract(
     assert captured[0][2]["authorization"] == "Bearer rh-tok-test"
     assert "x-dalton-bridge-token" not in captured[0][2]
 
-    # 2) Pre-cutover `b3b_steady` (Batch 4 connectors NOT enabled on :8951 yet) -> field-for-field
-    #    identical to baseline e47e1f770 for BOTH non-CN/HK (`finance(route="sec", operation="financials")`)
-    #    and CN/HK (`finance(route="cn-hk", operation="filings")`), with both auth headers, and
-    #    WITHOUT calling `_fetch_default_sec_facts`.
+    # 2) Unconfigured research-host URL fails closed for CN/HK (never falls back to :8960)
     captured.clear()
-    sec_calls.clear()
-    monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "false")
-    monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "full")
-
-    await model_audit_tools._fetch_default_research_host_facts("NVDA")
-    await model_audit_tools._fetch_default_research_host_facts("0700.HK")
-    assert sec_calls == []
-    assert len(captured) == 2
-
-    us_url, us_body, us_hdrs = captured[0]
-    assert us_url == "http://127.0.0.1:8960/mcp"
-    assert us_body == {
-        "jsonrpc": "2.0",
-        "id": "model-audit-facts-NVDA",
-        "method": "tools/call",
-        "params": {
-            "name": "finance",
-            "arguments": {
-                "route": "sec",
-                "operation": "financials",
-                "ticker": "NVDA",
-            },
-        },
-    }
-    assert us_hdrs["authorization"] == "Bearer br-tok-test"
-    assert us_hdrs["x-dalton-bridge-token"] == "br-tok-test"
-    assert_valid_bridge_call(us_body["params"]["name"], us_body["params"]["arguments"])
-
-    hk_url, hk_body, hk_hdrs = captured[1]
-    assert hk_url == "http://127.0.0.1:8960/mcp"
-    assert hk_body["jsonrpc"] == "2.0"
-    assert hk_body["id"] == "model-audit-facts-0700.HK"
-    assert hk_body["method"] == "tools/call"
-    assert hk_body["params"]["name"] == "finance"
-    hk_args = hk_body["params"]["arguments"]
-    assert set(hk_args.keys()) == {"route", "operation", "ticker", "start", "end", "limit"}
-    assert hk_args["route"] == "cn-hk"
-    assert hk_args["operation"] == "filings"
-    assert hk_args["ticker"] == "0700.HK"
-    assert hk_args["limit"] == 10
-    assert hk_hdrs["authorization"] == "Bearer br-tok-test"
-    assert hk_hdrs["x-dalton-bridge-token"] == "br-tok-test"
-    assert_valid_bridge_call(hk_body["params"]["name"], hk_args)
+    rh_url_mock.return_value = ""
+    facts_unconf, err_unconf = await model_audit_tools._fetch_default_research_host_facts("0700.HK")
+    assert facts_unconf == []
+    assert err_unconf == "研究宿主连接器未配置"
+    assert captured == []

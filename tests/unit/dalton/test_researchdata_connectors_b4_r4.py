@@ -599,11 +599,9 @@ async def test_r4_item5_backend_tracker_calendar_passthrough_503_cutover_mode_co
     app = FastAPI()
     app.include_router(tracker_cal_router)
 
-    # Test BOTH rolling-deploy skew cases:
-    #   (a) Backend in valid `b3b_steady` calling `:8960`, which rejects with 503 cutover_mode_conflict
-    #   (b) Backend in valid `b4_forwarding` calling `:8951`, which rejects with 503 cutover_mode_conflict
+    # The research admin token passes through the remote 503 cutover_mode_conflict.
     cases = [
-        ("b3b_steady", "false", "full", "bridge-admin-tok"),
+        ("b3b_steady", "false", "full", "host-admin-tok"),
         ("b4_forwarding", "true", "forward_migrated", "host-admin-tok"),
     ]
     for label, b4_flag, mcp_mode, admin_tok in cases:

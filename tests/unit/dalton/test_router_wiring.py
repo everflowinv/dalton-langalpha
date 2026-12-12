@@ -171,14 +171,6 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     )
     monkeypatch.setattr(
         system_jobs_mod,
-        "_call_host_bridge",
-        create_autospec(
-            system_jobs_mod._call_host_bridge,
-            return_value=(200, {"ok": True, "status": "on", "enabled": True, "jobs": []}),
-        ),
-    )
-    monkeypatch.setattr(
-        system_jobs_mod,
         "_trigger_automation_row_async",
         create_autospec(
             system_jobs_mod._trigger_automation_row_async,

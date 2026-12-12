@@ -1104,18 +1104,7 @@ async def test_system_jobs_ops_status_file_fresh_stale_core_and_via_bridge_rollb
 
     status_file = tmp_path / "ops_jobs_status.json"
     monkeypatch.setenv("DALTON_OPS_STATUS_FILE", str(status_file))
-
-    # Block any outbound HTTP call to prove file mode never touches bridge.
-    orig_call_bridge = system_jobs_mod._call_host_bridge
-
-    def _forbidden_http(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("File-based ops status reader must not call host bridge")
-
-    monkeypatch.setattr(
-        system_jobs_mod,
-        "_call_host_bridge",
-        create_autospec(orig_call_bridge, side_effect=_forbidden_http),
-    )
+    assert not hasattr(system_jobs_mod, "_call_host_bridge")
 
     # 1) Fresh status file succeeds even when RESEARCHDATA_BRIDGE capability is disabled!
     monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "false")
@@ -1166,31 +1155,13 @@ async def test_system_jobs_ops_status_file_fresh_stale_core_and_via_bridge_rollb
     monkeypatch.setenv("APP_ENV", "core")
     assert await system_jobs_mod._fetch_ops_jobs() == []
 
-    # 4) Emergency rollback (`DALTON_OPS_JOBS_VIA_BRIDGE=true`) routes back to host bridge.
+    # 4) Even with DALTON_OPS_JOBS_VIA_BRIDGE=true set, ops jobs stays on file reader (no bridge fallback).
     monkeypatch.setenv("APP_ENV", "dalton")
     monkeypatch.delenv("DALTON_CAP_RESEARCHDATA_BRIDGE", raising=False)
     monkeypatch.setenv("DALTON_OPS_JOBS_VIA_BRIDGE", "true")
-    bridge_spy = create_autospec(
-        orig_call_bridge,
-        return_value=(
-            200,
-            {
-                "ok": True,
-                "jobs": [
-                    {
-                        "key": "ops-db-backup",
-                        "kind": "ops_db_backup",
-                        "status": "on",
-                        "last_result": "bridge-rollback-ok",
-                    }
-                ],
-            },
-        ),
-    )
-    monkeypatch.setattr(system_jobs_mod, "_call_host_bridge", bridge_spy)
+    status_file.write_text(json.dumps(fresh_payload, ensure_ascii=False), encoding="utf-8")
     rb_jobs = await system_jobs_mod._fetch_ops_jobs()
-    assert bridge_spy.call_count == 1
-    assert next(j for j in rb_jobs if j["key"] == "ops-db-backup")["last_result"] == "bridge-rollback-ok"
+    assert next(j for j in rb_jobs if j["key"] == "ops-db-backup")["last_result"] == "成功（14G）"
 
 
 @pytest.mark.asyncio
@@ -1410,22 +1381,19 @@ def test_bridge_and_cnhk_avoid_127_0_0_1_fallback_inside_docker(
     assert settings_mod.get_dalton_bridge_base_url() == "http://host.docker.internal:8960"
 
     monkeypatch.delenv("DALTON_BRIDGE_URL", raising=False)
+    monkeypatch.delenv("DALTON_RESEARCH_HOST_URL", raising=False)
+    monkeypatch.delenv("DALTON_RESEARCH_HOST_BASE_URL", raising=False)
+    # Without DALTON_RESEARCH_HOST_URL, cnhk probe fails closed (never falls back to legacy :8960)
     mode, url, _ = cnhk_mod._resolve_cnhk_probe_transport()
-    assert mode == "bridge"
-    assert url == "http://host.docker.internal:8960/mcp/tok-test"
+    assert mode == "disabled" and url == ""
 
-    # Explicit loopback URLs in DALTON_RESEARCHDATA_URL and DALTON_BRIDGE_MCP_URL
-    # share rewrite_loopback_url_for_container with get_dalton_bridge_base_url().
-    monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://127.0.0.1:8960/mcp/rd-tok")
-    assert settings_mod.get_dalton_bridge_base_url() == "http://host.docker.internal:8960"
-    mode_rd, url_rd, _ = cnhk_mod._resolve_cnhk_probe_transport()
-    assert mode_rd == "bridge"
-    assert url_rd == "http://host.docker.internal:8960/mcp/rd-tok"
-
-    monkeypatch.setenv("DALTON_BRIDGE_MCP_URL", "http://localhost:8960/mcp/explicit-tok")
-    mode_mcp, url_mcp, _ = cnhk_mod._resolve_cnhk_probe_transport()
-    assert mode_mcp == "bridge"
-    assert url_mcp == "http://host.docker.internal:8960/mcp/explicit-tok"
+    # Explicit loopback URL in DALTON_RESEARCH_HOST_URL rewrites 127.0.0.1 -> host.docker.internal inside Docker
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_TOKEN", "rh-tok")
+    mode_rh, url_rh, tok_rh = cnhk_mod._resolve_cnhk_probe_transport()
+    assert mode_rh == "research_host"
+    assert url_rh == "http://host.docker.internal:8951/mcp/cnhk"
+    assert tok_rh == "rh-tok"
 
 
 @pytest.mark.asyncio

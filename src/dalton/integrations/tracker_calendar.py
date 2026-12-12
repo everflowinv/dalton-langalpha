@@ -56,8 +56,6 @@ from src.dalton.services.user_integrations_oauth import (
     is_tracker_calendar_write_authorized,
 )
 from src.dalton.settings import (
-    get_dalton_bridge_admin_token,
-    get_dalton_bridge_base_url,
     get_dalton_research_admin_token,
     get_dalton_research_host_base_url,
     get_tracker_calendar_automation_id,
@@ -1126,7 +1124,7 @@ async def execute_tracker_calendar_legacy_gws(
     eff_timeout: float = 25.0,
     http_client: Any = None,
 ) -> tuple[dict[str, Any], str]:
-    """Forward a tracker calendar call to host `legacy-gws` (`:8951` in Batch 4, `:8960` in b3b_steady/rollback)."""
+    """Forward a tracker calendar call to host `legacy-gws` on `dalton-research-host` (`:8951`)."""
     assert_no_advisory_lock_held("tracker_calendar.legacy_gws")
     cutover_state = resolve_connector_cutover_state()
     if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
@@ -1139,40 +1137,20 @@ async def execute_tracker_calendar_legacy_gws(
         )
         conflict_payload["http_status"] = 503
         return (conflict_payload, "")
-    use_research_host = cutover_state in (
-        ConnectorCutoverState.B4_FORWARDING,
-        ConnectorCutoverState.B4_DISCORD_ONLY,
-    )
-    if use_research_host:
-        if not has_capability(CapabilityId.FUND_AUTOMATIONS):
-            return (
-                _gcal_failure(
-                    "capability_disabled",
-                    "capability_disabled",
-                    "基金自动化能力未启用。",
-                    "上游不可用",
-                    data={"calendar_ok": False} if operation == "health_check" else None,
-                ),
-                "",
-            )
-        base_url = get_dalton_research_host_base_url().rstrip("/")
-        token = get_dalton_research_admin_token()
-        missing_msg = "DALTON_RESEARCH_HOST_URL 或 DALTON_RESEARCH_ADMIN_TOKEN 未配置。"
-    else:
-        if not has_capability(CapabilityId.RESEARCHDATA_BRIDGE):
-            return (
-                _gcal_failure(
-                    "capability_disabled",
-                    "capability_disabled",
-                    "研究数据桥能力未启用。",
-                    "上游不可用",
-                    data={"calendar_ok": False} if operation == "health_check" else None,
-                ),
-                "",
-            )
-        base_url = get_dalton_bridge_base_url().rstrip("/")
-        token = get_dalton_bridge_admin_token()
-        missing_msg = "DALTON_BRIDGE_URL 或 DALTON_BRIDGE_ADMIN_TOKEN 未配置。"
+    if not has_capability(CapabilityId.FUND_AUTOMATIONS):
+        return (
+            _gcal_failure(
+                "capability_disabled",
+                "capability_disabled",
+                "基金自动化能力未启用。",
+                "上游不可用",
+                data={"calendar_ok": False} if operation == "health_check" else None,
+            ),
+            "",
+        )
+    base_url = get_dalton_research_host_base_url().rstrip("/")
+    token = get_dalton_research_admin_token()
+    missing_msg = "DALTON_RESEARCH_HOST_URL 或 DALTON_RESEARCH_ADMIN_TOKEN 未配置。"
     if not base_url or not token:
         return (
             _gcal_failure(
@@ -1191,9 +1169,8 @@ async def execute_tracker_calendar_legacy_gws(
         "Content-Type": "application/json",
         "Authorization": f"Bearer {token}",
         "X-Dalton-Bridge-Token": token,
+        "X-Dalton-Research-Admin-Token": token,
     }
-    if use_research_host:
-        headers["X-Dalton-Research-Admin-Token"] = token
     body = {
         "operation": operation,
         "arguments": dict(arguments),

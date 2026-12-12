@@ -339,8 +339,8 @@ class TestIngestResearchAllowSimilar:
 
     @pytest.mark.asyncio
     async def test_sales_notes_leg_ignores_the_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DALTON_BRIDGE_URL", "http://127.0.0.1:8960")
-        monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "test-admin-token")
+        monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://127.0.0.1:8951")
+        monkeypatch.setenv("DALTON_RESEARCH_ADMIN_TOKEN", "test-admin-token")
         captured: list[httpx.Request] = []
         responses = [
             httpx.Response(200, json={"ok": True, "status": "ingested", "doc_key": "k1"}),

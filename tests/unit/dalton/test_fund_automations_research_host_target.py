@@ -269,14 +269,21 @@ async def test_five_tools_route_to_research_host_in_everflow_when_bridge_still_e
 
 
 @pytest.mark.asyncio
-async def test_five_tools_fallback_to_legacy_bridge_when_research_host_url_unset(
+async def test_five_tools_fail_closed_with_config_error_when_only_legacy_bridge_configured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_target_env(monkeypatch)
+    monkeypatch.setenv("DALTON_PROFILE", "everflow")
     monkeypatch.setenv("DALTON_CAP_FUND_AUTOMATIONS", "true")
     monkeypatch.setenv("DALTON_CAP_RESEARCHDATA_BRIDGE", "true")
     monkeypatch.setenv("DALTON_BRIDGE_URL", "http://127.0.0.1:8960")
+    monkeypatch.setenv("DALTON_RESEARCHDATA_URL", "http://127.0.0.1:8960/mcp")
     monkeypatch.setenv("DALTON_BRIDGE_ADMIN_TOKEN", "legacy-bridge-tok-8960")
+
+    base_url, token, header = dalton_settings.resolve_fund_automation_internal_target()
+    assert base_url == ""
+    assert token == ""
+    assert header == "X-Dalton-Research-Admin-Token"
 
     captured: list[httpx.Request] = []
     for mod in (
@@ -288,21 +295,25 @@ async def test_five_tools_fallback_to_legacy_bridge_when_research_host_url_unset
     ):
         _install_mock_http(monkeypatch, mod, captured)
 
-    await _invoke_all_five_tools()
-    assert len(captured) == 5
-    expected_urls = [
-        "http://127.0.0.1:8960/internal/market-digest/read",
-        "http://127.0.0.1:8960/internal/market-digest/output/get",
-        "http://127.0.0.1:8960/internal/ai-finance/read",
-        "http://127.0.0.1:8960/internal/ai-finance/signals",
-        "http://127.0.0.1:8960/internal/ai-finance/report",
-    ]
-    assert [str(req.url) for req in captured] == expected_urls
-    for req in captured:
-        hdrs = {k.lower(): v for k, v in req.headers.items()}
-        assert hdrs["authorization"] == "Bearer legacy-bridge-tok-8960"
-        assert hdrs["x-dalton-bridge-token"] == "legacy-bridge-tok-8960"
-        assert "x-dalton-research-admin-token" not in hdrs
+    results = await _invoke_all_five_tools()
+    assert captured == []
+    assert results[0][1] == (0, {"ok": False, "code": "bridge_not_configured"})
+    assert results[1][1].kind == "error"
+    assert results[1][1].code == "bridge_not_configured"
+    assert results[2][1] == (0, {"ok": False, "code": "bridge_not_configured"})
+    assert results[3][1] == (0, {"ok": False, "code": "bridge_not_configured"})
+    assert results[4][1] == (0, {"ok": False, "code": "bridge_not_configured"})
+
+    # Even when DALTON_RESEARCH_HOST_URL is set, missing DALTON_RESEARCH_ADMIN_TOKEN never falls back to bridge token
+    monkeypatch.setenv("DALTON_RESEARCH_HOST_URL", "http://research-host.test:8951")
+    results_no_tok = await _invoke_all_five_tools()
+    assert captured == []
+    assert results_no_tok[0][1] == (0, {"ok": False, "code": "bridge_not_configured"})
+    assert results_no_tok[1][1].kind == "error"
+    assert results_no_tok[1][1].code == "bridge_not_configured"
+    assert results_no_tok[2][1] == (0, {"ok": False, "code": "bridge_not_configured"})
+    assert results_no_tok[3][1] == (0, {"ok": False, "code": "bridge_not_configured"})
+    assert results_no_tok[4][1] == (0, {"ok": False, "code": "bridge_not_configured"})
 
 
 @pytest.mark.asyncio
