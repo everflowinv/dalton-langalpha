@@ -109,13 +109,13 @@ def resolve_alphaengine_transport_config(
     explicit_url: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Resolve AlphaEngine MCP endpoint & optional bearer token via `resolve_connector_cutover_state()`.
+    """Resolve AlphaEngine MCP endpoint & optional bearer token via `CapabilityId.ALPHAENGINE`.
 
     - Explicit `--transport-url` always takes precedence for direct CLI runs.
-    - When Batch 4 connectors are active (`b4_forwarding` / `b4_discord_only`), resolves
+    - When `CapabilityId.ALPHAENGINE` is enabled, resolves
       `<DALTON_RESEARCH_HOST_URL or http://127.0.0.1:8951>/mcp/alphaengine` with
       `DALTON_RESEARCH_HOST_TOKEN` passed via `Authorization: Bearer` (never in URL).
-    - In `cutover_mode_conflict`, fails closed with `TransportUnconfigured`.
+    - Otherwise fails closed with `TransportUnconfigured`.
     """
     env = os.environ if environ is None else environ
     token = str(env.get("DALTON_RESEARCH_HOST_TOKEN") or "").strip()
@@ -126,14 +126,12 @@ def resolve_alphaengine_transport_config(
             "bearer_token": token if "/mcp/alphaengine" in cleaned else "",
         }
     try:
-        from src.dalton.capabilities import resolve_connector_cutover_state
+        from src.dalton.capabilities import CapabilityId, effective_capabilities
 
-        state = resolve_connector_cutover_state(environ=env)
+        enabled = CapabilityId.ALPHAENGINE in effective_capabilities(environ=env)
     except Exception:
-        state = None
-    if state is not None and state.value == "cutover_mode_conflict":
-        raise TransportUnconfigured("AlphaEngine transport blocked: cutover_mode_conflict")
-    if state is not None and state.value in ("b4_forwarding", "b4_discord_only"):
+        enabled = False
+    if enabled:
         base = (
             str(env.get("DALTON_RESEARCH_HOST_URL") or "").strip()
             or str(env.get("DALTON_RESEARCH_HOST_BASE_URL") or "").strip()

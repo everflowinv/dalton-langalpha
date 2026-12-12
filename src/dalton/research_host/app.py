@@ -23,11 +23,7 @@ from fastapi.responses import JSONResponse
 
 from src.dalton.capabilities import (
     CapabilityId,
-    ConnectorCutoverState,
     effective_capabilities,
-    is_research_host_connector_enabled_by_cutover,
-    is_research_host_internal_route_enabled_by_cutover,
-    resolve_connector_cutover_state,
 )
 from src.dalton.profile import DeploymentProfile, resolve_profile
 from src.dalton.research_host import __version__
@@ -660,15 +656,6 @@ class ResearchHostRuntime:
             research_host_configured=True,
         )
 
-    def current_cutover_state(self) -> ConnectorCutoverState:
-        try:
-            return resolve_connector_cutover_state(
-                profile=self.config.profile,
-                environ=self._effective_env(),
-            )
-        except Exception:
-            return ConnectorCutoverState.CUTOVER_MODE_CONFLICT
-
     def _caller_admin_secrets(self) -> tuple[str, ...]:
         return tuple(
             dict.fromkeys(
@@ -684,12 +671,6 @@ class ResearchHostRuntime:
 
     def _connector_enabled(self, route_id: str, active_caps: frozenset[CapabilityId]) -> bool:
         route_key = str(route_id or "").strip().lower()
-        if not is_research_host_connector_enabled_by_cutover(
-            route_key,
-            profile=self.config.profile,
-            environ=self._effective_env(),
-        ):
-            return False
         conn = self.registry.connectors.get(route_key)
         if conn is None:
             return False
@@ -709,43 +690,16 @@ class ResearchHostRuntime:
         caller: CallerIdentity | None = None,
         caller_headers: Mapping[str, str] | None = None,
         is_probe: bool = False,
-        check_cutover_and_drain: bool = True,
+        check_drain: bool = True,
     ) -> tuple[int, dict[str, Any]]:
         """Execute one connector `tools/call` through the shared admission, visibility, and metrics path."""
-        if check_cutover_and_drain:
-            cutover_state = self.current_cutover_state()
-            if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
-                return (
-                    503,
-                    {
-                        "ok": False,
-                        "status": "cutover_mode_conflict",
-                        "error_code": "cutover_mode_conflict",
-                        "error": "Connector cutover control keys are in conflict; refusing MCP request.",
-                    },
-                )
-            if self.draining:
-                return (
-                    503,
-                    {"ok": False, "status": "draining", "error_code": "service_draining"},
-                )
+        if check_drain and self.draining:
+            return (
+                503,
+                {"ok": False, "status": "draining", "error_code": "service_draining"},
+            )
 
         active_caps = self.current_capabilities()
-        if not is_research_host_connector_enabled_by_cutover(
-            connector_id,
-            profile=self.config.profile,
-            environ=self._effective_env(),
-        ):
-            cutover_state = self.current_cutover_state()
-            return (
-                403,
-                {
-                    "ok": False,
-                    "status": "capability_disabled",
-                    "error_code": "cutover_route_disabled",
-                    "error": f"Connector '{connector_id}' is not enabled in cutover state '{cutover_state.value}'.",
-                },
-            )
         connector_key = str(connector_id or "").strip().lower()
         connector = self.registry.connectors.get(connector_key)
         if connector is None:
@@ -950,37 +904,31 @@ class ResearchHostRuntime:
 
     def public_health_payload(self) -> dict[str, Any]:
         """Minimal unauthenticated liveness/readiness payload (no connector inventory or counts)."""
-        cutover_state = self.current_cutover_state()
-        is_conflict = cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT
         return {
-            "ok": (not self.draining) and (not is_conflict),
-            "status": "cutover_mode_conflict" if is_conflict else ("draining" if self.draining else "ok"),
+            "ok": not self.draining,
+            "status": "draining" if self.draining else "ok",
             "service": "dalton-research-host",
             "version": __version__,
             "boot_id": self.boot_id,
-            "cutover_state": cutover_state.value,
             "draining": self.draining,
             "in_flight": self.in_flight,
         }
 
     def health_payload(self) -> dict[str, Any]:
         active = self.current_capabilities()
-        cutover_state = self.current_cutover_state()
         connectors_state = {
             rid: self._connector_enabled(rid, active)
             for rid in sorted(self.registry.connectors.keys())
         }
         probes = {name: fn() for name, fn in sorted(self.registry.health_probes.items())}
-        is_conflict = cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT
         payload: dict[str, Any] = {
-            "ok": (not self.draining) and (not is_conflict),
-            "status": "cutover_mode_conflict" if is_conflict else ("draining" if self.draining else "ok"),
+            "ok": not self.draining,
+            "status": "draining" if self.draining else "ok",
             "service": "dalton-research-host",
             "version": __version__,
             "boot_id": self.boot_id,
             "metrics_since": self.metrics_since,
             "profile": (self.config.profile or resolve_profile()).value,
-            "cutover_state": cutover_state.value,
             "draining": self.draining,
             "in_flight": self.in_flight,
             "connectors": connectors_state,
@@ -1485,17 +1433,6 @@ def create_app(
         auth_err = _require_mcp_token(request)
         if auth_err is not None:
             return auth_err
-        cutover_state = rt.current_cutover_state()
-        if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "ok": False,
-                    "status": "cutover_mode_conflict",
-                    "error_code": "cutover_mode_conflict",
-                    "error": "Connector cutover control keys are in conflict; refusing MCP request.",
-                },
-            )
         # Atomic drain check + in-flight admission BEFORE any `await` so `/admin/drain`
         # never observes `in_flight == 0` while a request is mid-body read.
         if rt.draining:
@@ -1506,20 +1443,6 @@ def create_app(
         rt.in_flight += 1
         try:
             active_caps = rt.current_capabilities()
-            if not is_research_host_connector_enabled_by_cutover(
-                connector_id,
-                profile=rt.config.profile,
-                environ=rt._effective_env(),
-            ):
-                return JSONResponse(
-                    status_code=403,
-                    content={
-                        "ok": False,
-                        "status": "capability_disabled",
-                        "error_code": "cutover_route_disabled",
-                        "error": f"Connector '{connector_id}' is not enabled in cutover state '{cutover_state.value}'.",
-                    },
-                )
             connector_key = str(connector_id or "").strip().lower()
             connector = rt.registry.connectors.get(connector_key)
             if connector is None:
@@ -1632,7 +1555,7 @@ def create_app(
                     caller=caller,
                     caller_headers=fwd_headers,
                     is_probe=is_probe,
-                    check_cutover_and_drain=False,
+                    check_drain=False,
                 )
                 return JSONResponse(status_code=status_code, content=content)
             return JSONResponse(
@@ -1647,16 +1570,6 @@ def create_app(
         auth_err = _require_admin_token(request)
         if auth_err is not None:
             return auth_err
-        if rt.current_cutover_state() is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "ok": False,
-                    "status": "cutover_mode_conflict",
-                    "error_code": "cutover_mode_conflict",
-                    "error": "Connector cutover control keys are in conflict; refusing ingest request.",
-                },
-            )
         if rt.draining:
             return JSONResponse(
                 status_code=503,
@@ -1731,17 +1644,6 @@ def create_app(
         auth_err = _require_admin_token(request)
         if auth_err is not None:
             return auth_err
-        cutover_state = rt.current_cutover_state()
-        if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "ok": False,
-                    "status": "cutover_mode_conflict",
-                    "error_code": "cutover_mode_conflict",
-                    "error": "Connector cutover control keys are in conflict; refusing internal route request.",
-                },
-            )
         if rt.draining:
             return JSONResponse(
                 status_code=503,
@@ -1749,20 +1651,6 @@ def create_app(
             )
         norm_method = request.method.upper()
         norm_subpath = str(subpath or "").strip().lstrip("/")
-        if not is_research_host_internal_route_enabled_by_cutover(
-            norm_subpath,
-            profile=rt.config.profile,
-            environ=rt._effective_env(),
-        ):
-            return JSONResponse(
-                status_code=403,
-                content={
-                    "ok": False,
-                    "status": "capability_disabled",
-                    "error_code": "cutover_route_disabled",
-                    "error": f"Internal route '/internal/{norm_subpath}' is not enabled in cutover state '{cutover_state.value}'.",
-                },
-            )
         entry = rt.registry.internal_routes.get((norm_method, norm_subpath))
         if entry is None:
             any_method_match = any(sp == norm_subpath for (_m, sp) in rt.registry.internal_routes)

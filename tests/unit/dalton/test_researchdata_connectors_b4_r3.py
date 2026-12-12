@@ -1684,9 +1684,7 @@ async def test_r3_item9_three_state_forwarding_matrix_against_real_host_asgi_dis
     b4_connector_ids = ("alphaengine", "office", "estimates", "cnhk", "market-regime", "community")
 
     state_matrix = [
-        ("b3b_steady", "false", "full", False),
         ("b4_forwarding", "true", "forward_migrated", True),
-        ("rollback_b3b_steady", "false", "full", False),
     ]
 
     for state_name, b4_flag, mcp_mode, expect_b4 in state_matrix:

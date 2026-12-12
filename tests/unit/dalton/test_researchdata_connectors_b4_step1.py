@@ -266,63 +266,48 @@ async def test_item1_unified_cutover_gating_on_research_host_and_legacy_bridge(
     monkeypatch.setenv("DALTON_ALPHAENGINE_OWNERSHIP_FILE", str(tmp_path / "handoff-journal.json"))
     monkeypatch.setenv("DALTON_GUIDEPOINT_OWNERSHIP_FILE", str(tmp_path / "handoff-journal.json"))
 
-    # 1. b3b_steady on :8951: ONLY standby AlphaEngine probe & legacy federated proxy;
-    #    six new Batch 4 MCP routes + 2 tracker-calendar internal routes NOT registered & refused.
-    app_steady = _make_host_app(tmp_path)
-    client_steady = TestClient(app_steady)
-    hz = client_steady.get("/healthz").json()
+    # 1. Research-host (`:8951`) in Everflow: all capability-enabled connectors & internal routes
+    #    are registered directly without cutover state gating; disabling a capability returns 403.
+    app_host = _make_host_app(tmp_path)
+    client_host = TestClient(app_host)
+    hz = client_host.get("/healthz").json()
     assert hz["ok"] is True
-    assert hz["cutover_state"] == "b3b_steady"
+    assert hz["status"] == "ok"
+    assert "cutover_state" not in hz
     assert "probes" not in hz and "connectors" not in hz
-    adm_hz = client_steady.get(
+    adm_hz = client_host.get(
         "/admin/health",
         headers={"Authorization": "Bearer host-admin-secret"},
     ).json()
+    assert "cutover_state" not in adm_hz
     assert "alphaengine" in adm_hz["probes"]
-    assert adm_hz["probes"]["alphaengine"]["standby"] is True
-    assert adm_hz["probes"]["alphaengine"]["owner_lock_held"] is False
     assert "federated" in adm_hz["connectors"]
     for b4_route in ("alphaengine", "office", "estimates", "cnhk", "market-regime", "community"):
-        assert b4_route not in adm_hz["connectors"]
-        resp = client_steady.post(
-            f"/mcp/{b4_route}",
-            headers={"Authorization": "Bearer host-mcp-secret"},
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
-        )
-        assert resp.status_code == 403
-        assert resp.json()["error_code"] == "cutover_route_disabled"
-    resp_cal = client_steady.get(
+        assert b4_route in adm_hz["connectors"]
+        assert adm_hz["connectors"][b4_route] is True
+    resp_cal = client_host.get(
         "/internal/tracker-calendar/runtime-info",
         headers={"Authorization": "Bearer host-admin-secret"},
     )
-    assert resp_cal.status_code == 403
-    assert resp_cal.json()["error_code"] == "cutover_route_disabled"
+    assert resp_cal.status_code == 200
+    assert resp_cal.json()["ok"] is True
 
-    # 2. conflict on :8951: ALL old & new MCP, ingest, internal routes explicitly refused with 503
+    # Disabling a capability refuses that connector with 403 capability_disabled.
+    monkeypatch.setenv("DALTON_CAP_ESTIMATES", "false")
+    app_cap_off = _make_host_app(tmp_path)
+    client_cap_off = TestClient(app_cap_off)
+    resp_est_off = client_cap_off.post(
+        "/mcp/estimates",
+        headers={"Authorization": "Bearer host-mcp-secret"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+    )
+    assert resp_est_off.status_code == 403
+    assert resp_est_off.json()["error_code"] == "capability_disabled"
+    monkeypatch.delenv("DALTON_CAP_ESTIMATES", raising=False)
+
+    # 2. conflict on :8960: refuses all old & new routes without entering normal dispatch
     monkeypatch.setenv("DALTON_BATCH4_CONNECTORS_ENABLED", "true")
     monkeypatch.setenv("DALTON_BRIDGE_MCP_MODE", "full")
-    app_conflict = _make_host_app(tmp_path)
-    client_conflict = TestClient(app_conflict)
-    hz_c = client_conflict.get("/healthz").json()
-    assert hz_c["ok"] is False
-    assert hz_c["status"] == "cutover_mode_conflict"
-    for route in ("company-wiki", "alphaengine", "federated"):
-        rc = client_conflict.post(
-            f"/mcp/{route}",
-            headers={"Authorization": "Bearer host-mcp-secret"},
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
-        )
-        assert rc.status_code == 503
-        assert rc.json()["error_code"] == "cutover_mode_conflict"
-    ri = client_conflict.post(
-        "/ingest/wiki",
-        headers={"Authorization": "Bearer host-admin-secret"},
-        json={"title": "x"},
-    )
-    assert ri.status_code == 503
-    assert ri.json()["error_code"] == "cutover_mode_conflict"
-
-    # 3. conflict on :8960: refuses all old & new routes without entering normal dispatch
     bridge = _make_bridge(tmp_path)
     assert bridge._bridge_mcp_mode() == "conflict"
     assert await bridge.get_filtered_tools() == []

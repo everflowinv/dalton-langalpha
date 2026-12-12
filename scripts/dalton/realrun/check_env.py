@@ -853,178 +853,107 @@ def check_conversation_transport(
     }
 
 
-def resolve_realrun_cutover_state(
+def _resolve_realrun_profile(
     environ: dict[str, str] | None = None,
-) -> tuple[Any, Any]:
-    """Resolve `(DeploymentProfile, ConnectorCutoverState)` uniformly via `resolve_profile()` + `resolve_connector_cutover_state()`."""
-    from src.dalton.capabilities import resolve_connector_cutover_state
+) -> Any:
+    """Resolve `DeploymentProfile` uniformly via `src.dalton.profile.resolve_profile()`."""
     from src.dalton.profile import resolve_profile
 
     env_map = dict(os.environ) if environ is None else dict(environ)
     if "DALTON_PROFILE" not in env_map and "APP_ENV" not in env_map:
         env_map["APP_ENV"] = "dalton"
-    profile = resolve_profile(
+    return resolve_profile(
         app_env=env_map.get("APP_ENV"),
         dalton_profile=env_map.get("DALTON_PROFILE"),
     )
-    cutover_state = resolve_connector_cutover_state(profile=profile, environ=env_map)
-    return profile, cutover_state
 
 
 def is_batch4_cutover_active(
     environ: dict[str, str] | None = None,
 ) -> bool:
-    """Return True for `b4_forwarding`/`b4_discord_only`, False for `b3b_steady`, and fail closed on conflict or core profile."""
-    from src.dalton.capabilities import ConnectorCutoverState
+    """Return True in Everflow (dedicated connectors active) and fail closed on Core profile."""
+    from src.dalton.profile import DeploymentProfile
 
-    profile, cutover_state = resolve_realrun_cutover_state(environ=environ)
-    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+    profile = _resolve_realrun_profile(environ=environ)
+    if profile is DeploymentProfile.CORE:
         raise RuntimeError(
-            "cutover_mode_conflict: DALTON_BATCH4_CONNECTORS_ENABLED conflicts with DALTON_BRIDGE_MCP_MODE"
+            f"Everflow research-host / AlphaEngine probe is not applicable in profile={profile.value}"
         )
-    if cutover_state is ConnectorCutoverState.CORE_SPLIT_PUBLIC:
-        raise RuntimeError(
-            f"Everflow researchdata bridge / AlphaEngine probe is not applicable in profile={profile.value} ({cutover_state.value})"
-        )
-    return cutover_state in (
-        ConnectorCutoverState.B4_FORWARDING,
-        ConnectorCutoverState.B4_DISCORD_ONLY,
-    )
+    return True
 
 
 def check_bridge(
-    bridge_url: str = "http://127.0.0.1:8960",
     *,
     research_host_url: str | None = None,
 ) -> dict[str, Any]:
-    """Run check #4: bridge `/healthz` and cutover-aware real MCP read (`:8951` in Batch 4, `:8960` in b3b_steady)."""
-    from src.dalton.capabilities import ConnectorCutoverState
+    """Run check #4: research-host (`:8951`) `/healthz` and real MCP read."""
+    from src.dalton.profile import DeploymentProfile
 
-    profile, cutover_state = resolve_realrun_cutover_state()
-    if cutover_state is ConnectorCutoverState.CUTOVER_MODE_CONFLICT:
+    profile = _resolve_realrun_profile()
+    if profile is DeploymentProfile.CORE:
         return {
             "status": "FAIL",
             "profile": profile.value,
-            "cutover_state": cutover_state.value,
-            "reason": "cutover_mode_conflict",
-        }
-    if cutover_state is ConnectorCutoverState.CORE_SPLIT_PUBLIC:
-        return {
-            "status": "FAIL",
-            "profile": profile.value,
-            "cutover_state": cutover_state.value,
             "reason": "core_profile_no_everflow_bridge",
         }
 
-    if cutover_state in (ConnectorCutoverState.B4_FORWARDING, ConnectorCutoverState.B4_DISCORD_ONLY):
-        rh_url = (
-            research_host_url
-            or os.environ.get("DALTON_RESEARCH_HOST_URL")
-            or "http://127.0.0.1:8951"
-        ).rstrip("/")
-        rh_token = _read_research_host_token()
-        if not rh_token:
-            return {
-                "status": "FAIL",
-                "cutover_state": cutover_state.value,
-                "reason": "missing_research_host_token",
-            }
-        expected_mode = (
-            "discord_only"
-            if cutover_state is ConnectorCutoverState.B4_DISCORD_ONLY
-            else "forward_migrated"
-        )
-        try:
-            with httpx.Client(timeout=30.0, trust_env=False) as c:
-                h_resp = c.get(f"{bridge_url.rstrip('/')}/healthz")
-                rh_h_resp = c.get(f"{rh_url}/healthz")
-                rpc_resp = c.post(
-                    f"{rh_url}/mcp/company-wiki",
-                    headers={
-                        "Authorization": f"Bearer {rh_token}",
-                        "Content-Type": "application/json",
-                        "X-Dalton-Ops-Controlled-Probe": "1",
-                    },
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "search",
-                            "arguments": {"query": "Meta", "limit": 1},
-                        },
-                    },
-                )
-            h_body = h_resp.json() if h_resp.status_code == 200 else {}
-            rh_body = rh_h_resp.json() if rh_h_resp.status_code == 200 else {}
-            rpc_body = rpc_resp.json() if rpc_resp.status_code == 200 else {}
-            blocks = ((rpc_body.get("result") or {}).get("content") or []) if isinstance(rpc_body, dict) else []
-            actual_mode = str(h_body.get("mcp_mode") or "").strip().lower() if isinstance(h_body, dict) else ""
-            mode_ok = (not actual_mode) or (actual_mode == expected_mode)
-            rh_ok = isinstance(rh_body, dict) and rh_body.get("ok") is True and rh_body.get("draining") is not True
-            ok = h_resp.status_code == 200 and rh_h_resp.status_code == 200 and rh_ok and mode_ok and rpc_resp.status_code == 200 and len(blocks) > 0
-            return {
-                "status": "PASS" if ok else "FAIL",
-                "cutover_state": cutover_state.value,
-                "bridge_url": bridge_url,
-                "research_host_url": rh_url,
-                "healthz_status": h_resp.status_code,
-                "bridge_mcp_mode": actual_mode or expected_mode,
-                "research_host_healthz_status": rh_h_resp.status_code,
-                "mcp_read_status": rpc_resp.status_code,
-                "mcp_content_blocks": len(blocks),
-            }
-        except Exception as exc:
-            return {
-                "status": "FAIL",
-                "cutover_state": cutover_state.value,
-                "bridge_url": bridge_url,
-                "research_host_url": rh_url,
-                "error": _safe_exc_summary(exc, "research-host or bridge healthz/MCP read failed"),
-            }
-
-    token = _read_bridge_token()
-    if not token:
-        return {"status": "FAIL", "reason": "missing_bridge_token"}
+    rh_url = (
+        research_host_url
+        or os.environ.get("DALTON_RESEARCH_HOST_URL")
+        or "http://127.0.0.1:8951"
+    ).rstrip("/")
+    rh_token = _read_research_host_token()
+    if not rh_token:
+        return {
+            "status": "FAIL",
+            "profile": profile.value,
+            "reason": "missing_research_host_token",
+        }
     try:
         with httpx.Client(timeout=30.0, trust_env=False) as c:
-            h_resp = c.get(f"{bridge_url.rstrip('/')}/healthz")
+            rh_h_resp = c.get(f"{rh_url}/healthz")
             rpc_resp = c.post(
-                f"{bridge_url.rstrip('/')}/mcp/{token}",
+                f"{rh_url}/mcp/company-wiki",
+                headers={
+                    "Authorization": f"Bearer {rh_token}",
+                    "Content-Type": "application/json",
+                    "X-Dalton-Ops-Controlled-Probe": "1",
+                },
                 json={
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "tools/call",
                     "params": {
-                        "name": "catalog",
-                        "arguments": {},
+                        "name": "search",
+                        "arguments": {"query": "Meta", "limit": 1},
                     },
                 },
             )
+        rh_body = rh_h_resp.json() if rh_h_resp.status_code == 200 else {}
         rpc_body = rpc_resp.json() if rpc_resp.status_code == 200 else {}
         blocks = ((rpc_body.get("result") or {}).get("content") or []) if isinstance(rpc_body, dict) else []
-        ok = h_resp.status_code == 200 and rpc_resp.status_code == 200 and len(blocks) > 0
+        rh_ok = isinstance(rh_body, dict) and rh_body.get("ok") is True and rh_body.get("draining") is not True
+        ok = rh_h_resp.status_code == 200 and rh_ok and rpc_resp.status_code == 200 and len(blocks) > 0
         return {
             "status": "PASS" if ok else "FAIL",
-            "cutover_state": cutover_state.value,
-            "bridge_url": bridge_url,
-            "healthz_status": h_resp.status_code,
+            "profile": profile.value,
+            "research_host_url": rh_url,
+            "research_host_healthz_status": rh_h_resp.status_code,
             "mcp_read_status": rpc_resp.status_code,
             "mcp_content_blocks": len(blocks),
         }
     except Exception as exc:
         return {
             "status": "FAIL",
-            "cutover_state": cutover_state.value,
-            "bridge_url": bridge_url,
-            "error": _safe_exc_summary(exc, "bridge healthz or MCP read failed"),
+            "profile": profile.value,
+            "research_host_url": rh_url,
+            "error": _safe_exc_summary(exc, "research-host healthz or MCP read failed"),
         }
 
 
 def run_all_checks(
     *,
     backend_url: str = "http://127.0.0.1:8000",
-    bridge_url: str = "http://127.0.0.1:8960",
     transport_model: str = "gemini-4-hydrogen-low-oauth",
     strict_static_scan: bool = False,
     skip_oauth_and_transport: bool = False,
@@ -1039,7 +968,7 @@ def run_all_checks(
     identity_res, version_res, deployment_res = check_identity_and_version(backend_url)
     migrated_ws_res = check_migrated_workspace_ownership()
     realrun_ws_res = check_realrun_workspace_provenance()
-    bridge_res = check_bridge(bridge_url)
+    bridge_res = check_bridge()
     static_res = scan_realrun_scripts()
 
     checks: dict[str, dict[str, Any]] = {
@@ -1082,7 +1011,6 @@ def main() -> int:
     load_repo_dotenv()
     parser = argparse.ArgumentParser(description="Verify Dalton real-run environment (P0J §1.4).")
     parser.add_argument("--backend", default="http://127.0.0.1:8000", help="Backend base URL")
-    parser.add_argument("--bridge", default="http://127.0.0.1:8960", help="ResearchData bridge base URL")
     parser.add_argument(
         "--model",
         default="gemini-4-hydrogen-low-oauth",
@@ -1094,7 +1022,6 @@ def main() -> int:
     try:
         summary = run_all_checks(
             backend_url=args.backend,
-            bridge_url=args.bridge,
             transport_model=args.model,
             strict_static_scan=args.strict_static_scan,
         )

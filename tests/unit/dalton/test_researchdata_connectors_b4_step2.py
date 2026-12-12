@@ -737,25 +737,24 @@ def test_alphaengine_earnings_ai_scan_transport_config_and_unwrap(
         REPO_ROOT / "scripts/dalton/ai_finance/alphaengine_earnings_ai_scan.py",
     )
 
-    _set_state_env(monkeypatch, "b4_forwarding")
-    cfg_b4 = scan_mod.resolve_alphaengine_transport_config()
-    assert cfg_b4["url"].endswith("/mcp/alphaengine")
-    assert cfg_b4["bearer_token"] == "test-host-token-redacted"
-
     _set_state_env(monkeypatch, "b4_discord_only")
     cfg_d = scan_mod.resolve_alphaengine_transport_config()
     assert cfg_d["url"].endswith("/mcp/alphaengine")
+    assert cfg_d["bearer_token"] == "test-host-token-redacted"
 
-    _set_state_env(monkeypatch, "b3b_steady")
     cfg_explicit = scan_mod.resolve_alphaengine_transport_config(explicit_url="http://127.0.0.1:8950/mcp")
     assert cfg_explicit["url"] == "http://127.0.0.1:8950/mcp"
     assert cfg_explicit["bearer_token"] == ""
+
+    _set_state_env(monkeypatch, "core_split_public")
     with pytest.raises(scan_mod.TransportUnconfigured):
         scan_mod.resolve_alphaengine_transport_config()
 
-    _set_state_env(monkeypatch, "cutover_mode_conflict")
-    with pytest.raises(scan_mod.TransportUnconfigured, match="cutover_mode_conflict"):
+    _set_state_env(monkeypatch, "b4_discord_only")
+    monkeypatch.setenv("DALTON_CAP_ALPHAENGINE", "false")
+    with pytest.raises(scan_mod.TransportUnconfigured):
         scan_mod.resolve_alphaengine_transport_config()
+    monkeypatch.delenv("DALTON_CAP_ALPHAENGINE", raising=False)
 
     # Unwrap `:8951/mcp/alphaengine` `{ok, data: {structuredContent}}` envelope
     unwrapped = scan_mod._unwrap_alphaengine_rpc_payload(
@@ -1608,13 +1607,11 @@ def test_r2_item2_weekly_plan_scripts_output_cutover_aware_json(
     monkeypatch.setattr(gcw, "read_checkpoints", lambda: [])
 
     for state_name, cfg_path, expect_b4 in (
-        ("b3b_steady", b3b_cfg, False),
-        ("b4_forwarding", b4_cfg, True),
+        ("b4_discord_only", b3b_cfg, False),
         ("b4_discord_only", b4_cfg, True),
-        ("rollback_to_b3b", b3b_cfg, False),
-        # Also test cutover-env fallback with NO workspace MCP config on disk
-        ("b3b_steady", tmp_path / "missing.json", False),
-        ("b4_forwarding", tmp_path / "missing.json", True),
+        # Also test profile fallback with NO workspace MCP config on disk
+        ("core_split_public", tmp_path / "missing.json", False),
+        ("b4_discord_only", tmp_path / "missing.json", True),
     ):
         _set_state_env(monkeypatch, state_name)
         monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(cfg_path))
@@ -1661,7 +1658,10 @@ def test_r2_item2_weekly_plan_scripts_output_cutover_aware_json(
         else:
             assert "当前未挂载 dalton_alphaengine" in next_joined
             assert "当前未挂载 dalton_community" in next_joined
-            assert "当前未挂载 dalton_sec" in next_joined
+            if state_name == "core_split_public" and not cfg_path.exists():
+                assert "dalton_sec.list_filings(" in next_joined
+            else:
+                assert "当前未挂载 dalton_sec" in next_joined
             assert 'research(route="alphaengine"' not in next_joined
             assert 'community(route="last30days"' not in next_joined
             assert 'finance(route="sec"' not in next_joined
@@ -2241,8 +2241,9 @@ async def test_r2_item10_gws_migration_probe_and_office_get_event_cutover_states
             else:
                 assert "X-Dalton-Research-Admin-Token" not in hdrs
 
-    # 3b. Cutover conflict fails closed across all three target-resolved helpers
-    _set_state_env(monkeypatch, "cutover_mode_conflict")
+    # 3b. Missing admin token fails closed across all target-resolved helpers
+    monkeypatch.delenv("DALTON_RESEARCH_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("DALTON_BRIDGE_ADMIN_TOKEN", raising=False)
     assert probe_mod.resolve_tracker_calendar_bridge_target() is None
     assert await probe_mod.fetch_bridge_tracker_runtime_info() is None
     assert await probe_mod.fetch_bridge_legacy_gws_event(event_id="evt_12345") is None
@@ -2460,28 +2461,29 @@ def test_r3_weekly_plan_cutover_config_precedence_sec_independent_and_both_unava
     )
     monkeypatch.setattr(gcw, "read_checkpoints", lambda: [])
 
-    # 1. Rollback (b3b_steady) with STALE B4 config listing dalton_alphaengine & researchdata -> MUST NOT output B4!
+    # 1. Core profile with a config listing Everflow commercial servers -> MUST NOT output Everflow B4!
     stale_b4_cfg = tmp_path / "stale_b4.json"
     stale_b4_cfg.write_text(
         json.dumps(
             {
+                "dalton_profile": "core",
                 "servers": {
                     "dalton_alphaengine": {"enabled": True},
                     "dalton_community": {"enabled": True},
                     "dalton_sec": {"enabled": True},
-                    "researchdata": {"enabled": True},
-                }
+                },
             }
         ),
         encoding="utf-8",
     )
-    _set_state_env(monkeypatch, "rollback_to_b3b")
+    _set_state_env(monkeypatch, "core_split_public")
     monkeypatch.setenv("PTC_WORKSPACE_CONFIG", str(stale_b4_cfg))
     assert ct.is_batch4_server_active("dalton_alphaengine") is False
     assert ct.resolve_batch4_plan_entry("dalton_alphaengine") == "unavailable"
-    mw_rb = mw.build_plan(dt.date(2026, 11, 27))
-    assert mw_rb["alphaengine"][0]["call"]["unavailable"] is True
-    assert "route" not in mw_rb["alphaengine"][0]["call"]
+    assert ct.resolve_batch4_plan_entry("dalton_sec") == "dedicated"
+    mw_core = mw.build_plan(dt.date(2026, 11, 27))
+    assert mw_core["alphaengine"][0]["call"]["unavailable"] is True
+    assert "route" not in mw_core["alphaengine"][0]["call"]
 
     # 2. b4_discord_only with ONLY dalton_sec mounted (missing alphaengine & community) ->
     #    SEC emits dalton_sec.list_filings, while AlphaEngine & Community are unavailable (never B4, never legacy)!
@@ -2990,15 +2992,60 @@ async def test_r4_standard_sandbox_weekly_plan_without_host_env_or_src_dalton(
     assert mw_unstamped["get_document"].get("unavailable") is True
     assert "call" not in mw_unstamped["get_document"]
 
-    # (b) Unstamped config with dedicated B4 server mounted -> dedicated!
+    # (b) Unstamped config without importable src.dalton fails closed to `core`:
+    #     Everflow commercial connectors stay unavailable while public `dalton_sec` remains allowed.
     hrw_unstamped_b4 = _run_sandbox_plan(
         hrw_rel,
         ["--json", "plan", "--as-of", "2026-11-29"],
-        {"schema_version": 1, "servers": {"dalton_community": {"enabled": True}}},
+        {"schema_version": 1, "servers": {"dalton_community": {"enabled": True}, "dalton_sec": {"enabled": True}}},
     )
-    assert hrw_unstamped_b4["tool_calls"]["x_timeline"][0].get("connector") == "dalton_community"
-    assert hrw_unstamped_b4["tool_calls"]["x_timeline"][0].get("tool") == "x_timeline"
-    assert hrw_unstamped_b4["tool_calls"]["x_timeline"][0].get("unavailable") is not True
+    assert hrw_unstamped_b4["tool_calls"]["x_timeline"][0].get("unavailable") is True
+    assert "route" not in hrw_unstamped_b4["tool_calls"]["x_timeline"][0]
+
+    ct_script = REPO_ROOT / "plugins/dalton/skills/dalton-conventions/scripts/connector_transport.py"
+    unstamped_cfg_path = tmp_path / ".agents" / "tools" / "mcp_client_config.json"
+    unstamped_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    unstamped_cfg_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "servers": {"dalton_community": {"enabled": True}, "dalton_sec": {"enabled": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    ct_probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import importlib.util, json; "
+                f"spec = importlib.util.spec_from_file_location('ct', {str(ct_script)!r}); "
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+                "print(json.dumps({"
+                "'profile': mod._resolve_profile_name(), "
+                "'sec': mod.resolve_batch4_plan_entry('dalton_sec'), "
+                "'comm': mod.resolve_batch4_plan_entry('dalton_community'), "
+                "'active': mod.is_batch4_server_active()"
+                "}))"
+            ),
+        ],
+        cwd=str(tmp_path),
+        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert ct_probe.returncode == 0, f"connector_transport probe failed: {ct_probe.stderr}"
+    ct_probe_out = json.loads(ct_probe.stdout)
+    assert ct_probe_out == {
+        "profile": "core",
+        "sec": "dedicated",
+        "comm": "unavailable",
+        "active": False,
+    }
 
     # (c) Stamped b3b_steady with retired `researchdata` -> dedicated when server is mounted, never legacy!
     hrw_rollback = _run_sandbox_plan(

@@ -1247,7 +1247,11 @@ def test_g7_bridge_probes_dalton_company_wiki_via_research_host_sources(
         research_host_url="http://127.0.0.1:8951",
         research_host_token="host-tok",
     )
-    assert host_calls == [("/mcp/company-wiki", "search", {"query": "GOOGL", "limit": 5})]
+    assert host_calls == [
+        ("/mcp/company-wiki", "search", {"query": "GOOGL", "limit": 5}),
+        ("/mcp/alphaengine", "search_library", {"query": "GOOGL", "limit": 5}),
+        ("/mcp/estimates", "consensus", {"ticker": "GOOGL"}),
+    ]
     assert res["company_wiki_read"]["server"] == "dalton_company_wiki"
     assert res["company_wiki_read"]["sources_count"] == 1
     assert res["alphaengine_read"]["sources_count"] == 1
