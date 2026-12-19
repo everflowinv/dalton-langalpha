@@ -187,6 +187,7 @@ def _telemetry(
         "finished_ms": epoch_ms(row.get("finalized_at")),
         "model": _model(row, model_config=model_config),
         **({"final_model": final_model, "final_model_key": final_model["id"]} if final_model else {}),
+        **({"error_frame": row["error_frame"]} if isinstance(row.get("error_frame"), dict) else {}),  # DALTON-HOOK(subagent-upstream-failure)
     }
 
 
@@ -286,10 +287,9 @@ async def resolve_task_details(
             # on, and widening the predicate above to "cancelled" put a second
             # terminal on this path.
             ledger_error = row.get("error") if carries_reason else None
-            from src.dalton.llm.subagent_quota_message import format_subagent_failure_for_display  # DALTON-HOOK(subagent-quota-message)
             details[task_id] = {
                 "status": client_status,
-                "error": format_subagent_failure_for_display(sanitize_error_text(ledger_error), error_type=row.get("error_type")) if ledger_error else None,  # DALTON-HOOK(subagent-quota-message)
+                "error": sanitize_error_text(ledger_error) if ledger_error else None,
                 # Not sanitized: unlike the message beside it, this is a closed
                 # vocabulary this codebase writes, never quoted upstream text.
                 "error_type": row.get("error_type") if carries_reason else None,
@@ -404,6 +404,8 @@ def stamp_task_artifact_data(
             payload["error"] = detail["error"]
             if detail.get("error_type"):
                 payload["error_type"] = detail["error_type"]
+        if "error_frame" in run:  # DALTON-HOOK(subagent-upstream-failure)
+            payload["error_frame"] = run["error_frame"]
         if detail.get("last_activity_ms") is not None:
             payload["last_activity_ms"] = detail["last_activity_ms"]
     return {**data, "payload": payload}

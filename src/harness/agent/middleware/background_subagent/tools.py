@@ -315,10 +315,7 @@ async def _compose_missing_reply(registry, task_id: str, run: dict | None) -> st
         )
     detail = ""
     if isinstance(failure, dict) and failure.get("error"):
-        # DALTON-HOOK(subagent-quota-message): show Chinese quota/rate-limit notice to main agent
-        from src.dalton.llm.subagent_quota_message import format_subagent_failure_for_display
-        shown_err = format_subagent_failure_for_display(str(failure["error"]), error_type=failure.get("error_type"))
-        detail = f" Error: {str(shown_err)[:450]}"
+        detail = f" Error: {str(failure['error'])[:450]}"
     # DALTON-HOOK(workflow-resume): resumable workflow failures must resume via RunWorkflow, never manual Task re-dispatch.
     # Same-source resume: an inline script re-passes the script verbatim
     # (its snapshot path named), a named workflow re-passes the name.

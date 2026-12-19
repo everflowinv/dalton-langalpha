@@ -12,6 +12,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any
 
+from harness.agent.host import host  # DALTON-HOOK(subagent-upstream-failure)
 from harness.agent.middleware.background_subagent.registry import (
     RESTART_CANCEL,
     TIME_LIMIT_CANCEL,
@@ -59,9 +60,11 @@ class Outcome:
     # (a cancel never reports back), and a timeout to TaskOutput, whose advice
     # for one is to narrow the task rather than to report a failure.
     local_status: str | None = None
+    error_frame: dict[str, Any] | None = None  # DALTON-HOOK(subagent-upstream-failure)
 
     @classmethod
     def from_exception(cls, e: BaseException) -> "Outcome":
+        build_frame = host().failure_frames  # DALTON-HOOK(subagent-upstream-failure)
         return cls(
             status=_settle_status(e),
             error=str(e),
@@ -69,6 +72,7 @@ class Outcome:
             local_status=(
                 "timeout" if isinstance(e, SubagentTimeLimitError) else None
             ),
+            error_frame=build_frame(e) if build_frame is not None else None,  # DALTON-HOOK(subagent-upstream-failure)
         )
 
     @classmethod
@@ -114,7 +118,11 @@ class Outcome:
 
     def as_failure(self) -> dict[str, Any]:
         """The ledger row's failure payload."""
-        return {"error": self.error, "error_type": self.error_type}
+        return {
+            "error": self.error,
+            "error_type": self.error_type,
+            **({"error_frame": self.error_frame} if self.error_frame else {}),  # DALTON-HOOK(subagent-upstream-failure)
+        }
 
     def as_result(self) -> dict[str, Any]:
         """The writer's return payload.
@@ -125,7 +133,8 @@ class Outcome:
         """
         return {
             "success": False,
-            **self.as_failure(),
+            "error": self.error,  # DALTON-HOOK(subagent-upstream-failure)
+            "error_type": self.error_type,  # DALTON-HOOK(subagent-upstream-failure)
             "status": self.local_status or self.status,
         }
 

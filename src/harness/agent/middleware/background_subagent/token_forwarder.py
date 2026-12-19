@@ -130,13 +130,19 @@ class _SubagentTokenForwarder:
             "ts": time.time(),
         }
 
-    def _error_record(self, message: str, error_type: str) -> dict[str, Any]:
+    def _error_record(
+        self,
+        message: str,
+        error_type: str,
+        error_frame: dict[str, Any] | None = None,  # DALTON-HOOK(subagent-upstream-failure)
+    ) -> dict[str, Any]:
         return {
             "event": "error",
             "data": {
                 "agent": self.agent_id,
                 "message": message,
                 "error_type": error_type,
+                **({"error_frame": error_frame} if error_frame else {}),  # DALTON-HOOK(subagent-upstream-failure)
             },
             "ts": time.time(),
         }
@@ -301,10 +307,11 @@ class _SubagentTokenForwarder:
         original exception, which is always re-raised by the caller.
         """
         try:
+            outcome = Outcome.from_exception(exc)  # DALTON-HOOK(subagent-upstream-failure)
             await self.registry.append_captured_event(
                 self.tool_call_id,
                 self._error_record(
-                    str(exc) or repr(exc), Outcome.from_exception(exc).error_type
+                    str(exc) or repr(exc), outcome.error_type, outcome.error_frame
                 ),
             )
         except Exception:

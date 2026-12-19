@@ -105,8 +105,6 @@ from src.dalton.llm.model_resilience_dalton import (
     _merge_quota_redis_payload as _merge_quota_redis_payload,
     _parse_stored_provider_reset_at as _parse_stored_provider_reset_at,
     _stable_lane as _stable_lane,
-    _sync_refusal_dict_until as _sync_refusal_dict_until,
-    _with_synced_refusal_until as _with_synced_refusal_until,
     check_oauth_quota_cooldown as check_oauth_quota_cooldown,
     check_oauth_quota_cooldown_info as check_oauth_quota_cooldown_info,
     classify_dalton_override as _dalton_classify_override,

@@ -100,11 +100,6 @@ EXCLUDED: dict[str, tuple[frozenset[str], str]] = {
         frozenset({"resolve_catalog_model_display"}),
         "Model display_name and Antigravity effort stamped at read time (``finish_lines``).",
     ),
-    # DALTON-HOOK(subagent-quota-message): read-time Chinese quota/rate-limit error display stamped in finish_lines
-    "src/dalton/llm/subagent_quota_message.py": (
-        frozenset({"format_subagent_failure_for_display"}),
-        "Subagent quota/rate-limit error message formatted at read time (``finish_lines``).",
-    ),
     "src/server/services/history/replay/errors.py": (
         ANY,
         "Error types: why a read gives up, never what a line holds.",

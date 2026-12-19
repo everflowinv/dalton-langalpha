@@ -1198,6 +1198,7 @@ async def get_latest_run_details(
                        r.status,
                        r.failure->>'error' AS error,
                        r.failure->>'error_type' AS error_type,
+                       r.failure -> 'error_frame' AS error_frame, -- DALTON-HOOK(subagent-upstream-failure)
                        GREATEST(r.started_at, r.finalized_at, r.result_delivered_at)
                            AS last_activity_at,
                        r.started_at,
@@ -1217,6 +1218,7 @@ async def get_latest_run_details(
                     "status": str(r["status"]),
                     "error": r["error"],
                     "error_type": r["error_type"],
+                    "error_frame": r.get("error_frame"),  # DALTON-HOOK(subagent-upstream-failure)
                     "last_activity_at": r["last_activity_at"],
                     "latest_run_id": str(r["latest_run_id"]),
                     "started_at": r["started_at"],
@@ -1257,7 +1259,8 @@ async def get_task_run_telemetry(
                        finalized_at,
                        replay_facts -> 'model' AS model,
                        replay_facts ->> 'final_model_key' AS final_model_key,
-                       replay_facts -> 'final_model' AS final_model
+                       replay_facts -> 'final_model' AS final_model,
+                       failure -> 'error_frame' AS error_frame -- DALTON-HOOK(subagent-upstream-failure)
                 FROM subagent_runs
                 WHERE thread_id = %s AND task_run_id = ANY(%s)
                 """,
@@ -1273,6 +1276,7 @@ async def get_task_run_telemetry(
                     # DALTON-HOOK(subagent-actual-model): pass confirmed final executed model.
                     "final_model_key": r.get("final_model_key"),
                     "final_model": r.get("final_model"),
+                    "error_frame": r.get("error_frame"),  # DALTON-HOOK(subagent-upstream-failure)
                 }
                 for r in rows
             }

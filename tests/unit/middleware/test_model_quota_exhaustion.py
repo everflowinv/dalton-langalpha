@@ -1237,6 +1237,7 @@ async def test_all_skipped_cooldown_classified_as_upstream_plan_limit_with_reset
     store: dict[str, dict] = {
         google_key: {
             "expires_at": expires_at,
+            "provider_reset_at": expected_until,
             "model": "gemini-4-neon-high-oauth",
         }
     }
@@ -2363,12 +2364,12 @@ async def test_cooldown_write_does_not_shorten_or_downgrade_active_redis_record(
 
 
 @pytest.mark.asyncio
-async def test_cooldown_extension_syncs_refusal_until_across_redis_and_local(
+async def test_cooldown_extension_preserves_provider_refusal_until_across_redis_and_local(
     no_sleep, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Extending cooldown expires_at during Redis/local merge must sync refusal.until
-    so check_oauth_quota_cooldown, _build_benched_refusal, and plan_limit_detail all
-    report the effective cooldown deadline."""
+    """Extending internal cooldown expires_at during Redis/local merge must keep
+    display refusal.until / plan_limit.until fixed at the provider's original reset
+    time while internal skipping continues until the extended expires_at."""
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
     from unittest.mock import create_autospec
@@ -2386,8 +2387,7 @@ async def test_cooldown_extension_syncs_refusal_until_across_redis_and_local(
     from src.server.services.runs.stream_errors import error_event_data, plan_limit_detail
     from src.utils.cache.redis_cache import RedisCacheClient
 
-    assert "sync_refusal_until" in _UPSERT_QUOTA_COOLDOWN_LUA
-    assert "epoch_to_iso" in _UPSERT_QUOTA_COOLDOWN_LUA
+    assert "sync_refusal_until" not in _UPSERT_QUOTA_COOLDOWN_LUA
 
     t0_dt = datetime(2026, 11, 21, 5, 0, 0, tzinfo=timezone.utc)
     clock = {"dt": t0_dt, "mono": 8000.0}
@@ -2439,7 +2439,8 @@ async def test_cooldown_extension_syncs_refusal_until_across_redis_and_local(
     async def must_not_call(req):
         raise AssertionError("Should skip upstream while cooled down")
 
-    # Scenario 1: 30m rate_limited followed by 10m plan_limit -> plan_limit kept at 30m deadline.
+    # Scenario 1: 30m rate_limited followed by 10m plan_limit -> internal expires_at stays
+    # at 30m while display refusal.until / plan_limit.until stays at plan_limit's 10m reset.
     mw_local_1 = _make_middleware(client_a, [])
     rate_limit_30m = openai.RateLimitError(
         "Error code: 429 - rate limit exceeded",
@@ -2455,10 +2456,11 @@ async def test_cooldown_extension_syncs_refusal_until_across_redis_and_local(
         "gemini-4-neon-high-oauth", 600.0, plan_limit_10m, client_a, now_epoch=clock["dt"].timestamp()
     )
 
+    exp_10m = t0_dt + timedelta(seconds=600)
     exp_30m = t0_dt + timedelta(seconds=1800)
     assert store[expected_key]["refusal"]["reason"] == "plan_limit"
     assert store[expected_key]["expires_at"] == pytest.approx(exp_30m.timestamp())
-    assert store[expected_key]["refusal"]["until"] == exp_30m.isoformat()
+    assert store[expected_key]["refusal"]["until"] == exp_10m.isoformat()
 
     exp_30m_hkt = (
         exp_30m.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M") + " HKT"
@@ -2478,24 +2480,25 @@ async def test_cooldown_extension_syncs_refusal_until_across_redis_and_local(
     )
     assert plan_limit_detail(pe_mod.read_refusal(local_exc_1), ag_cfg.credential_payer)[
         "until"
-    ] == exp_30m.isoformat()
+    ] == exp_10m.isoformat()
     with pytest.raises(Exception) as local_call_exc_1:
         await mw_local_1.awrap_model_call(_FakeRequest(client_a), must_not_call)
     assert error_event_data(
         "th-1", str(local_call_exc_1.value), exc=local_call_exc_1.value, config=ag_cfg
-    )["plan_limit"]["until"] == exp_30m.isoformat()
+    )["plan_limit"]["until"] == exp_10m.isoformat()
 
     mw_fresh_1 = _make_middleware(client_a, [])
     with pytest.raises(Exception) as redis_exc_1:
         await mw_fresh_1.awrap_model_call(_FakeRequest(client_a), must_not_call)
     assert plan_limit_detail(pe_mod.read_refusal(redis_exc_1.value), ag_cfg.credential_payer)[
         "until"
-    ] == exp_30m.isoformat()
+    ] == exp_10m.isoformat()
     assert error_event_data(
         "th-1", str(redis_exc_1.value), exc=redis_exc_1.value, config=ag_cfg
-    )["plan_limit"]["until"] == exp_30m.isoformat()
+    )["plan_limit"]["until"] == exp_10m.isoformat()
 
-    # Scenario 2: 10m plan_limit followed by 2h rate_limited -> plan_limit extended to 2h deadline.
+    # Scenario 2: 10m plan_limit followed by 2h rate_limited -> internal expires_at extends
+    # to 2h while display refusal.until / plan_limit.until stays fixed at 10m.
     store.clear()
     mw_local_2 = _make_middleware(client_a, [])
     rate_limit_2h = openai.RateLimitError(
@@ -2514,7 +2517,7 @@ async def test_cooldown_extension_syncs_refusal_until_across_redis_and_local(
     exp_2h = t0_dt + timedelta(seconds=7200)
     assert store[expected_key]["refusal"]["reason"] == "plan_limit"
     assert store[expected_key]["expires_at"] == pytest.approx(exp_2h.timestamp())
-    assert store[expected_key]["refusal"]["until"] == exp_2h.isoformat()
+    assert store[expected_key]["refusal"]["until"] == exp_10m.isoformat()
 
     exp_2h_hkt = (
         exp_2h.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M") + " HKT"
@@ -2533,22 +2536,25 @@ async def test_cooldown_extension_syncs_refusal_until_across_redis_and_local(
     )
     assert plan_limit_detail(pe_mod.read_refusal(local_exc_2), ag_cfg.credential_payer)[
         "until"
-    ] == exp_2h.isoformat()
+    ] == exp_10m.isoformat()
     with pytest.raises(Exception) as local_call_exc_2:
         await mw_local_2.awrap_model_call(_FakeRequest(client_a), must_not_call)
     assert error_event_data(
         "th-2", str(local_call_exc_2.value), exc=local_call_exc_2.value, config=ag_cfg
-    )["plan_limit"]["until"] == exp_2h.isoformat()
+    )["plan_limit"]["until"] == exp_10m.isoformat()
 
+    # After 10m passes (at +20m), internal cooldown still skips until +2h, and until stays at +10m.
+    clock["dt"] = t0_dt + timedelta(minutes=20)
+    clock["mono"] += 1200.0
     mw_fresh_2 = _make_middleware(client_a, [])
     with pytest.raises(Exception) as redis_exc_2:
         await mw_fresh_2.awrap_model_call(_FakeRequest(client_a), must_not_call)
     assert plan_limit_detail(pe_mod.read_refusal(redis_exc_2.value), ag_cfg.credential_payer)[
         "until"
-    ] == exp_2h.isoformat()
+    ] == exp_10m.isoformat()
     assert error_event_data(
         "th-2", str(redis_exc_2.value), exc=redis_exc_2.value, config=ag_cfg
-    )["plan_limit"]["until"] == exp_2h.isoformat()
+    )["plan_limit"]["until"] == exp_10m.isoformat()
 
 
 @pytest.mark.asyncio
