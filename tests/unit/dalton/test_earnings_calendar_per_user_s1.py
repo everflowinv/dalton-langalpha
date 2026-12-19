@@ -5,13 +5,16 @@ All test doubles are constructed with ``create_autospec`` against real classes a
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 import json
 from typing import Any
 from unittest.mock import create_autospec
+from urllib.parse import quote
 from uuid import UUID
 
+import httpx
 import psycopg
 import pytest
 
@@ -26,6 +29,11 @@ from src.dalton.database.user_integrations import IntegrationRow, IntegrationSta
 from src.dalton.integrations import feishu_calendar as fcal
 from src.dalton.integrations import google_calendar as gcal
 from src.dalton.integrations import tracker_calendar as tc
+from src.dalton.integrations.lock_guard import (
+    AdvisoryLockHeldDuringExternalCallError,
+    advisory_lock_http_guard,
+    track_advisory_lock,
+)
 from src.dalton.integrations.constants import (
     FEISHU_CALENDAR_WRITE_SCOPES,
     FEISHU_SCOPE_CALENDAR_EVENT_READ,
@@ -459,6 +467,7 @@ async def test_execute_earnings_calendar_sync_refuses_non_owner_and_does_not_cal
     )
     assert res["ok"] is False
     assert res["error"] == "calendar_not_owned"
+    g_cli.call_rest.assert_not_awaited()
     g_cli.call_mcp_tool.assert_not_awaited()
     legacy_auth.assert_not_awaited()
 
@@ -629,39 +638,459 @@ async def test_execute_earnings_calendar_sync_feishu_sync_isolates_automation_id
     assert res["errors"][0]["code"] == "refused_not_owned_by_automation"
 
 
+def _patch_google_mock_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    real_client = httpx.AsyncClient
+    client_factory = create_autospec(
+        real_client,
+        side_effect=lambda *args, **kwargs: real_client(
+            *args, transport=httpx.MockTransport(handler), **kwargs
+        ),
+    )
+    monkeypatch.setattr(gcal.httpx, "AsyncClient", client_factory)
+
+
 @pytest.mark.asyncio
-async def test_google_backfill_marker_updates_description_in_place() -> None:
-    g_cli = create_autospec(gcal.GoogleCalendarMCPClient, instance=True)
-    g_cli.call_mcp_tool.side_effect = [
-        {
-            "event": {
+async def test_google_backfill_marker_updates_description_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cal_id = "g-own@group.calendar.google.com"
+    expected_url = (
+        f"https://www.googleapis.com/calendar/v3/calendars/{quote(cal_id, safe='')}"
+        "/events/evt-legacy-1"
+    )
+    seen: list[tuple[str, str, dict[str, str], dict[str, Any] | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        seen.append((request.method, str(request.url).split("?")[0], dict(request.url.params), body))
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "evt-legacy-1",
+                    "summary": "Apple (AAPL) Earnings — Q1 [AMC]",
+                    "description": "https://ir.apple.com\nScanned 2026-12-10",
+                },
+            )
+        assert request.method == "PATCH"
+        return httpx.Response(
+            200,
+            json={
                 "id": "evt-legacy-1",
                 "summary": "Apple (AAPL) Earnings — Q1 [AMC]",
-                "description": "https://ir.apple.com\nScanned 2026-12-10",
-            }
-        },
-        {
-            "event": {
-                "id": "evt-legacy-1",
-                "summary": "Apple (AAPL) Earnings — Q1 [AMC]",
-                "description": f"https://ir.apple.com\nScanned 2026-12-10\n{tc.earnings_calendar_marker_for(AUTO_ID)}",
-            }
-        },
-    ]
+                "description": body["description"],
+            },
+        )
+
+    _patch_google_mock_transport(monkeypatch, handler)
+    g_cli = gcal.GoogleCalendarMCPClient()
     res = await gcal.google_earnings_backfill_marker(
         g_cli,
-        access_token="tok",
-        calendar_id="g-own",
+        access_token="tok-secret-backfill",
+        calendar_id=cal_id,
         event_id="evt-legacy-1",
         marker_line=tc.earnings_calendar_marker_for(AUTO_ID),
     )
     assert res["ok"] is True
     assert res["updated"] is True
     assert res["event_id"] == "evt-legacy-1"
-    update_call = g_cli.call_mcp_tool.await_args_list[1].kwargs
-    assert update_call["tool_name"] == "update_event"
-    assert update_call["arguments"]["eventId"] == "evt-legacy-1"
-    assert tc.earnings_calendar_marker_for(AUTO_ID) in update_call["arguments"]["description"]
+    assert len(seen) == 2
+    assert seen[0] == ("GET", expected_url, {}, None)
+    assert seen[1][0] == "PATCH"
+    assert seen[1][1] == expected_url
+    assert seen[1][2] == {"sendUpdates": "none"}
+    assert set((seen[1][3] or {}).keys()) == {"description"}
+    assert tc.earnings_calendar_marker_for(AUTO_ID) in (seen[1][3] or {})["description"]
+
+
+@pytest.mark.asyncio
+async def test_google_earnings_five_rest_v3_operations_and_error_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cal_id = "earnings+team@group.calendar.google.com"
+    base_events_url = (
+        f"https://www.googleapis.com/calendar/v3/calendars/{quote(cal_id, safe='')}/events"
+    )
+    recorded: list[tuple[str, str, dict[str, str], dict[str, Any] | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        base_url = str(request.url).split("?")[0]
+        params = dict(request.url.params)
+        recorded.append((request.method, base_url, params, body))
+
+        if request.method == "GET" and base_url == base_events_url:
+            if params.get("pageToken") is None:
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": "ev-page-1",
+                                "summary": "Apple (AAPL) Earnings — Q1 [AMC]",
+                                "description": tc.earnings_calendar_marker_for(AUTO_ID),
+                                "start": {"dateTime": "2027-01-28T16:00:00-05:00"},
+                                "end": {"dateTime": "2027-01-28T16:30:00-05:00"},
+                            }
+                        ],
+                        "nextPageToken": "tok-page-2",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "ev-page-2",
+                            "summary": "Apple (AAPL) Earnings — Q2 [BMO]",
+                            "description": tc.earnings_calendar_marker_for(AUTO_ID),
+                            "start": {"dateTime": "2027-04-29T08:00:00-04:00"},
+                            "end": {"dateTime": "2027-04-29T08:30:00-04:00"},
+                        }
+                    ]
+                },
+            )
+        if request.method == "GET" and base_url == f"{base_events_url}/ev-404":
+            return httpx.Response(404, json={"error": {"message": "Not Found"}})
+        if request.method == "GET" and base_url == f"{base_events_url}/ev-410":
+            return httpx.Response(410, json={"error": {"message": "Resource has been deleted"}})
+        if request.method == "GET" and base_url == f"{base_events_url}/ev-500":
+            return httpx.Response(
+                500,
+                json={
+                    "error": {
+                        "message": "Backend failed for Bearer ya29.super_secret_token_xyz"
+                    }
+                },
+            )
+        if request.method == "POST" and base_url == base_events_url:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "ev-created-1",
+                    "summary": body["summary"],
+                    "description": body["description"],
+                    "start": body["start"],
+                    "end": body["end"],
+                },
+            )
+        if request.method == "DELETE" and base_url == f"{base_events_url}/ev-del-204":
+            return httpx.Response(204)
+        if request.method == "DELETE" and base_url == f"{base_events_url}/ev-del-410":
+            return httpx.Response(410, json={"error": {"message": "Gone"}})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    _patch_google_mock_transport(monkeypatch, handler)
+    cli = gcal.GoogleCalendarMCPClient()
+
+    # 1. events.list with pagination
+    listed = await gcal.google_earnings_list_events(
+        cli,
+        access_token="ya29.super_secret_token_xyz",
+        calendar_id=cal_id,
+        time_min="2027-01-27T00:00:00-05:00",
+        time_max="2027-05-01T00:00:00-04:00",
+        tz_name="America/New_York",
+        query="AAPL",
+        limit=10,
+    )
+    assert [ev["event_id"] for ev in listed] == ["ev-page-1", "ev-page-2"]
+    assert listed[0]["id"] == "ev-page-1"
+    assert recorded[0][0] == "GET"
+    assert recorded[0][1] == base_events_url
+    assert recorded[0][2]["singleEvents"] == "true"
+    assert recorded[0][2]["q"] == "AAPL"
+    assert recorded[0][2]["maxResults"] == "10"
+    assert recorded[0][2]["timeMin"] == "2027-01-27T00:00:00-05:00"
+    assert recorded[0][2]["timeMax"] == "2027-05-01T00:00:00-04:00"
+    assert recorded[1][2] == {**recorded[0][2], "pageToken": "tok-page-2"}
+
+    # 2. events.get 404/410 -> None; 500 -> GoogleCalendarAPIError without leaking token
+    assert (
+        await gcal.google_earnings_get_event(
+            cli, access_token="ya29.super_secret_token_xyz", calendar_id=cal_id, event_id="ev-404"
+        )
+        is None
+    )
+    assert (
+        await gcal.google_earnings_get_event(
+            cli, access_token="ya29.super_secret_token_xyz", calendar_id=cal_id, event_id="ev-410"
+        )
+        is None
+    )
+    with pytest.raises(gcal.GoogleCalendarAPIError) as exc_500:
+        await gcal.google_earnings_get_event(
+            cli, access_token="ya29.super_secret_token_xyz", calendar_id=cal_id, event_id="ev-500"
+        )
+    assert exc_500.value.status_code == 500
+    assert "ya29.super_secret_token_xyz" not in str(exc_500.value)
+
+    # 3. events.insert with sendUpdates=none, RFC3339 offset, no attendees
+    created = await gcal.google_earnings_create_event(
+        cli,
+        access_token="ya29.super_secret_token_xyz",
+        calendar_id=cal_id,
+        summary="Apple (AAPL) Earnings — Q1 [AMC]",
+        description=tc.earnings_calendar_marker_for(AUTO_ID),
+        start={"dateTime": "2027-01-28T16:00:00", "timeZone": "America/New_York"},
+        end={"dateTime": "2027-01-28T16:30:00", "timeZone": "America/New_York"},
+        tz_name="America/New_York",
+    )
+    assert created["event_id"] == "ev-created-1"
+    post_req = [r for r in recorded if r[0] == "POST"][0]
+    assert post_req[1] == base_events_url
+    assert post_req[2] == {"sendUpdates": "none"}
+    assert "attendees" not in (post_req[3] or {})
+    assert (post_req[3] or {})["start"] == {
+        "dateTime": "2027-01-28T16:00:00-05:00",
+        "timeZone": "America/New_York",
+    }
+
+    # 4. events.delete 204 and 410 both treated as deleted, with sendUpdates=none
+    del_204 = await gcal.google_earnings_delete_event(
+        cli, access_token="ya29.super_secret_token_xyz", calendar_id=cal_id, event_id="ev-del-204"
+    )
+    del_410 = await gcal.google_earnings_delete_event(
+        cli, access_token="ya29.super_secret_token_xyz", calendar_id=cal_id, event_id="ev-del-410"
+    )
+    assert del_204["deleted"] is True
+    assert del_410["deleted"] is True
+    del_reqs = [r for r in recorded if r[0] == "DELETE"]
+    assert len(del_reqs) == 2
+    assert all(r[2] == {"sendUpdates": "none"} for r in del_reqs)
+
+    # 5. Advisory lock guard blocks call_rest before any HTTP request
+    before_count = len(recorded)
+    with advisory_lock_http_guard(True), track_advisory_lock("earnings_test_lock", 42):
+        with pytest.raises(AdvisoryLockHeldDuringExternalCallError):
+            await gcal.google_earnings_get_event(
+                cli,
+                access_token="ya29.super_secret_token_xyz",
+                calendar_id=cal_id,
+                event_id="ev-404",
+            )
+    assert len(recorded) == before_count
+
+
+@pytest.mark.asyncio
+async def test_google_earnings_get_event_treats_cancelled_as_deleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cal_id = "earnings@group.calendar.google.com"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        return httpx.Response(
+            200,
+            json={
+                "id": "ev-cancelled-1",
+                "status": "cancelled",
+            },
+        )
+
+    _patch_google_mock_transport(monkeypatch, handler)
+    cli = gcal.GoogleCalendarMCPClient()
+    ev = await gcal.google_earnings_get_event(
+        cli,
+        access_token="tok-cancelled",
+        calendar_id=cal_id,
+        event_id="ev-cancelled-1",
+    )
+    assert ev is None
+
+
+@pytest.mark.asyncio
+async def test_execute_earnings_calendar_sync_google_uses_rest_v3_and_succeeds_when_mcp_returns_input_required(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cal_id = "earnings-cal@group.calendar.google.com"
+    cal_events_url = (
+        f"https://www.googleapis.com/calendar/v3/calendars/{quote(cal_id, safe='')}/events"
+    )
+    auto_row = _bound_automation_row(provider="google", calendar_id=cal_id)
+    _patch_exec_db(
+        monkeypatch,
+        automations={AUTO_ID.lower(): auto_row},
+        executions={EXEC_ID.lower(): _running_execution_row()},
+    )
+    monkeypatch.setattr(tc, "has_capability", create_autospec(tc.has_capability, return_value=True))
+    monkeypatch.setattr(
+        tc,
+        "automation_writes_tracker_calendar",
+        create_autospec(tc.automation_writes_tracker_calendar, return_value=True),
+    )
+    conn_row = _make_conn_row(provider="google", write_authorized=True)
+    monkeypatch.setattr(
+        integrations_db,
+        "get_connection",
+        create_autospec(integrations_db.get_connection, return_value=conn_row),
+    )
+    monkeypatch.setattr(
+        tc,
+        "ensure_fresh_access_token",
+        create_autospec(tc.ensure_fresh_access_token, return_value=_make_fresh_token(conn_row)),
+    )
+
+    mcp_hits: list[str] = []
+    rest_hits: list[tuple[str, str, dict[str, str], dict[str, Any] | None]] = []
+    created_seq = 0
+    remote_by_id: dict[str, dict[str, Any]] = {
+        "ev-old-msft": {
+            "id": "ev-old-msft",
+            "summary": "Microsoft (MSFT) Earnings — Q2 [BMO]",
+            "description": f"https://microsoft.com/investor\n{tc.earnings_calendar_marker_for(AUTO_ID)}",
+            "start": {"dateTime": "2027-01-25T08:00:00-05:00", "timeZone": "America/New_York"},
+            "end": {"dateTime": "2027-01-25T08:30:00-05:00", "timeZone": "America/New_York"},
+        },
+        "ev-del-1": {
+            "id": "ev-del-1",
+            "summary": "Oracle (ORCL) Earnings — Q3 [AMC]",
+            "description": tc.earnings_calendar_marker_for(AUTO_ID),
+            "start": {"date": "2027-02-05"},
+            "end": {"date": "2027-02-06"},
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal created_seq
+        base_url = str(request.url).split("?")[0]
+        params = dict(request.url.params)
+        body = json.loads(request.content) if request.content else None
+
+        # Official MCP endpoint ALWAYS demands elicitation (input_required)
+        if base_url == gcal.GOOGLE_CALENDAR_MCP_ENDPOINT:
+            mcp_hits.append(base_url)
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "result": {
+                        "resultType": "input_required",
+                        "requestState": "opaque-mcp-state",
+                        "inputRequests": {"confirm": {"type": "boolean"}},
+                    },
+                },
+            )
+
+        rest_hits.append((request.method, base_url, params, body))
+
+        if request.method == "GET" and base_url == gcal.GOOGLE_CALENDAR_LIST_URL:
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": cal_id,
+                            "summary": "My Earnings",
+                            "primary": False,
+                            "accessRole": "owner",
+                        }
+                    ]
+                },
+            )
+        if request.method == "GET" and base_url == cal_events_url:
+            return httpx.Response(200, json={"items": []})
+        if request.method == "POST" and base_url == cal_events_url:
+            created_seq += 1
+            ev_id = f"ev-rest-new-{created_seq}"
+            ev = {"id": ev_id, **(body or {})}
+            remote_by_id[ev_id] = ev
+            return httpx.Response(200, json=ev)
+        if base_url.startswith(cal_events_url + "/"):
+            eid = base_url[len(cal_events_url) + 1 :]
+            if request.method == "GET":
+                ev = remote_by_id.get(eid)
+                if ev is None:
+                    return httpx.Response(404, json={"error": {"message": "Not Found"}})
+                return httpx.Response(200, json=ev)
+            if request.method == "DELETE":
+                if eid not in remote_by_id:
+                    return httpx.Response(410, json={"error": {"message": "Gone"}})
+                remote_by_id.pop(eid)
+                return httpx.Response(204)
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    _patch_google_mock_transport(monkeypatch, handler)
+    g_cli = gcal.GoogleCalendarMCPClient()
+
+    # Confirm that the MCP endpoint indeed returns input_required for writes
+    with pytest.raises(gcal.GoogleMCPElicitationRequired):
+        await g_cli.call_mcp_tool(
+            access_token="fresh-token",
+            tool_name="create_event",
+            arguments={"calendarId": cal_id, "summary": "probe"},
+        )
+    assert len(mcp_hits) == 1
+    mcp_hits.clear()
+
+    # Weekly sync bypasses MCP and writes via Calendar REST v3
+    res = await tc.execute_earnings_calendar_sync(
+        user_id=USER_ID,
+        workspace_id=HOME_WS,
+        thread_id=THREAD_ID,
+        run_id=RUN_ID,
+        automation_id=AUTO_ID,
+        execution_id=EXEC_ID,
+        plan={
+            "binding": {"provider": "google", "calendar_id": cal_id},
+            "scan_date": "2026-12-19",
+            "upserts": [
+                {
+                    "action": "add",
+                    "ticker": "AAPL",
+                    "name": "Apple",
+                    "date": "2027-01-28",
+                    "timing": "AMC",
+                    "quarter": "Q1",
+                },
+                {
+                    "action": "replace",
+                    "ticker": "MSFT",
+                    "name": "Microsoft",
+                    "date": "2027-01-29",
+                    "timing": "TBD",
+                    "quarter": "Q2",
+                    "old_event_id": "ev-old-msft",
+                },
+            ],
+            "deletes": ["ev-del-1", "ev-already-gone"],
+        },
+        google_client=g_cli,
+    )
+
+    assert res["ok"] is True
+    assert res["status"] == "ok"
+    assert mcp_hits == []
+    assert [a["event_id"] for a in res["applied"]] == ["ev-rest-new-1", "ev-rest-new-2"]
+    assert set(res["deleted"]) == {"ev-old-msft", "ev-del-1", "ev-already-gone"}
+
+    post_calls = [h for h in rest_hits if h[0] == "POST"]
+    delete_calls = [h for h in rest_hits if h[0] == "DELETE"]
+    list_calls = [h for h in rest_hits if h[0] == "GET" and h[1] == cal_events_url]
+
+    assert len(list_calls) == 2
+    assert all(c[2]["singleEvents"] == "true" and "q" in c[2] for c in list_calls)
+
+    assert len(post_calls) == 2
+    assert all(c[1] == cal_events_url and c[2] == {"sendUpdates": "none"} for c in post_calls)
+    assert all("attendees" not in (c[3] or {}) for c in post_calls)
+    assert (post_calls[0][3] or {})["start"] == {
+        "dateTime": "2027-01-28T16:00:00-05:00",
+        "timeZone": "America/New_York",
+    }
+    assert (post_calls[1][3] or {})["start"] == {"date": "2027-01-29"}
+    assert (post_calls[1][3] or {})["end"] == {"date": "2027-01-30"}
+
+    assert len(delete_calls) == 2
+    assert all(c[2] == {"sendUpdates": "none"} for c in delete_calls)
+    assert {c[1] for c in delete_calls} == {
+        f"{cal_events_url}/ev-old-msft",
+        f"{cal_events_url}/ev-del-1",
+    }
 
 
 @pytest.mark.asyncio

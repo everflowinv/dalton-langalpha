@@ -13,6 +13,7 @@ from pathlib import Path
 import sys
 from typing import Any
 from unittest.mock import create_autospec
+from urllib.parse import quote, unquote
 
 from fastapi import HTTPException
 import pytest
@@ -207,7 +208,7 @@ def _make_fresh_token() -> FreshAccessToken:
 
 
 class _CutoverHarness:
-    """In-memory DB, workspace files (live & DB mirror), and Google Calendar MCP harness."""
+    """In-memory DB, workspace files (live & DB mirror), and Google Calendar REST v3 harness."""
 
     def __init__(
         self,
@@ -239,13 +240,16 @@ class _CutoverHarness:
         self.home_status = home_status
         self.old_ws_status = old_ws_status
         self.home_exists = home_exists
-        self.mcp_calls: list[tuple[str, dict[str, Any]]] = []
+        self.rest_calls: list[dict[str, Any]] = []
         self.integration_row = _make_integration_row()
         self.fresh_token = _make_fresh_token()
 
         self.google_client = create_autospec(GoogleCalendarMCPClient, instance=True)
         self.google_client.list_calendars.side_effect = self._list_calendars
-        self.google_client.call_mcp_tool.side_effect = self._call_mcp_tool
+        self.google_client.call_rest.side_effect = self._call_rest
+        self.google_client.call_mcp_tool.side_effect = AssertionError(
+            "earnings cutover must use Calendar REST v3, not MCP"
+        )
 
         self.get_automation = create_autospec(_ORIG_GET_AUTOMATION)
         self.get_automation.side_effect = self._get_automation
@@ -336,37 +340,42 @@ class _CutoverHarness:
             }
         ]
 
-    async def _call_mcp_tool(
+    async def _call_rest(
         self,
         *,
         access_token: str,
-        tool_name: str,
-        arguments: dict[str, Any],
-        request_state: str | None = None,
-        input_responses: dict[str, Any] | None = None,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        lock_label: str | None = None,
     ) -> dict[str, Any]:
-        self.mcp_calls.append((tool_name, copy.deepcopy(arguments)))
-        if tool_name == "get_event":
-            eid = str(arguments.get("eventId") or "")
+        verb = method.upper()
+        self.rest_calls.append(
+            {
+                "method": verb,
+                "path": path,
+                "params": dict(params or {}),
+                "json_body": copy.deepcopy(json_body),
+            }
+        )
+        events_prefix = f"/calendars/{quote(CALENDAR_ID, safe='')}/events"
+        if verb == "GET" and path == events_prefix:
+            return {"items": list(copy.deepcopy(self.remote_events).values())[:1]}
+        if path.startswith(events_prefix + "/"):
+            eid = unquote(path[len(events_prefix) + 1 :])
             ev = self.remote_events.get(eid)
             if ev is None:
                 raise GoogleCalendarAPIError(
                     "Not Found", status_code=404, error_code="404"
                 )
-            return {"event": copy.deepcopy(ev)}
-        if tool_name == "update_event":
-            eid = str(arguments.get("eventId") or "")
-            ev = self.remote_events.get(eid)
-            if ev is None:
-                raise GoogleCalendarAPIError(
-                    "Not Found", status_code=404, error_code="404"
-                )
-            if "description" in arguments:
-                ev["description"] = arguments["description"]
-            return {"event": copy.deepcopy(ev)}
-        if tool_name == "list_events":
-            return {"events": list(copy.deepcopy(self.remote_events).values())[:1]}
-        raise AssertionError(f"Unexpected Google MCP tool call: {tool_name}")
+            if verb == "GET":
+                return copy.deepcopy(ev)
+            if verb == "PATCH":
+                if isinstance(json_body, dict) and "description" in json_body:
+                    ev["description"] = json_body["description"]
+                return copy.deepcopy(ev)
+        raise AssertionError(f"Unexpected Google REST call: {verb} {path}")
 
     async def _get_automation(
         self,
@@ -678,7 +687,8 @@ async def test_plan_runs_while_legacy_active_and_accepts_three_lists_without_pen
     assert out["ledger"]["pending_delete_event_ids"] == ["evt_del_stale_1"]
     assert out["calendar"]["owner_verified"] is True
     assert out["calendar"]["unowned_remote_event_ids"] == []
-    assert all(name == "get_event" for name, _ in harness.mcp_calls)
+    assert all(call["method"] == "GET" for call in harness.rest_calls)
+    harness.google_client.call_mcp_tool.assert_not_called()
 
     # Legacy ledger with ONLY confirmed/pending/reported (no pending_delete_event_ids key) passes!
     three_lists_only = _sample_legacy_watchlist()
@@ -983,16 +993,17 @@ async def test_apply_disables_legacy_intact_creates_personal_and_writes_live_run
     assert created["workspace_id"] == HOME_WS_ID
     assert created["instruction"] == tc.EARNINGS_CALENDAR_FIXED_INSTRUCTION
 
-    update_calls = [args for name, args in harness.mcp_calls if name == "update_event"]
-    assert len(update_calls) == 4
+    patch_calls = [c for c in harness.rest_calls if c["method"] == "PATCH"]
+    assert len(patch_calls) == 4
     assert all(
-        set(c.keys()) == {"calendarId", "eventId", "description", "notificationLevel"}
-        and c["notificationLevel"] == "NONE"
-        for c in update_calls
+        c["params"] == {"sendUpdates": "none"}
+        and set((c["json_body"] or {}).keys()) == {"description"}
+        for c in patch_calls
     )
     assert all(
-        name not in ("create_event", "delete_event") for name, _ in harness.mcp_calls
+        c["method"] not in ("POST", "DELETE") for c in harness.rest_calls
     )
+    harness.google_client.call_mcp_tool.assert_not_called()
     for eid, before_ev in before_events.items():
         after_ev = harness.remote_events[eid]
         assert after_ev["id"] == before_ev["id"]
@@ -1064,7 +1075,7 @@ async def test_apply_enforces_both_tasks_idle_and_repeat_already_copied_verifies
     h_active.write_workspace_file.assert_awaited_once()
 
     # Repeat apply -> already_copied still performs a live read-back and sets readback_verified=True
-    h_active.mcp_calls.clear()
+    h_active.rest_calls.clear()
     h_active.update_automation.reset_mock()
     h_active.write_workspace_file.reset_mock()
     h_active.read_workspace_file.reset_mock()
@@ -1092,7 +1103,7 @@ async def test_apply_enforces_both_tasks_idle_and_repeat_already_copied_verifies
         and call.kwargs.get("backup_ok") is False
     ]
     assert len(live_target_reads) >= 2
-    assert all(name == "get_event" for name, _ in h_active.mcp_calls)
+    assert all(c["method"] == "GET" for c in h_active.rest_calls)
 
 
 @pytest.mark.asyncio
@@ -1109,18 +1120,18 @@ async def test_apply_backfill_fails_midway_then_retry_resumes_cleanly(
     )
     harness.install(monkeypatch, cutover)
 
-    orig_call = harness._call_mcp_tool
-    update_seen = 0
+    orig_call = harness._call_rest
+    patch_seen = 0
 
-    async def _fail_second_update(**kwargs: Any) -> dict[str, Any]:
-        nonlocal update_seen
-        if kwargs.get("tool_name") == "update_event":
-            update_seen += 1
-            if update_seen == 2:
+    async def _fail_second_patch(**kwargs: Any) -> dict[str, Any]:
+        nonlocal patch_seen
+        if str(kwargs.get("method") or "").upper() == "PATCH":
+            patch_seen += 1
+            if patch_seen == 2:
                 raise GoogleCalendarAPIError("transient 503", status_code=503)
         return await orig_call(**kwargs)
 
-    harness.google_client.call_mcp_tool.side_effect = _fail_second_update
+    harness.google_client.call_rest.side_effect = _fail_second_patch
 
     c1, o1 = await cutover.run_apply(
         user_id=RICHARD_ID,
@@ -1144,7 +1155,7 @@ async def test_apply_backfill_fails_midway_then_retry_resumes_cleanly(
     )
     harness.write_workspace_file.assert_not_called()
 
-    harness.google_client.call_mcp_tool.side_effect = orig_call
+    harness.google_client.call_rest.side_effect = orig_call
     harness.create_automation.reset_mock()
     harness.update_automation.reset_mock()
 
@@ -1299,7 +1310,11 @@ async def test_verify_reuses_backend_readonly_check_and_reads_live_sandbox_only(
     assert out["connectivity_check"]["mode"] == "check"
     assert out["connectivity_check"]["calendar_ok"] is True
     assert out["connectivity_check"]["automation_id"] == EXISTING_PERSONAL_ID
-    assert [name for name, _ in harness.mcp_calls] == ["list_events"]
+    assert [(c["method"], c["path"]) for c in harness.rest_calls] == [
+        ("GET", f"/calendars/{quote(CALENDAR_ID, safe='')}/events")
+    ]
+    assert harness.rest_calls[0]["params"]["singleEvents"] == "true"
+    harness.google_client.call_mcp_tool.assert_not_called()
     harness.read_workspace_file.assert_awaited_once()
     assert harness.read_workspace_file.await_args.kwargs["backup_ok"] is False
 

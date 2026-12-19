@@ -1971,14 +1971,6 @@ def _format_earnings_sync_upstream_error(
     is_check_mode: bool,
 ) -> dict[str, Any]:
     extra_check = {"calendar_ok": False} if is_check_mode else {}
-    if isinstance(exc, GoogleMCPElicitationRequired):
-        return {
-            "ok": False,
-            "status": "elicitation_required",
-            "error": "elicitation_required",
-            "message": "Google Calendar MCP 要求交互确认，无人值守同步无法完成。",
-            **extra_check,
-        }
     if isinstance(exc, FeishuCalendarAPIError):
         classified = classify_feishu_write_error(exc)
         if classified is not None:
@@ -2153,7 +2145,6 @@ async def check_earnings_calendar_sync_readonly(
             "automation_id": row_auto,
         }
     except (
-        GoogleMCPElicitationRequired,
         FeishuCalendarAPIError,
         GoogleCalendarAPIError,
     ) as exc:
@@ -2504,7 +2495,6 @@ async def execute_earnings_calendar_sync(
             "errors": errors,
         }
     except (
-        GoogleMCPElicitationRequired,
         FeishuCalendarAPIError,
         GoogleCalendarAPIError,
     ) as exc:

@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -33,7 +34,8 @@ logger = logging.getLogger(__name__)
 
 GOOGLE_CALENDAR_DISPLAY_NAME = "Google 日历"
 GOOGLE_CALENDAR_MCP_ENDPOINT = "https://calendarmcp.googleapis.com/mcp/v1"
-GOOGLE_CALENDAR_LIST_URL = "https://www.googleapis.com/calendar/v3/users/me/calendarList"
+GOOGLE_CALENDAR_REST_BASE_URL = "https://www.googleapis.com/calendar/v3"
+GOOGLE_CALENDAR_LIST_URL = f"{GOOGLE_CALENDAR_REST_BASE_URL}/users/me/calendarList"
 GOOGLE_MCP_PROTOCOL_VERSION = "2026-07-28"
 DALTON_MCP_CLIENT_VERSION = "1.0.0"
 
@@ -259,13 +261,19 @@ def _raise_elicitation(
     )
 
 
-def format_local_datetime_for_tz(value: str, tz_name: str) -> str:
-    """Convert an ISO datetime (with/without offset) or YYYY-MM-DD date to offset-free local time."""
+def _parse_datetime_in_tz(
+    value: str,
+    tz_name: str,
+    *,
+    date_only_utc: bool = False,
+) -> datetime:
+    """Parse an ISO date or datetime into a timezone-aware ``datetime`` in ``tz_name``."""
     cleaned = str(value or "").strip()
     if not cleaned:
         raise ValueError("datetime value is required")
     tz = ZoneInfo(tz_name or "UTC")
     if len(cleaned) == 10 and cleaned[4] == "-" and cleaned[7] == "-":
+        base_tz = UTC if date_only_utc else tz
         dt = datetime(
             int(cleaned[0:4]),
             int(cleaned[5:7]),
@@ -273,14 +281,19 @@ def format_local_datetime_for_tz(value: str, tz_name: str) -> str:
             0,
             0,
             0,
-            tzinfo=UTC,
+            tzinfo=base_tz,
         )
-        return dt.astimezone(tz).strftime("%Y-%m-%dT%H:%M:%S")
+        return dt.astimezone(tz)
     iso_norm = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
     dt = datetime.fromisoformat(iso_norm)
-    if dt.tzinfo is not None:
-        dt = dt.astimezone(tz)
-    return dt.strftime("%Y-%m-%dT%H:%M:%S")
+    return dt.replace(tzinfo=tz) if dt.tzinfo is None else dt.astimezone(tz)
+
+
+def format_local_datetime_for_tz(value: str, tz_name: str) -> str:
+    """Convert an ISO datetime (with/without offset) or YYYY-MM-DD date to offset-free local time."""
+    return _parse_datetime_in_tz(value, tz_name, date_only_utc=True).strftime(
+        "%Y-%m-%dT%H:%M:%S"
+    )
 
 
 def normalize_google_event(raw: Mapping[str, Any], *, calendar_id: str) -> dict[str, Any]:
@@ -362,6 +375,10 @@ def normalize_google_event(raw: Mapping[str, Any], *, calendar_id: str) -> dict[
     return normalized
 
 
+def is_google_event_cancelled(ev: Mapping[str, Any]) -> bool:
+    return str(ev.get("status") or "").strip().lower() == "cancelled"
+
+
 def compute_free_busy_slots(
     events: Sequence[Mapping[str, Any]],
     *,
@@ -390,7 +407,7 @@ def compute_free_busy_slots(
 
     raw_busy: list[tuple[datetime, datetime, str]] = []
     for ev in events:
-        if str(ev.get("status") or "").lower() == "cancelled":
+        if is_google_event_cancelled(ev):
             continue
         start_obj = ev.get("start") or {}
         end_obj = ev.get("end") or {}
@@ -460,9 +477,20 @@ def compute_free_busy_slots(
 
 @runtime_checkable
 class GoogleCalendarClientProtocol(Protocol):
-    """Injectable protocol for Google Calendar MCP & CalendarList operations."""
+    """Injectable protocol for Google Calendar MCP & Calendar REST v3 operations."""
 
     async def list_calendars(self, *, access_token: str) -> list[dict[str, Any]]: ...
+
+    async def call_rest(
+        self,
+        *,
+        access_token: str,
+        method: str,
+        path: str,
+        params: Mapping[str, Any] | None = None,
+        json_body: Mapping[str, Any] | None = None,
+        lock_label: str | None = None,
+    ) -> dict[str, Any]: ...
 
     async def call_mcp_tool(
         self,
@@ -476,53 +504,95 @@ class GoogleCalendarClientProtocol(Protocol):
 
 
 class GoogleCalendarMCPClient:
-    """Stateless Streamable HTTP client for Google official Calendar MCP ``/mcp/v1``."""
+    """Stateless Streamable HTTP client for Google Calendar MCP ``/mcp/v1`` and Calendar REST v3."""
 
     def __init__(
         self,
         *,
         mcp_endpoint: str = GOOGLE_CALENDAR_MCP_ENDPOINT,
         calendar_list_url: str = GOOGLE_CALENDAR_LIST_URL,
+        rest_base_url: str = GOOGLE_CALENDAR_REST_BASE_URL,
         timeout: httpx.Timeout = _DEFAULT_TIMEOUT,
     ) -> None:
         self._mcp_endpoint = mcp_endpoint
         self._calendar_list_url = calendar_list_url
+        self._rest_base_url = rest_base_url.rstrip("/")
         self._timeout = timeout
 
-    async def list_calendars(self, *, access_token: str) -> list[dict[str, Any]]:
-        assert_no_advisory_lock_held("google_calendar.list_calendars")
-        headers = {
+    async def call_rest(
+        self,
+        *,
+        access_token: str,
+        method: str,
+        path: str,
+        params: Mapping[str, Any] | None = None,
+        json_body: Mapping[str, Any] | None = None,
+        lock_label: str | None = None,
+    ) -> dict[str, Any]:
+        verb = str(method or "GET").strip().upper()
+        assert_no_advisory_lock_held(lock_label or f"google_calendar.rest.{verb.lower()}")
+        url = (
+            path
+            if path.startswith(("https://", "http://"))
+            else f"{self._rest_base_url}/{path.lstrip('/')}"
+        )
+        headers: dict[str, str] = {
             "Authorization": f"Bearer {access_token}",
             "Accept": "application/json",
         }
+        if json_body is not None:
+            headers["Content-Type"] = "application/json"
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout) as client:
+                resp = await client.request(
+                    verb,
+                    url,
+                    headers=headers,
+                    params=params,
+                    json=json_body,
+                )
+        except httpx.HTTPError as exc:
+            raise GoogleCalendarAPIError(
+                f"Failed to contact Google Calendar API ({type(exc).__name__}).",
+                error_code="network_error",
+            ) from None
+
+        if resp.status_code >= 400:
+            reason = _extract_http_error_reason(resp)
+            msg = (
+                f"Google Calendar REST API returned HTTP {resp.status_code}: {reason}"
+                if reason
+                else f"Google Calendar REST API returned HTTP {resp.status_code}."
+            )
+            raise GoogleCalendarAPIError(
+                msg,
+                status_code=resp.status_code,
+                error_code="http_error",
+            )
+        if resp.status_code == 204 or not resp.content.strip():
+            return {}
+        try:
+            data = resp.json()
+        except ValueError:
+            raise GoogleCalendarAPIError(
+                "Google Calendar REST API returned malformed JSON.",
+                status_code=resp.status_code,
+                error_code="invalid_json",
+            ) from None
+        return dict(data) if isinstance(data, Mapping) else {"items": data}
+
+    async def list_calendars(self, *, access_token: str) -> list[dict[str, Any]]:
         calendars: list[dict[str, Any]] = []
         page_token: str | None = None
         for _ in range(_CALENDAR_LIST_MAX_PAGES):
             params = {"pageToken": page_token} if page_token else None
-            try:
-                async with httpx.AsyncClient(timeout=self._timeout) as client:
-                    resp = await client.get(
-                        self._calendar_list_url, headers=headers, params=params
-                    )
-            except httpx.HTTPError as exc:
-                raise GoogleCalendarAPIError(
-                    f"Failed to contact Google Calendar API ({type(exc).__name__}).",
-                    error_code="network_error",
-                ) from None
-
-            if resp.status_code >= 400:
-                reason = _extract_http_error_reason(resp)
-                msg = (
-                    f"Google Calendar list request failed with HTTP {resp.status_code}: {reason}"
-                    if reason
-                    else f"Google Calendar list request failed with HTTP {resp.status_code}."
-                )
-                raise GoogleCalendarAPIError(
-                    msg,
-                    status_code=resp.status_code,
-                    error_code="http_error",
-                )
-            data = resp.json()
+            data = await self.call_rest(
+                access_token=access_token,
+                method="GET",
+                path=self._calendar_list_url,
+                params=params,
+                lock_label="google_calendar.list_calendars",
+            )
             items = data.get("items") if isinstance(data, Mapping) else []
             if isinstance(items, list):
                 for item in items:
@@ -1190,7 +1260,7 @@ async def list_google_events_for_reconcile(
 
 
 # ---------------------------------------------------------------------------
-# Earnings calendar per-user adapter (REST owner filter/check + MCP ops)
+# Earnings calendar per-user adapter (Google Calendar REST v3)
 # ---------------------------------------------------------------------------
 
 
@@ -1236,6 +1306,19 @@ async def verify_google_calendar_owner(
     return None
 
 
+def _google_events_path(calendar_id: str, event_id: str | None = None) -> str:
+    cal_seg = quote(str(calendar_id), safe="")
+    if event_id is None:
+        return f"/calendars/{cal_seg}/events"
+    ev_seg = quote(str(event_id), safe="")
+    return f"/calendars/{cal_seg}/events/{ev_seg}"
+
+
+def _format_rfc3339_for_tz(value: str, tz_name: str) -> str:
+    """Format an ISO date or datetime as RFC3339 with an explicit timezone offset."""
+    return _parse_datetime_in_tz(value, tz_name, date_only_utc=False).isoformat()
+
+
 def _normalize_google_earnings_event(
     raw: Mapping[str, Any], *, calendar_id: str
 ) -> dict[str, Any]:
@@ -1258,27 +1341,32 @@ async def google_earnings_list_events(
     query: str | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
-    """List normalized events from a Google calendar via official Calendar MCP."""
+    """List normalized events from a Google calendar via Calendar REST v3 ``events.list``."""
     collected: list[dict[str, Any]] = []
     page_token: str | None = None
     max_pages = 10
+    page_size = max(1, min(int(limit), 250))
+    path = _google_events_path(calendar_id)
+    base_params: dict[str, Any] = {
+        "timeMin": _format_rfc3339_for_tz(time_min, tz_name),
+        "timeMax": _format_rfc3339_for_tz(time_max, tz_name),
+        "singleEvents": "true",
+        "orderBy": "startTime",
+        "maxResults": str(page_size),
+        "timeZone": tz_name or "UTC",
+    }
+    if query and query.strip():
+        base_params["q"] = query.strip()
     for _ in range(max_pages):
-        remaining = max(1, int(limit) - len(collected))
-        args = build_google_list_events_args(
-            calendar_id=calendar_id,
-            time_min=time_min,
-            time_max=time_max,
-            tz_name=tz_name,
-            query=query,
-            limit=remaining,
-            page_token=page_token,
-        )
-        raw_res = await client.call_mcp_tool(
+        params = {**base_params, "pageToken": page_token} if page_token else base_params
+        raw_res = await client.call_rest(
             access_token=access_token,
-            tool_name="list_events",
-            arguments=args,
+            method="GET",
+            path=path,
+            params=params,
+            lock_label="google_calendar.earnings.list_events",
         )
-        raw_items = (raw_res or {}).get("events") or (raw_res or {}).get("items") or []
+        raw_items = (raw_res or {}).get("items") or []
         if isinstance(raw_items, list):
             for item in raw_items:
                 if isinstance(item, Mapping):
@@ -1303,22 +1391,24 @@ async def google_earnings_get_event(
     calendar_id: str,
     event_id: str,
 ) -> dict[str, Any] | None:
-    """Fetch one Google event via official MCP, returning ``None`` on 404/410."""
+    """Fetch one Google event via Calendar REST v3 ``events.get``, returning ``None`` on 404/410 or cancelled."""
     try:
-        ev = await fetch_google_event(
-            client,
+        raw = await client.call_rest(
             access_token=access_token,
-            calendar_id=calendar_id,
-            event_id=event_id,
+            method="GET",
+            path=_google_events_path(calendar_id, event_id),
+            lock_label="google_calendar.earnings.get_event",
         )
     except GoogleCalendarAPIError as exc:
-        if exc.status_code in (404, 410) or str(exc.error_code) in ("404", "410", "not_found"):
+        if exc.status_code in (404, 410):
             return None
         raise
-    ev_id = str(ev.get("event_id") or "").strip()
-    if not ev_id:
+    if not isinstance(raw, Mapping):
         return None
-    return {**ev, "id": ev_id}
+    norm = _normalize_google_earnings_event(raw, calendar_id=calendar_id)
+    if not norm["event_id"] or is_google_event_cancelled(norm):
+        return None
+    return norm
 
 
 async def google_earnings_create_event(
@@ -1332,29 +1422,40 @@ async def google_earnings_create_event(
     end: Mapping[str, str],
     tz_name: str,
 ) -> dict[str, Any]:
-    """Create a silent, attendee-free earnings event on Google Calendar via official MCP."""
-    is_all_day = "date" in start
-    ev_tz = str(start.get("timeZone") or tz_name or "UTC")
-    args = build_google_event_write_args(
-        calendar_id=calendar_id,
-        summary=summary,
-        description=description,
-        start_time=start["date"] if is_all_day else start["dateTime"],
-        end_time=end["date"] if is_all_day else end["dateTime"],
-        tz_name=ev_tz,
-        all_day=is_all_day,
-    )
-    raw = await client.call_mcp_tool(
+    """Create a silent, attendee-free earnings event via Calendar REST v3 ``events.insert``."""
+    if "date" in start:
+        start_body: dict[str, str] = {"date": str(start["date"])[:10]}
+        end_body: dict[str, str] = {"date": str(end["date"])[:10]}
+    else:
+        start_tz = str(start.get("timeZone") or tz_name or "UTC")
+        end_tz = str(end.get("timeZone") or start_tz)
+        start_body = {
+            "dateTime": _format_rfc3339_for_tz(start["dateTime"], start_tz),
+            "timeZone": start_tz,
+        }
+        end_body = {
+            "dateTime": _format_rfc3339_for_tz(end["dateTime"], end_tz),
+            "timeZone": end_tz,
+        }
+    body: dict[str, Any] = {
+        "summary": summary.strip(),
+        "description": description,
+        "start": start_body,
+        "end": end_body,
+    }
+    raw = await client.call_rest(
         access_token=access_token,
-        tool_name="create_event",
-        arguments=args,
+        method="POST",
+        path=_google_events_path(calendar_id),
+        params={"sendUpdates": "none"},
+        json_body=body,
+        lock_label="google_calendar.earnings.create_event",
     )
-    raw_ev = (raw or {}).get("event") or raw or {}
-    if not isinstance(raw_ev, Mapping):
-        raise GoogleCalendarAPIError("Google Calendar MCP returned an invalid created event.")
-    norm = _normalize_google_earnings_event(raw_ev, calendar_id=calendar_id)
+    if not isinstance(raw, Mapping):
+        raise GoogleCalendarAPIError("Google Calendar REST API returned an invalid created event.")
+    norm = _normalize_google_earnings_event(raw, calendar_id=calendar_id)
     if not norm["event_id"]:
-        raise GoogleCalendarAPIError("Google Calendar MCP created event missing event ID.")
+        raise GoogleCalendarAPIError("Google Calendar REST API created event missing event ID.")
     return norm
 
 
@@ -1365,16 +1466,18 @@ async def google_earnings_delete_event(
     calendar_id: str,
     event_id: str,
 ) -> dict[str, Any]:
-    """Silently delete a Google Calendar event via official MCP (``notificationLevel='NONE'``)."""
-    await client.call_mcp_tool(
-        access_token=access_token,
-        tool_name="delete_event",
-        arguments={
-            "calendarId": calendar_id,
-            "eventId": event_id,
-            "notificationLevel": "NONE",
-        },
-    )
+    """Silently delete a Google Calendar event via Calendar REST v3 ``events.delete``."""
+    try:
+        await client.call_rest(
+            access_token=access_token,
+            method="DELETE",
+            path=_google_events_path(calendar_id, event_id),
+            params={"sendUpdates": "none"},
+            lock_label="google_calendar.earnings.delete_event",
+        )
+    except GoogleCalendarAPIError as exc:
+        if exc.status_code not in (404, 410):
+            raise
     return {
         "provider": "google",
         "calendar_id": calendar_id,
@@ -1391,7 +1494,7 @@ async def google_earnings_backfill_marker(
     event_id: str,
     marker_line: str,
 ) -> dict[str, Any]:
-    """Append ``marker_line`` to an existing Google event's description in place (preserving event ID)."""
+    """Append ``marker_line`` to an existing Google event's description in place via REST ``events.patch``."""
     existing = await google_earnings_get_event(
         client,
         access_token=access_token,
@@ -1414,20 +1517,17 @@ async def google_earnings_backfill_marker(
         }
     base = current_desc.rstrip()
     new_desc = f"{base}\n{cleaned_marker}" if base else cleaned_marker
-    raw_updated = await client.call_mcp_tool(
+    raw_updated = await client.call_rest(
         access_token=access_token,
-        tool_name="update_event",
-        arguments={
-            "calendarId": calendar_id,
-            "eventId": event_id,
-            "description": new_desc,
-            "notificationLevel": "NONE",
-        },
+        method="PATCH",
+        path=_google_events_path(calendar_id, event_id),
+        params={"sendUpdates": "none"},
+        json_body={"description": new_desc},
+        lock_label="google_calendar.earnings.backfill_marker",
     )
-    raw_ev = (raw_updated or {}).get("event") or raw_updated or {}
     norm = (
-        _normalize_google_earnings_event(raw_ev, calendar_id=calendar_id)
-        if isinstance(raw_ev, Mapping)
+        _normalize_google_earnings_event(raw_updated, calendar_id=calendar_id)
+        if isinstance(raw_updated, Mapping)
         else existing
     )
     return {
@@ -1454,6 +1554,7 @@ __all__ = [
     "GOOGLE_CALENDAR_DISPLAY_NAME",
     "GOOGLE_CALENDAR_LIST_URL",
     "GOOGLE_CALENDAR_MCP_ENDPOINT",
+    "GOOGLE_CALENDAR_REST_BASE_URL",
     "GOOGLE_MCP_PROTOCOL_VERSION",
     "GoogleCalendarAPIError",
     "GoogleCalendarClientProtocol",

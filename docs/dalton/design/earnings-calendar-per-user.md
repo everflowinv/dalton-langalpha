@@ -28,7 +28,7 @@
 
 1. **参考实现**：`plugins/dalton/skills/dalton-richard-earnings/SKILL.md:1-10` 与 `scripts/richard_earnings.py:1-1558` 每周六运行，状态位于 `state/richard-earnings/`，旧写入经 `dalton_office.gcal` → 研究宿主 `scripts/dalton/research_runtime/host_connectors/office.py:962-1061` → `src/dalton/app/tracker_calendar_router.py:134-246` → `src/dalton/integrations/tracker_calendar.py:240-1032`。
 2. **个人双日历与底座**：
-   - Google 官方客户端在 `src/dalton/integrations/google_calendar.py`（`:31, 496-518` 官方 Calendar REST 列日历返回 `accessRole`，`:520+` 官方 Calendar MCP 读写事件）；
+   - Google 官方客户端在 `src/dalton/integrations/google_calendar.py`（每周同步与日历列表用 Calendar REST v3；对话里手动改日历用官方 MCP 加确认卡）；
    - 飞书日历客户端在 `src/dalton/integrations/feishu_calendar.py`（`:504-537` 列日历返回 `role`，`:539-780` 事件读写，`:1041-1143` 统一写执行器 `execute_feishu_calendar_write`）；
    - `dalton_calendar`（`src/dalton/tools/calendar_tools.py`、`src/dalton/tools/__init__.py:170-183`）已注册 `min_tier="any"` + `any_capabilities=(GOOGLE_CALENDAR, FEISHU_CALENDAR)`；
    - `is_calendar_write_authorized`（`src/dalton/services/user_integrations_oauth.py:797-896`）已统一覆盖 Google 与飞书个人日历写授权；
@@ -107,12 +107,12 @@
 ```mermaid
 flowchart TD
     A["自动任务: dalton_calendar(action='earnings_sync', plan=None | {...})"] --> B["通用层: src/dalton/integrations/tracker_calendar.py\n执行校验 + 受管标记 + 计划绑定比对 + 能力分派"]
-    B -- provider == google --> C["Google 模块: src/dalton/integrations/google_calendar.py\nREST owner 列表/复核 + 官方 MCP list/create/delete"]
+    B -- provider == google --> C["Google 模块: src/dalton/integrations/google_calendar.py\nCalendar REST v3 owner 列表/复核与每周同步事件读写"]
     B -- provider == feishu --> D["飞书模块: src/dalton/integrations/feishu_calendar.py\nCalendar v4 owner 列表/复核 + list/create/delete (复用 execute_feishu_calendar_write)"]
 ```
 
 - **`src/dalton/integrations/tracker_calendar.py`**：仅负责通用执行授权、按任务受管标记生成与判定、`plan` 绑定一致性比对、`personal_integration_capability(provider, "calendar")` 能力检查与适配器分派。
-- **`src/dalton/integrations/google_calendar.py`**：承载 Google 候选日历列表（官方 Calendar REST `calendarList.list`）、`owner` 复核、官方 Calendar MCP 的 `list_events` / `create_event` / `delete_event` 映射。
+- **`src/dalton/integrations/google_calendar.py`**：承载 Google 候选日历列表（Calendar REST v3 `calendarList.list`）、`owner` 复核及事件读写：每周同步用 Calendar REST v3（`events.list` / `events.get` / `events.insert` / `events.delete` / `events.patch`，`sendUpdates=none`）；对话里手动改日历用官方 MCP 加确认卡。
 - **`src/dalton/integrations/feishu_calendar.py`**：承载飞书候选日历列表（Calendar v4 `GET /open-apis/calendar/v4/calendars`）、`owner` 复核、Calendar v4 的 `list_events_page` / `get_event` / `execute_feishu_calendar_write(create_event | delete_event, requires_second_confirm=False)`（`need_notification=False`）。
 
 ### 3.2 只写本人拥有的日历（含角色取值出处）
@@ -218,7 +218,7 @@ flowchart TD
 **目标**：建立双渠道适配器（含 `owner` 校验）、通用写入入口（含 `plan` 绑定比对）、单一受控动作 `earnings_sync`、服务端固定组装（单任务 `dalton-my-earnings-calendar` + 五项守卫含回退保护）、双名单渲染；旧路径保持原样。
 
 1. `src/dalton/report_skills.py`（新增 `writes_tracker_calendar` 声明与判定）
-2. `src/dalton/integrations/google_calendar.py`（Google 财报适配器：REST `accessRole == "owner"` 列表/复核 + 官方 MCP list/create/delete + 迁移补标能力）
+2. `src/dalton/integrations/google_calendar.py`（Google 财报适配器：Calendar REST v3 `accessRole == "owner"` 列表/复核与每周同步 `events` 读写、迁移补标；对话里手动改日历用官方 MCP 加确认卡）
 3. `src/dalton/integrations/feishu_calendar.py`（飞书财报适配器：Calendar v4 `role == "owner"` 列表/复核 + list/create/delete）
 4. `src/dalton/integrations/tracker_calendar.py`（新增通用入口 `execute_earnings_calendar_sync`、含 `automation_id` 受管标记、`plan` 绑定比对、`personal_integration_capability` 分派、复用 `lock_report_execution` + `check_execution_identity` 校验，以及五项固定字段共用守卫 `guard_earnings_calendar_binding_write`；旧单属主函数暂保留）
 5. `src/dalton/tools/calendar_tools.py`（仅新增自动任务受控动作 `earnings_sync` 与 `list_calendars` 的 `owner_only` 过滤）
