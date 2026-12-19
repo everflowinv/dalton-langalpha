@@ -257,6 +257,12 @@ class SubagentPolicies(Protocol):
         """``definitions`` with each declared policy applied, the rest as given."""
 
 
+# DALTON-HOOK(subagent-upstream-failure): build a structured error_frame for a proven model-call failure.
+@runtime_checkable
+class FailureFrames(Protocol):
+    def __call__(self, exc: BaseException) -> dict[str, Any] | None: ...
+
+
 @dataclass(frozen=True)
 class Host:
     """The services the application lends every agent this process builds;
@@ -272,6 +278,7 @@ class Host:
     mcp_words: McpWords | None = None
     mcp_discovery: McpDiscovery | None = None
     subagent_policies: SubagentPolicies | None = None  # DALTON-HOOK(toolless-reviewer)
+    failure_frames: FailureFrames | None = None  # DALTON-HOOK(subagent-upstream-failure)
 
 
 _host = Host()

@@ -75,6 +75,7 @@ async def get_subagent_task_status(
         # DALTON-HOOK(subagent-actual-model): expose confirmed final executed model.
         **({"final_model": run["final_model"]} if run.get("final_model") else {}),
         **({"final_model_key": run["final_model_key"]} if run.get("final_model_key") else {}),
+        **({"error_frame": run["error_frame"]} if "error_frame" in run else {}),  # DALTON-HOOK(subagent-upstream-failure)
     }
 
 

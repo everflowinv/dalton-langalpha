@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional, Tuple
 from harness.config.agent import CredentialPayer, Payer
 from harness.core.sandbox.unreachable import unreachable_code, unreachable_computer_id
 from src.llms.claude_code import ClaudeTurnFailed
+from src.llms.error_classification import sdk_status_code  # DALTON-HOOK(subagent-upstream-failure)
 from src.llms.provider_errors import ProviderRefusal, Reason, read_refusal
 from src.server.database import computer as computer_db
 from src.server.services.llm.claude_code import claude_code_refusal
@@ -258,7 +259,7 @@ def classify_stream_exception(exc: BaseException) -> Dict[str, Any]:
         module = getattr(type(current), "__module__", "") or ""
         for prefix in _UPSTREAM_MODULE_PREFIXES:
             if module == prefix or module.startswith(prefix + "."):
-                status = getattr(current, "status_code", None)
+                status = sdk_status_code(current)  # DALTON-HOOK(subagent-upstream-failure)
                 # A timeout's message carries counts, never a status: a
                 # stall's ``chunks_received=413`` is not a refused payload.
                 if not isinstance(status, int) and not isinstance(current, TimeoutError):

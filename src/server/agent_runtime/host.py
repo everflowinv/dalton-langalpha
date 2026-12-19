@@ -13,6 +13,7 @@ from typing import Any
 
 from harness.agent.host import Host, JobAddress
 from harness.agent.provenance.trace import RelayBatch
+from src.dalton.llm.subagent_failure import build_subagent_error_frame  # DALTON-HOOK(subagent-upstream-failure)
 
 
 class _CommandLedger:
@@ -219,4 +220,5 @@ HOST = Host(
     mcp_words=_McpWords(),
     mcp_discovery=_McpDiscovery(),
     subagent_policies=_SubagentPolicies(),  # DALTON-HOOK(toolless-reviewer)
+    failure_frames=build_subagent_error_frame,  # DALTON-HOOK(subagent-upstream-failure)
 )

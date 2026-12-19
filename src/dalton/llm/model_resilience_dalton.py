@@ -108,63 +108,6 @@ if not cur_exp or cur_exp <= now then
     redis.call('set', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
     return 1
 end
-local function epoch_to_iso(ts)
-    -- format UTC ISO-8601 timestamp in Redis Lua without os.date
-    local sec = math.floor(ts)
-    local us = math.floor((ts - sec) * 1000000 + 0.5)
-    if us >= 1000000 then
-        sec = sec + 1
-        us = us - 1000000
-    end
-    local tod = sec % 86400
-    local z = math.floor((sec - tod) / 86400) + 719468
-    local era = math.floor((z >= 0 and z or z - 146096) / 146097)
-    local doe = z - era * 146097
-    local yoe = math.floor((doe - math.floor(doe / 1460) + math.floor(doe / 36524) - math.floor(doe / 146096)) / 365)
-    local y = yoe + era * 400
-    local doy = doe - (365 * yoe + math.floor(yoe / 4) - math.floor(yoe / 100))
-    local mp = math.floor((5 * doy + 2) / 153)
-    local d = doy - math.floor((153 * mp + 2) / 5) + 1
-    local m = mp + (mp < 10 and 3 or -9)
-    if m <= 2 then y = y + 1 end
-    local hh = math.floor(tod / 3600)
-    local mm = math.floor((tod % 3600) / 60)
-    local ss = tod % 60
-    if us > 0 then
-        return string.format('%04d-%02d-%02dT%02d:%02d:%02d.%06d+00:00', y, m, d, hh, mm, ss, us)
-    end
-    return string.format('%04d-%02d-%02dT%02d:%02d:%02d+00:00', y, m, d, hh, mm, ss)
-end
-local function has_provider_reset(tbl)
-    -- distinguish genuine provider reset timestamps from
-    -- explicit null / legacy expires_at-only records so Lua never fabricates refusal.until.
-    local pr = tbl['provider_reset_at']
-    if pr == cjson.null then
-        return false
-    end
-    if type(pr) == 'string' and pr ~= '' then
-        return true
-    end
-    if type(pr) == 'number' then
-        return true
-    end
-    local ref = tbl['refusal']
-    if type(ref) == 'table' and type(ref['until']) == 'string' and ref['until'] ~= '' then
-        return true
-    end
-    return false
-end
-local function sync_refusal_until(tbl, eff_exp)
-    -- keep refusal.until aligned when cooldown expires_at is extended,
-    -- only when the record carries a provider-reported reset timestamp.
-    if not has_provider_reset(tbl) then
-        return
-    end
-    local ref = tbl['refusal']
-    if type(ref) == 'table' and ((type(ref['until']) == 'string' and ref['until'] ~= '') or ref['reason'] == 'plan_limit') then
-        ref['until'] = epoch_to_iso(eff_exp)
-    end
-end
 local function reason_rank(tbl)
     -- rank refusal severity inside atomic Lua upsert
     local ref = tbl['refusal']
@@ -189,7 +132,6 @@ if inc_rank < cur_rank then
         return 0
     end
     cur['expires_at'] = inc_exp
-    sync_refusal_until(cur, inc_exp)
     local ttl = math.max(1, math.ceil(inc_exp - now))
     redis.call('set', KEYS[1], cjson.encode(cur), 'EX', ttl)
     return 1
@@ -200,9 +142,6 @@ end
 local inc = cjson.decode(ARGV[1])
 local eff_exp = math.max(cur_exp, inc_exp)
 inc['expires_at'] = eff_exp
-if eff_exp > inc_exp then
-    sync_refusal_until(inc, eff_exp)
-end
 local ttl = math.max(1, math.ceil(eff_exp - now))
 redis.call('set', KEYS[1], cjson.encode(inc), 'EX', ttl)
 return 1
@@ -309,44 +248,6 @@ def _extract_exc_provider_reset_state(
     return None, True
 
 
-def _sync_refusal_dict_until(
-    payload: dict[str, Any], expires_at: float
-) -> None:
-    """Keep embedded ``refusal.until`` aligned when a cooldown record's ``expires_at`` is extended.
-
-    Never fabricates ``refusal.until`` when the record has no provider-reported reset time.
-    """
-    if _extract_payload_provider_reset_at(payload) is None:
-        return
-    ref = payload.get("refusal")
-    if not isinstance(ref, dict):
-        return
-    if ref.get("until") is not None or ref.get("reason") == "plan_limit":
-        updated_ref = dict(ref)
-        updated_ref["until"] = datetime.fromtimestamp(expires_at, tz=timezone.utc).isoformat()
-        payload["refusal"] = updated_ref
-
-
-def _with_synced_refusal_until(
-    refusal: Any, expires_at: float
-) -> Any:
-    """Return ``refusal`` with ``until`` advanced to ``expires_at`` when cooldown is extended."""
-    from src.llms.provider_errors import ProviderRefusal
-
-    if not isinstance(refusal, ProviderRefusal):
-        return refusal
-    if refusal.until is None:
-        return refusal
-    if refusal.until.timestamp() >= expires_at:
-        return refusal
-    return ProviderRefusal(
-        refusal.reason,
-        tier=refusal.tier,
-        window=refusal.window,
-        until=datetime.fromtimestamp(expires_at, tz=timezone.utc),
-    )
-
-
 def _merge_quota_redis_payload(
     existing: Any,
     incoming_payload: dict[str, Any],
@@ -380,7 +281,6 @@ def _merge_quota_redis_payload(
             return None
         merged = dict(existing)
         merged["expires_at"] = inc_exp
-        _sync_refusal_dict_until(merged, inc_exp)
         return max(1, math.ceil(inc_exp - now)), merged
 
     if inc_rank == cur_rank and inc_exp <= cur_exp:
@@ -389,8 +289,6 @@ def _merge_quota_redis_payload(
     eff_exp = max(cur_exp, inc_exp)
     merged = dict(incoming_payload)
     merged["expires_at"] = eff_exp
-    if eff_exp > inc_exp:
-        _sync_refusal_dict_until(merged, eff_exp)
     return max(1, math.ceil(eff_exp - now)), merged
 
 
@@ -627,25 +525,15 @@ async def check_oauth_quota_cooldown_info(
         return None, None
     refusal_raw = data.get("refusal")
     reason: str | None = _extract_cooldown_record_reason(data)
-    reset_at: float | int | None = expires_at
     if isinstance(refusal_raw, dict):
         raw_reason = refusal_raw.get("reason")
         if isinstance(raw_reason, str) and raw_reason:
             reason = raw_reason
-        if reason == "plan_limit":
-            raw_until = refusal_raw.get("until")
-            if isinstance(raw_until, str) and raw_until:
-                try:
-                    reset_at = datetime.fromisoformat(raw_until).timestamp()
-                except ValueError:
-                    reset_at = None
-            else:
-                reset_at = None
     display = label or str(data.get("model") or "当前模型")
     shared_vendor = ":antigravity-oauth:vendor:" in redis_key
     msg = format_cooldown_refusal_message(
         display,
-        reset_at,
+        expires_at,
         reason=reason,
         shared_antigravity_vendor=shared_vendor,
     )
@@ -785,18 +673,17 @@ def build_benched_refusal(
         frozen_refusal = orig_exc.provider_refusal
         if isinstance(frozen_refusal, ProviderRefusal):
             if frozen_refusal.reason == "plan_limit":
-                until_dt = frozen_refusal.until
-                expires_at = until_dt.timestamp() if until_dt is not None else None
-                msg = (
-                    format_quota_cooldown_message(primary_name, expires_at)
-                    if expires_at is not None
-                    else f"{primary_name} 的订阅额度已用完，请换用其他模型或稍后重试"
+                cooldown_exp = orig_exc.expires_at
+                if cooldown_exp is None and math.isfinite(refills_at_mono):
+                    cooldown_exp = time.time() + max(0.0, refills_at_mono - time.monotonic())
+                msg = format_cooldown_refusal_message(
+                    primary_name, cooldown_exp, reason="plan_limit"
                 )
                 return (
                     _RemoteQuotaExhaustedError(
                         msg,
                         eff_status,
-                        expires_at=expires_at,
+                        expires_at=cooldown_exp,
                         provider_refusal=frozen_refusal,
                         provider_reset_at=provider_reset_at,
                         reset_at_synthetic=reset_at_synthetic,
@@ -824,18 +711,14 @@ def build_benched_refusal(
     frozen_refusal, expires_at = mw._freeze_cooldown_refusal(orig_exc, remaining_s)
     if isinstance(frozen_refusal, ProviderRefusal) and frozen_refusal.reason == "plan_limit":
         eff_status = status if isinstance(status, int) else 429
-        until_dt = frozen_refusal.until
-        exp_ts = until_dt.timestamp() if until_dt is not None else None
-        msg = (
-            format_quota_cooldown_message(primary_name, exp_ts)
-            if exp_ts is not None
-            else f"{primary_name} 的订阅额度已用完，请换用其他模型或稍后重试"
+        msg = format_cooldown_refusal_message(
+            primary_name, expires_at, reason="plan_limit"
         )
         return (
             _RemoteQuotaExhaustedError(
                 msg,
                 eff_status,
-                expires_at=exp_ts,
+                expires_at=expires_at,
                 provider_refusal=frozen_refusal,
                 provider_reset_at=provider_reset_at,
                 reset_at_synthetic=reset_at_synthetic,
@@ -858,6 +741,27 @@ def build_benched_refusal(
     return orig_exc, status
 
 
+def _stamp_trace_billing(exc: BaseException, primary_client: Any) -> None:
+    """Record the primary client's billing metadata on ``__model_resilience__``."""
+    trace = getattr(exc, "__model_resilience__", None)
+    if not isinstance(trace, dict) or primary_client is None:
+        return
+    billing_type = _stamped(primary_client, "billing_type")
+    pricing_provider = _stamped(primary_client, "pricing_provider")
+    if billing_type is None:
+        from src.dalton.llm.oauth_refresh import oauth_rebuild_spec
+
+        spec = oauth_rebuild_spec(primary_client)
+        if spec is not None:
+            billing_type = "oauth"
+            if pricing_provider is None and spec.provider:
+                pricing_provider = spec.provider
+    if billing_type is not None:
+        trace["billing_type"] = billing_type
+    if pricing_provider is not None:
+        trace["pricing_provider"] = pricing_provider
+
+
 def raise_run_exhausted(
     mw: Any,
     records: list[Any],
@@ -869,42 +773,51 @@ def raise_run_exhausted(
     raised: Exception | None = None,
 ) -> NoReturn:
     """The total-exhaustion raise, quota-aware."""
-    if not records and mw._quota_exhausted and candidates:
-        primary_name, primary_client = candidates[0]
-        eff_primary = request.model if primary_client is None else primary_client
-        primary_scope = mw._quota_scope_key(primary_name, eff_primary)
-        remembered = mw._quota_exhausted.get(primary_scope)
-        if remembered is None:
-            remembered = next(iter(mw._quota_exhausted.values()))
-        refusal, status = mw._build_benched_refusal(primary_name, remembered)
-        primary = attempt_record_cls(primary_name, refusal, status, 0)
-        return mw._raise_exhausted([primary])
-    if (
-        raised is None
-        and records
-        and _is_antigravity_capacity_error(records[-1].exc)
-        and (
-            has_streamed_output(records[-1].exc)
-            or model_call_has_emitted_output()
-        )
-    ):
-        raised = records[-1].exc
-    if records and candidates:
-        primary_name, primary_client = candidates[0]
-        was_skipped = (
-            primary_skipped
-            if primary_skipped is not None
-            else not any(r.model == primary_name for r in records)
-        )
-        if was_skipped:
-            eff_primary = request.model if primary_client is None else primary_client
+    primary_client = (
+        request.model
+        if not candidates or candidates[0][1] is None
+        else candidates[0][1]
+    )
+    try:
+        if not records and mw._quota_exhausted and candidates:
+            primary_name, cand_client = candidates[0]
+            eff_primary = request.model if cand_client is None else cand_client
             primary_scope = mw._quota_scope_key(primary_name, eff_primary)
-            benched = mw._quota_exhausted.get(primary_scope)
-            if benched is not None and mw._quota_skipped(primary_name, eff_primary):
-                refusal, status = mw._build_benched_refusal(primary_name, benched)
-                primary = attempt_record_cls(primary_name, refusal, status, 0)
-                return mw._raise_exhausted([primary, *records], raised)
-    return mw._raise_exhausted(records, raised)
+            remembered = mw._quota_exhausted.get(primary_scope)
+            if remembered is None:
+                remembered = next(iter(mw._quota_exhausted.values()))
+            refusal, status = mw._build_benched_refusal(primary_name, remembered)
+            primary = attempt_record_cls(primary_name, refusal, status, 0)
+            return mw._raise_exhausted([primary])
+        if (
+            raised is None
+            and records
+            and _is_antigravity_capacity_error(records[-1].exc)
+            and (
+                has_streamed_output(records[-1].exc)
+                or model_call_has_emitted_output()
+            )
+        ):
+            raised = records[-1].exc
+        if records and candidates:
+            primary_name, cand_client = candidates[0]
+            was_skipped = (
+                primary_skipped
+                if primary_skipped is not None
+                else not any(r.model == primary_name for r in records)
+            )
+            if was_skipped:
+                eff_primary = request.model if cand_client is None else cand_client
+                primary_scope = mw._quota_scope_key(primary_name, eff_primary)
+                benched = mw._quota_exhausted.get(primary_scope)
+                if benched is not None and mw._quota_skipped(primary_name, eff_primary):
+                    refusal, status = mw._build_benched_refusal(primary_name, benched)
+                    primary = attempt_record_cls(primary_name, refusal, status, 0)
+                    return mw._raise_exhausted([primary, *records], raised)
+        return mw._raise_exhausted(records, raised)
+    except BaseException as exc:
+        _stamp_trace_billing(exc, primary_client)
+        raise
 
 
 def credit_gate_exhausted() -> bool:
@@ -977,8 +890,10 @@ def freeze_cooldown_refusal(
     *,
     now_epoch: float | None = None,
     orig_refusal: Any = None,
+    provider_reset_at: datetime | None = None,
+    provider_reset_resolved: bool = False,
 ) -> tuple[Any, float | None]:
-    """Classify ``exc`` once on first receipt and freeze relative reset times into absolute UTC."""
+    """Classify ``exc`` once on first receipt and freeze provider reset times into absolute UTC."""
     from src.llms.provider_errors import ProviderRefusal, read_refusal
 
     now = time.time() if now_epoch is None else now_epoch
@@ -987,51 +902,45 @@ def freeze_cooldown_refusal(
         orig_refusal = read_refusal(exc)
 
     horizon_ts = now + horizon if math.isfinite(horizon) and horizon > 0 else None
+    provider_reset_dt = (
+        provider_reset_at
+        if provider_reset_resolved
+        else extract_provider_reset_at(exc, orig_refusal, now_epoch=now)
+    )
+    reset_ts = provider_reset_dt.timestamp() if provider_reset_dt is not None else None
 
     if orig_refusal is not None and orig_refusal.reason in (
         "out_of_credit",
         "quota_exceeded",
         "plan_excludes",
     ):
-        refusal_ts = orig_refusal.until.timestamp() if orig_refusal.until is not None else None
-        if refusal_ts is not None and horizon_ts is not None and horizon_ts > refusal_ts:
-            until_dt = datetime.fromtimestamp(horizon_ts, tz=timezone.utc)
-            return (
-                ProviderRefusal(
-                    orig_refusal.reason,
-                    tier=orig_refusal.tier,
-                    window=orig_refusal.window,
-                    until=until_dt,
-                ),
-                horizon_ts,
-            )
-        exp_ts = refusal_ts if refusal_ts is not None else horizon_ts
-        return orig_refusal, exp_ts
+        exp_ts = (
+            max(reset_ts, horizon_ts)
+            if reset_ts is not None and horizon_ts is not None
+            else (reset_ts if reset_ts is not None else horizon_ts)
+        )
+        return (
+            ProviderRefusal(
+                orig_refusal.reason,
+                tier=orig_refusal.tier,
+                window=orig_refusal.window,
+                until=provider_reset_dt,
+            ),
+            exp_ts,
+        )
 
     if is_confirmed_subscription_quota(exc, orig_refusal):
-        refusal_ts = orig_refusal.until.timestamp() if (orig_refusal is not None and orig_refusal.until is not None) else None
-        if refusal_ts is not None and horizon_ts is not None:
-            if horizon_ts > refusal_ts:
-                exp_ts = horizon_ts
-                until_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
-            else:
-                until_dt = orig_refusal.until
-                exp_ts = refusal_ts
-        elif refusal_ts is not None:
-            until_dt = orig_refusal.until
-            exp_ts = refusal_ts
-        elif horizon_ts is not None:
-            exp_ts = horizon_ts
-            until_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
-        else:
-            exp_ts = None
-            until_dt = None
+        exp_ts = (
+            max(reset_ts, horizon_ts)
+            if reset_ts is not None and horizon_ts is not None
+            else (reset_ts if reset_ts is not None else horizon_ts)
+        )
         return (
             ProviderRefusal(
                 "plan_limit",
                 tier=orig_refusal.tier if orig_refusal is not None else None,
                 window=orig_refusal.window if orig_refusal is not None else None,
-                until=until_dt,
+                until=provider_reset_dt,
             ),
             exp_ts,
         )
@@ -1098,7 +1007,11 @@ def extract_provider_reset_at(
         )
         if dt_utc.timestamp() > now_epoch:
             candidates.append(dt_utc)
-    raw_expires_at = getattr(exc, "expires_at", None)
+    raw_expires_at = (
+        None
+        if isinstance(exc, _RemoteQuotaExhaustedError)
+        else getattr(exc, "expires_at", None)
+    )
     if (
         isinstance(raw_expires_at, (int, float))
         and not isinstance(raw_expires_at, bool)
@@ -1186,9 +1099,6 @@ def evaluate_cooldown(
                 horizon = max(horizon, delta)
     if horizon is None:
         return None, orig_refusal, None
-    frozen_refusal, frozen_expires_at = mw._freeze_cooldown_refusal(
-        exc, horizon, now_epoch=now, orig_refusal=orig_refusal
-    )
     provider_reset_dt = mw._extract_provider_reset_at(
         exc, orig_refusal, now_epoch=now
     )
@@ -1202,6 +1112,14 @@ def evaluate_cooldown(
             setattr(exc, "_dalton_reset_at_synthetic", True)
         except Exception:
             pass
+    frozen_refusal, frozen_expires_at = mw._freeze_cooldown_refusal(
+        exc,
+        horizon,
+        now_epoch=now,
+        orig_refusal=orig_refusal,
+        provider_reset_at=provider_reset_dt,
+        provider_reset_resolved=True,
+    )
     return horizon, frozen_refusal, frozen_expires_at
 
 
@@ -1223,16 +1141,11 @@ def deserialize_provider_refusal(
     raw: Any,
     *,
     status_code: int | None,
-    expires_at: float | None,
+    provider_reset_at: datetime | None = None,
 ) -> Any:
     from src.llms.claude_code import PLAN_LIMITS
     from src.llms.provider_errors import ProviderRefusal
 
-    until_dt = (
-        datetime.fromtimestamp(expires_at, tz=timezone.utc)
-        if isinstance(expires_at, (int, float))
-        else None
-    )
     if isinstance(raw, dict):
         reason = raw.get("reason")
         tier = raw.get("tier") if isinstance(raw.get("tier"), str) and raw.get("tier") else None
@@ -1245,6 +1158,8 @@ def deserialize_provider_refusal(
                 parsed_until = datetime.fromisoformat(raw_until)
             except ValueError:
                 parsed_until = None
+        if parsed_until is None and provider_reset_at is not None:
+            parsed_until = provider_reset_at
         if reason == "plan_limit":
             return ProviderRefusal(
                 "plan_limit",
@@ -1256,7 +1171,7 @@ def deserialize_provider_refusal(
             return ProviderRefusal(reason, tier=tier, window=window, until=parsed_until)
     if status_code == 402:
         return ProviderRefusal("out_of_credit")
-    return ProviderRefusal("plan_limit", until=until_dt)
+    return ProviderRefusal("plan_limit", until=provider_reset_at)
 
 
 def apply_remote_quota_state(
@@ -1278,17 +1193,19 @@ def apply_remote_quota_state(
     raw_refusal = data.get("refusal")
     provider_reset_dt = _extract_payload_provider_reset_at(data)
     has_provider_reset = provider_reset_dt is not None
-    legacy_unstructured = (
-        "provider_reset_at" not in data
-        and not isinstance(raw_refusal, dict)
-        and isinstance(expires_at, (int, float))
-    )
     provider_refusal = mw._deserialize_provider_refusal(
         raw_refusal,
         status_code=status_code,
-        expires_at=exp_ts if (has_provider_reset or legacy_unstructured) else None,
+        provider_reset_at=provider_reset_dt,
     )
-    msg = str(data.get("message") or format_quota_cooldown_message(name, exp_ts))
+    msg = str(
+        data.get("message")
+        or format_cooldown_refusal_message(
+            name,
+            exp_ts if isinstance(expires_at, (int, float)) else None,
+            reason=provider_refusal.reason,
+        )
+    )
     refusal = _RemoteQuotaExhaustedError(
         msg,
         status_code,
@@ -1559,18 +1476,11 @@ def remember_quota_exhausted_local(
                 existing_provider_reset, existing_reset_synthetic = (
                     _extract_exc_provider_reset_state(existing_exc, now_epoch=now_epoch)
                 )
-                updated_refusal = (
-                    existing_exc.provider_refusal
-                    if existing_reset_synthetic
-                    else _with_synced_refusal_until(
-                        existing_exc.provider_refusal, new_exp
-                    )
-                )
                 updated_existing = _RemoteQuotaExhaustedError(
                     str(existing_exc),
                     existing_exc.status_code,
                     expires_at=new_exp,
-                    provider_refusal=updated_refusal,
+                    provider_refusal=existing_exc.provider_refusal,
                     provider_reset_at=existing_provider_reset,
                     reset_at_synthetic=existing_reset_synthetic,
                 )
@@ -1592,16 +1502,11 @@ def remember_quota_exhausted_local(
             cached_provider_reset, cached_reset_synthetic = (
                 _extract_exc_provider_reset_state(cached, now_epoch=now_epoch)
             )
-            updated_refusal = (
-                cached.provider_refusal
-                if cached_reset_synthetic
-                else _with_synced_refusal_until(cached.provider_refusal, eff_exp)
-            )
             cached = _RemoteQuotaExhaustedError(
                 str(cached),
                 cached.status_code,
                 expires_at=eff_exp,
-                provider_refusal=updated_refusal,
+                provider_refusal=cached.provider_refusal,
                 provider_reset_at=cached_provider_reset,
                 reset_at_synthetic=cached_reset_synthetic,
             )
@@ -2306,9 +2211,16 @@ class DaltonResilienceMixin:
         *,
         now_epoch: float | None = None,
         orig_refusal: Any = None,
+        provider_reset_at: datetime | None = None,
+        provider_reset_resolved: bool = False,
     ) -> tuple[Any, float | None]:
         return freeze_cooldown_refusal(
-            exc, horizon, now_epoch=now_epoch, orig_refusal=orig_refusal
+            exc,
+            horizon,
+            now_epoch=now_epoch,
+            orig_refusal=orig_refusal,
+            provider_reset_at=provider_reset_at,
+            provider_reset_resolved=provider_reset_resolved,
         )
 
     @staticmethod
@@ -2335,10 +2247,10 @@ class DaltonResilienceMixin:
         raw: Any,
         *,
         status_code: int | None,
-        expires_at: float | None,
+        provider_reset_at: datetime | None = None,
     ) -> Any:
         return deserialize_provider_refusal(
-            raw, status_code=status_code, expires_at=expires_at
+            raw, status_code=status_code, provider_reset_at=provider_reset_at
         )
 
     def _apply_remote_quota_state(self, scope_key: str, name: str, data: Any) -> bool:
